@@ -1,0 +1,52 @@
+{
+  "id": 45,
+  "method": "workflow.write",
+  "params": {
+    "name": "lint-sweep",
+    "scope": "project",
+    "workflow": {
+      "description": "Fix lint warnings file by file.",
+      "steps": [
+        {
+          "id": "find",
+          "title": "Find files",
+          "kind": "agent",
+          "role": "explorer",
+          "prompt": "List the files that have lint warnings.",
+          "needs": [],
+          "inWorktreeOf": null,
+          "forEach": null,
+          "workflow": null
+        },
+        {
+          "id": "approve",
+          "title": "Approve the list",
+          "kind": "gate",
+          "role": null,
+          "prompt": "Check the list before any file is changed.",
+          "needs": [
+            "find"
+          ],
+          "inWorktreeOf": null,
+          "forEach": null,
+          "workflow": null
+        },
+        {
+          "id": "fix",
+          "title": "Fix one file",
+          "kind": "agent",
+          "role": "developer",
+          "prompt": "Fix the lint warnings in the file named as the item.",
+          "needs": [
+            "find",
+            "approve"
+          ],
+          "inWorktreeOf": null,
+          "forEach": "find",
+          "workflow": null
+        }
+      ]
+    },
+    "baseUpdatedAt": null
+  }
+}

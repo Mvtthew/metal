@@ -2,8 +2,10 @@
 // This file is pure: parsing and validation of a file, the decisions of the engine, and the texts
 // built from a run. The orchestrator (workflow-runs.ts) does the side effects.
 import { createHash } from "node:crypto";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { noteUpdatedAt } from "./memory";
+import { displayPath, flowList, scalar } from "./roles";
 import type { AgentStatus, Workflow, WorkflowEdit, WorkflowEditStep, WorkflowItem, WorkflowReview, WorkflowRun, WorkflowRunStep, WorkflowSource, WorkflowStepDef, WorkflowStepStatus } from "./protocol";
 
 export const MAX_STEPS = 50;
@@ -372,6 +374,53 @@ export function workflowFormat(roles: readonly string[]): string {
   ].join("\n");
 }
 
+// ---- writing -----------------------------------------------------------------
+
+/**
+ * The steps of an editor's structure as the loader reads them back: text trimmed, empty role / workflow / worktree / for_each
+ * as null, the title the id when empty, needs without repeats and with the `for_each` step first (where the loader puts it).
+ */
+export function normalizeDefSteps(steps: readonly WorkflowStepDef[]): WorkflowStepDef[] {
+  return steps.map((s) => {
+    const forEach = trimmedOrNull(s.forEach);
+    const id = s.id.trim();
+    const needs = [...new Set([...(forEach ? [forEach] : []), ...s.needs.map((n) => n.trim())])];
+    return { id, title: s.title.trim() || id, kind: s.kind, role: trimmedOrNull(s.role), prompt: s.prompt.trim(), needs, inWorktreeOf: trimmedOrNull(s.inWorktreeOf), forEach, workflow: trimmedOrNull(s.workflow) };
+  });
+}
+
+/** A text value after `key: `: plain or double-quoted on one line, or a literal block (`|-`) when it has several lines. `quoted` never uses a block. */
+function textValue(text: string, indent: number, quoted: boolean): string {
+  if (!text.includes("\n")) return quoted ? JSON.stringify(text) : scalar(text, false);
+  const blockSafe = !quoted && !/[\r\x00-\x08\x0b-\x1f\x7f]/.test(text) && !text.split("\n").some((l) => l !== "" && l.trim() === "") && text === text.trim();
+  if (!blockSafe) return JSON.stringify(text);
+  return `|-\n${text.split("\n").map((l) => (l === "" ? "" : " ".repeat(indent) + l)).join("\n")}`;
+}
+
+/**
+ * The text of a workflow file from its structure (see `normalizeDefSteps`): `description`, then `steps` in block
+ * style, one mapping per step with keys in the order id, title (when it differs from the id), role / gate / workflow,
+ * prompt, needs (a flow list; the `for_each` step is left out, the loader adds it), for_each, in_worktree_of.
+ * `quoted` writes every free text on one line in double quotes (the fallback when a block would not read back).
+ */
+export function workflowFileText(description: string, steps: readonly WorkflowStepDef[], quoted = false): string {
+  const lines = [`description: ${textValue(description.trim(), 2, quoted)}`, steps.length ? "steps:" : "steps: []"];
+  for (const s of steps) {
+    const own: string[] = [`id: ${scalar(s.id, false)}`];
+    if (s.title !== s.id) own.push(`title: ${textValue(s.title, 6, quoted || s.title.includes("\n"))}`);
+    if (s.kind === "gate") own.push("gate: approval");
+    if (s.role !== null) own.push(`role: ${scalar(s.role, false)}`);
+    if (s.workflow) own.push(`workflow: ${scalar(s.workflow, false)}`);
+    if (s.prompt) own.push(`prompt: ${textValue(s.prompt, 6, quoted)}`);
+    const needs = s.needs.filter((n) => n !== s.forEach);
+    if (needs.length) own.push(`needs: ${flowList(needs)}`);
+    if (s.forEach) own.push(`for_each: ${scalar(s.forEach, false)}`);
+    if (s.inWorktreeOf !== null) own.push(`in_worktree_of: ${scalar(s.inWorktreeOf, false)}`);
+    own.forEach((l, i) => lines.push(`${i === 0 ? "  - " : "    "}${l}`));
+  }
+  return `${lines.join("\n")}\n`;
+}
+
 // ---- the library ------------------------------------------------------------
 
 /** The folder of the project's workflows. */
@@ -379,26 +428,34 @@ export function projectWorkflowsDir(project: string): string {
   return join(project, ".metal", "workflows");
 }
 
-function readLayer(dir: string, source: WorkflowSource, roles: ReadonlySet<string>, reviews?: ReadonlyMap<string, ReviewRow>): Workflow[] {
+function readLayer(dir: string, source: WorkflowSource, roles: ReadonlySet<string>, project: string | null, reviews?: ReadonlyMap<string, ReviewRow>): Workflow[] {
   if (!existsSync(dir)) return [];
   const out: Workflow[] = [];
   for (const file of readdirSync(dir).filter((f) => f.endsWith(".yaml")).sort()) {
     const name = file.slice(0, -".yaml".length);
-    const bad = (error: string, review: WorkflowReview | null = null): Workflow => ({ name, source, description: "", steps: [], error, review });
+    const full = join(dir, file);
+    let updatedAt: string | null = null;
+    try {
+      updatedAt = noteUpdatedAt(statSync(full).mtimeMs);
+    } catch {
+      // unreadable: no version
+    }
+    const where = { updatedAt, path: displayPath(full, project) };
+    const bad = (error: string, review: WorkflowReview | null = null): Workflow => ({ name, source, description: "", steps: [], error, review, ...where });
     if (!NAME.test(name)) {
       out.push(bad("the file name may have letters, digits, - and _ only"));
       continue;
     }
     let text: string;
     try {
-      text = readFileSync(join(dir, file), "utf8");
+      text = readFileSync(full, "utf8");
     } catch (e) {
       out.push(bad(`could not read the file: ${(e as Error).message.split("\n")[0]}`));
       continue;
     }
     const review = reviews ? reviewOf(reviews.get(name), text) : null;
     const parsed = parseWorkflow(text, roles);
-    out.push(parsed.ok ? { name, source, description: parsed.description, steps: parsed.steps, error: null, review } : bad(parsed.error, review));
+    out.push(parsed.ok ? { name, source, description: parsed.description, steps: parsed.steps, error: null, review, ...where } : bad(parsed.error, review));
   }
   return out;
 }
@@ -412,15 +469,27 @@ export function readProjectWorkflow(projectDir: string, name: string): string | 
   }
 }
 
+/** The files of each folder, read and parsed, not yet checked against each other. */
+export type WorkflowLayers = Record<WorkflowSource, Workflow[]>;
+
+export function readLayers(globalDir: string, projectDir: string | null, roles: ReadonlySet<string>, reviews?: ReadonlyMap<string, ReviewRow>): WorkflowLayers {
+  return { global: readLayer(globalDir, "global", roles, projectDir), project: projectDir ? readLayer(projectWorkflowsDir(projectDir), "project", roles, projectDir, reviews) : [] };
+}
+
+/** One entry per name, the project file replacing the global one (valid or not), sorted by name; each carries the folders that hold a file of its name. */
+export function mergeLayers(layers: WorkflowLayers): Workflow[] {
+  const byName = new Map<string, Workflow>();
+  for (const source of ["global", "project"] as const) for (const w of layers[source]) byName.set(w.name, w);
+  const held = (name: string) => (["global", "project"] as const).filter((source) => layers[source].some((w) => w.name === name));
+  return [...byName.values()].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)).map((w) => ({ ...w, layers: held(w.name) }));
+}
+
 /**
  * The global folder, then the project folder; a project file replaces the global one of the same name, valid or not.
  * Sorted by name. `reviews` are the stored rows of files agents wrote: a project file whose text still matches one shows it.
  */
 export function loadWorkflows(globalDir: string, projectDir: string | null, roles: ReadonlySet<string>, reviews?: ReadonlyMap<string, ReviewRow>): Workflow[] {
-  const byName = new Map<string, Workflow>();
-  const layers = [readLayer(globalDir, "global", roles), projectDir ? readLayer(projectWorkflowsDir(projectDir), "project", roles, reviews) : []];
-  for (const layer of layers) for (const w of layer) byName.set(w.name, w);
-  return checkLibrary([...byName.values()].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)));
+  return checkLibrary(mergeLayers(readLayers(globalDir, projectDir, roles, reviews)));
 }
 
 /**

@@ -1,4 +1,4 @@
-import { localTime, type RoleError, type RoleInput, type RoleOptions, type RoleScope, type NoteVersion, type Artifact, type ArtifactKind, type Hold, type LimitKey, type LimitLayers, type Limits, type Message, type MessageKind, type Note, type NoteScope, type Task, type TaskStatus, type Workflow, type WorkflowEdit, type Worktree } from "./protocol";
+import { localTime, type RoleError, type RoleInput, type RoleOptions, type RoleScope, type NoteVersion, type Artifact, type ArtifactKind, type Hold, type LimitKey, type LimitLayers, type Limits, type Message, type MessageKind, type Note, type NoteScope, type Task, type TaskStatus, type Workflow, type WorkflowEdit, type WorkflowInput, type WorkflowSource, type Worktree } from "./protocol";
 // Owns one project's run: accounts, roles, the agent tree and the approvals inbox.
 import { query } from "@anthropic-ai/claude-agent-sdk";
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, watch, writeFileSync, type FSWatcher } from "node:fs";
@@ -47,7 +47,7 @@ import {
 import { MAX_NOTE_VERSIONS, buildNotes, formatSearch, memoryRoot, recordOutsideVersions, toVersion, noteConflict, readNote, resolveNote, scanNotes, scanScope, searchNotes, startMemory, validateRoleName, writeNote, type AccessRow, type NoteConflict, type NoteVersionRow } from "./memory";
 import { TaskBoard, formatTasks, type Person } from "./tasks";
 import { WorktreeManager, hasCommit } from "./worktree";
-import { isReadableName, checkWorkflowName, loadWorkflows, nextReview, parseWorkflow, projectWorkflowsDir, readProjectWorkflow, staleReviews, workflowListText, type ReviewRow } from "./workflow";
+import { checkLibrary, checkSteps, checkWorkflowName, isReadableName, loadWorkflows, mergeLayers, nextReview, normalizeDefSteps, parseWorkflow, projectWorkflowsDir, readLayers, readProjectWorkflow, staleReviews, workflowFileText, workflowListText, type ReviewRow } from "./workflow";
 import { WorkflowRuns } from "./workflow-runs";
 
 /** An agent created but waiting for a slot; its session is opened by `start`. */
@@ -1725,6 +1725,85 @@ export class Orchestrator implements AgentHost {
     const stale = new Set(staleReviews(rows, (name) => readProjectWorkflow(project, name)));
     for (const name of stale) this.store.deleteWorkflowReview(name);
     return new Map(rows.filter((r) => !stale.has(r.name)).map((r) => [r.name, r]));
+  }
+
+  private workflowScopeDir(scope: WorkflowSource): string {
+    return scope === "global" ? join(configRoot(), "workflows") : projectWorkflowsDir(this.requireProject());
+  }
+
+  /** The file `<name>.yaml` of a workflow folder, checked to be inside it. */
+  private workflowScopeFile(scope: WorkflowSource, name: string): string {
+    const dir = this.workflowScopeDir(scope);
+    if (typeof name !== "string" || name === "" || name === "." || name === ".." || /[\\/\0]/.test(name)) throw new Error(`"${name}" is not a workflow name`);
+    return guardRoleFile(dir, join(dir, `${name}.yaml`), "workflow");
+  }
+
+  /**
+   * The user saves a workflow file in one scope. The text is built from `input`, parsed like any workflow file and the
+   * library checked as it will be after the write; any problem is an error (the loader's one-line text) and nothing is
+   * written. With a `baseUpdatedAt` the file must still have that version, otherwise the answer carries the version on disk.
+   * A write by the user is not a reviewed change: it ends the review of the project file.
+   */
+  workflowWriteRequest(name: string, scope: WorkflowSource, input: WorkflowInput, baseUpdatedAt: string | null): { conflict: { updatedAt: string } | null } {
+    const project = this.requireProject();
+    const file = this.workflowScopeFile(scope, name);
+    const exists = existsSync(file);
+    const badName = !exists || !isReadableName(name) ? checkWorkflowName(name) : null; // an existing file keeps its name, if the loader reads it
+    if (badName) throw new Error(badName);
+    const roles = new Set(this.roles.keys());
+    const steps = normalizeDefSteps(input.steps);
+    const badSteps = checkSteps(steps, roles, false);
+    if (badSteps) throw new Error(badSteps);
+    let text = workflowFileText(input.description, steps);
+    let parsed = parseWorkflow(text, roles);
+    const same = (p: ReturnType<typeof parseWorkflow>) => p.ok && p.description === input.description.trim() && JSON.stringify(p.steps) === JSON.stringify(steps);
+    if (!same(parsed)) {
+      text = workflowFileText(input.description, steps, true); // a text that did not read back as written: quote them all
+      parsed = parseWorkflow(text, roles);
+    }
+    if (!parsed.ok) throw new Error(parsed.error);
+    if (!same(parsed)) throw new Error("the workflow could not be written so that it reads back the same");
+    // The library as it will be: this file in its scope (and, for a global file that a project file hides, the hidden one in effect).
+    const layers = readLayers(join(configRoot(), "workflows"), project, roles);
+    layers[scope] = [...layers[scope].filter((w) => w.name !== name), { name, source: scope, description: parsed.description, steps: parsed.steps, error: null, review: null }];
+    if (scope === "global") layers.project = layers.project.filter((w) => w.name !== name);
+    const after = checkLibrary(mergeLayers(layers)).find((w) => w.name === name);
+    if (after?.error) throw new Error(after.error);
+    if (baseUpdatedAt === null) {
+      if (exists) throw new Error(`${displayPath(file, project)} already exists: open the workflow to change it`);
+    } else if (exists) {
+      const updatedAt = roleVersion(file);
+      if (updatedAt !== baseUpdatedAt) return { conflict: { updatedAt } };
+    }
+    const dir = this.workflowScopeDir(scope);
+    mkdirSync(dir, { recursive: true });
+    guardRoleFile(dir, file, "workflow"); // the folder exists now: check again, so a symlink made meanwhile cannot lead out
+    writeRoleFile(file, text);
+    if (scope === "project") this.store?.deleteWorkflowReview(name);
+    this.reloadWorkflows(true);
+    return { conflict: null };
+  }
+
+  /** The user removes the workflow file of one scope; a file of the other scope, if any, is in effect again. */
+  workflowDeleteRequest(name: string, scope: WorkflowSource): Record<string, never> {
+    this.requireProject();
+    const file = this.workflowScopeFile(scope, name);
+    if (!existsSync(file)) throw new Error(`there is no ${scope} file for the workflow "${name}"`);
+    const library = this.reloadWorkflows();
+    const other: WorkflowSource = scope === "global" ? "project" : "global";
+    if (!existsSync(this.workflowScopeFile(other, name))) {
+      const users = library.filter((w) => !w.error && w.name !== name && w.steps.some((s) => s.kind === "workflow" && s.workflow === name)).map((w) => w.name);
+      if (users.length) throw new Error(`${name} is run by ${users.join(", ")}. Change that first.`);
+    }
+    rmSync(file);
+    if (scope === "project") {
+      if (this.store?.loadWorkflowReviews().some((r) => r.name === name)) {
+        this.store.deleteWorkflowReview(name);
+        for (const p of [...this.approvals.values()]) if (p.workflow === name) this.finishApproval(p, "cancel");
+      }
+    }
+    this.reloadWorkflows(true);
+    return {};
   }
 
   /** Watches the project's workflow folder, so a file made, changed or deleted by hand shows without a restart. */

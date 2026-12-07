@@ -10,7 +10,10 @@
         { "id": "fix", "title": "Fix one file", "kind": "agent", "role": "developer", "prompt": "Fix the lint warnings in the file named as the item.", "needs": ["find"], "inWorktreeOf": null, "forEach": "find" }
       ],
       "error": null,
-      "review": { "by": "Leader #1", "agentId": "a3", "time": "2026-12-07T16:10:00.000+01:00", "isNew": true }
+      "review": { "by": "Leader #1", "agentId": "a3", "time": "2026-12-07T16:10:00.000+01:00", "isNew": true },
+      "updatedAt": "2026-12-07T16:10:00.000+01:00",
+      "path": ".metal/workflows/lint-sweep.yaml",
+      "layers": ["project"]
     },
     {
       "name": "feature-build",
@@ -20,7 +23,10 @@
         { "id": "explore", "title": "Explore", "kind": "agent", "role": "explorer", "prompt": "Map the code that the task touches.", "needs": [], "inWorktreeOf": null, "forEach": null }
       ],
       "error": null,
-      "review": { "by": "Master", "agentId": "a1", "time": "2026-12-07T16:12:00.000+01:00", "isNew": false }
+      "review": { "by": "Master", "agentId": "a1", "time": "2026-12-07T16:12:00.000+01:00", "isNew": false },
+      "updatedAt": "2026-12-07T16:12:00.000+01:00",
+      "path": ".metal/workflows/feature-build.yaml",
+      "layers": ["global", "project"]
     },
     {
       "name": "research-report",
@@ -28,7 +34,10 @@
       "description": "",
       "steps": [],
       "error": null,
-      "review": null
+      "review": null,
+      "updatedAt": "2026-12-06T09:30:00.000+01:00",
+      "path": "~/.config/metal/workflows/research-report.yaml",
+      "layers": ["global"]
     }
   ]
 }

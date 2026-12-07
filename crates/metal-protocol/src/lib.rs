@@ -749,6 +749,7 @@ pub struct WorkflowReview {
 
 /// A workflow from the library (a YAML file). An invalid file has `error` set and no steps.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WorkflowDef {
     pub name: String,
     pub source: WorkflowSource,
@@ -758,6 +759,43 @@ pub struct WorkflowDef {
     /// Set while the file waits for the user's approval; absent from older sidecars.
     #[serde(default)]
     pub review: Option<WorkflowReview>,
+    /// The version string of the effective file; absent from older sidecars.
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    /// The file as shown to the user: `.metal/workflows/x.yaml` for a project file, `~/...` otherwise.
+    #[serde(default)]
+    pub path: String,
+    /// Which folders hold a file of this name, lowest first.
+    #[serde(default)]
+    pub layers: Vec<WorkflowSource>,
+}
+
+/// One step as `workflow.write` carries it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DefStep {
+    pub id: String,
+    pub title: String,
+    pub kind: StepKind,
+    pub role: Option<String>,
+    pub prompt: String,
+    pub needs: Vec<String>,
+    pub in_worktree_of: Option<String>,
+    pub for_each: Option<String>,
+    pub workflow: Option<String>,
+}
+
+/// The workflow as the editor writes it with `workflow.write`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkflowInput {
+    pub description: String,
+    pub steps: Vec<DefStep>,
+}
+
+/// The answer to `workflow.write`: `conflict` is `None` when the file was written.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkflowWriteResult {
+    pub conflict: Option<RoleConflict>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1092,6 +1130,14 @@ pub enum Command {
     /// [`WorkflowEdited`] or an error text, and `workflow.updated` follows.
     #[serde(rename = "workflow.edit", rename_all = "camelCase")]
     WorkflowEdit { run_id: String, edit: WorkflowEdit },
+    /// Writes one workflow file in the global or project folder; the answer is a
+    /// [`WorkflowWriteResult`] or an error text. `base_updated_at` is the version the editor loaded,
+    /// `None` when the write creates the file in that scope.
+    #[serde(rename = "workflow.write", rename_all = "camelCase")]
+    WorkflowWrite { name: String, scope: RoleScope, workflow: WorkflowInput, base_updated_at: Option<String> },
+    /// Removes that scope's file of the workflow; the answer is `{}` or an error text.
+    #[serde(rename = "workflow.delete")]
+    WorkflowDelete { name: String, scope: RoleScope },
     /// Reads the prompt of the effective file of one role; the answer is a [`RoleBody`].
     #[serde(rename = "role.read")]
     RoleRead { name: String },
@@ -1645,6 +1691,9 @@ mod tests {
             serde_json::Value::Object(map) => {
                 if map.contains_key("source") && map.contains_key("steps") {
                     map.entry("review").or_insert(serde_json::Value::Null);
+                    map.entry("updatedAt").or_insert(serde_json::Value::Null);
+                    map.entry("path").or_insert(serde_json::json!(""));
+                    map.entry("layers").or_insert(serde_json::json!([]));
                 }
                 if map.contains_key("startedBy") {
                     map.entry("paused").or_insert(serde_json::Value::Bool(false));
@@ -1669,6 +1718,114 @@ mod tests {
             serde_json::Value::Array(list) => list.iter_mut().for_each(with_for_each_keys),
             _ => {}
         }
+    }
+
+    fn def_step(id: &str, kind: StepKind) -> DefStep {
+        DefStep {
+            id: id.into(),
+            title: id.into(),
+            kind,
+            role: (kind == StepKind::Agent).then(|| "developer".to_string()),
+            prompt: "Do it.\nTwice.".into(),
+            needs: vec![],
+            in_worktree_of: None,
+            for_each: None,
+            workflow: None,
+        }
+    }
+
+    #[test]
+    fn workflow_write_and_delete_have_the_wire_shape() {
+        let mut second = def_step("approve", StepKind::Gate);
+        second.needs = vec!["find".into()];
+        let mut third = def_step("fix", StepKind::Agent);
+        third.for_each = Some("find".into());
+        third.in_worktree_of = Some("find".into());
+        let input = WorkflowInput { description: "Finds.".into(), steps: vec![def_step("find", StepKind::Agent), second, third] };
+        let write = serde_json::to_value(Request {
+            id: 7,
+            command: Command::WorkflowWrite {
+                name: "find-fix".into(),
+                scope: RoleScope::Project,
+                workflow: input.clone(),
+                base_updated_at: Some("t".into()),
+            },
+        })
+        .unwrap();
+        assert_eq!(write["method"], "workflow.write");
+        assert_eq!(write["params"]["scope"], "project");
+        assert_eq!(write["params"]["baseUpdatedAt"], "t");
+        assert_eq!(write["params"]["workflow"]["description"], "Finds.");
+        let steps = &write["params"]["workflow"]["steps"];
+        assert_eq!(steps[0]["kind"], "agent");
+        assert_eq!(steps[1]["kind"], "gate");
+        assert!(steps[1]["role"].is_null() && steps[1]["forEach"].is_null() && steps[1]["workflow"].is_null());
+        assert_eq!(steps[1]["needs"][0], "find");
+        assert_eq!((steps[2]["forEach"].as_str(), steps[2]["inWorktreeOf"].as_str()), (Some("find"), Some("find")));
+        let back: Request = serde_json::from_value(write).unwrap();
+        assert_eq!(back.command, Command::WorkflowWrite { name: "find-fix".into(), scope: RoleScope::Project, workflow: input, base_updated_at: Some("t".into()) });
+        let delete = serde_json::to_value(Command::WorkflowDelete { name: "find-fix".into(), scope: RoleScope::Global }).unwrap();
+        assert_eq!(delete, serde_json::json!({ "method": "workflow.delete", "params": { "name": "find-fix", "scope": "global" } }));
+    }
+
+    #[test]
+    fn workflow_answers_and_the_new_library_keys_decode() {
+        let saved: WorkflowWriteResult = serde_json::from_value(serde_json::json!({ "conflict": null })).unwrap();
+        assert_eq!(saved.conflict, None);
+        let clash: WorkflowWriteResult = serde_json::from_value(serde_json::json!({ "conflict": { "updatedAt": "t" } })).unwrap();
+        assert_eq!(clash.conflict, Some(RoleConflict { updated_at: "t".into() }));
+        let line = serde_json::json!({
+            "event": "workflows.updated",
+            "workflows": [{
+                "name": "a", "source": "project", "description": "", "steps": [], "error": null, "review": null,
+                "updatedAt": "2026-12-07T10:00:00.000+01:00", "path": ".metal/workflows/a.yaml", "layers": ["global", "project"]
+            }]
+        });
+        let Ok(Incoming::Event(event @ Event::WorkflowsUpdated { .. })) = parse_line(&line.to_string()) else { panic!("not workflows.updated") };
+        let Event::WorkflowsUpdated { workflows } = &event else { unreachable!() };
+        assert_eq!(workflows[0].layers, [WorkflowSource::Global, WorkflowSource::Project]);
+        assert_eq!(workflows[0].path, ".metal/workflows/a.yaml");
+        assert_eq!(serde_json::to_value(&event).unwrap(), line);
+        let old: WorkflowDef = serde_json::from_value(serde_json::json!({ "name": "a", "source": "global", "description": "", "steps": [], "error": null })).unwrap();
+        assert!(old.updated_at.is_none() && old.path.is_empty() && old.layers.is_empty());
+    }
+
+    #[test]
+    fn workflow_write_fixtures_decode_and_round_trip() {
+        for name in ["request.workflow_write.json", "request.workflow_write.edit.json", "request.workflow_delete.json"] {
+            let expected: serde_json::Value = serde_json::from_str(&by_name(name)).unwrap();
+            let request: Request = serde_json::from_value(expected.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&request).unwrap(), expected, "{name}");
+        }
+        let Request { command: Command::WorkflowWrite { workflow, base_updated_at, scope, .. }, .. } =
+            serde_json::from_str(&by_name("request.workflow_write.json")).unwrap()
+        else {
+            panic!("not workflow.write");
+        };
+        assert_eq!((scope, base_updated_at, workflow.steps.len()), (RoleScope::Project, None, 3));
+        assert_eq!((workflow.steps[1].kind, workflow.steps[2].for_each.as_deref()), (StepKind::Gate, Some("find")));
+        let Request { command: Command::WorkflowWrite { base_updated_at, .. }, .. } = serde_json::from_str(&by_name("request.workflow_write.edit.json")).unwrap()
+        else {
+            panic!("not workflow.write");
+        };
+        assert!(base_updated_at.is_some());
+        let Request { command, .. } = serde_json::from_str(&by_name("request.workflow_delete.json")).unwrap();
+        assert!(matches!(command, Command::WorkflowDelete { scope: RoleScope::Project, .. }));
+        let Ok(Incoming::Response(r)) = parse_line(&by_name("response.workflow_write.json")) else { panic!("not a response") };
+        assert_eq!(serde_json::from_value::<WorkflowWriteResult>(r.result).unwrap().conflict, None);
+        let Ok(Incoming::Response(r)) = parse_line(&by_name("response.workflow_write_conflict.json")) else { panic!("not a response") };
+        assert!(serde_json::from_value::<WorkflowWriteResult>(r.result).unwrap().conflict.is_some());
+    }
+
+    #[test]
+    fn the_library_fixtures_carry_version_path_and_layers() {
+        for name in ["event.workflows_updated.json", "event.workflows_updated.review.json"] {
+            let Ok(Incoming::Event(Event::WorkflowsUpdated { workflows })) = parse_line(&by_name(name)) else { panic!("not workflows.updated") };
+            assert!(workflows.iter().all(|w| !w.path.is_empty() && !w.layers.is_empty()), "{name}");
+        }
+        let Ok(Incoming::Response(r)) = parse_line(&by_name("response.snapshot.json")) else { panic!() };
+        let snapshot: Snapshot = serde_json::from_value(r.result).unwrap();
+        assert!(snapshot.workflows.iter().all(|w| w.updated_at.is_some() && !w.path.is_empty() && !w.layers.is_empty()));
     }
 
     #[test]

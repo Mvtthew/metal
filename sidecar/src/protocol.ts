@@ -430,8 +430,18 @@ export const Workflow = z.object({
   error: z.string().nullable(),
   /** Set while the project file is the text an agent wrote and the user has not accepted. Always sent; optional when parsing. */
   review: WorkflowReview.nullable().optional(),
+  /** The version of the file in effect (the same kind of string as a note's `updatedAt`); null when it cannot be read. Always sent; optional when parsing. */
+  updatedAt: z.string().nullable().optional(),
+  /** The file as shown: `.metal/workflows/x.yaml` for a project file, `~/...` otherwise. Always sent; optional when parsing. */
+  path: z.string().optional(),
+  /** Which folders hold a file of this name, lowest first. Always sent; optional when parsing. */
+  layers: z.array(WorkflowSource).optional(),
 });
 export type Workflow = z.infer<typeof Workflow>;
+
+/** A workflow as the editor sends it for `workflow.write`: everything in the file except the name. */
+export const WorkflowInput = z.object({ description: z.string(), steps: z.array(WorkflowStepDef) });
+export type WorkflowInput = z.infer<typeof WorkflowInput>;
 
 /** pending: waiting for its needs. running: its agent was started (it may still be queued). gate: waiting for the user. skipped: a step it needs did not finish. */
 export const WorkflowStepStatus = z.enum(["pending", "running", "gate", "done", "failed", "skipped", "stopped"]);
@@ -655,6 +665,16 @@ export const Request = z.discriminatedUnion("method", [
   req("role.write", z.object({ name: z.string(), scope: RoleScope, role: RoleInput, baseUpdatedAt: z.string().nullable() })),
   /** Removes the role file of a scope, then reloads the roles. Refused when the role would cease to exist while another role may start it, it is `master`, or an open agent has it. Result: `{}`. */
   req("role.delete", z.object({ name: z.string(), scope: RoleScope })),
+  /**
+   * Writes the workflow file of a scope (`<name>.yaml` in ~/.config/metal/workflows or <project>/.metal/workflows) from the structure, then reloads the library.
+   * A new file needs a name of 1 to 40 lowercase letters, digits and dashes. `baseUpdatedAt` is the `updatedAt` of the file the editor loaded when that is the file
+   * written; null when the write creates the file (refused when it exists). Result: `{ conflict: null }` when saved, or `{ conflict: { updatedAt } }` when the file
+   * has another version (nothing is written). A workflow that is not valid (the loader's one-line text) is an error and nothing is written. A write by the user
+   * ends the review of an agent's project file of that name.
+   */
+  req("workflow.write", z.object({ name: z.string(), scope: WorkflowSource, workflow: WorkflowInput, baseUpdatedAt: z.string().nullable() })),
+  /** Removes the workflow file of a scope, then reloads the library. Refused when no file of that name remains and a valid workflow has a step that runs it. Runs in progress are not affected. Result: `{}`. */
+  req("workflow.delete", z.object({ name: z.string(), scope: WorkflowSource })),
   /** Reads the three role folders again and sends `roles.updated`. Result: `{}`. */
   req("roles.reload", z.object({})),
 ]);

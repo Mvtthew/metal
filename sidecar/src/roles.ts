@@ -231,7 +231,7 @@ export interface RoleInput {
 const YAML_WORDS = new Set(["true", "false", "null", "yes", "no", "on", "off", "y", "n", "~"]);
 
 /** A YAML scalar: plain when that is safe (as the built-in files write them), otherwise double-quoted. */
-function scalar(s: string, flow: boolean): string {
+export function scalar(s: string, flow: boolean): string {
   const plain =
     /^[A-Za-z]/.test(s) &&
     !YAML_WORDS.has(s.toLowerCase()) &&
@@ -244,7 +244,7 @@ function scalar(s: string, flow: boolean): string {
   return plain ? s : JSON.stringify(s);
 }
 
-const flowList = (items: readonly string[]) => `[${items.map((i) => scalar(i, true)).join(", ")}]`;
+export const flowList = (items: readonly string[]) => `[${items.map((i) => scalar(i, true)).join(", ")}]`;
 
 /**
  * The text of a role file: frontmatter in the key order and the style of the built-in files (lists in flow
@@ -284,10 +284,10 @@ function exists(path: string): boolean {
 }
 
 /** Checks that `file` is inside `dir`, also through symlinks (the deepest existing part is resolved; a dangling link is refused). */
-export function guardRoleFile(dir: string, file: string): string {
+export function guardRoleFile(dir: string, file: string, what = "role"): string {
   const d = resolve(dir);
   const f = resolve(file);
-  const outside = () => new Error("the role file would be outside the roles folder");
+  const outside = () => new Error(`the ${what} file would be outside the ${what}s folder`);
   if (!isInside(d, f)) throw outside();
   let probe = f;
   while (probe !== d && !exists(probe)) probe = dirname(probe);

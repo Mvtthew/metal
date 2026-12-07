@@ -1,0 +1,64 @@
+{
+  "id": 46,
+  "method": "workflow.write",
+  "params": {
+    "name": "feature-build",
+    "scope": "project",
+    "workflow": {
+      "description": "Explore, approve, build, test.",
+      "steps": [
+        {
+          "id": "explore",
+          "title": "Explore",
+          "kind": "agent",
+          "role": "explorer",
+          "prompt": "Map the code that the task touches.",
+          "needs": [],
+          "inWorktreeOf": null,
+          "forEach": null,
+          "workflow": null
+        },
+        {
+          "id": "approve",
+          "title": "Approve plan",
+          "kind": "gate",
+          "role": null,
+          "prompt": "Check the Explorer's report before any code is changed.",
+          "needs": [
+            "explore"
+          ],
+          "inWorktreeOf": null,
+          "forEach": null,
+          "workflow": null
+        },
+        {
+          "id": "build",
+          "title": "Build",
+          "kind": "agent",
+          "role": "developer",
+          "prompt": "Implement the task and commit it.\nKeep the change small.",
+          "needs": [
+            "approve"
+          ],
+          "inWorktreeOf": null,
+          "forEach": null,
+          "workflow": null
+        },
+        {
+          "id": "test",
+          "title": "Test",
+          "kind": "agent",
+          "role": "tester",
+          "prompt": "Run the tests on the Developer's change.",
+          "needs": [
+            "build"
+          ],
+          "inWorktreeOf": "build",
+          "forEach": null,
+          "workflow": null
+        }
+      ]
+    },
+    "baseUpdatedAt": "2026-12-07T14:05:00.000+01:00"
+  }
+}

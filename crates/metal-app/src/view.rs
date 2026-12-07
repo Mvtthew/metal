@@ -651,7 +651,7 @@ impl AppView {
 
     /// Shows a screen from the source list. Roles asks first when its editor holds unsaved changes.
     fn open_screen(&mut self, screen: Screen, cx: &mut Context<Self>) {
-        if !self.roles_may_leave_for(screen, cx) {
+        if !self.roles_may_leave_for(screen, cx) || !self.workflows_may_leave_for(screen, cx) {
             cx.notify();
             return;
         }

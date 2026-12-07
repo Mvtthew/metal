@@ -505,7 +505,12 @@
             "inWorktreeOf": "build"
           }
         ],
-        "error": null
+        "error": null,
+        "updatedAt": "2026-12-07T14:05:00.000+01:00",
+        "path": ".metal/workflows/feature-build.yaml",
+        "layers": [
+          "project"
+        ]
       }
     ],
     "workflowRuns": [

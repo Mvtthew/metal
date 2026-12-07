@@ -8,9 +8,13 @@ use std::collections::HashMap;
 use super::*;
 use gpui_kit::component::input::{Textarea, TextareaState};
 use proto::{
-    AgentInfo, EditStep, RoleSummary, WorkflowEdit, WorkflowEdited, RunChange, RunStatus, StepDef, StepKind, StepRun, StepStatus, WorkflowDef, WorkflowItem, WorkflowItemStatus, WorkflowRun,
+    AgentInfo, DefStep, EditStep, RoleSummary, WorkflowEdit, WorkflowEdited, RunChange, RunStatus, StepDef, StepKind, StepRun, StepStatus, WorkflowDef, WorkflowItem, WorkflowItemStatus, WorkflowRun,
     WorkflowReview, WorkflowSource, WorkflowStarted,
 };
+
+// The editor of library files: draft, pure operations on it and its rendering.
+#[path = "workflow_editor.rs"]
+mod workflow_editor;
 
 // ---- pure logic ---------------------------------------------------------------
 
@@ -681,10 +685,11 @@ pub fn values_of(step: &StepRun) -> FormValues {
     }
 }
 
-/// The workflows the "Workflow" row offers: the valid ones of the library other than the run's
-/// own; the step's current choice is kept even when it is no longer among them.
-pub fn workflow_choices(workflows: &[WorkflowDef], run: &WorkflowRun, current: Option<&str>) -> Vec<String> {
-    let mut names: Vec<String> = workflows.iter().filter(|w| w.error.is_none() && w.name != run.name).map(|w| w.name.clone()).collect();
+/// The workflows the "Workflow" row offers: the valid ones of the library other than `own` (the
+/// workflow of the run, or the one being edited); the step's current choice is kept even when it
+/// is no longer among them.
+pub fn workflow_choices(workflows: &[WorkflowDef], own: &str, current: Option<&str>) -> Vec<String> {
+    let mut names: Vec<String> = workflows.iter().filter(|w| w.error.is_none() && w.name != own).map(|w| w.name.clone()).collect();
     if let Some(name) = current.filter(|c| !names.iter().any(|n| n == c)) {
         names.push(name.to_string());
     }
@@ -700,15 +705,40 @@ pub fn role_choices(roles: &[RoleSummary], current: Option<&str>) -> Vec<String>
     names
 }
 
-/// The steps the "Needs" row offers: every other step of the run.
-pub fn need_choices<'a>(run: &'a WorkflowRun, editing: Option<&str>) -> Vec<&'a StepRun> {
-    run.steps.iter().filter(|s| Some(s.id.as_str()) != editing).collect()
+/// What the step form needs to know of a step, whether it belongs to a run, a library file or a draft.
+pub trait StepLike {
+    fn step_id(&self) -> &str;
+    fn step_kind(&self) -> StepKind;
+    /// Whether the step runs once per item of another step.
+    fn repeats(&self) -> bool;
+}
+
+macro_rules! step_like {
+    ($($t:ty),*) => {$(
+        impl StepLike for $t {
+            fn step_id(&self) -> &str {
+                &self.id
+            }
+            fn step_kind(&self) -> StepKind {
+                self.kind
+            }
+            fn repeats(&self) -> bool {
+                self.for_each.is_some()
+            }
+        }
+    )*};
+}
+step_like!(StepRun, StepDef, DefStep);
+
+/// The steps the "Needs" row offers: every other step.
+pub fn need_choices<'a, S: StepLike>(steps: &'a [S], editing: Option<&str>) -> Vec<&'a S> {
+    steps.iter().filter(|s| Some(s.step_id()) != editing).collect()
 }
 
 /// The steps "For each item from" and "Works in the worktree of" offer: agent steps that are not
 /// `for_each` steps themselves, other than the edited one.
-pub fn agent_choices<'a>(run: &'a WorkflowRun, editing: Option<&str>) -> Vec<&'a StepRun> {
-    run.steps.iter().filter(|s| s.kind == StepKind::Agent && s.for_each.is_none() && Some(s.id.as_str()) != editing).collect()
+pub fn agent_choices<'a, S: StepLike>(steps: &'a [S], editing: Option<&str>) -> Vec<&'a S> {
+    steps.iter().filter(|s| s.step_kind() == StepKind::Agent && !s.repeats() && Some(s.step_id()) != editing).collect()
 }
 
 impl FormValues {
@@ -729,10 +759,18 @@ impl FormValues {
     }
 }
 
-/// The `edit` of a `workflow.edit` request from the form. A gate carries no role, worktree, repeat
-/// or workflow; a workflow step carries only the workflow and the repeat; the step to repeat over
-/// is always among the needs.
-pub fn build_edit(mode: &FormMode, title: &str, prompt: &str, values: &FormValues) -> WorkflowEdit {
+/// What a form of this kind keeps of its values: a gate carries no role, worktree, repeat or
+/// workflow; a workflow step carries only the workflow and the repeat; the step to repeat over is
+/// always among the needs.
+pub struct StepFields {
+    pub role: Option<String>,
+    pub needs: Vec<String>,
+    pub in_worktree_of: Option<String>,
+    pub for_each: Option<String>,
+    pub workflow: Option<String>,
+}
+
+pub fn step_fields(values: &FormValues) -> StepFields {
     let agent = values.kind == StepKind::Agent;
     let repeats = values.kind != StepKind::Gate;
     let mut needs = values.needs.clone();
@@ -740,16 +778,28 @@ pub fn build_edit(mode: &FormMode, title: &str, prompt: &str, values: &FormValue
     if let Some(source) = for_each.as_deref().filter(|s| !needs.iter().any(|n| n == s)) {
         needs.insert(0, source.to_string());
     }
-    let step = EditStep {
-        id: None,
-        title: title.trim().to_string(),
-        kind: values.kind,
+    StepFields {
         role: values.role.clone().filter(|_| agent),
-        prompt: prompt.trim().to_string(),
         needs,
         in_worktree_of: values.worktree.clone().filter(|_| agent),
         for_each,
         workflow: values.workflow.clone().filter(|_| values.kind == StepKind::Workflow),
+    }
+}
+
+/// The `edit` of a `workflow.edit` request from the form.
+pub fn build_edit(mode: &FormMode, title: &str, prompt: &str, values: &FormValues) -> WorkflowEdit {
+    let fields = step_fields(values);
+    let step = EditStep {
+        id: None,
+        title: title.trim().to_string(),
+        kind: values.kind,
+        role: fields.role,
+        prompt: prompt.trim().to_string(),
+        needs: fields.needs,
+        in_worktree_of: fields.in_worktree_of,
+        for_each: fields.for_each,
+        workflow: fields.workflow,
     };
     match mode {
         FormMode::Add => WorkflowEdit::Add { step },
@@ -820,6 +870,41 @@ pub fn form_fits(run: &WorkflowRun, mode: &FormMode) -> bool {
     }
 }
 
+/// Whose step the form changes: a step of a run, or a step of the draft of a library file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FormTarget {
+    Run,
+    Draft,
+}
+
+/// Everything [`AppView::render_form_fields`] shows of a step form.
+pub struct FormSpec<'a> {
+    pub target: FormTarget,
+    pub heading: &'static str,
+    pub save_label: &'static str,
+    /// Whether the kind can be chosen (a new step).
+    pub kind_choice: bool,
+    pub values: &'a FormValues,
+    pub title: &'a Entity<InputState>,
+    pub prompt: &'a Entity<TextareaState>,
+    /// The box of the id of a new step, and what is wrong with the id typed in it.
+    pub id_box: Option<&'a Entity<InputState>>,
+    pub id_problem: Option<&'static str>,
+    /// The id of an existing step, shown and not editable.
+    pub id_text: Option<String>,
+    pub roles: Vec<String>,
+    pub first_role: Option<String>,
+    pub workflows: Vec<String>,
+    pub first_workflow: Option<String>,
+    /// Id and title of the steps the "Needs" row offers.
+    pub needs: Vec<(String, String)>,
+    /// Id and title of the steps "For each item from" and the worktree row offer.
+    pub agents: Vec<(String, String)>,
+    pub no_needs: &'static str,
+    pub busy: bool,
+    pub error: Option<String>,
+}
+
 // ---- state and requests ---------------------------------------------------------
 
 /// A request to the sidecar whose answer the screen waits for.
@@ -835,6 +920,10 @@ pub enum Call {
     EditForm { run_id: String, mode: FormMode },
     /// "Add approval gate before" (`picks_result`) or "Remove" on a step.
     EditStep { run_id: String, step_id: String, picks_result: bool },
+    /// `workflow.write` of the editor.
+    Write { name: String, is_new: bool },
+    /// `workflow.delete` of "Remove this file".
+    Delete { name: String },
 }
 
 /// What an error text belongs to.
@@ -886,6 +975,8 @@ pub struct State {
     roles: Vec<RoleSummary>,
     /// The open step form, if any.
     form: Option<Form>,
+    /// The editor of library files.
+    ed: workflow_editor::EditorState,
 }
 
 impl State {
@@ -897,6 +988,11 @@ impl State {
 
     pub fn set_roles(&mut self, roles: Vec<RoleSummary>) {
         self.roles = roles;
+    }
+
+    /// The library changed under the editor: it keeps its draft, unless its file is gone.
+    fn library_changed(&mut self) {
+        self.ed.library_changed(&self.workflows);
     }
 
     /// Closes the form when it no longer fits its run: the run is over or gone, or the step being
@@ -919,6 +1015,7 @@ impl State {
     pub fn set_workflows(&mut self, workflows: Vec<WorkflowDef>) {
         self.errors.retain(|key, _| !matches!(key, ErrorKey::Review(name) if !workflows.iter().any(|w| w.name == *name && in_review(w))));
         self.workflows = workflows;
+        self.library_changed();
     }
 
     /// A `workflow.updated` event: the run changed, so a stop or gate error of it is stale.
@@ -961,11 +1058,13 @@ impl State {
 
     /// Drops every error text: what they belong to is no longer in view.
     pub fn clear_errors(&mut self) {
+        self.ed.clear_error();
         self.errors.clear();
     }
 
     /// Chooses a list entry. The errors go when the entry shown changes.
     fn select(&mut self, pick: Pick) {
+        self.ed.close();
         if selected_pick(&groups(&self.workflows, &self.runs), self.chosen.as_ref()).as_ref() != Some(&pick) {
             self.errors.clear();
             self.form = None;
@@ -1058,9 +1157,8 @@ impl AppView {
         }
     }
 
-    fn select_pick(&mut self, pick: Pick, cx: &mut Context<Self>) {
-        self.workflows.select(pick);
-        cx.notify();
+    fn select_pick(&mut self, pick: Pick, window: &mut Window, cx: &mut Context<Self>) {
+        self.wf_request_leave(workflow_editor::Leave::Pick(pick), window, cx);
     }
 
     fn pick_step(&mut self, run_id: String, step_id: String, cx: &mut Context<Self>) {
@@ -1191,6 +1289,29 @@ impl AppView {
         cx.notify();
     }
 
+    /// A choice of the open step form changed; `target` says which form.
+    fn change_form_values(&mut self, target: FormTarget, cx: &mut Context<Self>, change: impl FnOnce(&mut FormValues)) {
+        match target {
+            FormTarget::Run => self.workflows.change_form(change),
+            FormTarget::Draft => self.change_draft_form(change),
+        }
+        cx.notify();
+    }
+
+    fn save_form_target(&mut self, target: FormTarget, cx: &mut Context<Self>) {
+        match target {
+            FormTarget::Run => self.save_form(cx),
+            FormTarget::Draft => self.apply_draft_form(cx),
+        }
+    }
+
+    fn close_form_target(&mut self, target: FormTarget, cx: &mut Context<Self>) {
+        match target {
+            FormTarget::Run => self.close_form(cx),
+            FormTarget::Draft => self.close_draft_form(cx),
+        }
+    }
+
     fn close_form(&mut self, cx: &mut Context<Self>) {
         if let Some(form) = self.workflows.form.take() {
             self.workflows.errors.remove(&ErrorKey::Form(form.run_id));
@@ -1294,6 +1415,8 @@ impl AppView {
                 }
                 None => {}
             },
+            Call::Write { name, is_new } => self.finish_write(name, is_new, error, response.result),
+            Call::Delete { name } => self.finish_delete(name, error),
         }
     }
 
@@ -1338,13 +1461,25 @@ impl AppView {
     }
 
     pub(super) fn render_workflows(&self, window_width: f32, window_height: f32, cx: &mut Context<Self>) -> AnyElement {
+        let strip = self.render_editor_strip(cx);
+        v_flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .w_full()
+            .children(strip)
+            .child(self.render_workflows_pane(window_width, window_height, cx))
+            .into_any_element()
+    }
+
+    fn render_workflows_pane(&self, window_width: f32, window_height: f32, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let (border, muted, active, hover, warning, danger) =
             (theme.border, theme.muted_foreground, theme.list_active, theme.list_hover, theme.warning, theme.danger);
         let now = resume_time::now_epoch();
         let state = &self.workflows;
         let groups = groups(&state.workflows, &state.runs);
-        let shell = |content: AnyElement| div().id("workflows").flex_1().min_w_0().h_full().overflow_y_scroll().p_4().child(content).into_any_element();
+        let shell = |content: AnyElement| div().id("workflows").flex_1().min_w_0().min_h_0().w_full().overflow_y_scroll().p_4().child(content).into_any_element();
 
         if groups.is_empty() {
             return shell(
@@ -1357,16 +1492,30 @@ impl AppView {
                         ),
                     )
                     .child(
-                        Button::new("workflows-refresh")
-                            .small()
-                            .label("Refresh")
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.refresh_workflows(cx))),
+                        h_flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                Button::new("workflows-new")
+                                    .small()
+                                    .label("New workflow")
+                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.new_workflow(window, cx))),
+                            )
+                            .child(
+                                Button::new("workflows-refresh")
+                                    .small()
+                                    .label("Refresh")
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.refresh_workflows(cx))),
+                            ),
                     )
                     .into_any_element(),
             );
         }
 
+        let creating = state.ed.creating();
         let picked = selected_pick(&groups, state.chosen.as_ref());
+        // While a new workflow is drafted, no entry of the list is the one shown.
+        let highlighted = picked.clone().filter(|_| !creating);
         let heading = |text: &'static str| div().flex_none().px_2().pt_1p5().pb_1().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(muted).child(text);
         let row = |id: SharedString, selected: bool, pick: Pick, title: String, line: String, line_color: Option<Hsla>, extra: Option<&'static str>, tagged: bool, cx: &mut Context<Self>| {
             v_flex()
@@ -1382,7 +1531,7 @@ impl AppView {
                 .child(div().min_w_0().text_xs().text_color(line_color.unwrap_or(muted)).child(line))
                 .when_some(extra, |d, text| d.child(div().min_w_0().text_xs().text_color(warning).child(text)))
                 .when(tagged, |d| d.child(h_flex().pt_1().child(Tag::warning().outline().small().child("Needs review"))))
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.select_pick(pick.clone(), cx)))
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.select_pick(pick.clone(), window, cx)))
                 .into_any_element()
         };
         // The child runs of a run, indented under its row; one line each.
@@ -1406,7 +1555,7 @@ impl AppView {
                         .when(picked == Some(&pick), |d| d.bg(active))
                         .hover(move |s| s.bg(hover))
                         .child(child_run_line(child))
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.select_pick(pick.clone(), cx)))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.select_pick(pick.clone(), window, cx)))
                         .into_any_element()
                 })
                 .collect()
@@ -1417,25 +1566,25 @@ impl AppView {
             for run in &groups.running {
                 let (line, waiting) = running_line(run);
                 let pick = Pick::Run(run.id.clone());
-                let selected = picked.as_ref() == Some(&pick);
+                let selected = highlighted.as_ref() == Some(&pick);
                 rows.push(row(format!("wf-run-{}", run.id).into(), selected, pick, run.name.clone(), line, None, waiting.then_some("waiting for you"), false, cx));
-                rows.extend(child_rows(&groups, run, picked.as_ref(), cx));
+                rows.extend(child_rows(&groups, run, highlighted.as_ref(), cx));
             }
         }
         if !groups.recent.is_empty() {
             rows.push(heading("Recent").into_any_element());
             for run in &groups.recent {
                 let pick = Pick::Run(run.id.clone());
-                let selected = picked.as_ref() == Some(&pick);
+                let selected = highlighted.as_ref() == Some(&pick);
                 rows.push(row(format!("wf-run-{}", run.id).into(), selected, pick, run.name.clone(), recent_line(run, now), None, None, false, cx));
-                rows.extend(child_rows(&groups, run, picked.as_ref(), cx));
+                rows.extend(child_rows(&groups, run, highlighted.as_ref(), cx));
             }
         }
         if !groups.library.is_empty() {
             rows.push(heading("Library").into_any_element());
             for def in &groups.library {
                 let pick = Pick::Library(def.name.clone());
-                let selected = picked.as_ref() == Some(&pick);
+                let selected = highlighted.as_ref() == Some(&pick);
                 let color = def.error.is_some().then_some(danger);
                 rows.push(row(format!("wf-lib-{}", def.name).into(), selected, pick, def.name.clone(), library_line(def), color, None, in_review(def), cx));
             }
@@ -1452,16 +1601,31 @@ impl AppView {
             .border_color(border)
             .children(rows)
             .child(
-            div().flex_none().px_2().pt_2().pb_1().child(
-                Button::new("workflows-refresh")
-                    .xsmall()
-                    .label("Refresh")
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.refresh_workflows(cx))),
-            ),
-        );
+                h_flex()
+                    .flex_none()
+                    .flex_wrap()
+                    .gap_1p5()
+                    .px_2()
+                    .pt_2()
+                    .pb_1()
+                    .child(
+                        Button::new("workflows-new")
+                            .xsmall()
+                            .label("New workflow")
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.new_workflow(window, cx))),
+                    )
+                    .child(
+                        Button::new("workflows-refresh")
+                            .xsmall()
+                            .label("Refresh")
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.refresh_workflows(cx))),
+                    ),
+            );
 
         let detail = match &picked {
+            _ if creating => Some(self.render_workflow_editor(cx).into_any_element()),
             Some(Pick::Run(id)) => state.run(id).map(|run| self.render_run_detail(run, now, window_height, cx).into_any_element()),
+            Some(Pick::Library(name)) if state.ed.is_editing(name) => Some(self.render_workflow_editor(cx).into_any_element()),
             Some(Pick::Library(name)) => {
                 state.workflows.iter().find(|w| w.name == *name).map(|def| self.render_library_detail(def, cx).into_any_element())
             }
@@ -1473,6 +1637,7 @@ impl AppView {
     fn render_library_detail(&self, def: &WorkflowDef, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let (border, muted, danger, warning) = (theme.border, theme.muted_foreground, theme.danger, theme.warning);
+        let mono = theme.mono_font_family.clone();
         let name = def.name.clone();
         let busy = self.workflows.busy(|c| matches!(c, Call::Start { name: n } if *n == name));
         let error = self.workflows.errors.get(&ErrorKey::Start(def.name.clone())).cloned();
@@ -1507,9 +1672,15 @@ impl AppView {
                     .child(div().min_w_0().text_xs().child(what))
                     .child(div().min_w_0().text_xs().text_color(muted).child(format!("Needs: {needs}")))
                     .when_some(def_for_each_text(def, step), |card, text| card.child(div().min_w_0().text_xs().text_color(muted).child(text)))
+                    .when(!step.prompt.trim().is_empty(), |card| {
+                        card.child(div().w_full().min_w_0().text_xs().text_color(muted).line_clamp(3).text_ellipsis().child(step.prompt.clone()))
+                    })
                     .into_any_element()
             })
             .collect();
+        let removing = self.workflows.ed.confirm_remove.as_deref() == Some(def.name.as_str());
+        let remove_busy = self.workflows.busy(|c| matches!(c, Call::Delete { name: n } if *n == def.name));
+        let can_edit = def.error.is_none();
 
         v_flex()
             .flex_1()
@@ -1522,8 +1693,66 @@ impl AppView {
                     .items_center()
                     .child(div().min_w_0().text_lg().font_weight(FontWeight::SEMIBOLD).child(def.name.clone()))
                     .child(Tag::secondary().small().child(source))
-                    .when(in_review(def), |row| row.child(Tag::warning().outline().small().child("Needs review"))),
+                    .when(in_review(def), |row| row.child(Tag::warning().outline().small().child("Needs review")))
+                    .child(div().flex_1())
+                    // The buttons stay together: they wrap below the title as one group.
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .flex_wrap()
+                            .gap_2()
+                            .when(can_edit, |row| {
+                                row.child(
+                                    Button::new("workflow-edit")
+                                        .small()
+                                        .label("Edit")
+                                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.edit_workflow(window, cx))),
+                                )
+                                .child(
+                                    Button::new("workflow-duplicate")
+                                        .small()
+                                        .label("Duplicate")
+                                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.duplicate_workflow(window, cx))),
+                                )
+                            })
+                            .child(
+                                Button::new("workflow-remove-file")
+                                    .small()
+                                    .label("Remove this file")
+                                    .disabled(remove_busy)
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.ask_remove_workflow(cx))),
+                            ),
+                    ),
             )
+            .when(!def.path.is_empty(), |col| col.child(div().min_w_0().text_xs().text_color(muted).font_family(mono).child(def.path.clone())))
+            .when(removing, |col| {
+                col.child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .items_center()
+                        .child(div().min_w_0().text_sm().text_color(warning).child(workflow_editor::remove_text(def)))
+                        .child(
+                            h_flex()
+                                .flex_none()
+                                .gap_1()
+                                .child(
+                                    Button::new("workflow-remove-confirm")
+                                        .xsmall()
+                                        .danger()
+                                        .label("Remove")
+                                        .disabled(remove_busy)
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.remove_workflow(cx))),
+                                )
+                                .child(
+                                    Button::new("workflow-remove-cancel")
+                                        .xsmall()
+                                        .label("Cancel")
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel_remove_workflow(cx))),
+                                ),
+                        ),
+                )
+            })
             .when(!def.description.is_empty(), |col| col.child(div().text_sm().text_color(muted).child(def.description.clone())))
             .when_some(def.review.as_ref(), |col, review| {
                 let name = def.name.clone();
@@ -1706,9 +1935,9 @@ impl AppView {
                         .items_center()
                         .child(div().min_w_0().text_sm().text_color(muted).child(line))
                         .child(Button::new("workflow-open-parent").xsmall().label("Open parent run").on_click(cx.listener(
-                            move |this, _: &ClickEvent, _, cx| match &step_id {
+                            move |this, _: &ClickEvent, window, cx| match &step_id {
                                 Some(step_id) => this.open_run(parent_id.clone(), step_id.clone(), cx),
-                                None => this.select_pick(Pick::Run(parent_id.clone()), cx),
+                                None => this.select_pick(Pick::Run(parent_id.clone()), window, cx),
                             },
                         ))),
                 )
@@ -1807,7 +2036,7 @@ impl AppView {
                             .xsmall()
                             .link()
                             .label("Open run")
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.select_pick(Pick::Run(id.clone()), cx))),
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.select_pick(Pick::Run(id.clone()), window, cx))),
                     )
                     .into_any_element()
             })
@@ -1947,33 +2176,60 @@ impl AppView {
 
     /// The form that takes the place of the step detail: a new step, or the edit of a pending one.
     fn render_step_form(&self, run: &WorkflowRun, form: &Form, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let (border, muted, danger) = (theme.border, theme.muted_foreground, theme.danger);
         let editing = match &form.mode {
             FormMode::Add => None,
             FormMode::Edit(id) => Some(id.as_str()),
         };
-        let agent = form.values.kind == StepKind::Agent;
-        let workflow = form.values.kind == StepKind::Workflow;
-        let busy = self.workflows.busy(|c| matches!(c, Call::EditForm { run_id, .. } if *run_id == run.id));
-        let error = self.workflows.errors.get(&ErrorKey::Form(run.id.clone())).cloned();
+        let titled = |steps: Vec<&StepRun>| steps.into_iter().map(|s| (s.id.clone(), s.title.clone())).collect::<Vec<_>>();
+        let spec = FormSpec {
+            target: FormTarget::Run,
+            heading: if editing.is_some() { "Edit step" } else { "Add step" },
+            save_label: if editing.is_some() { "Save" } else { "Add step" },
+            kind_choice: editing.is_none(),
+            values: &form.values,
+            title: &form.title,
+            prompt: &form.prompt,
+            id_box: None,
+            id_text: None,
+            id_problem: None,
+            roles: role_choices(&self.workflows.roles, form.values.role.as_deref()),
+            first_role: self.workflows.roles.first().map(|r| r.name.clone()),
+            workflows: workflow_choices(&self.workflows.workflows, &run.name, form.values.workflow.as_deref()),
+            first_workflow: workflow_choices(&self.workflows.workflows, &run.name, None).into_iter().next(),
+            needs: titled(need_choices(&run.steps, editing)),
+            agents: titled(agent_choices(&run.steps, editing)),
+            no_needs: "This run has no other steps.",
+            busy: self.workflows.busy(|c| matches!(c, Call::EditForm { run_id, .. } if *run_id == run.id)),
+            error: self.workflows.errors.get(&ErrorKey::Form(run.id.clone())).cloned(),
+        };
+        self.render_form_fields(spec, cx)
+    }
+
+    /// The fields of a step form, for a step of a run and for a step of a draft.
+    pub(super) fn render_form_fields(&self, spec: FormSpec, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (border, muted, danger) = (theme.border, theme.muted_foreground, theme.danger);
+        let mono = theme.mono_font_family.clone();
+        let target = spec.target;
+        let values = spec.values;
+        let agent = values.kind == StepKind::Agent;
+        let workflow = values.kind == StepKind::Workflow;
         let heading = |text: &'static str| div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(muted).child(text);
         let tray = |items: Vec<AnyElement>, cx: &App| {
-            h_flex().flex_wrap().gap_0p5().p_0p5().rounded_lg().bg(cx.theme().secondary).whitespace_nowrap().min_w_0().children(items)
+            h_flex().flex_wrap().gap_0p5().p_0p5().rounded_lg().bg(cx.theme().secondary).min_w_0().children(items)
         };
         let empty = |text: &'static str| div().text_sm().text_color(muted).child(text).into_any_element();
 
-        let kinds = (editing.is_none()).then(|| {
+        let kinds = spec.kind_choice.then(|| {
             let items = [("Agent", StepKind::Agent), ("Approval gate", StepKind::Gate), ("Workflow", StepKind::Workflow)]
                 .into_iter()
                 .enumerate()
                 .map(|(ix, (label, kind))| {
-                    let first_role = self.workflows.roles.first().map(|r| r.name.clone());
-                    let first_workflow = workflow_choices(&self.workflows.workflows, run, None).into_iter().next();
-                    seg_item(("wf-form-kind", ix), label.to_string(), form.values.kind == kind, false, cx)
+                    let (first_role, first_workflow) = (spec.first_role.clone(), spec.first_workflow.clone());
+                    seg_item(("wf-form-kind", ix), label.to_string(), values.kind == kind, false, cx)
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             let (first_role, first_workflow) = (first_role.clone(), first_workflow.clone());
-                            this.workflows.change_form(|v| {
+                            this.change_form_values(target, cx, move |v| {
                                 v.kind = kind;
                                 if kind == StepKind::Agent && v.role.is_none() {
                                     v.role = first_role;
@@ -1982,7 +2238,6 @@ impl AppView {
                                     v.workflow = first_workflow;
                                 }
                             });
-                            cx.notify();
                         }))
                         .into_any_element()
                 })
@@ -1990,17 +2245,17 @@ impl AppView {
             tray(items, cx)
         });
 
-        let roles = role_choices(&self.workflows.roles, form.values.role.as_deref());
         let role_row = agent.then(|| {
-            let items: Vec<AnyElement> = roles
-                .into_iter()
+            let items: Vec<AnyElement> = spec
+                .roles
+                .iter()
                 .enumerate()
                 .map(|(ix, role)| {
                     let name = role.clone();
-                    seg_item(("wf-form-role", ix), role.clone(), form.values.role.as_deref() == Some(role.as_str()), false, cx)
+                    seg_item(("wf-form-role", ix), role.clone(), values.role.as_deref() == Some(role.as_str()), false, cx)
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.workflows.change_form(|v| v.role = Some(name.clone()));
-                            cx.notify();
+                            let name = name.clone();
+                            this.change_form_values(target, cx, move |v| v.role = Some(name));
                         }))
                         .into_any_element()
                 })
@@ -2009,15 +2264,16 @@ impl AppView {
         });
 
         let workflow_row = workflow.then(|| {
-            let items: Vec<AnyElement> = workflow_choices(&self.workflows.workflows, run, form.values.workflow.as_deref())
-                .into_iter()
+            let items: Vec<AnyElement> = spec
+                .workflows
+                .iter()
                 .enumerate()
                 .map(|(ix, name)| {
                     let picked = name.clone();
-                    seg_item(("wf-form-workflow", ix), name.clone(), form.values.workflow.as_deref() == Some(name.as_str()), false, cx)
+                    seg_item(("wf-form-workflow", ix), name.clone(), values.workflow.as_deref() == Some(name.as_str()), false, cx)
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.workflows.change_form(|v| v.workflow = Some(picked.clone()));
-                            cx.notify();
+                            let picked = picked.clone();
+                            this.change_form_values(target, cx, move |v| v.workflow = Some(picked));
                         }))
                         .into_any_element()
                 })
@@ -2025,15 +2281,16 @@ impl AppView {
             if items.is_empty() { empty("No other valid workflow in the library.") } else { tray(items, cx).into_any_element() }
         });
 
-        let needs: Vec<AnyElement> = need_choices(run, editing)
-            .into_iter()
+        let needs: Vec<AnyElement> = spec
+            .needs
+            .iter()
             .enumerate()
-            .map(|(ix, step)| {
-                let id = step.id.clone();
-                seg_item(("wf-form-need", ix), step.title.clone(), form.values.needs.contains(&step.id), false, cx)
+            .map(|(ix, (id, title))| {
+                let picked = id.clone();
+                seg_item(("wf-form-need", ix), title.clone(), values.needs.contains(id), false, cx)
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.workflows.change_form(|v| v.toggle_need(&id));
-                        cx.notify();
+                        let picked = picked.clone();
+                        this.change_form_values(target, cx, move |v| v.toggle_need(&picked));
                     }))
                     .into_any_element()
             })
@@ -2042,47 +2299,52 @@ impl AppView {
         // A single choice among agent steps, "None" first.
         let single = |prefix: &'static str, current: Option<&str>, for_each: bool, cx: &mut Context<Self>| {
             let mut items: Vec<AnyElement> = vec![];
-            let choices = std::iter::once((None, "None".to_string())).chain(agent_choices(run, editing).into_iter().map(|s| (Some(s.id.clone()), s.title.clone())));
+            let choices = std::iter::once((None, "None".to_string())).chain(spec.agents.iter().map(|(id, title)| (Some(id.clone()), title.clone())));
             for (ix, (id, label)) in choices.enumerate() {
                 let active = current == id.as_deref();
                 items.push(
                     seg_item((prefix, ix), label, active, false, cx)
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.workflows.change_form(|v| {
+                            let id = id.clone();
+                            this.change_form_values(target, cx, move |v| {
                                 if for_each {
                                     v.choose_for_each(id.as_deref());
                                 } else {
-                                    v.worktree = id.clone();
+                                    v.worktree = id;
                                 }
                             });
-                            cx.notify();
                         }))
                         .into_any_element(),
                 );
             }
             tray(items, cx)
         };
-        let for_each_row = (agent || workflow).then(|| single("wf-form-each", form.values.for_each.as_deref(), true, cx));
-        let worktree_row = agent.then(|| single("wf-form-tree", form.values.worktree.as_deref(), false, cx));
+        let for_each_row = (agent || workflow).then(|| single("wf-form-each", values.for_each.as_deref(), true, cx));
+        let worktree_row = agent.then(|| single("wf-form-tree", values.worktree.as_deref(), false, cx));
 
         let field = |label: &'static str, content: AnyElement| v_flex().gap_1().child(heading(label)).child(content);
-        let save_label = if editing.is_some() { "Save" } else { "Add step" };
         v_flex()
             .gap_3()
             .p_3()
             .rounded_lg()
             .border_1()
             .border_color(border)
-            .child(div().font_weight(FontWeight::SEMIBOLD).child(if editing.is_some() { "Edit step" } else { "Add step" }))
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(spec.heading))
             .when_some(kinds, |col, kinds| col.child(field("Kind", kinds.into_any_element())))
-            .child(field("Title", Input::new(&form.title).into_any_element()))
+            .when_some(spec.id_box, |col, id| {
+                col.child(field("Id", Input::new(id).into_any_element()).when_some(spec.id_problem, |col, problem| {
+                    col.child(div().text_xs().text_color(danger).child(problem))
+                }))
+            })
+            .when_some(spec.id_text, |col, id| col.child(field("Id", div().text_sm().font_family(mono).child(id).into_any_element())))
+            .child(field("Title", Input::new(spec.title).into_any_element()))
             .when_some(role_row, |col, row| col.child(field("Role", row)))
             .when_some(workflow_row, |col, row| col.child(field("Workflow", row)))
-            .child(field(if agent { "Prompt" } else if workflow { "Extra input for the workflow (optional)" } else { "Text shown at the gate" }, Textarea::new(&form.prompt).h(px(60.)).into_any_element()))
             .child(field(
-                "Needs",
-                if needs.is_empty() { empty("This run has no other steps.") } else { tray(needs, cx).into_any_element() },
+                if agent { "Prompt" } else if workflow { "Extra input for the workflow (optional)" } else { "Text shown at the gate" },
+                Textarea::new(spec.prompt).h(px(60.)).into_any_element(),
             ))
+            .child(field("Needs", if needs.is_empty() { empty(spec.no_needs) } else { tray(needs, cx).into_any_element() }))
             .when_some(for_each_row, |col, row| col.child(field("For each item from", row.into_any_element())))
             .when_some(worktree_row, |col, row| col.child(field("Works in the worktree of", row.into_any_element())))
             .child(
@@ -2093,18 +2355,18 @@ impl AppView {
                         Button::new("workflow-form-save")
                             .small()
                             .primary()
-                            .label(save_label)
-                            .disabled(busy)
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save_form(cx))),
+                            .label(spec.save_label)
+                            .disabled(spec.busy)
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.save_form_target(target, cx))),
                     )
                     .child(
                         Button::new("workflow-form-cancel")
                             .small()
                             .label("Cancel")
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close_form(cx))),
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.close_form_target(target, cx))),
                     ),
             )
-            .when_some(error, |col, error| col.child(div().text_xs().text_color(danger).child(error)))
+            .when_some(spec.error, |col, error| col.child(div().text_xs().text_color(danger).child(error)))
     }
 
     /// The note box with Approve and Reject of a waiting gate, and the last error. `extra` is put
@@ -2252,7 +2514,7 @@ mod tests {
                 workflow: None,
             })
             .collect();
-        WorkflowDef { name: name.into(), source, description: String::new(), steps, error: error.map(str::to_string), review: None }
+        WorkflowDef { name: name.into(), source, description: String::new(), steps, error: error.map(str::to_string), review: None, updated_at: None, path: String::new(), layers: vec![] }
     }
 
     fn agent(id: &str, name: &str) -> AgentInfo {
@@ -3026,11 +3288,11 @@ mod tests {
         let run = edit_run();
         let ids = |steps: Vec<&StepRun>| steps.into_iter().map(|s| s.id.clone()).collect::<Vec<_>>();
         // Needs: every other step.
-        assert_eq!(ids(need_choices(&run, None)), ["explore", "approve", "each", "build"]);
-        assert_eq!(ids(need_choices(&run, Some("build"))), ["explore", "approve", "each"]);
+        assert_eq!(ids(need_choices(&run.steps, None)), ["explore", "approve", "each", "build"]);
+        assert_eq!(ids(need_choices(&run.steps, Some("build"))), ["explore", "approve", "each"]);
         // Repeat and worktree: agent steps without for_each, not the edited step.
-        assert_eq!(ids(agent_choices(&run, None)), ["explore", "build"]);
-        assert_eq!(ids(agent_choices(&run, Some("build"))), ["explore"]);
+        assert_eq!(ids(agent_choices(&run.steps, None)), ["explore", "build"]);
+        assert_eq!(ids(agent_choices(&run.steps, Some("build"))), ["explore"]);
         // Roles: the list, plus the step's own role when the list lacks it.
         let roles = [role("planner"), role("tester")];
         assert_eq!(role_choices(&roles, Some("tester")), ["planner", "tester"]);
@@ -3265,10 +3527,10 @@ mod tests {
             def("docs-refresh", WorkflowSource::Global, 1, None),
         ];
         let r = run("w1", 1, RunStatus::Running, "14:00", vec![]);
-        assert_eq!(workflow_choices(&library, &r, None), ["fix-one", "docs-refresh"]);
+        assert_eq!(workflow_choices(&library, &r.name, None), ["fix-one", "docs-refresh"]);
         // The step's own choice stays, even when it is no longer valid.
-        assert_eq!(workflow_choices(&library, &r, Some("broken")), ["fix-one", "docs-refresh", "broken"]);
-        assert_eq!(workflow_choices(&library, &r, Some("fix-one")), ["fix-one", "docs-refresh"]);
+        assert_eq!(workflow_choices(&library, &r.name, Some("broken")), ["fix-one", "docs-refresh", "broken"]);
+        assert_eq!(workflow_choices(&library, &r.name, Some("fix-one")), ["fix-one", "docs-refresh"]);
     }
 
     #[test]
