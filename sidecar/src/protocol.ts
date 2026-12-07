@@ -212,6 +212,19 @@ export type LimitLayers = z.infer<typeof LimitLayers>;
 export const LimitKey = z.enum(["maxDepth", "maxConcurrent", "maxConcurrentByAccount", "fanOutApproval", "pauseAtPercent", "asksPerPair", "askTimeoutMinutes"]);
 export type LimitKey = z.infer<typeof LimitKey>;
 
+/** Which Mac notifications the user wants. Global (settings.toml `[notifications]`), no project layer. */
+export const NotificationKey = z.enum(["question", "approval", "gate", "limit", "run"]);
+export type NotificationKey = z.infer<typeof NotificationKey>;
+
+export const Notifications = z.object({
+  question: z.boolean(),
+  approval: z.boolean(),
+  gate: z.boolean(),
+  limit: z.boolean(),
+  run: z.boolean(),
+});
+export type Notifications = z.infer<typeof Notifications>;
+
 export const MessageKind = z.enum(["spawn", "result", "ask", "reply", "you", "memory", "artifact"]);
 export type MessageKind = z.infer<typeof MessageKind>;
 
@@ -556,6 +569,7 @@ export const Snapshot = z.object({
   roleErrors: z.array(RoleError),
   limits: Limits,
   limitLayers: LimitLayers,
+  notifications: Notifications,
   messages: z.array(Message),
   mcp: z.array(McpServer),
   /** Open holds only; a released hold disappears. */
@@ -603,6 +617,8 @@ export const Request = z.discriminatedUnion("method", [
       value: z.number().nullable(),
     }),
   ),
+  /** Switches one Mac notification on or off in settings.toml. Result: `{}`; the new state arrives as `notifications.updated`. */
+  req("notifications.set", z.object({ key: NotificationKey, value: z.boolean() })),
   // The four below answer at once (null, or the sign-in address); results arrive as `mcp.updated`.
   /** Re-reads the registry files and checks the servers. Null means all servers, or all accounts. */
   req("mcp.check", z.object({ server: z.string().nullable(), account: z.string().nullable() })),
@@ -699,6 +715,7 @@ export const Event = z.discriminatedUnion("event", [
   z.object({ event: z.literal("account.updated"), account: AccountState }),
   z.object({ event: z.literal("message.logged"), message: Message }),
   z.object({ event: z.literal("limits.updated"), limits: Limits, limitLayers: LimitLayers }),
+  z.object({ event: z.literal("notifications.updated"), notifications: Notifications }),
   /** The whole registry with its current states. */
   z.object({ event: z.literal("mcp.updated"), servers: z.array(McpServer) }),
   /** All open holds. */

@@ -1,0 +1,10 @@
+{
+  "event": "notifications.updated",
+  "notifications": {
+    "question": true,
+    "approval": true,
+    "gate": false,
+    "limit": true,
+    "run": true
+  }
+}

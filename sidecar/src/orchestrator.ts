@@ -1,4 +1,4 @@
-import { localTime, type RoleError, type RoleInput, type RoleOptions, type RoleScope, type NoteVersion, type Artifact, type ArtifactKind, type Hold, type LimitKey, type LimitLayers, type Limits, type Message, type MessageKind, type Note, type NoteScope, type Task, type TaskStatus, type Workflow, type WorkflowEdit, type WorkflowInput, type WorkflowSource, type Worktree } from "./protocol";
+import { localTime, type RoleError, type RoleInput, type RoleOptions, type RoleScope, type NoteVersion, type Artifact, type ArtifactKind, type Hold, type LimitKey, type LimitLayers, type Limits, type Message, type MessageKind, type NotificationKey, type Notifications, type Note, type NoteScope, type Task, type TaskStatus, type Workflow, type WorkflowEdit, type WorkflowInput, type WorkflowSource, type Worktree } from "./protocol";
 // Owns one project's run: accounts, roles, the agent tree and the approvals inbox.
 import { query } from "@anthropic-ai/claude-agent-sdk";
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, watch, writeFileSync, type FSWatcher } from "node:fs";
@@ -25,6 +25,7 @@ import {
   writeLimitsLayer,
   type PauseChange,
 } from "./guard";
+import { DEFAULT_NOTIFICATIONS, applyNotification, globalNotificationsFile, readNotificationsFile, writeNotificationsFile } from "./notifications";
 import { McpManager, SdkMcpSessions, type McpSessions, type McpTiming } from "./mcp-manager";
 import { missingRequired, type Missing } from "./mcp";
 import { KeychainSecretStore, MemorySecretStore, type SecretStore } from "./secrets";
@@ -134,6 +135,8 @@ export class Orchestrator implements AgentHost {
   limits: Limits = { ...DEFAULT_LIMITS, maxConcurrentByAccount: {} };
   /** What each settings file sets; `limits` is the merge of them over the defaults. */
   private limitLayers: LimitLayers = { global: {}, project: {} };
+  /** Mac notification switches, from the global settings file. */
+  private notifications: Notifications = { ...DEFAULT_NOTIFICATIONS };
   private messages: Message[] = [];
   private pauses = new PauseTracker();
   private pauseTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -258,6 +261,7 @@ export class Orchestrator implements AgentHost {
     this.setRoles(roleSet, dir);
     this.limits = loadLimits(dir);
     this.limitLayers = loadLimitLayers(dir);
+    this.notifications = readNotificationsFile(globalNotificationsFile());
     this.project = dir;
     this.defaultAccount = this.readDefaultAccount(dir);
     if (!this.store) {
@@ -396,6 +400,7 @@ export class Orchestrator implements AgentHost {
       roleErrors: this.roleErrorList(),
       limits: { ...this.limits, maxConcurrentByAccount: { ...this.limits.maxConcurrentByAccount } },
       limitLayers: structuredClone(this.limitLayers),
+      notifications: { ...this.notifications },
       messages: this.messages.map((m) => ({ ...m })),
       mcp: this.mcp.list(),
       holds: this.holds.map((h) => ({ ...h })),
@@ -707,6 +712,15 @@ export class Orchestrator implements AgentHost {
     this.limitsChanged();
     const { limits, limitLayers } = this.snapshot();
     this.emit({ event: "limits.updated", limits, limitLayers });
+  }
+
+  /** The user switches one Mac notification. Writes the global settings file and tells the app. */
+  setNotification(key: NotificationKey, value: boolean) {
+    const file = globalNotificationsFile();
+    writeNotificationsFile(file, applyNotification(readNotificationsFile(file), key, value));
+    this.notifications = readNotificationsFile(file);
+    this.emit({ event: "notifications.updated", notifications: { ...this.notifications } });
+    return {};
   }
 
   /** Call after editing `limits`: pauses and the queue are re-evaluated against the new values. */

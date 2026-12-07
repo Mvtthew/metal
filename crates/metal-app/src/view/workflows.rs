@@ -1157,7 +1157,7 @@ impl AppView {
         }
     }
 
-    fn select_pick(&mut self, pick: Pick, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn select_pick(&mut self, pick: Pick, window: &mut Window, cx: &mut Context<Self>) {
         self.wf_request_leave(workflow_editor::Leave::Pick(pick), window, cx);
     }
 

@@ -192,6 +192,13 @@
         "pauseAtPercent": 85
       }
     },
+    "notifications": {
+      "question": true,
+      "approval": true,
+      "gate": true,
+      "limit": true,
+      "run": true
+    },
     "messages": [
       {
         "seq": 0,

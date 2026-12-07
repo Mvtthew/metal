@@ -1,6 +1,7 @@
 //! Metal: a window onto a tree of Claude Code agents. All agent logic lives in the sidecar;
 //! this process draws what the sidecar reports and sends it the user's commands.
 
+mod notify;
 mod resume_time;
 mod sidecar;
 mod view;
@@ -24,6 +25,7 @@ fn main() {
         // Must run before any gpui-component element is built. It selects the light theme,
         // so the system appearance is applied right after.
         init(cx);
+        cx.set_app_identity(notify::APP_ID, notify::APP_NAME);
         // METAL_APPEARANCE=light|dark forces that appearance and stops following the system.
         if let Some(mode) = view::parse_appearance(std::env::var("METAL_APPEARANCE").ok().as_deref()) {
             cx.set_global(view::AppearanceOverride(mode));
@@ -53,7 +55,19 @@ fn main() {
             window_min_size: Some(size(px(1000.), px(600.))),
             ..TitleBar::window_options()
         };
-        open_window(options, cx, move |window, cx| cx.new(|cx| view::AppView::new(project, window, cx))).expect("failed to open window");
+        let (window, view) =
+            open_window(options, cx, move |window, cx| cx.new(|cx| view::AppView::new(project, window, cx))).expect("failed to open window");
+        // A click on a notification brings the window forward and opens what it is about. Registering the
+        // handler starts the notification centre, which exists only for an app bundle.
+        if notify::in_bundle() {
+            cx.on_system_notification_response(move |response, cx| {
+                cx.activate(true);
+                let _ = window.update(cx, |_, window, cx| {
+                    window.activate_window();
+                    view.update(cx, |view, cx| view.open_notification(&response.tag, window, cx));
+                });
+            });
+        }
         cx.activate(true);
     });
 }

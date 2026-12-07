@@ -17,6 +17,7 @@ use gpui_kit::*;
 use metal_protocol as proto;
 use proto::{AgentStatus, ApprovalDecision, ApprovalStatus, Command, EventKind, QuestionStatus};
 
+use crate::notify;
 use crate::resume_time;
 use crate::sidecar::Sidecar;
 
@@ -164,6 +165,10 @@ pub struct AppView {
     events_requested: HashSet<String>,
     /// Request id of each `agent.events` call in flight, with the agent it is for.
     events_pending: HashMap<u64, String>,
+    /// Which Mac notifications the user wants.
+    notifications: proto::Notifications,
+    /// Posts the Mac notifications and knows whether the window is in front.
+    notifier: notify::Notifier,
     _subs: Vec<Subscription>,
 }
 
@@ -183,6 +188,7 @@ impl AppView {
                 }
             }),
             cx.observe_window_appearance(window, |_, window, cx| sync_appearance(Some(window), cx)),
+            cx.observe_window_activation(window, |this, window, cx| this.notifier.window_activity(window.is_window_active(), cx)),
         ];
 
         let mut notice = None;
@@ -266,6 +272,8 @@ impl AppView {
             expanded_groups: vec![AgentStatus::Interrupted],
             events_requested: HashSet::new(),
             events_pending: HashMap::new(),
+            notifications: proto::Notifications::default(),
+            notifier: notify::Notifier::new(window.is_window_active()),
             _subs: subs,
         }
     }
@@ -315,7 +323,7 @@ impl AppView {
                     }
                 }
             }
-            Ok(proto::Incoming::Event(event)) => self.on_event(event),
+            Ok(proto::Incoming::Event(event)) => self.on_event(event, cx),
             Err(error) => self.notice = Some(format!("unreadable line from the sidecar: {error}")),
         }
         cx.notify();
@@ -339,6 +347,7 @@ impl AppView {
         self.holds = snapshot.holds;
         self.limits = snapshot.limits;
         self.limit_layers = snapshot.limit_layers;
+        self.notifications = snapshot.notifications;
         self.apply_memory_snapshot(snapshot.notes, snapshot.tasks, snapshot.artifacts, snapshot.worktrees);
         self.workflows.set_roles(snapshot.roles.clone());
         self.apply_role_options(snapshot.role_options);
@@ -391,7 +400,21 @@ impl AppView {
         self.agent_scroll.scroll_to_bottom();
     }
 
-    fn on_event(&mut self, event: proto::Event) {
+    fn on_event(&mut self, event: proto::Event, cx: &App) {
+        // Decided on what was known before the event; retracting does not wait for the window.
+        let plan = notify::decide(
+            &notify::Known {
+                agents: &self.agents,
+                approvals: &self.approvals,
+                questions: &self.questions,
+                accounts: &self.accounts,
+                runs: self.workflows.runs(),
+            },
+            &event,
+            &self.notifications,
+            self.notifier.active,
+        );
+        self.notifier.apply(plan, cx);
         match event {
             proto::Event::AgentCreated { agent } => {
                 // Show the first spawned agent as soon as it exists; Master has its own pane.
@@ -447,6 +470,7 @@ impl AppView {
                 self.limits = limits;
                 self.limit_layers = limit_layers;
             }
+            proto::Event::NotificationsUpdated { notifications } => self.notifications = notifications,
             proto::Event::McpUpdated { servers } => {
                 self.mcp = servers;
                 // An error stays until the account is connected or the user tries again.
@@ -662,6 +686,31 @@ impl AppView {
         }
         if screen == Screen::Timeline {
             self.timeline_scroll.scroll_to_bottom();
+        }
+        cx.notify();
+    }
+
+    /// Opens what a clicked notification is about. Another screen may refuse while an editor holds
+    /// unsaved changes; the window is in front either way.
+    pub fn open_notification(&mut self, tag: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(target) = notify::target_of(tag) else { return };
+        match target {
+            notify::Target::Inbox => self.open_screen(Screen::Inbox, cx),
+            notify::Target::Settings => self.open_screen(Screen::Settings, cx),
+            notify::Target::Run(run_id) => {
+                self.open_screen(Screen::Workflows, cx);
+                if self.screen == Screen::Workflows && self.workflows.runs().iter().any(|r| r.id == run_id) {
+                    self.select_pick(workflows::Pick::Run(run_id), window, cx);
+                }
+            }
+            notify::Target::Master => {
+                self.open_screen(Screen::Agents, cx);
+                if self.screen == Screen::Agents {
+                    if let Some(master) = self.master().map(|m| m.id.clone()) {
+                        self.select_agent(master);
+                    }
+                }
+            }
         }
         cx.notify();
     }

@@ -42,6 +42,8 @@ async function dispatch(req: Request): Promise<unknown> {
       return orchestrator.resumeAccount(req.params.account);
     case "limits.set":
       return orchestrator.setLimit(req.params.scope, req.params.key, req.params.account, req.params.value);
+    case "notifications.set":
+      return orchestrator.setNotification(req.params.key, req.params.value);
     case "mcp.check":
       return orchestrator.mcpCheck(req.params.server, req.params.account);
     case "mcp.connect":

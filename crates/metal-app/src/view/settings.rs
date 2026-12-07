@@ -4,7 +4,8 @@
 use serde_json::Number;
 
 use super::*;
-use proto::{AccountState, LimitKey, LimitLayers, LimitScope, Limits, PartialLimits};
+use gpui_kit::component::switch::Switch;
+use proto::{AccountState, LimitKey, LimitLayers, LimitScope, Limits, NotificationKey, PartialLimits};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Scope {
@@ -242,7 +243,53 @@ pub fn account_note(account: &AccountState, is_default: bool, project: &str) -> 
     note
 }
 
+/// The switches of the Mac notifications card, with the design's labels.
+pub const NOTIFICATION_SWITCHES: [(NotificationKey, &str); 5] = [
+    (NotificationKey::Question, "An agent asks me a question"),
+    (NotificationKey::Approval, "A tool needs my approval"),
+    (NotificationKey::Gate, "A workflow reaches a gate"),
+    (NotificationKey::Limit, "An account reaches its limit or is paused"),
+    (NotificationKey::Run, "A run finishes or fails"),
+];
+
+const NO_BUNDLE_NOTE: &str = "Notifications need the app bundle. Build it with scripts/bundle.sh and start Metal with: open target/Metal.app --args <project folder>";
+
 impl AppView {
+    /// The card of the five Mac notification switches. A switch changes when `notifications.updated` arrives.
+    fn render_notifications(&self, muted: Hsla, border: Hsla, cx: &mut Context<Self>) -> impl IntoElement {
+        let switches: Vec<AnyElement> = NOTIFICATION_SWITCHES
+            .iter()
+            .map(|(key, label)| {
+                let key = *key;
+                Switch::new(("notify", key as usize))
+                    .checked(self.notifications.get(key))
+                    .label(*label)
+                    .on_click(cx.listener(move |this, value: &bool, _, cx| {
+                        this.request(Command::NotificationsSet { key, value: *value });
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            })
+            .collect();
+        v_flex()
+            .gap_2()
+            .child(
+                v_flex()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Mac notifications"))
+                    .child(div().text_xs().text_color(muted).child("Shown when the Metal window is not in front.")),
+            )
+            .child(
+                v_flex()
+                    .p_3()
+                    .gap_2()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(border)
+                    .children(switches)
+                    .when(!notify::in_bundle(), |card| card.child(div().text_xs().text_color(muted).child(NO_BUNDLE_NOTE))),
+            )
+    }
+
     /// The value a row shows in the current scope.
     fn row_value(&self, row: &Row) -> f64 {
         value_for(self.settings_scope, row, &self.limits, &self.limit_layers)
@@ -501,7 +548,8 @@ impl AppView {
                             ),
                     ),
                 )
-            });
+            })
+            .child(self.render_notifications(muted, border, cx));
         let right = v_flex().flex_1().min_w(px(340.)).max_w_full().gap_2().child(heading("Limits", Some("Changes apply to the running queue at once"))).child(
             v_flex().px_3().rounded_lg().border_1().border_color(border).children(limit_rows),
         );
@@ -521,7 +569,7 @@ impl AppView {
 mod tests {
     // Not `super::*`: that would bring GPUI's `test` macro in and shadow the built-in attribute.
     use super::{
-        OverrideNote, Row, Scope, account_note, at_max, at_min, format_value, next_value, override_note, plan_text, reset_text, rows,
+        NOTIFICATION_SWITCHES, OverrideNote, Row, Scope, account_note, at_max, at_min, format_value, next_value, override_note, plan_text, reset_text, rows,
         shorten_home, usage_label, value_for,
     };
     use metal_protocol::{AccountState, LimitKey, LimitLayers, Limits, PartialLimits};
@@ -659,6 +707,14 @@ mod tests {
         assert_eq!(override_note(Scope::Global, &work, &layers), Some(OverrideNote::ProjectOverrides("2".into())));
         assert_eq!(override_note(Scope::Global, &depth, &layers), None);
         assert_eq!(override_note(Scope::Project, &depth, &layers), None);
+    }
+
+    #[test]
+    fn notification_switches_cover_every_key_once() {
+        use metal_protocol::NotificationKey::*;
+        let keys: Vec<_> = NOTIFICATION_SWITCHES.iter().map(|(k, _)| *k).collect();
+        assert_eq!(keys, vec![Question, Approval, Gate, Limit, Run]);
+        assert_eq!(NOTIFICATION_SWITCHES[3].1, "An account reaches its limit or is paused");
     }
 
     #[test]

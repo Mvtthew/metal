@@ -310,6 +310,45 @@ pub struct RoleWriteResult {
     pub conflict: Option<RoleConflict>,
 }
 
+/// Which Mac notifications the user wants. Global; every switch is on by default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Notifications {
+    pub question: bool,
+    pub approval: bool,
+    pub gate: bool,
+    pub limit: bool,
+    pub run: bool,
+}
+
+impl Default for Notifications {
+    fn default() -> Self {
+        Self { question: true, approval: true, gate: true, limit: true, run: true }
+    }
+}
+
+impl Notifications {
+    pub fn get(&self, key: NotificationKey) -> bool {
+        match key {
+            NotificationKey::Question => self.question,
+            NotificationKey::Approval => self.approval,
+            NotificationKey::Gate => self.gate,
+            NotificationKey::Limit => self.limit,
+            NotificationKey::Run => self.run,
+        }
+    }
+}
+
+/// One switch of [`Notifications`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationKey {
+    Question,
+    Approval,
+    Gate,
+    Limit,
+    Run,
+}
+
 /// The limits the sidecar enforces on spawning and running agents.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -995,6 +1034,9 @@ pub struct Snapshot {
     pub roles: Vec<RoleSummary>,
     pub limits: Limits,
     pub limit_layers: LimitLayers,
+    /// Always sent; a sidecar that predates notifications leaves it out, which counts as all on.
+    #[serde(default)]
+    pub notifications: Notifications,
     pub messages: Vec<Message>,
     pub mcp: Vec<McpServer>,
     /// Open holds only; a released hold disappears.
@@ -1064,6 +1106,10 @@ pub enum Command {
         account: Option<String>,
         value: Option<serde_json::Number>,
     },
+    /// Switches one Mac notification on or off. The answer is `{}`; the new state arrives as
+    /// `notifications.updated`.
+    #[serde(rename = "notifications.set")]
+    NotificationsSet { key: NotificationKey, value: bool },
     /// Re-reads the registry files and checks servers; `None` means all servers or all accounts.
     /// Results arrive as `mcp.updated`.
     #[serde(rename = "mcp.check")]
@@ -1204,6 +1250,8 @@ pub enum Event {
     MessageLogged { message: Message },
     #[serde(rename = "limits.updated", rename_all = "camelCase")]
     LimitsUpdated { limits: Limits, limit_layers: LimitLayers },
+    #[serde(rename = "notifications.updated")]
+    NotificationsUpdated { notifications: Notifications },
     /// The whole registry with its current states.
     #[serde(rename = "mcp.updated")]
     McpUpdated { servers: Vec<McpServer> },
@@ -1319,6 +1367,7 @@ mod tests {
         assert!(response.ok);
         let snapshot: Snapshot = serde_json::from_value(response.result).unwrap();
         assert_eq!(snapshot.agents.len(), 3);
+        assert_eq!(snapshot.notifications, Notifications::default());
         assert_eq!(snapshot.agents[1].status, AgentStatus::Running);
         assert_eq!(snapshot.agents[2].status, AgentStatus::Queued);
         assert!(snapshot.agents[2].status.is_open());
@@ -2111,6 +2160,18 @@ mod tests {
         assert_eq!(json["params"]["scope"], "global");
         assert!(json["params"]["account"].is_null());
         assert_eq!(json["params"]["value"], 15);
+    }
+
+    #[test]
+    fn notifications_set_and_updated_use_the_agreed_shape() {
+        let line = request_line(4, Command::NotificationsSet { key: NotificationKey::Approval, value: false });
+        let json: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(json["method"], "notifications.set");
+        assert_eq!(json["params"], serde_json::json!({ "key": "approval", "value": false }));
+        let line = r#"{"event":"notifications.updated","notifications":{"question":true,"approval":false,"gate":true,"limit":true,"run":true}}"#;
+        let Ok(Incoming::Event(Event::NotificationsUpdated { notifications })) = parse_line(line) else { panic!("not the event") };
+        assert!(!notifications.get(NotificationKey::Approval) && notifications.get(NotificationKey::Run));
+        assert_eq!(Notifications::default(), Notifications { question: true, approval: true, gate: true, limit: true, run: true });
     }
 
     #[test]
