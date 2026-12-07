@@ -22,6 +22,7 @@ use crate::sidecar::Sidecar;
 
 mod memory;
 mod registry;
+mod roles;
 mod settings;
 mod timeline;
 mod workflows;
@@ -93,7 +94,7 @@ fn seg_group(items: Vec<AnyElement>, cx: &App) -> Div {
     h_flex().gap_0p5().p_0p5().rounded_lg().bg(cx.theme().secondary).children(items)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Screen {
     Agents,
     Inbox,
@@ -101,6 +102,7 @@ enum Screen {
     Memory,
     Workflows,
     Registry,
+    Roles,
     Settings,
 }
 
@@ -130,6 +132,8 @@ pub struct AppView {
     memory: memory::State,
     /// The workflow library and the runs, and what the Workflows screen shows of them.
     workflows: workflows::State,
+    /// The role catalogue and the editor of the Roles screen.
+    roles: roles::State,
     /// MCP servers of the registry, with their state per account.
     mcp: Vec<proto::McpServer>,
     /// Agents that wait for an MCP server; open holds only.
@@ -242,6 +246,7 @@ impl AppView {
             timeline_scroll: ScrollHandle::new(),
             memory: memory::State::default(),
             workflows: workflows::State::default(),
+            roles: roles::State::default(),
             mcp: Vec::new(),
             holds: Vec::new(),
             mcp_selected: None,
@@ -288,7 +293,8 @@ impl AppView {
                 }
                 let memory_call = self.take_memory_call(response.id);
                 let workflow_call = if memory_call.is_some() { None } else { self.take_workflow_call(response.id) };
-                let call = if memory_call.is_some() || workflow_call.is_some() {
+                let roles_call = if memory_call.is_some() || workflow_call.is_some() { None } else { self.take_roles_call(response.id) };
+                let call = if memory_call.is_some() || workflow_call.is_some() || roles_call.is_some() {
                     None
                 } else {
                     u64::try_from(response.id).ok().and_then(|id| self.mcp_pending.remove(&id))
@@ -297,6 +303,8 @@ impl AppView {
                     self.finish_memory_call(call, response);
                 } else if let Some(call) = workflow_call {
                     self.finish_workflow_call(call, response);
+                } else if let Some(call) = roles_call {
+                    self.finish_roles_call(call, response);
                 } else if let Some(call) = call {
                     self.finish_mcp_call(call, response, cx);
                 } else if !response.ok {
@@ -332,7 +340,9 @@ impl AppView {
         self.limits = snapshot.limits;
         self.limit_layers = snapshot.limit_layers;
         self.apply_memory_snapshot(snapshot.notes, snapshot.tasks, snapshot.artifacts, snapshot.worktrees);
-        self.workflows.set_roles(snapshot.roles);
+        self.workflows.set_roles(snapshot.roles.clone());
+        self.apply_role_options(snapshot.role_options);
+        self.apply_roles(snapshot.roles, snapshot.role_errors);
         self.workflows.apply_snapshot(snapshot.workflows, snapshot.workflow_runs);
         self.timeline_scroll.scroll_to_bottom();
         // Master's chat is in view from the start, and an interrupted Master of an earlier run has no streamed events.
@@ -455,6 +465,10 @@ impl AppView {
             proto::Event::WorktreesUpdated { worktrees } => self.set_worktrees(worktrees),
             proto::Event::WorkflowsUpdated { workflows } => self.workflows.set_workflows(workflows),
             proto::Event::WorkflowUpdated { run } => self.workflows.upsert_run(run),
+            proto::Event::RolesUpdated { roles, role_errors } => {
+                self.workflows.set_roles(roles.clone());
+                self.apply_roles(roles, role_errors);
+            }
             proto::Event::Log { level, message } => {
                 if level != proto::LogLevel::Info {
                     self.notice = Some(message);
@@ -592,6 +606,7 @@ impl AppView {
             Screen::Timeline => ("Timeline", "Who wrote to whom in this run".to_string()),
             Screen::Memory => ("Memory", "Notes, tasks, artifacts and worktrees of this project".to_string()),
             Screen::Workflows => ("Workflows", "Runs and the library of workflow files".to_string()),
+            Screen::Roles => ("Roles", self.roles_subtitle()),
             Screen::Settings => ("Settings", "Accounts, usage and limits".to_string()),
         };
         // The bar grows past its usual height when the controls do not fit one line and wrap.
@@ -610,6 +625,7 @@ impl AppView {
                 .child(div().flex_shrink_0().whitespace_nowrap().text_xs().text_color(muted).child(subtitle))
                 .when(self.screen == Screen::Timeline, |row| row.child(self.render_timeline_filter(cx)))
                 .when(self.screen == Screen::Memory, |row| row.child(self.render_memory_tabs(cx)))
+                .when(self.screen == Screen::Roles, |row| row.child(self.render_roles_actions(cx)))
                 .when(self.screen == Screen::Settings, |row| row.child(self.render_settings_scope(cx))),
         )
     }
@@ -630,17 +646,24 @@ impl AppView {
             .hover(move |s| s.bg(hover))
             .child(label)
             .when(badge > 0, |d| d.child(div().text_xs().text_color(warning).child(badge.to_string())))
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                let opened_memory = screen == Screen::Memory && this.screen != Screen::Memory;
-                this.set_screen(screen);
-                if opened_memory {
-                    this.memory_opened();
-                }
-                if screen == Screen::Timeline {
-                    this.timeline_scroll.scroll_to_bottom();
-                }
-                cx.notify();
-            }))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.open_screen(screen, cx)))
+    }
+
+    /// Shows a screen from the source list. Roles asks first when its editor holds unsaved changes.
+    fn open_screen(&mut self, screen: Screen, cx: &mut Context<Self>) {
+        if !self.roles_may_leave_for(screen, cx) {
+            cx.notify();
+            return;
+        }
+        let opened_memory = screen == Screen::Memory && self.screen != Screen::Memory;
+        self.set_screen(screen);
+        if opened_memory {
+            self.memory_opened();
+        }
+        if screen == Screen::Timeline {
+            self.timeline_scroll.scroll_to_bottom();
+        }
+        cx.notify();
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -664,6 +687,7 @@ impl AppView {
             .child(self.render_nav_item("nav-memory", "Memory", Screen::Memory, 0, cx))
             .child(self.render_nav_item("nav-workflows", "Workflows", Screen::Workflows, self.workflows.badge_count(), cx))
             .child(div().px_2().pt_2().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(muted).child("Configure"))
+            .child(self.render_nav_item("nav-roles", "Roles", Screen::Roles, 0, cx))
             .child(self.render_nav_item("nav-registry", "Registry", Screen::Registry, 0, cx))
             .child(self.render_nav_item("nav-settings", "Settings", Screen::Settings, 0, cx))
             .child(div().flex_1())
@@ -1432,6 +1456,7 @@ impl Render for AppView {
         self.sync_question_inputs(window, cx);
         self.sync_secret_inputs(window, cx);
         self.sync_workflow_inputs(window, cx);
+        self.sync_roles(window, cx);
         let background = cx.theme().background;
         let foreground = cx.theme().foreground;
         let center = match self.screen {
@@ -1447,6 +1472,7 @@ impl Render for AppView {
                 self.render_workflows(f32::from(size.width), f32::from(size.height), cx)
             },
             Screen::Registry => self.render_registry(cx),
+            Screen::Roles => self.render_roles(cx),
             Screen::Settings => self.render_settings(cx),
         };
         v_flex()

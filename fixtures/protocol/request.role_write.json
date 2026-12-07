@@ -1,0 +1,25 @@
+{
+  "id": 42,
+  "method": "role.write",
+  "params": {
+    "name": "developer",
+    "scope": "project",
+    "role": {
+      "title": "Developer",
+      "description": "Changes files to carry out one well-defined task and reports the changed files.",
+      "model": "claude-sonnet-5-5",
+      "effort": "high",
+      "account": "inherit",
+      "tools": ["Read", "Edit", "Write", "Grep", "Glob", "Bash"],
+      "allowedTools": ["Read", "Grep", "Glob", "Edit", "Write", "Bash(git status *)", "Bash(cargo test *)"],
+      "metalTools": ["report_result", "ask_parent", "reply", "memory_read", "memory_write"],
+      "mcpServers": [{ "name": "chrome-devtools", "optional": true }],
+      "settingSources": ["project"],
+      "canSpawn": [],
+      "isolation": "worktree",
+      "promptMode": "append",
+      "prompt": "You are a Developer. You carry out one task by changing files in this project.\n"
+    },
+    "baseUpdatedAt": null
+  }
+}

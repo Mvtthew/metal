@@ -1,0 +1,1 @@
+{ "id": 44, "method": "role.delete", "params": { "name": "developer", "scope": "project" } }

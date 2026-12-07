@@ -153,9 +153,24 @@
         "canSpawn": [
           "explorer"
         ],
-        "description": "The one agent the user talks to. Coordinates the work and starts other agents."
+        "description": "The one agent the user talks to. Coordinates the work and starts other agents.",
+        "tools": ["Read", "Grep", "Glob"],
+        "allowedTools": ["Read", "Grep", "Glob"],
+        "metalTools": ["spawn_agent", "agent_status", "ask_agent", "reply", "wait_agent", "ask_user", "memory_read", "memory_write"],
+        "mcpServers": [],
+        "settingSources": [],
+        "isolation": "shared",
+        "promptMode": "append",
+        "path": "~/Github/metal/roles/master.md",
+        "layers": ["builtin"]
       }
     ],
+    "roleOptions": {
+      "models": ["claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"],
+      "tools": ["Read", "Grep", "Glob", "Edit", "Write", "Bash", "WebSearch", "WebFetch", "NotebookEdit", "TodoWrite"],
+      "metalTools": ["spawn_agent", "agent_status", "report_result", "ask_user", "ask_parent", "ask_agent", "reply", "wait_agent", "memory_read", "memory_write", "memory_search"]
+    },
+    "roleErrors": [],
     "limits": {
       "maxDepth": 4,
       "maxConcurrent": 3,

@@ -1,15 +1,20 @@
 // Role definitions: markdown files with YAML frontmatter; the body is the role's prompt.
 // Layers, later wins by role name: built-in (repo roles/), global (~/.config/metal/roles), project (.metal/roles).
-import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { z } from "zod";
 import { configRoot } from "./env";
+import { noteUpdatedAt } from "./memory";
 
 export const METAL_TOOLS = ["spawn_agent", "agent_status", "report_result", "ask_user", "ask_parent", "ask_agent", "reply", "wait_agent", "memory_read", "memory_write", "memory_search", "artifact_put", "artifact_get", "artifact_list", "task_create", "task_update", "task_list", "workflow_list", "workflow_read", "workflow_create", "workflow_update", "workflow_run", "workflow_status"] as const;
 
+/** What a role name looks like; the file is `<name>.md`. */
+export const ROLE_NAME = /^[a-z][a-z0-9-]*$/;
+
 const Frontmatter = z
   .object({
-    name: z.string().regex(/^[a-z][a-z0-9-]*$/),
+    name: z.string().regex(ROLE_NAME),
     title: z.string().optional(),
     /** One or two sentences on what the role is for; shown to agents that may start it. */
     description: z.string().default(""),
@@ -41,6 +46,8 @@ export interface Role {
   tools: string[];
   allowedTools: string[];
   metalTools: (typeof METAL_TOOLS)[number][];
+  /** `metal_tools` as the file lists them, without the `wait_agent` added for `spawn_agent`. */
+  writtenMetalTools: (typeof METAL_TOOLS)[number][];
   mcpServers: { name: string; optional: boolean }[];
   settingSources: ("user" | "project" | "local")[];
   canSpawn: string[];
@@ -76,6 +83,7 @@ export function parseRole(text: string, file: string, source: RoleSource): Role 
     tools: f.tools,
     allowedTools: f.allowed_tools,
     metalTools,
+    writtenMetalTools: f.metal_tools,
     mcpServers: f.mcp_servers,
     settingSources: f.setting_sources,
     canSpawn: f.can_spawn,
@@ -91,26 +99,237 @@ export function builtinRolesDir(): string {
   return process.env.METAL_ROLES_DIR ?? resolve(import.meta.dir, "..", "..", "roles");
 }
 
-function readDir(dir: string, source: RoleSource): Role[] {
-  if (!existsSync(dir)) return [];
-  return readdirSync(dir)
-    .filter((f) => f.endsWith(".md"))
-    .sort()
-    .map((f) => parseRole(readFileSync(join(dir, f), "utf8"), join(dir, f), source));
+export type RoleLayers = Record<RoleSource, Map<string, Role>>;
+
+/** A role file that could not be loaded: its absolute path and one message (without the path). */
+export interface RoleFileError {
+  file: string;
+  error: string;
 }
 
-export function loadRoles(projectDir: string | null, dirs?: { builtin?: string; global?: string }): Map<string, Role> {
-  const roles = new Map<string, Role>();
-  const layers: Role[][] = [
-    readDir(dirs?.builtin ?? builtinRolesDir(), "builtin"),
-    readDir(dirs?.global ?? join(configRoot(), "roles"), "global"),
-    projectDir ? readDir(join(projectDir, ".metal", "roles"), "project") : [],
-  ];
-  for (const layer of layers) for (const role of layer) roles.set(role.name, role);
-  for (const role of roles.values()) {
-    for (const target of role.canSpawn) {
-      if (!roles.has(target)) throw new Error(`${role.file}: can_spawn names an unknown role "${target}"`);
+export interface RoleSet {
+  /** The role of each name that is in effect: the highest layer that has a valid file. */
+  roles: Map<string, Role>;
+  errors: RoleFileError[];
+  /** For each name in `roles`, every layer with a valid file for it, lowest first. */
+  layers: Map<string, RoleSource[]>;
+  /** The valid files of each layer, also those that another layer overrides. */
+  byLayer: RoleLayers;
+}
+
+const LAYERS: readonly RoleSource[] = ["builtin", "global", "project"];
+
+/** The message of an error from `parseRole` without its leading `<file>: `. */
+export function withoutFile(message: string, file: string): string {
+  return message.startsWith(`${file}: `) ? message.slice(file.length + 2) : message;
+}
+
+function readDir(dir: string, source: RoleSource, errors: RoleFileError[]): Map<string, Role> {
+  const found = new Map<string, Role>();
+  if (!existsSync(dir)) return found;
+  let names: string[];
+  try {
+    names = readdirSync(dir).filter((f) => f.endsWith(".md")).sort();
+  } catch (e) {
+    errors.push({ file: dir, error: (e as Error).message });
+    return found;
+  }
+  for (const f of names) {
+    const file = join(dir, f);
+    try {
+      const role = parseRole(readFileSync(file, "utf8"), file, source);
+      found.set(role.name, role); // two files of one name in a layer: the later wins
+    } catch (e) {
+      errors.push({ file, error: withoutFile((e as Error).message, file) });
     }
   }
-  return roles;
+  return found;
+}
+
+/**
+ * Reads the three layers. A file that cannot be loaded is skipped and listed in `errors`; the role of
+ * that name in a lower layer stays in effect. A role whose `can_spawn` names a role that does not
+ * exist is an error of its file in the same way (this can repeat: skipping a role can leave another one dangling).
+ */
+export function loadRoleSet(projectDir: string | null, dirs?: { builtin?: string; global?: string }): RoleSet {
+  const errors: RoleFileError[] = [];
+  const byLayer: RoleLayers = {
+    builtin: readDir(dirs?.builtin ?? builtinRolesDir(), "builtin", errors),
+    global: readDir(dirs?.global ?? join(configRoot(), "roles"), "global", errors),
+    project: projectDir ? readDir(join(projectDir, ".metal", "roles"), "project", errors) : new Map(),
+  };
+  const stacks = new Map<string, Role[]>();
+  for (const source of LAYERS) {
+    for (const role of byLayer[source].values()) {
+      const stack = stacks.get(role.name) ?? [];
+      stack.push(role);
+      stacks.set(role.name, stack);
+    }
+  }
+  const layers = new Map<string, RoleSource[]>([...stacks].map(([name, stack]) => [name, stack.map((r) => r.source)]));
+  for (;;) {
+    let dangling: { role: Role; target: string } | null = null;
+    for (const stack of stacks.values()) {
+      const role = stack.at(-1)!;
+      const target = role.canSpawn.find((t) => !stacks.has(t));
+      if (target !== undefined) {
+        dangling = { role, target };
+        break;
+      }
+    }
+    if (!dangling) break;
+    errors.push({ file: dangling.role.file, error: `can_spawn names an unknown role "${dangling.target}"` });
+    const stack = stacks.get(dangling.role.name)!;
+    stack.pop();
+    if (!stack.length) stacks.delete(dangling.role.name);
+  }
+  const roles = new Map([...stacks].map(([name, stack]) => [name, stack.at(-1)!]));
+  for (const name of [...layers.keys()]) if (!roles.has(name)) layers.delete(name);
+  return { roles, errors, layers, byLayer };
+}
+
+/** Like `loadRoleSet`, but the first file that cannot be loaded is an error. */
+export function loadRoles(projectDir: string | null, dirs?: { builtin?: string; global?: string }): Map<string, Role> {
+  const set = loadRoleSet(projectDir, dirs);
+  const first = set.errors[0];
+  if (first) throw new Error(`${first.file}: ${first.error}`);
+  return set.roles;
+}
+
+/** A role file as the app shows it: relative to the project for a project file, otherwise with the home folder written as `~`. */
+export function displayPath(file: string, project: string | null): string {
+  if (project) {
+    const rel = relative(project, file);
+    if (rel !== "" && !rel.startsWith("..") && !isAbsolute(rel)) return rel;
+  }
+  const home = homedir();
+  const rel = relative(home, file);
+  if (rel !== "" && !rel.startsWith("..") && !isAbsolute(rel)) return `~/${rel}`;
+  return file;
+}
+
+// ---- writing ----------------------------------------------------------------
+
+/** What the editor sends for `role.write`: every key of a role file except its name, and the prompt. */
+export interface RoleInput {
+  title: string;
+  description: string;
+  model: string;
+  effort: string | null;
+  account: string;
+  tools: string[];
+  allowedTools: string[];
+  metalTools: string[];
+  mcpServers: { name: string; optional: boolean }[];
+  settingSources: string[];
+  canSpawn: string[];
+  isolation: string;
+  promptMode: string;
+  prompt: string;
+}
+
+const YAML_WORDS = new Set(["true", "false", "null", "yes", "no", "on", "off", "y", "n", "~"]);
+
+/** A YAML scalar: plain when that is safe (as the built-in files write them), otherwise double-quoted. */
+function scalar(s: string, flow: boolean): string {
+  const plain =
+    /^[A-Za-z]/.test(s) &&
+    !YAML_WORDS.has(s.toLowerCase()) &&
+    !/[\n\r\t"]/.test(s) &&
+    !s.includes(": ") &&
+    !s.includes(" #") &&
+    !s.endsWith(":") &&
+    s === s.trim() &&
+    !(flow && !/^[A-Za-z][A-Za-z0-9_.-]*$/.test(s)); // in a list only names are bare, as in the built-in files
+  return plain ? s : JSON.stringify(s);
+}
+
+const flowList = (items: readonly string[]) => `[${items.map((i) => scalar(i, true)).join(", ")}]`;
+
+/**
+ * The text of a role file: frontmatter in the key order and the style of the built-in files (lists in flow
+ * style; `effort`, `mcp_servers` and `prompt_mode` left out when they have no value or the default), then the prompt.
+ */
+export function roleFileText(name: string, r: RoleInput): string {
+  const lines = ["---", `name: ${scalar(name, false)}`];
+  if (r.title !== "") lines.push(`title: ${scalar(r.title, false)}`);
+  if (r.description.trim() !== "") lines.push(`description: ${scalar(r.description.trim(), false)}`);
+  lines.push(`model: ${scalar(r.model, false)}`);
+  if (r.effort !== null) lines.push(`effort: ${scalar(r.effort, false)}`);
+  lines.push(`account: ${scalar(r.account, false)}`);
+  lines.push(`tools: ${flowList(r.tools)}`);
+  lines.push(`allowed_tools: ${flowList(r.allowedTools)}`);
+  if (r.mcpServers.length) lines.push(`mcp_servers: [${r.mcpServers.map((m) => `{name: ${scalar(m.name, true)}, optional: ${m.optional}}`).join(", ")}]`);
+  lines.push(`metal_tools: ${flowList(r.metalTools)}`);
+  lines.push(`setting_sources: ${flowList(r.settingSources)}`);
+  lines.push(`can_spawn: ${flowList(r.canSpawn)}`);
+  lines.push(`isolation: ${scalar(r.isolation, false)}`);
+  if (r.promptMode !== "append") lines.push(`prompt_mode: ${scalar(r.promptMode, false)}`);
+  lines.push("---", r.prompt.trim(), "");
+  return lines.join("\n");
+}
+
+function isInside(dir: string, file: string): boolean {
+  const rel = relative(dir, file);
+  return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
+}
+
+function exists(path: string): boolean {
+  try {
+    lstatSync(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Checks that `file` is inside `dir`, also through symlinks (the deepest existing part is resolved; a dangling link is refused). */
+export function guardRoleFile(dir: string, file: string): string {
+  const d = resolve(dir);
+  const f = resolve(file);
+  const outside = () => new Error("the role file would be outside the roles folder");
+  if (!isInside(d, f)) throw outside();
+  let probe = f;
+  while (probe !== d && !exists(probe)) probe = dirname(probe);
+  if (exists(probe) && existsSync(d)) {
+    let real: string;
+    try {
+      real = realpathSync(probe);
+    } catch {
+      throw outside(); // a link that leads nowhere
+    }
+    const realDir = realpathSync(d);
+    if (real !== realDir && !isInside(realDir, real)) throw outside();
+  }
+  return f;
+}
+
+export function checkRoleName(name: string): string {
+  if (typeof name !== "string" || !ROLE_NAME.test(name)) throw new Error(`"${name}" is not a role name: use lowercase letters, digits and dashes, starting with a letter`);
+  return name;
+}
+
+/** The file `<name>.md` of a roles folder. */
+export function roleFileIn(dir: string, name: string): string {
+  return guardRoleFile(dir, join(dir, `${checkRoleName(name)}.md`));
+}
+
+/** The version of a role file as the app sees it (the same string as a note's `updatedAt`). */
+export function roleVersion(file: string): string {
+  return noteUpdatedAt(statSync(file).mtimeMs);
+}
+
+/** Writes the file; its version always differs from the one before the write. */
+export function writeRoleFile(file: string, text: string): void {
+  let before: number | null = null;
+  try {
+    before = Math.floor(statSync(file).mtimeMs);
+  } catch {
+    // a new file
+  }
+  writeFileSync(file, text);
+  if (before !== null && Math.floor(statSync(file).mtimeMs) <= before) {
+    const bumped = new Date(before + 1);
+    utimesSync(file, bumped, bumped);
+  }
 }

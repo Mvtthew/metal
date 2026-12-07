@@ -138,8 +138,56 @@ export const RoleSummary = z.object({
   canSpawn: z.array(z.string()),
   /** What the role is for; "" when the role file has none. */
   description: z.string(),
+  /** SDK tools of the role. The fields from here on are always sent; optional when parsing. */
+  tools: z.array(z.string()).optional(),
+  /** Pre-approved tool patterns. */
+  allowedTools: z.array(z.string()).optional(),
+  /** `metal_tools` as written in the file, without the automatic `wait_agent`. */
+  metalTools: z.array(z.string()).optional(),
+  mcpServers: z.array(z.object({ name: z.string(), optional: z.boolean() })).optional(),
+  settingSources: z.array(z.string()).optional(),
+  isolation: z.enum(["shared", "worktree", "none"]).optional(),
+  promptMode: z.enum(["append", "replace"]).optional(),
+  /** The file the role was loaded from: `~` for the home folder, relative to the project for a project file (`.metal/roles/developer.md`). */
+  path: z.string().optional(),
+  /** Every layer that has a file for this name, lowest first. */
+  layers: z.array(z.enum(["builtin", "global", "project"])).optional(),
 });
 export type RoleSummary = z.infer<typeof RoleSummary>;
+
+/** A role file that could not be loaded. `path` is written like `RoleSummary.path`. */
+export const RoleError = z.object({ path: z.string(), error: z.string() });
+export type RoleError = z.infer<typeof RoleError>;
+
+/** What the role editor offers. */
+export const RoleOptions = z.object({
+  models: z.array(z.string()),
+  tools: z.array(z.string()),
+  metalTools: z.array(z.string()),
+});
+export type RoleOptions = z.infer<typeof RoleOptions>;
+
+export const RoleScope = z.enum(["global", "project"]);
+export type RoleScope = z.infer<typeof RoleScope>;
+
+/** A role as the editor sends it for `role.write`: every key of a role file except the name. `account` is "inherit" or an account name. */
+export const RoleInput = z.object({
+  title: z.string(),
+  description: z.string(),
+  model: z.string(),
+  effort: z.string().nullable(),
+  account: z.string(),
+  tools: z.array(z.string()),
+  allowedTools: z.array(z.string()),
+  metalTools: z.array(z.string()),
+  mcpServers: z.array(z.object({ name: z.string(), optional: z.boolean() })),
+  settingSources: z.array(z.string()),
+  canSpawn: z.array(z.string()),
+  isolation: z.enum(["shared", "worktree", "none"]),
+  promptMode: z.enum(["append", "replace"]),
+  prompt: z.string(),
+});
+export type RoleInput = z.infer<typeof RoleInput>;
 
 export const Limits = z.object({
   maxDepth: z.number().int(),
@@ -493,6 +541,9 @@ export const Snapshot = z.object({
   questions: z.array(Question),
   accounts: z.array(AccountState),
   roles: z.array(RoleSummary),
+  roleOptions: RoleOptions,
+  /** Role files that could not be loaded. */
+  roleErrors: z.array(RoleError),
   limits: Limits,
   limitLayers: LimitLayers,
   messages: z.array(Message),
@@ -593,6 +644,19 @@ export const Request = z.discriminatedUnion("method", [
    * Result: `{ stepId }` (the step added, changed, the new gate, or the one removed).
    */
   req("workflow.edit", z.object({ runId: z.string(), edit: WorkflowEdit })),
+  /** The prompt of the file that is in effect for a role, and that file's version. Result: `{ prompt, updatedAt }`. Reads the roles again first, so the answer matches the file. */
+  req("role.read", z.object({ name: z.string() })),
+  /**
+   * Writes the role file of a scope (`<name>.md` in ~/.config/metal/roles or <project>/.metal/roles), then reloads the roles.
+   * `baseUpdatedAt` is the `updatedAt` of the file the editor loaded when that is the file written; null when the write creates the file
+   * (refused when it exists). Result: `{ conflict: null }` when saved, or `{ conflict: { updatedAt } }` when the file has another version
+   * (nothing is written). An invalid role is an error and nothing is written.
+   */
+  req("role.write", z.object({ name: z.string(), scope: RoleScope, role: RoleInput, baseUpdatedAt: z.string().nullable() })),
+  /** Removes the role file of a scope, then reloads the roles. Refused when the role would cease to exist while another role may start it, it is `master`, or an open agent has it. Result: `{}`. */
+  req("role.delete", z.object({ name: z.string(), scope: RoleScope })),
+  /** Reads the three role folders again and sends `roles.updated`. Result: `{}`. */
+  req("roles.reload", z.object({})),
 ]);
 export type Request = z.infer<typeof Request>;
 
@@ -627,6 +691,8 @@ export const Event = z.discriminatedUnion("event", [
   z.object({ event: z.literal("task.updated"), task: Task }),
   /** The whole worktree list. */
   z.object({ event: z.literal("worktrees.updated"), worktrees: z.array(Worktree) }),
+  /** The effective roles and the role files that could not be loaded, after every reload. */
+  z.object({ event: z.literal("roles.updated"), roles: z.array(RoleSummary), roleErrors: z.array(RoleError) }),
   /** The whole workflow library. */
   z.object({ event: z.literal("workflows.updated"), workflows: z.array(Workflow) }),
   /** One run, after any change of it. */

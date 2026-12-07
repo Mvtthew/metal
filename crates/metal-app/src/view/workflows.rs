@@ -2933,7 +2933,7 @@ mod tests {
             account: "work".into(),
             source: "global".into(),
             can_spawn: vec![],
-            description: String::new(),
+            ..RoleSummary::default()
         }
     }
 

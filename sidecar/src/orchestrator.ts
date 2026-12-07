@@ -1,4 +1,4 @@
-import { localTime, type NoteVersion, type Artifact, type ArtifactKind, type Hold, type LimitKey, type LimitLayers, type Limits, type Message, type MessageKind, type Note, type NoteScope, type Task, type TaskStatus, type Workflow, type WorkflowEdit, type Worktree } from "./protocol";
+import { localTime, type RoleError, type RoleInput, type RoleOptions, type RoleScope, type NoteVersion, type Artifact, type ArtifactKind, type Hold, type LimitKey, type LimitLayers, type Limits, type Message, type MessageKind, type Note, type NoteScope, type Task, type TaskStatus, type Workflow, type WorkflowEdit, type Worktree } from "./protocol";
 // Owns one project's run: accounts, roles, the agent tree and the approvals inbox.
 import { query } from "@anthropic-ai/claude-agent-sdk";
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, watch, writeFileSync, type FSWatcher } from "node:fs";
@@ -31,7 +31,7 @@ import { KeychainSecretStore, MemorySecretStore, type SecretStore } from "./secr
 import { clip, ruleForAlways, summarizeCall } from "./permissions";
 import type { AccountState, AgentEvent, AgentInfo, AgentStatus, Approval, ApprovalDecision, Event, Question, RoleSummary, Snapshot, UsageWindow } from "./protocol";
 import { Router, RouterError, USER, type Outcome, type Party, type Resolution, type RoutedQuestion } from "./router";
-import { loadRoles, type Role } from "./roles";
+import { METAL_TOOLS, displayPath, guardRoleFile, loadRoleSet, parseRole, roleFileIn, roleFileText, roleVersion, checkRoleName, withoutFile, writeRoleFile, builtinRolesDir, type Role, type RoleSet } from "./roles";
 import { Store, type ResumeData, type StoredAgent } from "./store";
 import {
   artifactsRoot,
@@ -112,6 +112,9 @@ export class Orchestrator implements AgentHost {
   private accountState = new Map<string, AccountState>();
   private probed = new Map<string, { at: number; pending: Promise<void> }>();
   private roles = new Map<string, Role>();
+  private roleSet: RoleSet | null = null;
+  /** The roles and role errors last sent to the app (as JSON), so a reload that changed nothing sends nothing. */
+  private rolesJson: string | null = null;
   private runtimeRules = new Map<string, string[]>();
   private agents = new Map<string, AgentSession>();
   private approvals = new Map<string, PendingApproval>();
@@ -250,8 +253,9 @@ export class Orchestrator implements AgentHost {
     if (!existsSync(dir) || !statSync(dir).isDirectory()) throw new Error(`not a folder: ${dir}`);
     if (this.project && this.project !== dir) throw new Error("this sidecar already has a project open");
     if (this.accounts.size === 0) throw new Error("no Claude account found: expected ~/.claude or ~/.config/metal/accounts.toml");
-    this.roles = loadRoles(dir);
-    if (!this.roles.has("master")) throw new Error("no role named \"master\" is defined");
+    const roleSet = loadRoleSet(dir);
+    if (!roleSet.roles.has("master")) throw new Error(noMasterMessage(roleSet, dir));
+    this.setRoles(roleSet, dir);
     this.limits = loadLimits(dir);
     this.limitLayers = loadLimitLayers(dir);
     this.project = dir;
@@ -387,9 +391,9 @@ export class Orchestrator implements AgentHost {
       approvals: [...[...this.approvals.values()].map((p) => p.approval), ...this.resolvedApprovals],
       questions: this.router.all().filter((q) => q.targetId === USER.id).map(toWireQuestion),
       accounts: [...this.accountState.values()].map((a) => ({ ...a })),
-      roles: [...this.roles.values()].map(
-        (r): RoleSummary => ({ name: r.name, title: r.title, model: r.model, effort: r.effort, account: r.account, source: r.source, canSpawn: r.canSpawn, description: r.description }),
-      ),
+      roles: this.roleSummaries(),
+      roleOptions: this.roleOptions(),
+      roleErrors: this.roleErrorList(),
       limits: { ...this.limits, maxConcurrentByAccount: { ...this.limits.maxConcurrentByAccount } },
       limitLayers: structuredClone(this.limitLayers),
       messages: this.messages.map((m) => ({ ...m })),
@@ -1535,6 +1539,160 @@ export class Orchestrator implements AgentHost {
     }
   }
 
+  // ---- roles ---------------------------------------------------------------
+
+  /** Makes `set` the roles of this run. Agents that exist keep the Role they were created with. */
+  private setRoles(set: RoleSet, project: string) {
+    this.roleSet = set;
+    this.roles = set.roles;
+    this.rolesJson = JSON.stringify([this.roleSummaries(project), this.roleErrorList(project)]);
+  }
+
+  private roleSummaries(project = this.project): RoleSummary[] {
+    const layers = this.roleSet?.layers;
+    return [...this.roles.values()].map(
+      (r): RoleSummary => ({
+        name: r.name,
+        title: r.title,
+        model: r.model,
+        effort: r.effort,
+        account: r.account,
+        source: r.source,
+        canSpawn: [...r.canSpawn],
+        description: r.description,
+        tools: [...r.tools],
+        allowedTools: [...r.allowedTools],
+        metalTools: [...r.writtenMetalTools],
+        mcpServers: r.mcpServers.map((m) => ({ ...m })),
+        settingSources: [...r.settingSources],
+        isolation: r.isolation,
+        promptMode: r.promptMode,
+        path: displayPath(r.file, project),
+        layers: [...(layers?.get(r.name) ?? [r.source])],
+      }),
+    );
+  }
+
+  private roleErrorList(project = this.project): RoleError[] {
+    return (this.roleSet?.errors ?? []).map((e) => ({ path: displayPath(e.file, project), error: e.error }));
+  }
+
+  /** The choices of the role editor: models and tools offered, plus any model a loaded role already uses. */
+  private roleOptions(): RoleOptions {
+    const models = ["claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"];
+    for (const r of this.roles.values()) if (!models.includes(r.model)) models.push(r.model);
+    const tools = ["Read", "Grep", "Glob", "Edit", "Write", "Bash", "WebSearch", "WebFetch", "NotebookEdit", "TodoWrite"];
+    for (const r of this.roleSet?.byLayer.builtin.values() ?? []) for (const t of r.tools) if (!tools.includes(t)) tools.push(t);
+    return { models, tools, metalTools: [...METAL_TOOLS] };
+  }
+
+  /**
+   * Reads the three role folders again. Sends `roles.updated` when the roles or the errors changed (always with `force`),
+   * and refreshes what depends on the role names: the MCP registry's users and the workflow library. Throws, and keeps the
+   * roles it had, when no valid master role is left.
+   */
+  private reloadRoles(force: boolean) {
+    const project = this.requireProject();
+    const set = loadRoleSet(project);
+    if (!set.roles.has("master")) throw new Error(noMasterMessage(set, project));
+    const mcpBefore = JSON.stringify(this.mcp.list());
+    this.roleSet = set;
+    this.roles = set.roles;
+    const summaries = this.roleSummaries(project);
+    const errors = this.roleErrorList(project);
+    const json = JSON.stringify([summaries, errors]);
+    const changed = json !== this.rolesJson;
+    this.rolesJson = json;
+    if (force || changed) this.emit({ event: "roles.updated", roles: summaries, roleErrors: errors });
+    if (JSON.stringify(this.mcp.list()) !== mcpBefore) this.mcpChanged();
+    this.reloadWorkflows();
+  }
+
+  private roleScopeDir(scope: RoleScope): string {
+    const dir = scope === "global" ? join(configRoot(), "roles") : join(this.requireProject(), ".metal", "roles");
+    if (resolve(dir) === resolve(builtinRolesDir())) throw new Error("the built-in roles folder is never written to");
+    return dir;
+  }
+
+  /** The file of a role in one scope: the file it was loaded from, or `<name>.md` when there is none. */
+  private roleScopeFile(set: RoleSet, scope: RoleScope, name: string): string {
+    const dir = this.roleScopeDir(scope);
+    const loaded = set.byLayer[scope].get(name);
+    return loaded ? guardRoleFile(dir, loaded.file) : roleFileIn(dir, name);
+  }
+
+  /** The user opens a role: the prompt of its file and the file's version. The roles are read again first. */
+  roleReadRequest(name: string): { prompt: string; updatedAt: string } {
+    try {
+      this.reloadRoles(false);
+    } catch (e) {
+      this.emit({ event: "log", level: "warn", message: `roles not reloaded: ${(e as Error).message}` });
+    }
+    const role = this.roles.get(name);
+    if (!role) throw new Error(`there is no role "${name}". Roles: ${[...this.roles.keys()].join(", ")}.`);
+    const text = readFileSync(role.file, "utf8");
+    const updatedAt = roleVersion(role.file);
+    return { prompt: parseRole(text, role.file, role.source).prompt, updatedAt };
+  }
+
+  /**
+   * The user saves a role file in one scope. The text is built from `input`, parsed like any role file and its
+   * `can_spawn` checked against the roles as they will be; any problem is an error and nothing is written. With a
+   * `baseUpdatedAt` the file must still have that version, otherwise the answer carries the version on disk.
+   */
+  roleWriteRequest(name: string, scope: RoleScope, input: RoleInput, baseUpdatedAt: string | null): { conflict: { updatedAt: string } | null } {
+    checkRoleName(name);
+    const set = loadRoleSet(this.requireProject());
+    const file = this.roleScopeFile(set, scope, name);
+    const text = roleFileText(name, input);
+    let role: Role;
+    try {
+      role = parseRole(text, file, scope);
+    } catch (e) {
+      throw new Error(withoutFile((e as Error).message, file));
+    }
+    const unknown = role.canSpawn.find((t) => t !== name && !set.roles.has(t));
+    if (unknown !== undefined) throw new Error(`can_spawn names an unknown role "${unknown}"`);
+    const exists = existsSync(file);
+    if (baseUpdatedAt === null) {
+      if (exists) throw new Error(`${displayPath(file, this.project)} already exists: open the role to change it`);
+    } else if (exists) {
+      const updatedAt = roleVersion(file);
+      if (updatedAt !== baseUpdatedAt) return { conflict: { updatedAt } };
+    }
+    const dir = this.roleScopeDir(scope);
+    mkdirSync(dir, { recursive: true });
+    guardRoleFile(dir, file); // the folder exists now: check again, so a symlink made meanwhile cannot lead out
+    writeRoleFile(file, text);
+    this.reloadRoles(true);
+    return { conflict: null };
+  }
+
+  /** The user removes the role file of one scope; a lower layer's file, if any, is in effect again. */
+  roleDeleteRequest(name: string, scope: RoleScope): Record<string, never> {
+    checkRoleName(name);
+    const set = loadRoleSet(this.requireProject());
+    const file = this.roleScopeFile(set, scope, name);
+    if (!existsSync(file)) throw new Error(`there is no ${scope} file for the role "${name}"`);
+    const ceases = set.roles.has(name) && !(["builtin", "global", "project"] as const).some((s) => s !== scope && set.byLayer[s].has(name));
+    if (ceases) {
+      if (name === "master") throw new Error('the role "master" cannot be removed: no other file defines it');
+      const users = [...set.roles.values()].filter((r) => r.name !== name && r.canSpawn.includes(name)).map((r) => r.title);
+      if (users.length) throw new Error(`the role "${name}" would no longer exist, and ${users.join(", ")} may start it (can_spawn). Change that first.`);
+      const open = [...this.agents.values()].filter((a) => !CLOSED.includes(a.info.status) && a.info.role === name).length;
+      if (open) throw new Error(`the role "${name}" would no longer exist, and ${open === 1 ? "an open agent has" : `${open} open agents have`} it. Stop ${open === 1 ? "it" : "them"} first.`);
+    }
+    rmSync(file);
+    this.reloadRoles(true);
+    return {};
+  }
+
+  /** The user changed role files by hand: read them again. */
+  rolesReloadRequest(): Record<string, never> {
+    this.reloadRoles(true);
+    return {};
+  }
+
   // ---- workflows -----------------------------------------------------------
 
   /** Reads the library again and sends it when it differs from the one sent last (or always with `force`). */
@@ -2273,6 +2431,11 @@ function holdNow(missing: readonly { server: string }[], account: string): strin
   return `waits for MCP server${names.length > 1 ? "s" : ""} ${names.join(", ")} (${account} account)`;
 }
 
+function noMasterMessage(set: RoleSet, project: string): string {
+  const broken = set.errors.filter((e) => /(^|\/)master\.md$/.test(e.file)).map((e) => `${displayPath(e.file, project)}: ${e.error}`);
+  return `no valid role named "master" is defined${broken.length ? ` (${broken.join("; ")})` : ""}`;
+}
+
 /** A role for an agent read back from the store whose role is not defined any more: enough to list it. */
 function stubRole(info: AgentInfo): Role {
   return {
@@ -2285,6 +2448,7 @@ function stubRole(info: AgentInfo): Role {
     tools: [],
     allowedTools: [],
     metalTools: [],
+    writtenMetalTools: [],
     mcpServers: [],
     settingSources: [],
     canSpawn: [],

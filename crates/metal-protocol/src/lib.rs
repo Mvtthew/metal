@@ -198,7 +198,7 @@ pub struct AccountState {
     pub queued: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RoleSummary {
     pub name: String,
@@ -211,6 +211,103 @@ pub struct RoleSummary {
     /// What the role is for; empty when it has none.
     #[serde(default)]
     pub description: String,
+    /// SDK tools, as written in the file.
+    #[serde(default)]
+    pub tools: Vec<String>,
+    /// Tool patterns that never ask, as written in the file.
+    #[serde(default)]
+    pub allowed_tools: Vec<String>,
+    /// Orchestration tools as written in the file, without the automatic `wait_agent`.
+    #[serde(default)]
+    pub metal_tools: Vec<String>,
+    #[serde(default)]
+    pub mcp_servers: Vec<RoleMcpServer>,
+    #[serde(default)]
+    pub setting_sources: Vec<String>,
+    /// `shared`, `worktree` or `none`; empty from a sidecar that does not send it.
+    #[serde(default)]
+    pub isolation: String,
+    /// `append` or `replace`; empty from a sidecar that does not send it.
+    #[serde(default)]
+    pub prompt_mode: String,
+    /// The file the role was loaded from: `~` for the home folder, project files relative to the project.
+    #[serde(default)]
+    pub path: String,
+    /// Every layer (`builtin`, `global`, `project`) with a file of this name, lowest first.
+    #[serde(default)]
+    pub layers: Vec<String>,
+}
+
+/// An MCP server a role names.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RoleMcpServer {
+    pub name: String,
+    pub optional: bool,
+}
+
+/// What the role editor offers.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoleOptions {
+    pub models: Vec<String>,
+    pub tools: Vec<String>,
+    pub metal_tools: Vec<String>,
+}
+
+/// A role file that could not be loaded.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RoleError {
+    pub path: String,
+    pub error: String,
+}
+
+/// The answer to `role.read`: the prompt of the effective file and its version.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoleBody {
+    pub prompt: String,
+    pub updated_at: String,
+}
+
+/// The role as the editor writes it with `role.write`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoleInput {
+    pub title: String,
+    pub description: String,
+    pub model: String,
+    pub effort: Option<String>,
+    /// `inherit` or an account name.
+    pub account: String,
+    pub tools: Vec<String>,
+    pub allowed_tools: Vec<String>,
+    pub metal_tools: Vec<String>,
+    pub mcp_servers: Vec<RoleMcpServer>,
+    pub setting_sources: Vec<String>,
+    pub can_spawn: Vec<String>,
+    pub isolation: String,
+    pub prompt_mode: String,
+    pub prompt: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoleScope {
+    Global,
+    Project,
+}
+
+/// The file as it is now, when it changed after the version a `role.write` started from.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoleConflict {
+    pub updated_at: String,
+}
+
+/// The answer to `role.write`: `conflict` is `None` when the file was written.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RoleWriteResult {
+    pub conflict: Option<RoleConflict>,
 }
 
 /// The limits the sidecar enforces on spawning and running agents.
@@ -876,6 +973,12 @@ pub struct Snapshot {
     /// Runs, newest first, at most 20.
     #[serde(default)]
     pub workflow_runs: Vec<WorkflowRun>,
+    /// What the role editor offers. Absent from a sidecar that predates the role editor.
+    #[serde(default)]
+    pub role_options: RoleOptions,
+    /// Role files that could not be loaded.
+    #[serde(default)]
+    pub role_errors: Vec<RoleError>,
 }
 
 /// What the app asks the sidecar to do. Serialized as `{"method": ..., "params": {...}}`;
@@ -989,6 +1092,20 @@ pub enum Command {
     /// [`WorkflowEdited`] or an error text, and `workflow.updated` follows.
     #[serde(rename = "workflow.edit", rename_all = "camelCase")]
     WorkflowEdit { run_id: String, edit: WorkflowEdit },
+    /// Reads the prompt of the effective file of one role; the answer is a [`RoleBody`].
+    #[serde(rename = "role.read")]
+    RoleRead { name: String },
+    /// Writes one role file in the global or project folder; the answer is a [`RoleWriteResult`] or an
+    /// error text. `base_updated_at` is the version the editor loaded, `None` when the write creates
+    /// the file in that scope.
+    #[serde(rename = "role.write", rename_all = "camelCase")]
+    RoleWrite { name: String, scope: RoleScope, role: RoleInput, base_updated_at: Option<String> },
+    /// Removes that scope's file of the role; the answer is `{}` or an error text.
+    #[serde(rename = "role.delete")]
+    RoleDelete { name: String, scope: RoleScope },
+    /// Reads the three role folders again; `roles.updated` follows.
+    #[serde(rename = "roles.reload")]
+    RolesReload {},
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1065,6 +1182,9 @@ pub enum Event {
     /// Inserts one whole run, or replaces the one with the same id.
     #[serde(rename = "workflow.updated")]
     WorkflowUpdated { run: WorkflowRun },
+    /// The whole role list, sent after every reload.
+    #[serde(rename = "roles.updated", rename_all = "camelCase")]
+    RolesUpdated { roles: Vec<RoleSummary>, role_errors: Vec<RoleError> },
     #[serde(rename = "log")]
     Log { level: LogLevel, message: String },
 }
@@ -1840,5 +1960,136 @@ mod tests {
     fn partial_limits_leave_unset_keys_out() {
         let json = serde_json::to_value(PartialLimits { max_depth: Some(3), ..Default::default() }).unwrap();
         assert_eq!(json, serde_json::json!({ "maxDepth": 3 }));
+    }
+
+    fn role_input() -> RoleInput {
+        RoleInput {
+            title: "Reader".into(),
+            description: "Reads.".into(),
+            model: "claude-sonnet-5-5".into(),
+            effort: None,
+            account: "inherit".into(),
+            tools: vec!["Read".into()],
+            allowed_tools: vec!["Read".into(), "Bash(git log *)".into()],
+            metal_tools: vec!["report_result".into()],
+            mcp_servers: vec![RoleMcpServer { name: "github".into(), optional: true }],
+            setting_sources: vec![],
+            can_spawn: vec![],
+            isolation: "shared".into(),
+            prompt_mode: "append".into(),
+            prompt: "You read.".into(),
+        }
+    }
+
+    #[test]
+    fn role_requests_have_the_wire_shape() {
+        let write = serde_json::to_value(Request {
+            id: 4,
+            command: Command::RoleWrite { name: "reader".into(), scope: RoleScope::Project, role: role_input(), base_updated_at: None },
+        })
+        .unwrap();
+        assert_eq!(write["method"], "role.write");
+        assert_eq!(write["params"]["scope"], "project");
+        assert!(write["params"]["baseUpdatedAt"].is_null());
+        assert!(write["params"]["role"]["effort"].is_null());
+        assert_eq!(write["params"]["role"]["allowedTools"][1], "Bash(git log *)");
+        assert_eq!(write["params"]["role"]["mcpServers"][0], serde_json::json!({ "name": "github", "optional": true }));
+        assert_eq!(write["params"]["role"]["promptMode"], "append");
+        let delete = serde_json::to_value(Command::RoleDelete { name: "reader".into(), scope: RoleScope::Global }).unwrap();
+        assert_eq!(delete, serde_json::json!({ "method": "role.delete", "params": { "name": "reader", "scope": "global" } }));
+        let read = serde_json::to_value(Command::RoleRead { name: "reader".into() }).unwrap();
+        assert_eq!(read, serde_json::json!({ "method": "role.read", "params": { "name": "reader" } }));
+        let reload = serde_json::to_value(Command::RolesReload {}).unwrap();
+        assert_eq!(reload, serde_json::json!({ "method": "roles.reload", "params": {} }));
+    }
+
+    #[test]
+    fn role_answers_and_the_roles_event_decode() {
+        let body: RoleBody = serde_json::from_value(serde_json::json!({ "prompt": "You read.", "updatedAt": "2026-12-07T10:00:00.000+01:00" })).unwrap();
+        assert_eq!((body.prompt.as_str(), body.updated_at.as_str()), ("You read.", "2026-12-07T10:00:00.000+01:00"));
+        let saved: RoleWriteResult = serde_json::from_value(serde_json::json!({ "conflict": null })).unwrap();
+        assert_eq!(saved.conflict, None);
+        let clash: RoleWriteResult = serde_json::from_value(serde_json::json!({ "conflict": { "updatedAt": "t" } })).unwrap();
+        assert_eq!(clash.conflict, Some(RoleConflict { updated_at: "t".into() }));
+        let line = serde_json::json!({
+            "event": "roles.updated",
+            "roles": [{
+                "name": "developer", "title": "Developer", "model": "claude-opus-5-5", "effort": "high", "account": "inherit",
+                "source": "project", "canSpawn": [], "description": "Builds.",
+                "tools": ["Read"], "allowedTools": ["Read"], "metalTools": ["report_result"],
+                "mcpServers": [{ "name": "github", "optional": false }], "settingSources": ["project"],
+                "isolation": "worktree", "promptMode": "append", "path": ".metal/roles/developer.md",
+                "layers": ["builtin", "project"]
+            }, {
+                "name": "explorer", "title": "Explorer", "model": "claude-haiku-5-5", "effort": null, "account": "inherit",
+                "source": "builtin", "canSpawn": [], "description": "",
+                "tools": [], "allowedTools": [], "metalTools": [], "mcpServers": [], "settingSources": [],
+                "isolation": "shared", "promptMode": "replace", "path": "roles/explorer.md", "layers": ["builtin"]
+            }],
+            "roleErrors": [{ "path": "~/.config/metal/roles/broken.md", "error": "bad frontmatter" }]
+        });
+        let Ok(Incoming::Event(Event::RolesUpdated { roles, role_errors })) = parse_line(&line.to_string()) else {
+            panic!("not roles.updated");
+        };
+        assert_eq!((roles.len(), role_errors.len()), (2, 1));
+        assert_eq!(roles[0].mcp_servers, vec![RoleMcpServer { name: "github".into(), optional: false }]);
+        assert_eq!((roles[0].layers.as_slice(), roles[0].isolation.as_str()), (["builtin".to_string(), "project".to_string()].as_slice(), "worktree"));
+        assert_eq!(roles[1].prompt_mode, "replace");
+        assert_eq!(serde_json::to_value(&Event::RolesUpdated { roles, role_errors }).unwrap(), line);
+    }
+
+    #[test]
+    fn a_role_without_the_editor_keys_and_a_snapshot_without_options_still_parse() {
+        let role: RoleSummary = serde_json::from_value(serde_json::json!({
+            "name": "x", "title": "X", "model": "m", "effort": null, "account": "inherit", "source": "builtin", "canSpawn": []
+        }))
+        .unwrap();
+        assert!(role.tools.is_empty() && role.layers.is_empty() && role.path.is_empty());
+        let Ok(Incoming::Response(r)) = parse_line(&by_name("response.snapshot.json")) else { panic!() };
+        let mut result = r.result;
+        let object = result.as_object_mut().unwrap();
+        object.remove("roleOptions");
+        object.remove("roleErrors");
+        let snapshot: Snapshot = serde_json::from_value(result).unwrap();
+        assert_eq!(snapshot.role_options, RoleOptions::default());
+        assert!(snapshot.role_errors.is_empty());
+    }
+
+    #[test]
+    fn role_fixtures_decode_and_round_trip() {
+        let Request { command, .. } = serde_json::from_str(&by_name("request.role_read.json")).unwrap();
+        assert!(matches!(command, Command::RoleRead { .. }));
+        let Request { command: Command::RoleWrite { role, base_updated_at, scope, .. }, .. } =
+            serde_json::from_str(&by_name("request.role_write.json")).unwrap()
+        else {
+            panic!("not role.write");
+        };
+        assert_eq!((scope, base_updated_at, role.mcp_servers.len()), (RoleScope::Project, None, 1));
+        let Request { command: Command::RoleWrite { base_updated_at, .. }, .. } = serde_json::from_str(&by_name("request.role_write_edit.json")).unwrap()
+        else {
+            panic!("not role.write");
+        };
+        assert!(base_updated_at.is_some());
+        let Request { command, .. } = serde_json::from_str(&by_name("request.role_delete.json")).unwrap();
+        assert!(matches!(command, Command::RoleDelete { .. }));
+        let Request { command, .. } = serde_json::from_str(&by_name("request.roles_reload.json")).unwrap();
+        assert_eq!(command, Command::RolesReload {});
+        let Ok(Incoming::Response(r)) = parse_line(&by_name("response.role_read.json")) else { panic!("not a response") };
+        assert!(serde_json::from_value::<RoleBody>(r.result).unwrap().prompt.starts_with("You are a Developer"));
+        let Ok(Incoming::Response(r)) = parse_line(&by_name("response.role_write.json")) else { panic!("not a response") };
+        assert_eq!(serde_json::from_value::<RoleWriteResult>(r.result).unwrap().conflict, None);
+        let Ok(Incoming::Response(r)) = parse_line(&by_name("response.role_write_conflict.json")) else { panic!("not a response") };
+        assert!(serde_json::from_value::<RoleWriteResult>(r.result).unwrap().conflict.is_some());
+        let expected: serde_json::Value = serde_json::from_str(&by_name("event.roles_updated.json")).unwrap();
+        let Ok(Incoming::Event(event @ Event::RolesUpdated { .. })) = parse_line(&by_name("event.roles_updated.json")) else {
+            panic!("not roles.updated");
+        };
+        let Event::RolesUpdated { roles, role_errors } = &event else { unreachable!() };
+        assert_eq!((roles.len(), role_errors.len()), (2, 1));
+        assert_eq!(serde_json::to_value(&event).unwrap(), expected);
+        let Ok(Incoming::Response(r)) = parse_line(&by_name("response.snapshot.json")) else { panic!() };
+        let snapshot: Snapshot = serde_json::from_value(r.result).unwrap();
+        assert!(!snapshot.role_options.models.is_empty() && !snapshot.role_options.metal_tools.is_empty());
+        assert!(snapshot.roles.iter().all(|r| !r.path.is_empty() && !r.layers.is_empty()));
     }
 }

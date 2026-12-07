@@ -1,0 +1,46 @@
+{
+  "event": "roles.updated",
+  "roles": [
+    {
+      "name": "master",
+      "title": "Master",
+      "model": "claude-opus-5-5",
+      "effort": "high",
+      "account": "inherit",
+      "source": "builtin",
+      "canSpawn": ["developer"],
+      "description": "The one agent the user talks to. Coordinates the work and starts other agents.",
+      "tools": ["Read", "Grep", "Glob"],
+      "allowedTools": ["Read", "Grep", "Glob"],
+      "metalTools": ["spawn_agent", "agent_status", "ask_agent", "reply", "wait_agent", "ask_user"],
+      "mcpServers": [],
+      "settingSources": [],
+      "isolation": "shared",
+      "promptMode": "append",
+      "path": "~/Github/metal/roles/master.md",
+      "layers": ["builtin"]
+    },
+    {
+      "name": "developer",
+      "title": "Developer",
+      "model": "claude-sonnet-5-5",
+      "effort": "high",
+      "account": "inherit",
+      "source": "project",
+      "canSpawn": [],
+      "description": "Changes files to carry out one well-defined task and reports the changed files.",
+      "tools": ["Read", "Edit", "Write", "Grep", "Glob", "Bash"],
+      "allowedTools": ["Read", "Grep", "Glob", "Edit", "Write", "Bash(git status *)", "Bash(cargo test *)"],
+      "metalTools": ["report_result", "ask_parent", "reply", "memory_read", "memory_write"],
+      "mcpServers": [{ "name": "chrome-devtools", "optional": true }],
+      "settingSources": ["project"],
+      "isolation": "worktree",
+      "promptMode": "append",
+      "path": ".metal/roles/developer.md",
+      "layers": ["builtin", "project"]
+    }
+  ],
+  "roleErrors": [
+    { "path": "~/.config/metal/roles/broken.md", "error": "missing YAML frontmatter" }
+  ]
+}

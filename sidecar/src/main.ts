@@ -82,6 +82,14 @@ async function dispatch(req: Request): Promise<unknown> {
       return orchestrator.workflowEditRequest(req.params.runId, req.params.edit);
     case "workflow.review":
       return orchestrator.workflowReviewRequest(req.params.name, req.params.approve);
+    case "role.read":
+      return orchestrator.roleReadRequest(req.params.name);
+    case "role.write":
+      return orchestrator.roleWriteRequest(req.params.name, req.params.scope, req.params.role, req.params.baseUpdatedAt);
+    case "role.delete":
+      return orchestrator.roleDeleteRequest(req.params.name, req.params.scope);
+    case "roles.reload":
+      return orchestrator.rolesReloadRequest();
   }
 }
 
