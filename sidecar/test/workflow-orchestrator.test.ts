@@ -447,7 +447,7 @@ test("the changes keep at most 100 lines", async () => {
   expect(run().changes.at(-1)!.text).toBe("s49 finished");
 });
 
-test("a run that an earlier sidecar left running is stopped at open", async () => {
+test("a run that an earlier sidecar left running is interrupted at open, its steps untouched", async () => {
   const stored = new Store(project);
   const step = (id: string, status: string, startedAt: string | null) => ({ id, title: id, kind: "agent", role: "checker", prompt: "p", needs: [], inWorktreeOf: null, status, agentIds: [], startedAt, endedAt: null, result: null, note: null });
   const make = (number: number, status: string) => ({
@@ -472,10 +472,9 @@ test("a run that an earlier sidecar left running is stopped at open", async () =
   const [newest, older] = snap.workflowRuns;
   expect(newest!.id).toBe("w2");
   expect(newest!.status).toBe("done"); // untouched
-  expect(older).toMatchObject({ id: "w1", status: "stopped", note: "Interrupted: Metal was closed" });
-  expect(older!.steps.map((s) => s.status)).toEqual(["done", "stopped", "stopped"]);
-  expect(older!.changes.at(-1)!.text).toBe("Interrupted: Metal was closed");
-  expect(older!.endedAt).not.toBeNull();
+  expect(older).toMatchObject({ id: "w1", status: "interrupted", note: null, endedAt: null });
+  expect(older!.steps.map((s) => s.status)).toEqual(["done", "running", "pending"]);
+  expect(older!.changes.at(-1)!.text).toBe("Interrupted when the app closed");
   // The next run continues the numbering.
   projectFile("feature", FEATURE);
   await o.sendToMaster("hello");
@@ -925,7 +924,7 @@ test("closing the parent while items run stops the run and its items", async () 
   expect(items("fix").map((i) => i[2])).toEqual(["stopped", "stopped"]);
 });
 
-test("a run left running at open: items that were running or pending become stopped", async () => {
+test("a run left running at open keeps its items as they were; stopping it stops them", async () => {
   const stored = new Store(project);
   const base = { kind: "agent", role: "dev", prompt: "p", inWorktreeOf: null, agentIds: [], endedAt: null, result: null, note: null };
   stored.saveWorkflowRun(
@@ -963,9 +962,13 @@ test("a run left running at open: items that were running or pending become stop
   );
   stored.close();
   const snap = o.openProject(project);
-  expect(snap.workflowRuns[0]).toMatchObject({ status: "stopped", note: "Interrupted: Metal was closed" });
-  expect(snap.workflowRuns[0]!.steps[1]!.items!.map((i) => i.status)).toEqual(["done", "stopped", "stopped"]);
-  expect(snap.workflowRuns[0]!.steps[1]!.status).toBe("stopped");
+  expect(snap.workflowRuns[0]).toMatchObject({ status: "interrupted", note: null });
+  expect(snap.workflowRuns[0]!.steps[1]!.items!.map((i) => i.status)).toEqual(["done", "running", "pending"]);
+  expect(snap.workflowRuns[0]!.steps[1]!.status).toBe("running");
+  o.workflowStopRequest("w1");
+  expect(run().note).toBe("Stopped by you");
+  expect(run().steps[1]!.items!.map((i) => i.status)).toEqual(["done", "stopped", "stopped"]);
+  expect(run().steps[1]!.status).toBe("stopped");
 });
 
 test("a status text shows K of N items done; a workflow can have two for_each steps on one source", async () => {

@@ -465,7 +465,7 @@ test("edit: a workflow step can be added to a run, changed while pending, and mu
   expect(step("late", "w2").status).toBe("pending");
 });
 
-test("a run left running at open is stopped, children too", async () => {
+test("a run left running at open is interrupted, children too; stopping the parent stops them", async () => {
   const stored = new Store(project);
   const mk = (n: number, parent: string | null, status = "running") => ({
     id: `w${n}`, number: n, name: "old", status, input: "", startedBy: { agentId: null, name: "You" }, parentAgentId: "a1",
@@ -477,7 +477,10 @@ test("a run left running at open is stopped, children too", async () => {
   stored.saveWorkflowRun(mk(2, "w1") as any, {});
   stored.close();
   const snap = o.openProject(project);
-  expect(snap.workflowRuns.map((r) => [r.id, r.status, r.parentRunId ?? null])).toEqual([["w1", "stopped", null], ["w2", "stopped", "w1"]]);
+  expect(snap.workflowRuns.map((r) => [r.id, r.status, r.parentRunId ?? null])).toEqual([["w1", "interrupted", null], ["w2", "interrupted", "w1"]]);
+  o.workflowStopRequest("w1");
+  const last = (id: string) => [...events].reverse().find((e) => e.event === "workflow.updated" && e.run.id === id) as any;
+  expect([last("w1").run.status, last("w1").run.note, last("w2").run.status, last("w2").run.note]).toEqual(["stopped", "Stopped by you", "stopped", "Stopped with run w1"]);
 });
 
 test("the snapshot holds the 20 newest top-level runs with all their children, parents first", () => {

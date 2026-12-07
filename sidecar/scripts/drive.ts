@@ -9,7 +9,9 @@
 //     [--gate approve|reject]           answer every gate of the run and of its child runs (default approve)
 //     [--resume <agentId>]              resume that interrupted agent (and its interrupted descendants) instead of messaging Master; the message is
 //                                       then optional (a message after the flags is sent to Master as usual only without --resume). Exits when the agent is idle or closed
-// At start the driver prints the agents of earlier runs: one line per interrupted agent and a count of the rest.
+//     [--resume-run <runId>]            continue that interrupted workflow run (workflow.resume with no step; a child run continues its top-most
+//                                       interrupted ancestor), answer its gates per --gate and exit when the run has ended. The message is optional
+// At start the driver prints the agents of earlier runs: one line per interrupted agent and a count of the rest, then one line per interrupted workflow run.
 // Also prints note, task, worktree and workflow changes (lines starting with #). A child run (a workflow step that runs
 // another workflow) is printed indented, two spaces per level, under the step that started it.
 // Prints one line per event and exits when Master is idle again.
@@ -19,8 +21,8 @@ const args = process.argv.slice(2);
 const projectArg = args[0];
 const message = args[1] !== undefined && !args[1].startsWith("--") ? args[1] : undefined;
 const rest = args.slice(message === undefined ? 1 : 2);
-if (!projectArg || (message === undefined && !rest.includes("--resume"))) {
-  console.error('usage: bun scripts/drive.ts <project-dir> "<message>" [--approve allow|deny|allow_always]   or   bun scripts/drive.ts <project-dir> --resume <agentId>');
+if (!projectArg || (message === undefined && !rest.includes("--resume") && !rest.includes("--resume-run"))) {
+  console.error('usage: bun scripts/drive.ts <project-dir> "<message>" [--approve allow|deny|allow_always]   or   bun scripts/drive.ts <project-dir> --resume <agentId>   or   bun scripts/drive.ts <project-dir> --resume-run <runId>');
   process.exit(2);
 }
 const flag = (name: string) => {
@@ -36,6 +38,11 @@ const mcpOnly = rest.includes("--mcp-only");
 const resumeId = flag("--resume"); // an interrupted agent of an earlier run
 if (rest.includes("--resume") && !resumeId) {
   console.error("--resume needs an agent id");
+  process.exit(2);
+}
+const resumeRunId = flag("--resume-run"); // an interrupted workflow run
+if (rest.includes("--resume-run") && !resumeRunId) {
+  console.error("--resume-run needs a run id");
   process.exit(2);
 }
 const workflowName = flag("--workflow");
@@ -67,6 +74,7 @@ const lastCwd = new Map<string, string>();
 const counts = { agents: 0, approvals: 0, toolCalls: 0, questions: 0 };
 let masterId: string | null = null;
 let resumed = false; // agent.resume was sent
+let resumeTop: string | null = null; // the top-level run that --resume-run continues; the driver exits when it has ended
 let said = false;
 let connected = false;
 let lastMcp = "";
@@ -233,12 +241,13 @@ function onRun(run: any) {
       out(`${run.id} gate ${step.id}: ${gateAnswer === "approve" ? "approved" : "rejected"} (${r.ok ? "sent" : r.error})`),
     );
   }
-  if (run.status === "running") return;
+  if (run.status === "running" || run.status === "interrupted") return;
   out(`${run.id} ${run.status}${run.note ? `: ${run.note}` : ""}`);
   for (const step of run.steps) {
     out(`  ${step.id} [${step.status}${step.paused ? ", paused" : ""}]${step.workflow ? ` runs ${step.workflow}${step.childRunIds?.length ? ` as ${step.childRunIds.join(", ")}` : ""}` : ""}${step.note ? ` ${step.note}` : ""}${step.result ? `\n${step.result}` : ""}`);
   }
   if (workflowName && !run.parentRunId) finish(); // the run that was started, not one of its children
+  if (resumeTop && run.id === resumeTop) finish();
 }
 
 /** mcp.connect, then the browser's part: GET the sign-in address and follow the redirects to the local callback. */
@@ -285,6 +294,8 @@ for (const a of opened.result.agents as any[]) names.set(a.id, a.name);
 const interrupted = (opened.result.agents as any[]).filter((a) => a.status === "interrupted");
 for (const a of interrupted) console.log(`${stamp()} # earlier agent ${a.id} ${a.name} [${a.role}] interrupted (${a.run ?? "?"}${a.createdAt ? `, created ${a.createdAt}` : ""}) session=${a.sessionId ?? "none"} - ${a.task.replace(/\s+/g, " ").slice(0, 80)}`);
 console.log(`${stamp()} # earlier agents: ${interrupted.length} interrupted, ${opened.result.agents.length - interrupted.length} other (${opened.result.messages.length} messages)`);
+const runsBefore = (opened.result.workflowRuns ?? []) as any[];
+for (const r of runsBefore) if (r.status === "interrupted") console.log(`${stamp()} # earlier run ${r.id} ${r.name} interrupted (started ${r.startedAt}${r.parentRunId ? `, child of ${r.parentRunId}` : ""}) - ${r.steps.map((s: any) => `${s.id}:${s.status}`).join(" ")}`);
 if (secret) {
   const m = secret.match(/^([^:]+):([^:]+):([^=]+)=(.*)$/s);
   if (!m) {
@@ -305,7 +316,24 @@ if (mcpOnly) {
   await child.exited;
   process.exit(0);
 }
-if (resumeId) {
+if (resumeRunId) {
+  const known = new Map(runsBefore.map((r) => [r.id, r]));
+  if (!known.has(resumeRunId)) {
+    console.error(`no workflow run ${resumeRunId} in this project`);
+    child.kill();
+    process.exit(1);
+  }
+  let top = known.get(resumeRunId);
+  while (top.parentRunId && known.get(top.parentRunId)?.status === "interrupted") top = known.get(top.parentRunId);
+  resumeTop = top.parentRunId ? resumeRunId : top.id;
+  const r = await call("workflow.resume", { runId: resumeRunId, stepId: null });
+  if (!r.ok) {
+    console.error("workflow.resume failed:", r.error);
+    child.kill();
+    process.exit(1);
+  }
+  console.log(`${stamp()} # resumed run ${resumeRunId}`);
+} else if (resumeId) {
   if (!names.has(resumeId)) {
     console.error(`no agent ${resumeId} in this project`);
     child.kill();

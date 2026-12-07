@@ -55,6 +55,8 @@ export interface StoredAgent {
 export interface StoredWorkflowRun {
   run: WorkflowRun;
   results: Record<string, string>;
+  /** The items each source step reported (the last report), by step id. Not part of the wire shape. */
+  reported: Record<string, string[]>;
 }
 
 export class Store {
@@ -89,6 +91,8 @@ export class Store {
       CREATE TABLE IF NOT EXISTS workflow_reviews (name TEXT PRIMARY KEY, hash TEXT NOT NULL, by TEXT NOT NULL, agent_id TEXT NOT NULL, time TEXT NOT NULL, is_new INTEGER NOT NULL, previous TEXT);
       CREATE TABLE IF NOT EXISTS worktrees (branch TEXT PRIMARY KEY, path TEXT NOT NULL, base TEXT NOT NULL, agent TEXT NOT NULL, run_id TEXT NOT NULL, agent_id TEXT NOT NULL);
     `);
+    const columns = this.db.query("PRAGMA table_info(workflow_runs)").all() as { name: string }[];
+    if (!columns.some((c) => c.name === "reported")) this.db.exec("ALTER TABLE workflow_runs ADD COLUMN reported TEXT NOT NULL DEFAULT '{}'");
     const n = (this.db.query("SELECT COUNT(*) AS n FROM runs").get() as { n: number }).n;
     this.runId = `run-${n + 1}`;
     this.runNumber = n + 1;
@@ -300,11 +304,14 @@ export class Store {
     return rows.map((r) => ({ branch: r.branch, path: r.path, base: r.base, agent: r.agent, runId: r.run_id, agentId: presentAgentId(r.agent_id as string, r.run_id) }));
   }
 
-  /** `results` are the full texts the steps reported (the run keeps them cut to 2000 characters). */
-  saveWorkflowRun(run: WorkflowRun, results: Record<string, string>) {
+  /**
+   * `results` are the full texts the steps reported (the run keeps them cut to 2000 characters); `reported` the items a
+   * source step reported, which a continued run still needs.
+   */
+  saveWorkflowRun(run: WorkflowRun, results: Record<string, string>, reported: Record<string, string[]> = {}) {
     this.db
-      .query("INSERT OR REPLACE INTO workflow_runs (number, id, status, data, results) VALUES (?, ?, ?, ?, ?)")
-      .run(run.number, run.id, run.status, JSON.stringify(run), JSON.stringify(results));
+      .query("INSERT OR REPLACE INTO workflow_runs (number, id, status, data, results, reported) VALUES (?, ?, ?, ?, ?, ?)")
+      .run(run.number, run.id, run.status, JSON.stringify(run), JSON.stringify(results), JSON.stringify(reported));
   }
 
   /**
@@ -312,23 +319,29 @@ export class Store {
    * the order they were made): parents come before their children.
    */
   loadWorkflowRuns(limit: number): StoredWorkflowRun[] {
-    const parse = (r: { data: string; results: string }): StoredWorkflowRun => ({ run: JSON.parse(r.data), results: JSON.parse(r.results) });
+    const parse = (r: { data: string; results: string; reported: string }): StoredWorkflowRun => ({ run: JSON.parse(r.data), results: JSON.parse(r.results), reported: JSON.parse(r.reported) });
     const tops = this.db
-      .query("SELECT data, results FROM workflow_runs WHERE json_extract(data, '$.parentRunId') IS NULL ORDER BY number DESC LIMIT ?")
-      .all(limit) as { data: string; results: string }[];
-    const children = this.db.query("SELECT data, results FROM workflow_runs WHERE json_extract(data, '$.parentRunId') = ? ORDER BY number");
+      .query("SELECT data, results, reported FROM workflow_runs WHERE json_extract(data, '$.parentRunId') IS NULL ORDER BY number DESC LIMIT ?")
+      .all(limit) as { data: string; results: string; reported: string }[];
+    const children = this.db.query("SELECT data, results, reported FROM workflow_runs WHERE json_extract(data, '$.parentRunId') = ? ORDER BY number");
     const out: StoredWorkflowRun[] = [];
     const add = (r: StoredWorkflowRun) => {
       out.push(r);
-      for (const c of children.all(r.run.id) as { data: string; results: string }[]) add(parse(c));
+      for (const c of children.all(r.run.id) as { data: string; results: string; reported: string }[]) add(parse(c));
     };
     for (const t of tops) add(parse(t));
     return out;
   }
 
   loadWorkflowRun(id: string): StoredWorkflowRun | null {
-    const r = this.db.query("SELECT data, results FROM workflow_runs WHERE id = ?").get(id) as { data: string; results: string } | null;
-    return r ? { run: JSON.parse(r.data), results: JSON.parse(r.results) } : null;
+    const r = this.db.query("SELECT data, results, reported FROM workflow_runs WHERE id = ?").get(id) as { data: string; results: string; reported: string } | null;
+    return r ? { run: JSON.parse(r.data), results: JSON.parse(r.results), reported: JSON.parse(r.reported) } : null;
+  }
+
+  /** The runs stored as interrupted, oldest first. */
+  interruptedWorkflowRuns(): StoredWorkflowRun[] {
+    const rows = this.db.query("SELECT data, results, reported FROM workflow_runs WHERE status = 'interrupted' ORDER BY number").all() as { data: string; results: string; reported: string }[];
+    return rows.map((r) => ({ run: JSON.parse(r.data), results: JSON.parse(r.results), reported: JSON.parse(r.reported) }));
   }
 
   /** The number of the next run: one more than the highest so far. */
@@ -336,7 +349,7 @@ export class Store {
     return ((this.db.query("SELECT MAX(number) AS n FROM workflow_runs").get() as { n: number | null }).n ?? 0) + 1;
   }
 
-  /** Runs stored as running belong to a sidecar that is gone. `change` turns each into what is stored instead. Returns how many. */
+  /** Runs stored as running belong to a sidecar that is gone (or is closing). `change` turns each into what is stored instead. Returns how many. */
   interruptWorkflowRuns(change: (run: WorkflowRun) => WorkflowRun): number {
     const rows = this.db.query("SELECT data FROM workflow_runs WHERE status = 'running'").all() as { data: string }[];
     for (const r of rows) {

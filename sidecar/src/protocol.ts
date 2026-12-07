@@ -389,7 +389,8 @@ export type Workflow = z.infer<typeof Workflow>;
 export const WorkflowStepStatus = z.enum(["pending", "running", "gate", "done", "failed", "skipped", "stopped"]);
 export type WorkflowStepStatus = z.infer<typeof WorkflowStepStatus>;
 
-export const WorkflowRunStatus = z.enum(["running", "done", "failed", "stopped"]);
+/** interrupted: the run was running when the sidecar ended; nothing of it is live. It can be resumed or stopped. Its steps stay as they were stored. */
+export const WorkflowRunStatus = z.enum(["running", "interrupted", "done", "failed", "stopped"]);
 export type WorkflowRunStatus = z.infer<typeof WorkflowRunStatus>;
 
 /** pending: its agent is not made yet. running: its agent exists (it may still be queued). */

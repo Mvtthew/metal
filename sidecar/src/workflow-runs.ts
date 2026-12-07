@@ -3,8 +3,8 @@
 import type { AgentSession, IncomingQuestion, Waitable } from "./agent";
 import { clip } from "./permissions";
 import { localTime, type Event, type Workflow, type WorkflowEdit, type WorkflowItem, type WorkflowRun, type WorkflowRunStep, type WorkflowStepStatus } from "./protocol";
-import type { Store } from "./store";
-import { MAX_CHANGES, MAX_RUN_DEPTH, agentsToPause, agentsToResume, applyEdit, checkItems, childRunInput, childWorkflow, clearEndedPauses, decide, failureNote, interruptRun, itemCount, itemsOutcome, itemsResult, leafResults, newItems, resultSources, runReport, runStatusText, stepMessage, stepPauseError, pauseScope, wireResult } from "./workflow";
+import type { Store, StoredWorkflowRun } from "./store";
+import { MAX_CHANGES, MAX_RUN_DEPTH, agentsToPause, agentsToResume, applyEdit, checkItems, childRunInput, childWorkflow, clearEndedPauses, decide, failureNote, interruptRun, interruptedReport, itemCount, itemsOutcome, itemsResult, leafResults, newItems, resultSources, runReport, runStatusText, stepMessage, stopInterruptedRun, stepPauseError, pauseScope, wireResult } from "./workflow";
 
 export interface RunsHost {
   emit(event: Event): void;
@@ -18,8 +18,10 @@ export interface RunsHost {
   stopAgent(agent: AgentSession): void;
   /** Pauses an agent the way the user's Pause does. Rejects when its state does not allow it. */
   pauseAgent(agent: AgentSession): Promise<void>;
-  /** Resumes a paused agent the way the user's Resume does. */
+  /** Resumes a paused agent the way the user's Resume does; an interrupted one is resumed after the restart, with its interrupted descendants. */
   resumeAgent(agent: AgentSession): Promise<void>;
+  /** The agent with this id, open, interrupted or closed; undefined when it is not known. */
+  agent(id: string): AgentSession | undefined;
   /** The names of the roles that exist. */
   roles(): ReadonlySet<string>;
   /** The workflow library as it is on disk now. */
@@ -52,7 +54,7 @@ export class WorkflowRuns {
 
   constructor(private host: RunsHost) {}
 
-  /** Runs that an earlier sidecar left running are stopped. Called once, when the store is opened. */
+  /** Runs that an earlier sidecar left running (it did not end cleanly) are marked interrupted. Called once, when the store is opened. */
   recoverInterrupted() {
     this.host.store()?.interruptWorkflowRuns((run) => interruptRun(run, localTime()));
   }
@@ -62,9 +64,10 @@ export class WorkflowRuns {
     return this.host.store()?.loadWorkflowRuns(limit).map((r) => r.run) ?? [];
   }
 
-  /** Stops waiting and reacting: the sidecar is closing. The stored runs stay `running`, so the next open marks them interrupted. */
+  /** Stops waiting and reacting: the sidecar is closing. The runs that are running are saved as interrupted. */
   shutdown() {
     this.closed = true;
+    this.host.store()?.interruptWorkflowRuns((run) => interruptRun(run, localTime()));
   }
 
   start(workflow: Workflow, input: string, by: { agentId: string | null; name: string }, parent: AgentSession): Run {
@@ -119,7 +122,9 @@ export class WorkflowRuns {
     if (live) return this.waitableOf(live);
     const stored = this.host.store()?.loadWorkflowRun(runId);
     if (!stored) throw new Error(`there is no workflow run "${runId}"`);
-    return { finished: Promise.resolve(runReport(stored.run, new Map(Object.entries(stored.results)))), owns: () => false, earlyText: () => "" };
+    const results = new Map(Object.entries(stored.results));
+    const text = stored.run.status === "interrupted" ? interruptedReport(stored.run, results) : runReport(stored.run, results);
+    return { finished: Promise.resolve(text), owns: () => false, earlyText: () => "" };
   }
 
   statusText(runId: string): string {
@@ -153,6 +158,13 @@ export class WorkflowRuns {
     return depth;
   }
 
+  /** The child runs of a step that are interrupted (a step that was paused keeps them so until it is resumed). */
+  private interruptedChildrenOf(live: Live, stepId: string): StoredWorkflowRun[] {
+    const step = live.run.steps.find((s) => s.id === stepId);
+    const store = this.host.store();
+    return (step?.childRunIds ?? []).flatMap((id) => (this.live.has(id) ? [] : [store?.loadWorkflowRun(id)].filter((r): r is StoredWorkflowRun => !!r && r.run.status === "interrupted")));
+  }
+
   /** The live child runs of a step. */
   private childrenOf(live: Live, stepId: string): Live[] {
     const step = live.run.steps.find((s) => s.id === stepId);
@@ -163,10 +175,29 @@ export class WorkflowRuns {
   stop(runId: string, note = "Stopped by you") {
     const live = this.live.get(runId);
     if (!live) {
-      if (!this.host.store()?.loadWorkflowRun(runId)) throw new Error(`there is no workflow run "${runId}"`);
+      const stored = this.host.store()?.loadWorkflowRun(runId);
+      if (!stored) throw new Error(`there is no workflow run "${runId}"`);
+      if (stored.run.status === "interrupted") this.stopStored(stored, note);
       return;
     }
     this.stopRun(live, note);
+  }
+
+  /** An interrupted run is stopped: it and its interrupted child runs end as stopped, and so do their agents that are interrupted. */
+  private stopStored(stored: StoredWorkflowRun, note: string) {
+    const store = this.host.store();
+    if (!store || this.live.has(stored.run.id)) return;
+    const run = stopInterruptedRun(stored.run, localTime(), note);
+    store.saveWorkflowRun(run, stored.results, stored.reported);
+    this.host.emit({ event: "workflow.updated", run: structuredClone(run) });
+    for (const s of run.steps) {
+      for (const id of [...s.agentIds, ...(s.items ?? []).flatMap((i) => (i.agentId ? [i.agentId] : []))]) {
+        const agent = this.host.agent(id);
+        if (agent?.isInterrupted) this.host.stopAgent(agent);
+      }
+    }
+    for (const child of store.interruptedWorkflowRuns()) if (child.run.parentRunId === run.id) this.stopStored(child, `Stopped with run ${run.id}`);
+    this.childEnded(run, new Map(Object.entries(stored.results)));
   }
 
   /**
@@ -198,6 +229,14 @@ export class WorkflowRuns {
    * for the run those of steps that are not paused themselves) are resumed, and the engine decides again.
    */
   async resume(runId: string, stepId: string | null): Promise<void> {
+    if (!this.live.has(runId)) {
+      const stored = this.host.store()?.loadWorkflowRun(runId);
+      if (stored?.run.status === "interrupted") {
+        if (stepId !== null) throw new Error("Resume the run first.");
+        this.resumeStored(runId);
+        return;
+      }
+    }
     const live = this.running(runId);
     if (stepId === null) {
       if (live.run.paused) {
@@ -228,7 +267,7 @@ export class WorkflowRuns {
   private openAgentsOf(live: Live, stepId: string): AgentSession[] {
     const own = live.agents.get(stepId);
     const items = [...live.itemAgents].filter(([key]) => key.startsWith(`${stepId}#`)).map(([, a]) => a);
-    return [...(own ? [own] : []), ...items].filter((a) => a.isOpen);
+    return [...(own ? [own] : []), ...items].filter((a) => a.isOpen || a.isInterrupted);
   }
 
   private async touchAgents(live: Live, stepId: string | null, op: "pause" | "resume") {
@@ -238,6 +277,7 @@ export class WorkflowRuns {
     const byId = new Map(sessions.map((a) => [a.info.id, a]));
     const ids = op === "pause" ? agentsToPause(views) : agentsToResume(views); // in the order they are to be touched
     const children = scope.flatMap((id) => this.childrenOf(live, id));
+    if (op === "resume") for (const stored of scope.flatMap((id) => this.interruptedChildrenOf(live, id))) this.continueRun(stored, live.parent);
     await Promise.allSettled([
       ...ids.map((id) => (op === "pause" ? this.host.pauseAgent(byId.get(id)!) : this.host.resumeAgent(byId.get(id)!))),
       ...children.map((child) => this.cascade(child, op)),
@@ -267,7 +307,9 @@ export class WorkflowRuns {
   edit(runId: string, edit: WorkflowEdit): string {
     const live = this.live.get(runId);
     if (!live) {
-      if (!this.host.store()?.loadWorkflowRun(runId)) throw new Error(`there is no workflow run "${runId}"`);
+      const stored = this.host.store()?.loadWorkflowRun(runId);
+      if (!stored) throw new Error(`there is no workflow run "${runId}"`);
+      if (stored.run.status === "interrupted") throw new Error(interruptedNote(stored.run));
       throw new Error(`Run ${runId} is over.`);
     }
     if (live.run.status !== "running") throw new Error(`Run ${runId} is over.`);
@@ -285,6 +327,9 @@ export class WorkflowRuns {
   parentClosed(agent: AgentSession) {
     if (this.closed) return;
     for (const live of [...this.live.values()]) if (live.parent === agent && !live.run.parentRunId) this.stopRun(live, `${agent.info.name} closed`); // child runs stop with their parent
+    for (const stored of this.host.store()?.interruptedWorkflowRuns() ?? []) {
+      if (stored.run.parentAgentId === agent.info.id && !stored.run.parentRunId) this.stopStored(stored, `${agent.info.name} closed`);
+    }
   }
 
   /** A source step's agent reports the items for the steps that run once per item; a second call replaces the first. Returns the line for the tool result. */
@@ -297,12 +342,139 @@ export class WorkflowRuns {
     const checked = checkItems(items);
     if (!checked.ok) throw new Error(checked.error);
     live.reported.set(step.id, checked.items);
+    this.save(live); // kept with the run: a continued run still needs them
     return `Recorded ${itemCount(checked.items.length)}.`;
   }
 
   /** True when another step names the step in for_each. */
   private isSource(live: Live, stepId: string): boolean {
     return live.run.steps.some((s) => s.forEach === stepId);
+  }
+
+  // ---- continuing an interrupted run --------------------------------------------
+
+  /** True when the agent belongs to a step that is paused: resuming its family does not resume it, "Resume step" does. */
+  keepsInterrupted(agent: AgentSession): boolean {
+    const runId = agent.info.workflowRun;
+    if (!runId) return false;
+    const run = this.live.get(runId)?.run ?? this.host.store()?.loadWorkflowRun(runId)?.run;
+    const step = run?.steps.find((s) => s.id === agent.info.workflowStep);
+    return step?.paused === true && (step.status === "running" || step.status === "gate");
+  }
+
+  /** Agents have been resumed after the restart: the interrupted runs they started, or that their agents work for, go on. */
+  agentsResumed(agents: readonly AgentSession[]) {
+    const store = this.host.store();
+    if (this.closed || !store) return;
+    const ids = new Set(agents.map((a) => a.info.id));
+    const runs = new Set(agents.flatMap((a) => (a.info.workflowRun ? [a.info.workflowRun] : [])));
+    for (const stored of store.interruptedWorkflowRuns()) {
+      if (this.live.has(stored.run.id) || (!ids.has(stored.run.parentAgentId) && !runs.has(stored.run.id))) continue;
+      try {
+        this.resumeStored(stored.run.id);
+      } catch (e) {
+        this.host.emit({ event: "log", level: "warn", message: `run ${stored.run.id} was not continued: ${(e as Error).message}` });
+      }
+    }
+  }
+
+  /**
+   * Continues an interrupted run. A child run continues its top-most interrupted ancestor, which continues it. The agent that
+   * started the run must not be closed; when it is interrupted it is resumed first, with the agents it started.
+   */
+  private resumeStored(runId: string): void {
+    if (this.live.has(runId)) return; // already going: also what a resumed agent finds when it resumes its runs
+    const store = this.host.store();
+    const stored = store?.loadWorkflowRun(runId);
+    if (!store || !stored) throw new Error(`there is no workflow run "${runId}"`);
+    if (stored.run.status !== "interrupted") throw new Error(`run ${runId} is ${stored.run.status}`);
+    const up = stored.run.parentRunId ? store.loadWorkflowRun(stored.run.parentRunId) : null;
+    if (up?.run.status === "interrupted") return this.resumeStored(up.run.id);
+    const parent = this.host.agent(stored.run.parentAgentId);
+    if (!parent || !(parent.isOpen || parent.isInterrupted)) throw new Error("The agent that started this run has ended; the run cannot continue.");
+    if (parent.isInterrupted) {
+      this.host.resumeAgent(parent).catch(() => {}); // it also resumes the runs of the agents it resumes
+      if (this.live.has(runId)) return;
+    }
+    const live = this.continueRun(stored, parent);
+    if (live.run.parentRunId || !(parent.role.metalTools as string[]).includes("workflow_status")) return;
+    try {
+      parent.send(`Workflow run ${live.run.id} (${live.run.name}) was continued after the restart. Call workflow_status with wait to get its result.`, "Metal");
+    } catch {
+      // the agent has finished meanwhile
+    }
+  }
+
+  /** Makes the stored run live again, picks up what its steps were doing and lets the engine decide. */
+  private continueRun(stored: StoredWorkflowRun, parent: AgentSession): Live {
+    const run = structuredClone(stored.run);
+    run.status = "running";
+    run.endedAt = null;
+    run.paused = false;
+    let finish!: (text: string) => void;
+    const done = new Promise<string>((r) => (finish = r));
+    const live: Live = { run, parent, results: new Map(Object.entries(stored.results)), reported: new Map(Object.entries(stored.reported ?? {})), itemAgents: new Map(), agents: new Map(), done, finish };
+    for (const s of run.steps) {
+      for (const item of s.items ?? []) {
+        const agent = item.agentId ? this.host.agent(item.agentId) : undefined;
+        if (agent) live.itemAgents.set(itemKey(s.id, item.index), agent);
+      }
+      const own = s.items ? undefined : this.host.agent(s.agentIds.at(-1) ?? "");
+      if (own) live.agents.set(s.id, own);
+    }
+    this.live.set(run.id, live);
+    this.log(live, "Continued by you");
+    this.save(live);
+    const running = run.steps.filter((s) => s.status === "running");
+    for (const s of running) this.attach(live, s);
+    this.advance(live);
+    return live;
+  }
+
+  /** What a step that was running goes on with: its agents, its child runs, the items that had not started. */
+  private attach(live: Live, step: WorkflowRunStep) {
+    if (step.status !== "running") return;
+    if (!step.items) {
+      if (step.kind === "workflow") this.attachChild(live, step, null, step.childRunIds?.at(-1) ?? null);
+      else this.attachAgent(live, step, null);
+      return;
+    }
+    for (const item of step.items) {
+      if (item.status === "pending") void (step.kind === "workflow" ? this.runChild(live, step, item) : this.runItem(live, step, item));
+      else if (item.status === "running") step.kind === "workflow" ? this.attachChild(live, step, item, item.runId ?? null) : this.attachAgent(live, step, item);
+    }
+  }
+
+  /** Follows the agent of a step (or item) again; one that ended while the app was closed is replaced by a new one. */
+  private attachAgent(live: Live, step: WorkflowRunStep, item: WorkflowItem | null) {
+    const agent = item ? live.itemAgents.get(itemKey(step.id, item.index)) : live.agents.get(step.id);
+    if (!agent || !(agent.isOpen || agent.isInterrupted)) {
+      if (agent) this.log(live, `${step.title}${item ? ` item ${item.index}` : ""}: Started again: its agent ended while the app was closed`);
+      if (item) {
+        item.status = "pending";
+        item.agentId = null;
+        void this.runItem(live, step, item);
+      } else void this.runStep(live, step.id);
+      return;
+    }
+    if (agent.isInterrupted) {
+      if (step.paused !== true) this.host.resumeAgent(agent).catch((e) => this.log(live, `${agent.info.name} was not resumed: ${(e as Error).message.split("\n")[0]}`));
+    } else this.pauseIfHeld(live, step, agent);
+    void agent.finished.then((text) => (item ? this.itemAgentFinished(live, step, item, agent, text) : this.agentFinished(live, step, agent, text)));
+  }
+
+  /** Follows the child run of a step (or item) again: an interrupted one continues, one that has ended settles the step from its stored report. */
+  private attachChild(live: Live, step: WorkflowRunStep, item: WorkflowItem | null, childId: string | null) {
+    const stored = childId ? this.host.store()?.loadWorkflowRun(childId) : null;
+    if (!childId || !stored) {
+      if (item) item.status = "pending";
+      void this.runChild(live, step, item);
+      return;
+    }
+    if (this.live.has(childId)) return; // it ends through `runEnded`
+    if (stored.run.status === "interrupted") {
+      if (step.paused !== true) this.continueRun(stored, live.parent); // a paused step keeps it until "Resume step"
+    } else this.childEnded(stored.run, new Map(Object.entries(stored.results)));
   }
 
   // ---- engine ----------------------------------------------------------------
@@ -312,6 +484,7 @@ export class WorkflowRuns {
     if (!live) {
       const stored = this.host.store()?.loadWorkflowRun(runId);
       if (!stored) throw new Error(`there is no workflow run "${runId}"`);
+      if (stored.run.status === "interrupted") throw new Error(interruptedNote(stored.run));
       throw new Error(`run ${runId} is ${stored.run.status}`);
     }
     if (live.run.status !== "running") throw new Error(`run ${runId} is ${live.run.status}`);
@@ -413,12 +586,16 @@ export class WorkflowRuns {
 
   /** A run has ended: the step (or item) of its parent run that started it ends with it. */
   private runEnded(child: Live) {
-    const run = child.run;
+    this.childEnded(child.run, child.results);
+  }
+
+  /** The run `run` (live or stored) has ended: the step (or item) of its parent run that started it ends with it. */
+  private childEnded(run: WorkflowRun, results: ReadonlyMap<string, string>) {
     if (this.closed || !run.parentRunId || !run.parentStepId) return;
     const parent = this.live.get(run.parentRunId);
     const step = parent?.run.steps.find((s) => s.id === run.parentStepId);
     if (!parent || !step) return;
-    const result = run.status === "done" ? leafResults(run.steps, child.results) : null;
+    const result = run.status === "done" ? leafResults(run.steps, results) : null;
     const note = run.status === "failed" ? `Run ${run.id} failed: ${run.note ?? "a step did not finish"}` : run.status === "stopped" ? `Run ${run.id} was stopped` : null;
     const status = run.status === "done" ? "done" : run.status === "failed" ? "failed" : "stopped";
     if (run.parentItem != null) {
@@ -568,15 +745,20 @@ export class WorkflowRuns {
     const time = localTime();
     const open: AgentSession[] = [];
     const children: Live[] = [];
+    const held: StoredWorkflowRun[] = [];
+    const stoppable = (a: AgentSession | undefined): a is AgentSession => !!a && (a.isOpen || a.isInterrupted);
     for (const s of run.steps) {
       if (s.status !== "pending" && s.status !== "running" && s.status !== "gate") continue;
-      if (s.status === "running") children.push(...this.childrenOf(live, s.id));
+      if (s.status === "running") {
+        children.push(...this.childrenOf(live, s.id));
+        held.push(...this.interruptedChildrenOf(live, s.id));
+      }
       const agent = live.agents.get(s.id);
-      if (s.status === "running" && agent?.isOpen) open.push(agent);
+      if (s.status === "running" && stoppable(agent)) open.push(agent);
       for (const item of s.items ?? []) {
         if (item.status !== "pending" && item.status !== "running") continue;
         const itemAgent = live.itemAgents.get(itemKey(s.id, item.index));
-        if (itemAgent?.isOpen) open.push(itemAgent);
+        if (stoppable(itemAgent)) open.push(itemAgent);
         item.status = "stopped";
       }
       s.endedAt = s.startedAt ? time : null;
@@ -589,7 +771,8 @@ export class WorkflowRuns {
     this.save(live);
     live.finish(runReport(run, live.results));
     for (const child of children) this.stopRun(child, `Stopped with run ${run.id}`);
-    for (const agent of open) if (agent.isOpen) this.host.stopAgent(agent);
+    for (const child of held) this.stopStored(child, `Stopped with run ${run.id}`);
+    for (const agent of open) if (agent.isOpen || agent.isInterrupted) this.host.stopAgent(agent);
     this.runEnded(live);
   }
 
@@ -625,10 +808,16 @@ export class WorkflowRuns {
   }
 
   private save(live: Live) {
+    if (this.closed) return; // the stored copy was marked interrupted at shutdown
     clearEndedPauses(live.run);
-    this.host.store()?.saveWorkflowRun(live.run, Object.fromEntries(live.results));
+    this.host.store()?.saveWorkflowRun(live.run, Object.fromEntries(live.results), Object.fromEntries(live.reported));
     this.host.emit({ event: "workflow.updated", run: structuredClone(live.run) });
   }
+}
+
+/** Why a run that is interrupted cannot be paused, edited or answered. */
+function interruptedNote(run: WorkflowRun): string {
+  return `${run.name} was interrupted when the app closed. Resume it first.`;
 }
 
 export interface Run {

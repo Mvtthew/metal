@@ -578,9 +578,9 @@ export function agentsToPause(agents: readonly { id: string; status: AgentStatus
     .map(({ a }) => a.id);
 }
 
-/** The agents a resume resumes: every paused one, also one the user paused by itself. */
+/** The agents a resume resumes: every paused one, also one the user paused by itself, and one that was interrupted when the app closed. */
 export function agentsToResume(agents: readonly { id: string; status: AgentStatus }[]): string[] {
-  return agents.filter((a) => a.status === "paused").map((a) => a.id);
+  return agents.filter((a) => a.status === "paused" || a.status === "interrupted").map((a) => a.id);
 }
 
 /** A flag that no longer means anything is cleared: a finished step is not paused, a run that has ended is not paused. Changes the run in place. */
@@ -790,9 +790,13 @@ export function stopItems(items: readonly WorkflowItem[]): WorkflowItem[] {
   return items.map((i) => (i.status === "pending" || i.status === "running" ? { ...i, status: "stopped" } : i));
 }
 
-/** A run that a closed sidecar left as running: stopped, with its unfinished steps. */
+/** A run that a closed sidecar left as running is `interrupted`: its steps and pause flags are kept as they were, `endedAt` stays null. */
 export function interruptRun(run: WorkflowRun, time: string): WorkflowRun {
-  const note = "Interrupted: Metal was closed";
+  return { ...run, status: "interrupted", changes: [...run.changes, { time, text: "Interrupted when the app closed" }].slice(-MAX_CHANGES) };
+}
+
+/** An interrupted run that is stopped: it ends as `stopped` with `note`, and its steps and items that are not closed are stopped. */
+export function stopInterruptedRun(run: WorkflowRun, time: string, note: string): WorkflowRun {
   return {
     ...run,
     status: "stopped",
@@ -806,4 +810,9 @@ export function interruptRun(run: WorkflowRun, time: string): WorkflowRun {
     ),
     changes: [...run.changes, { time, text: note }].slice(-MAX_CHANGES),
   };
+}
+
+/** The result a `workflow_run` or `workflow_status` wait gets for a run that is interrupted: it does not block. */
+export function interruptedReport(run: WorkflowRun, results: ReadonlyMap<string, string>): string {
+  return `${runReport(run, results)}\n\nThe run was interrupted when the app closed and nothing of it is running. It cannot end until the user resumes it from the Workflows screen, so this does not wait. Ask the user to resume it, then call workflow_status with run_id "${run.id}" and wait true.`;
 }

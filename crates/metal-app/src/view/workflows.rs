@@ -47,6 +47,11 @@ pub fn upsert_run(runs: &mut Vec<WorkflowRun>, run: WorkflowRun) {
     runs.insert(at, run);
 }
 
+/// A run that is listed under "Running": it runs, or it was interrupted and waits for the user.
+fn is_live(run: &WorkflowRun) -> bool {
+    matches!(run.status, RunStatus::Running | RunStatus::Interrupted)
+}
+
 /// What the list on the left shows, in three groups. A child run is no row of its own in `running`
 /// or `recent`; it is listed under its parent (see [`Groups::descendants`]).
 #[derive(Debug)]
@@ -135,8 +140,8 @@ pub fn groups<'a>(workflows: &'a [WorkflowDef], runs: &'a [WorkflowRun]) -> Grou
         list.sort_by_key(|r| (step_ix(r), r.parent_item.unwrap_or(0)));
     }
     Groups {
-        running: runs.iter().filter(|r| !is_child(r) && r.status == RunStatus::Running).collect(),
-        recent: runs.iter().filter(|r| !is_child(r) && r.status != RunStatus::Running).collect(),
+        running: runs.iter().filter(|r| !is_child(r) && is_live(r)).collect(),
+        recent: runs.iter().filter(|r| !is_child(r) && !is_live(r)).collect(),
         library: workflows.iter().filter(|w| in_review(w)).chain(workflows.iter().filter(|w| !in_review(w))).collect(),
         children,
     }
@@ -175,10 +180,13 @@ fn started_by_text(name: &str) -> String {
 /// A row of "Running": the second line, and whether a gate waits for the user.
 pub fn running_line(run: &WorkflowRun) -> (String, bool) {
     let mut line = format!("Run {} \u{b7} step {} of {} \u{b7} started by {}", run.number, done_steps(run), run.steps.len(), started_by_text(&run.started_by.name));
-    if run.paused {
+    if run.status == RunStatus::Interrupted {
+        line.push_str(" \u{b7} interrupted");
+    } else if run.paused {
         line.push_str(" \u{b7} paused");
     }
-    let waiting = run.steps.iter().any(|s| s.status == StepStatus::Gate);
+    // A gate of an interrupted run cannot be answered before the run is resumed.
+    let waiting = run.status == RunStatus::Running && run.steps.iter().any(|s| s.status == StepStatus::Gate);
     (line, waiting)
 }
 
@@ -210,6 +218,7 @@ pub fn part_of_line(run: &WorkflowRun, runs: &[WorkflowRun]) -> Option<String> {
 pub fn run_status_label(status: RunStatus) -> &'static str {
     match status {
         RunStatus::Running => "Running",
+        RunStatus::Interrupted => "Interrupted",
         RunStatus::Done => "Done",
         RunStatus::Failed => "Failed",
         RunStatus::Stopped => "Stopped",
@@ -254,6 +263,7 @@ pub fn duration_text(seconds: i64) -> String {
 /// The line under the title of a run: how long it runs, or when it ended.
 pub fn run_time_line(run: &WorkflowRun, now: i64) -> String {
     match (run.status, run.ended_at.as_deref()) {
+        (RunStatus::Interrupted, _) => format!("started {}", when(&run.started_at, now)),
         (RunStatus::Running, _) | (_, None) => format!("running for {}", duration_text(now - epoch(&run.started_at))),
         (_, Some(ended)) => format!("ended {}", when(ended, now)),
     }
@@ -264,6 +274,8 @@ pub fn run_time_line(run: &WorkflowRun, now: i64) -> String {
 pub enum RunningState {
     /// The step is paused, or every open agent of it is.
     Paused,
+    /// Every open agent of the step is interrupted.
+    Interrupted,
     NeedsYou,
     Held,
     Queued,
@@ -272,10 +284,12 @@ pub enum RunningState {
 
 pub fn running_state(step: &StepRun, agents: &[AgentInfo], asking: &[&str]) -> RunningState {
     let mine: Vec<&AgentInfo> = step.agent_ids.iter().filter_map(|id| agents.iter().find(|a| a.id == *id)).collect();
-    let mut open = mine.iter().filter(|a| a.status.is_open()).peekable();
+    let open: Vec<&&AgentInfo> = mine.iter().filter(|a| a.status.is_open()).collect();
     // A run pause pauses the agents without setting the step's own flag, so they count too.
-    if step.paused || (open.peek().is_some() && open.all(|a| a.status == AgentStatus::Paused)) {
+    if step.paused || (!open.is_empty() && open.iter().all(|a| a.status == AgentStatus::Paused)) {
         RunningState::Paused
+    } else if !open.is_empty() && open.iter().all(|a| a.status == AgentStatus::Interrupted) {
+        RunningState::Interrupted
     } else if mine.iter().any(|a| a.status == AgentStatus::NeedsApproval || asking.contains(&a.id.as_str())) {
         RunningState::NeedsYou
     } else if mine.iter().any(|a| a.status == AgentStatus::Held) {
@@ -319,6 +333,7 @@ pub fn step_state_line(step: &StepRun, agents: &[AgentInfo], asking: &[&str]) ->
         StepStatus::Pending => "Not started".into(),
         StepStatus::Running => match running_state(step, agents, asking) {
             RunningState::Paused => "Paused",
+            RunningState::Interrupted => "Interrupted",
             RunningState::NeedsYou => "Needs you",
             RunningState::Held => "Held",
             RunningState::Queued => "Queued",
@@ -574,7 +589,7 @@ pub fn step_look(step: &StepRun, agents: &[AgentInfo], asking: &[&str]) -> CardL
     }
     if step.status == StepStatus::Running {
         match running_state(step, agents, asking) {
-            RunningState::Paused => (look.border, look.text) = (Tone::Muted, Tone::Muted),
+            RunningState::Paused | RunningState::Interrupted => (look.border, look.text) = (Tone::Muted, Tone::Muted),
             RunningState::NeedsYou | RunningState::Held => look.text = Tone::Warning,
             RunningState::Queued => (look.border, look.text) = (Tone::Muted, Tone::Muted),
             RunningState::Running => {}
@@ -756,6 +771,16 @@ pub fn can_change_step(run: &WorkflowRun, step: &StepRun) -> bool {
 /// workflow step).
 pub fn can_gate_before(run: &WorkflowRun, step: &StepRun) -> bool {
     can_change_step(run, step) && step.kind != StepKind::Gate
+}
+
+/// "Resume run" of an interrupted run (the same request as the pause button's resume, without a step).
+pub fn can_resume_run(run: &WorkflowRun) -> bool {
+    run.status == RunStatus::Interrupted
+}
+
+/// "Stop run": a run that runs, or one that was interrupted.
+pub fn can_stop_run(run: &WorkflowRun) -> bool {
+    matches!(run.status, RunStatus::Running | RunStatus::Interrupted)
 }
 
 /// The run's pause button: "Pause run", or "Resume run" while it is paused. Only a running run
@@ -1304,6 +1329,7 @@ impl AppView {
     fn run_tag(status: RunStatus) -> Tag {
         let tag = match status {
             RunStatus::Running => Tag::primary(),
+            RunStatus::Interrupted => Tag::warning().outline(),
             RunStatus::Done => Tag::success(),
             RunStatus::Failed => Tag::danger(),
             RunStatus::Stopped => Tag::secondary(),
@@ -1557,7 +1583,7 @@ impl AppView {
     fn render_run_detail(&self, run: &WorkflowRun, now: i64, window_height: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let (muted, active, background, danger) = (theme.muted_foreground, theme.list_active, theme.background, theme.danger);
-        let running = run.status == RunStatus::Running;
+        let interrupted = run.status == RunStatus::Interrupted;
         let run_id = run.id.clone();
         let stopping = self.workflows.busy(|c| matches!(c, Call::Stop { run_id: r } if *r == run_id));
         let stop_error = self.workflows.errors.get(&ErrorKey::Stop(run.id.clone())).cloned();
@@ -1639,6 +1665,17 @@ impl AppView {
                                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.open_form(run_id.clone(), FormMode::Add, window, cx))),
                         )
                     })
+                    .when(can_resume_run(run), |row| {
+                        let run_id = run.id.clone();
+                        row.child(
+                            Button::new("workflow-resume-run")
+                                .small()
+                                .primary()
+                                .label("Resume run")
+                                .disabled(pausing)
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.pause_workflow(run_id.clone(), None, true, cx))),
+                        )
+                    })
                     .when_some(pause_run_label(run), |row, label| {
                         let (run_id, resume) = (run.id.clone(), run.paused);
                         row.child(
@@ -1649,7 +1686,7 @@ impl AppView {
                                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.pause_workflow(run_id.clone(), None, resume, cx))),
                         )
                     })
-                    .when(running, |row| {
+                    .when(can_stop_run(run), |row| {
                         let run_id = run.id.clone();
                         row.child(
                             Button::new("workflow-stop")
@@ -1676,6 +1713,7 @@ impl AppView {
                         ))),
                 )
             })
+            .when(interrupted, |col| col.child(div().text_sm().text_color(muted).child("Interrupted when the app closed.")))
             .when_some(run.note.clone(), |col, note| col.child(div().text_sm().child(note)))
             .when_some(stop_error, |col, error| col.child(div().text_xs().text_color(danger).child(error)))
             .when_some(pause_error, |col, error| col.child(div().text_xs().text_color(danger).child(error)))
@@ -2138,7 +2176,7 @@ mod tests {
         def_for_each_text, item_outcome_text, item_status_label, item_tone, items_done, step_items_line, running_state, step_look, RunningState, changes_newest_first, duration_text, gate_title, gates_waiting, groups, library_line, needs_text, picked_step,
         recent_line, run_time_line, running_line, runs_in_text, selected_pick, step_state_line, step_who, upsert_run, waiting_gates, Pick,
         ErrorKey, State, Tone, list_is_stacked, stacked_list_max_height, agent_choices, blank_values, build_edit, can_add_step, can_change_step,
-        can_gate_before, shown_step, shows_paused, child_run_line, child_runs, def_step_what, item_worker_text, kind_field, part_of_line, step_for_each_line, step_progress_line,
+        can_gate_before, can_resume_run, can_stop_run, run_status_label, shown_step, shows_paused, child_run_line, child_runs, def_step_what, item_worker_text, kind_field, part_of_line, step_for_each_line, step_progress_line,
         workflow_choices, form_fits, pause_command, pause_run_label, pause_step_label, step_pick_closes_form, need_choices, role_choices, values_of, FormMode, FormValues,
     };
     use crate::resume_time::parse_iso;
@@ -2524,6 +2562,11 @@ mod tests {
         // A queued agent beside a paused one is still queued.
         let queued = [with(AgentStatus::Paused, "x"), with(AgentStatus::Queued, "y")];
         assert_eq!(step_state_line(&s, &queued, &[]), "Queued");
+        // Only interrupted agents: "Interrupted"; beside a running one it stays "Running".
+        let stopped = [with(AgentStatus::Interrupted, "x")];
+        assert_eq!(step_state_line(&s, &stopped, &[]), "Interrupted");
+        let beside = [with(AgentStatus::Interrupted, "x"), with(AgentStatus::Running, "y")];
+        assert_eq!(step_state_line(&s, &beside, &[]), "Running");
     }
 
     #[test]
@@ -2613,6 +2656,36 @@ mod tests {
         let gates = waiting_gates(&runs);
         assert_eq!((gates[0].0.id.as_str(), gates[1].1.id.as_str()), ("w4", "g"));
         assert_eq!(gate_title(gates[0].0, gates[0].1), "feature-build \u{b7} run 1: G");
+    }
+
+    #[test]
+    fn an_interrupted_run_is_listed_with_the_running_ones_and_offers_resume_and_stop() {
+        let mut r = run("w1", 1, RunStatus::Interrupted, "14:00", vec![
+            step("a", StepKind::Agent, StepStatus::Running),
+            step("g", StepKind::Gate, StepStatus::Gate),
+            step("p", StepKind::Agent, StepStatus::Pending),
+        ]);
+        let runs = vec![r.clone(), run("w0", 0, RunStatus::Done, "13:00", vec![])];
+        let g = groups(&[], &runs);
+        assert_eq!((g.running.len(), g.recent.len()), (1, 1));
+        assert_eq!(g.running[0].id, "w1");
+        // Its gate shows as waiting in the run, but neither counts nor goes to the Inbox.
+        assert_eq!(gates_waiting(&runs), 0);
+        assert!(waiting_gates(&runs).is_empty());
+        let (line, waiting) = running_line(&r);
+        assert!(line.ends_with("interrupted") && !waiting, "{line}");
+        assert_eq!(run_status_label(RunStatus::Interrupted), "Interrupted");
+        assert_eq!(child_run_line(&r), "feature-build \u{b7} run 1 \u{b7} interrupted");
+        assert!(can_resume_run(&r) && can_stop_run(&r));
+        assert!(!can_resume_run(&run("w2", 2, RunStatus::Running, "14:00", vec![])));
+        // No pause, no step buttons, no editing.
+        assert_eq!(pause_run_label(&r), None);
+        assert_eq!(pause_step_label(&r, &r.steps[0]), None);
+        assert!(!can_add_step(&r) && !can_change_step(&r, &r.steps[2]) && !can_gate_before(&r, &r.steps[2]));
+        assert!(!shows_paused(&{ r.paused = true; r.clone() }));
+        assert_eq!(run_time_line(&r, now()), "started 14:00");
+        // The request behind "Resume run".
+        assert_eq!(pause_command("w1".into(), None, true), Command::WorkflowResume { run_id: "w1".into(), step_id: None });
     }
 
     #[test]

@@ -203,8 +203,13 @@ export class Orchestrator implements AgentHost {
       startStepAgent: (parent, spec) =>
         this.startChild(parent, spec.role, spec.task, spec.message, { inWorktreeOf: spec.inWorktreeOf, fanOut: false, workflow: { run: spec.run, step: spec.step, item: spec.item, reportItems: spec.reportItems } }),
       stopAgent: (agent) => this.stop(agent.info.id),
-      pauseAgent: (agent) => this.pauseSession(agent),
-      resumeAgent: (agent) => this.resumeSession(agent, false),
+      pauseAgent: (agent) => (agent.isInterrupted ? Promise.resolve() : this.pauseSession(agent)), // an interrupted agent is not running: a pause leaves it
+      resumeAgent: (agent) => {
+        if (!agent.isInterrupted) return this.resumeSession(agent, false);
+        this.resumeInterrupted(agent, false);
+        return Promise.resolve();
+      },
+      agent: (id) => this.agents.get(id),
       roles: () => new Set(this.roles.keys()),
       library: () => this.reloadWorkflows(),
     });
@@ -573,16 +578,20 @@ export class Orchestrator implements AgentHost {
   /**
    * Resumes an interrupted agent and its interrupted descendants, parents first. Each goes through the same steps as a
    * new start: MCP hold, account pause, the queue and the cap. `fromUser` is set when the user's message resumed the
-   * agent; that message is among the input the agent holds.
+   * agent; that message is among the input the agent holds. The workflow runs that belong to them go on with them; the
+   * agents of a step that is paused stay interrupted until the user resumes the step.
    */
   private resumeInterrupted(agent: AgentSession, fromUser: boolean) {
     const family: { agent: AgentSession; fromUser: boolean }[] = [{ agent, fromUser }];
     for (let i = 0; i < family.length; i++) {
-      for (const child of this.agents.values()) if (child.parent === family[i]!.agent && child.isInterrupted) family.push({ agent: child, fromUser: false });
+      for (const child of this.agents.values()) {
+        if (child.parent === family[i]!.agent && child.isInterrupted && !this.runs.keepsInterrupted(child)) family.push({ agent: child, fromUser: false });
+      }
     }
     for (const f of family) {
       this.beginRestart(f.agent, f.fromUser);
     }
+    this.runs.agentsResumed(family.map((f) => f.agent));
   }
 
   private beginRestart(agent: AgentSession, fromUser: boolean) {

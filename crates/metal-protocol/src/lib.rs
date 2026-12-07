@@ -740,6 +740,8 @@ pub struct StepRun {
 #[serde(rename_all = "snake_case")]
 pub enum RunStatus {
     Running,
+    /// Running when the sidecar ended; nothing of it is live. It can be resumed or stopped.
+    Interrupted,
     Done,
     Failed,
     Stopped,
@@ -1577,6 +1579,30 @@ mod tests {
         assert!(!run.paused && run.steps.iter().all(|s| !s.paused));
         let status: AgentStatus = serde_json::from_str("\"paused\"").unwrap();
         assert_eq!((status, status.is_open(), status.label()), (AgentStatus::Paused, true, "paused"));
+    }
+
+    #[test]
+    fn interrupted_runs_decode_with_their_steps_untouched() {
+        let value = |status: &str| {
+            let mut v: serde_json::Value = serde_json::from_str(&by_name("event.workflow_updated.json")).unwrap();
+            v["run"]["status"] = status.into();
+            v
+        };
+        let Ok(Incoming::Event(Event::WorkflowUpdated { run })) = parse_line(&value("interrupted").to_string()) else {
+            panic!("not workflow.updated");
+        };
+        assert_eq!(run.status, RunStatus::Interrupted);
+        assert_eq!(run.ended_at, None);
+        assert_eq!(run.steps[1].status, StepStatus::Gate);
+        assert_eq!(serde_json::to_value(RunStatus::Interrupted).unwrap(), "interrupted");
+        // The fixture the sidecar writes for this shape, when it exists.
+        if let Ok(text) = std::fs::read_to_string(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/protocol/event.workflow_updated.interrupted.json"),
+        ) {
+            let Ok(Incoming::Event(Event::WorkflowUpdated { run })) = parse_line(&text) else { panic!("not workflow.updated") };
+            assert_eq!(run.status, RunStatus::Interrupted);
+            assert!(run.steps.iter().any(|s| s.status == StepStatus::Running));
+        }
     }
 
     #[test]

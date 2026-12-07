@@ -26,6 +26,7 @@ import {
   failureNote,
   findCycle,
   interruptRun,
+  stopInterruptedRun,
   itemCount,
   itemsOutcome,
   itemsProgress,
@@ -310,15 +311,27 @@ describe("texts", () => {
     expect(text).toContain("- Test (failed): Tester #1 failed: ended: error_max_turns");
   });
 
-  test("interruptRun stops a running run and its unfinished steps", () => {
+  test("interruptRun marks a running run interrupted and leaves its steps as they are", () => {
     const r = run({ status: "running", note: null, endedAt: null });
     r.steps[1]!.status = "running";
-    r.steps.push({ ...r.steps[1]!, id: "c", status: "pending", startedAt: null, note: null });
+    r.steps[1]!.paused = true;
+    r.steps.push({ ...r.steps[1]!, id: "c", status: "pending", startedAt: null, note: null, paused: false });
+    r.paused = true;
     const out = interruptRun(r, "now");
-    expect(out).toMatchObject({ status: "stopped", note: "Interrupted: Metal was closed", endedAt: "now" });
+    expect(out).toMatchObject({ status: "interrupted", note: null, endedAt: null, paused: true });
+    expect(out.steps).toEqual(r.steps);
+    expect(out.changes.at(-1)).toEqual({ time: "now", text: "Interrupted when the app closed" });
+  });
+
+  test("stopInterruptedRun stops a run and its unfinished steps", () => {
+    const r = run({ status: "interrupted", note: null, endedAt: null });
+    r.steps[1]!.status = "running";
+    r.steps.push({ ...r.steps[1]!, id: "c", status: "pending", startedAt: null, note: null });
+    const out = stopInterruptedRun(r, "now", "Stopped by you");
+    expect(out).toMatchObject({ status: "stopped", note: "Stopped by you", endedAt: "now" });
     expect(out.steps.map((s) => s.status)).toEqual(["done", "stopped", "stopped"]);
     expect(out.steps[2]).toMatchObject({ endedAt: null });
-    expect(out.changes.at(-1)).toEqual({ time: "now", text: "Interrupted: Metal was closed" });
+    expect(out.changes.at(-1)).toEqual({ time: "now", text: "Stopped by you" });
   });
 });
 
@@ -442,10 +455,10 @@ describe("for_each", () => {
     expect(report).toContain("- Fix (failed, 1 of 2 items done): 1 of 2 items failed");
   });
 
-  test("stopItems and interruptRun stop the items that are not closed", () => {
+  test("stopItems and stopInterruptedRun stop the items that are not closed", () => {
     expect(stopItems(items("done", "running", "pending", "failed")).map((i) => i.status)).toEqual(["done", "stopped", "stopped", "failed"]);
     const step = { id: "fix", title: "Fix", kind: "agent" as const, role: "developer", prompt: "p", needs: [] as string[], inWorktreeOf: null, forEach: "find" as string | null, agentIds: [] as string[], startedAt: "t" as string | null, endedAt: null, result: null, note: null };
-    const out = interruptRun(
+    const out = stopInterruptedRun(
       {
         id: "w1",
         number: 1,
@@ -461,6 +474,7 @@ describe("for_each", () => {
         changes: [],
       },
       "now",
+      "Stopped by you",
     );
     expect(out.steps[0]).toMatchObject({ status: "stopped", endedAt: "now" });
     expect(out.steps[0]!.items!.map((i) => i.status)).toEqual(["done", "stopped", "stopped"]);
@@ -741,9 +755,9 @@ describe("pause and resume", () => {
     expect(runStatusText(r, new Map())).toBe("Workflow wf, run w1: running, paused.\n- A (a, explorer): running, paused\n- B (b, explorer): pending");
   });
 
-  test("interruptRun clears the paused flags", () => {
+  test("stopInterruptedRun clears the paused flags", () => {
     const r = runWith([{ ...base, id: "a", title: "A", status: "running", paused: true }, { ...base, id: "b", title: "B", status: "done", paused: true }]);
-    const out = interruptRun(r, "now");
+    const out = stopInterruptedRun(r, "now", "Stopped by you");
     expect(out.paused).toBe(false);
     expect(out.steps.map((s) => [s.status, s.paused])).toEqual([["stopped", false], ["done", false]]);
   });
