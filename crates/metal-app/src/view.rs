@@ -31,6 +31,30 @@ fn accent(cx: &App) -> Hsla {
     if cx.theme().is_dark() { rgb(0x3b8cf5).into() } else { rgb(0x0a64d6).into() }
 }
 
+/// A forced appearance for this process (`METAL_APPEARANCE`); the system setting is then ignored.
+pub struct AppearanceOverride(pub component::ThemeMode);
+
+impl Global for AppearanceOverride {}
+
+/// Reads `METAL_APPEARANCE`: `light` or `dark` force that appearance, anything else means none.
+pub fn parse_appearance(value: Option<&str>) -> Option<component::ThemeMode> {
+    match value?.trim().to_ascii_lowercase().as_str() {
+        "light" => Some(component::ThemeMode::Light),
+        "dark" => Some(component::ThemeMode::Dark),
+        _ => None,
+    }
+}
+
+/// Applies the forced appearance if there is one, else the system's. Then applies the brand.
+pub fn sync_appearance(window: Option<&mut Window>, cx: &mut App) {
+    if let Some(forced) = cx.try_global::<AppearanceOverride>().map(|o| o.0) {
+        component::Theme::change(forced, window, cx);
+    } else {
+        component::Theme::sync_system_appearance(window, cx);
+    }
+    apply_brand(cx);
+}
+
 /// Applies the design's accent to the widget theme. Call after every theme change.
 pub fn apply_brand(cx: &mut App) {
     let accent = accent(cx);
@@ -149,10 +173,7 @@ impl AppView {
                     this.send_to_selected(window, cx);
                 }
             }),
-            cx.observe_window_appearance(window, |_, window, cx| {
-                component::Theme::sync_system_appearance(Some(window), cx);
-                apply_brand(cx);
-            }),
+            cx.observe_window_appearance(window, |_, window, cx| sync_appearance(Some(window), cx)),
         ];
 
         let mut notice = None;
@@ -567,7 +588,7 @@ impl AppView {
             .when(badge > 0, |d| d.child(div().text_xs().text_color(warning).child(badge.to_string())))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 let opened_memory = screen == Screen::Memory && this.screen != Screen::Memory;
-                this.screen = screen;
+                this.set_screen(screen);
                 if opened_memory {
                     this.memory_opened();
                 }
@@ -808,7 +829,7 @@ impl AppView {
                     .label("Open Registry")
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.mcp_selected = Some(server.clone());
-                        this.screen = Screen::Registry;
+                        this.set_screen(Screen::Registry);
                         cx.notify();
                     }))
             })
@@ -1023,7 +1044,7 @@ impl AppView {
             Button::new(SharedString::from(format!("open-{id}"))).small().ghost().label("Open agent").on_click(cx.listener(
                 move |this, _: &ClickEvent, _, cx| {
                     this.selected = Some(agent_id.clone());
-                    this.screen = Screen::Agents;
+                    this.set_screen(Screen::Agents);
                     cx.notify();
                 },
             ))
@@ -1312,7 +1333,7 @@ impl AppView {
                         .text_color(warning)
                         .child(format!("{pending} need you"))
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.screen = Screen::Inbox;
+                            this.set_screen(Screen::Inbox);
                             cx.notify();
                         })),
                 )
@@ -1339,7 +1360,10 @@ impl Render for AppView {
                 let size = window.viewport_size();
                 self.render_memory(f32::from(size.width), f32::from(size.height), cx)
             }
-            Screen::Workflows => self.render_workflows(window.viewport_size().height.into(), cx),
+            Screen::Workflows => {
+                let size = window.viewport_size();
+                self.render_workflows(f32::from(size.width), f32::from(size.height), cx)
+            },
             Screen::Registry => self.render_registry(cx),
             Screen::Settings => self.render_settings(cx),
         };
@@ -1393,7 +1417,8 @@ fn agents_subtitle(agents: &[proto::AgentInfo]) -> String {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: that would bring GPUI's `test` macro in and shadow the built-in attribute.
-    use super::{agents_subtitle, elide_start};
+    use super::{agents_subtitle, elide_start, parse_appearance};
+    use gpui_kit::component::ThemeMode;
     use metal_protocol::{AgentInfo, AgentStatus};
 
     fn agent(status: AgentStatus) -> AgentInfo {
@@ -1416,6 +1441,16 @@ mod tests {
             workflow_run: None,
             workflow_step: None,
         }
+    }
+
+    #[test]
+    fn appearance_override_accepts_only_light_and_dark() {
+        assert_eq!(parse_appearance(Some("light")), Some(ThemeMode::Light));
+        assert_eq!(parse_appearance(Some("dark")), Some(ThemeMode::Dark));
+        assert_eq!(parse_appearance(Some(" Dark ")), Some(ThemeMode::Dark));
+        assert_eq!(parse_appearance(Some("")), None);
+        assert_eq!(parse_appearance(Some("auto")), None);
+        assert_eq!(parse_appearance(None), None);
     }
 
     #[test]

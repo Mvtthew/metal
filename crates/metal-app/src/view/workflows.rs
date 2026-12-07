@@ -272,6 +272,24 @@ pub fn gate_title(run: &WorkflowRun, step: &StepRun) -> String {
     format!("{} \u{b7} run {}: {}", run.name, run.number, step.title)
 }
 
+/// Width of the list on the left, and the least width of the detail beside it.
+const LIST_WIDTH: f32 = 260.;
+const DETAIL_MIN_WIDTH: f32 = 260.;
+const PANE_GAP: f32 = 16.;
+/// The stacked list never gets shorter than this.
+const MIN_STACKED_LIST_HEIGHT: f32 = 140.;
+
+/// Whether the detail no longer fits beside the list, so it wraps below it, in a window of this width.
+pub fn list_is_stacked(window_width: f32) -> bool {
+    window_width - memory::SIDE_PANES - memory::SCREEN_PADDING < LIST_WIDTH + PANE_GAP + DETAIL_MIN_WIDTH
+}
+
+/// Most height the list may take when it is stacked above the detail: a third of the pane, and at
+/// least [`MIN_STACKED_LIST_HEIGHT`]. It scrolls inside.
+pub fn stacked_list_max_height(window_height: f32) -> f32 {
+    ((window_height - memory::WINDOW_CHROME) / 3.).max(MIN_STACKED_LIST_HEIGHT)
+}
+
 // ---- state and requests ---------------------------------------------------------
 
 /// A request to the sidecar whose answer the screen waits for.
@@ -305,6 +323,9 @@ pub struct State {
     clear_inputs: Vec<String>,
     /// One note box per waiting gate, by run id and step id. Created in `render`.
     gate_notes: HashMap<(String, String), Entity<InputState>>,
+    /// Keep the change handlers of `inputs` and `gate_notes` alive; dropped with their box.
+    input_subs: HashMap<String, Subscription>,
+    note_subs: HashMap<(String, String), Subscription>,
     pending: HashMap<u64, Call>,
     errors: HashMap<ErrorKey, String>,
 }
@@ -319,8 +340,48 @@ impl State {
         self.workflows = workflows;
     }
 
+    /// A `workflow.updated` event: the run changed, so a stop or gate error of it is stale.
     pub fn upsert_run(&mut self, run: WorkflowRun) {
+        self.run_updated(&run.id);
         upsert_run(&mut self.runs, run);
+    }
+
+    /// Drops the errors of stopping the run and of resolving its gates.
+    fn run_updated(&mut self, run_id: &str) {
+        self.errors.retain(|key, _| !matches!(key, ErrorKey::Stop(r) | ErrorKey::Gate(r, _) if r == run_id));
+    }
+
+    /// The user edited the input box of a library entry.
+    fn input_edited(&mut self, name: &str) {
+        self.errors.remove(&ErrorKey::Start(name.to_string()));
+    }
+
+    /// The user edited the note box of a gate.
+    fn note_edited(&mut self, run_id: &str, step_id: &str) {
+        self.errors.remove(&ErrorKey::Gate(run_id.to_string(), step_id.to_string()));
+    }
+
+    /// Drops every error text: what they belong to is no longer in view.
+    pub fn clear_errors(&mut self) {
+        self.errors.clear();
+    }
+
+    /// Chooses a list entry. The errors go when the entry shown changes.
+    fn select(&mut self, pick: Pick) {
+        if selected_pick(&groups(&self.workflows, &self.runs), self.chosen.as_ref()).as_ref() != Some(&pick) {
+            self.errors.clear();
+        }
+        self.chosen = Some(pick);
+    }
+
+    /// Chooses a step of a run. The gate errors of the run go when the step shown changes.
+    fn select_step(&mut self, run_id: String, step_id: String) {
+        let chosen = self.step.as_ref().filter(|(r, _)| *r == run_id).map(|(_, s)| s.as_str());
+        let shown = self.run(&run_id).and_then(|run| picked_step(run, chosen)).map(|s| s.id.as_str());
+        if shown != Some(step_id.as_str()) {
+            self.errors.retain(|key, _| !matches!(key, ErrorKey::Gate(r, _) if *r == run_id));
+        }
+        self.step = Some((run_id, step_id));
     }
 
     pub fn has_running(&self) -> bool {
@@ -350,9 +411,18 @@ impl AppView {
         // Boxes of workflows that are gone or invalid are dropped; the others are created.
         let valid: Vec<String> = state.workflows.iter().filter(|w| w.error.is_none()).map(|w| w.name.clone()).collect();
         state.inputs.retain(|name, _| valid.contains(name));
+        state.input_subs.retain(|name, _| valid.contains(name));
         for name in valid {
             if !state.inputs.contains_key(&name) {
                 let input = cx.new(|cx| TextareaState::new(window, cx).placeholder("What should this run work on?"));
+                let key = name.clone();
+                let sub = cx.subscribe(&input, move |this, _, ev: &InputEvent, cx| {
+                    if matches!(ev, InputEvent::Change) {
+                        this.workflows.input_edited(&key);
+                        cx.notify();
+                    }
+                });
+                state.input_subs.insert(name.clone(), sub);
                 state.inputs.insert(name, input);
             }
         }
@@ -363,36 +433,53 @@ impl AppView {
         }
         let gates: Vec<(String, String)> = waiting_gates(&state.runs).into_iter().map(|(r, s)| (r.id.clone(), s.id.clone())).collect();
         state.gate_notes.retain(|key, _| gates.contains(key));
+        state.note_subs.retain(|key, _| gates.contains(key));
         for key in gates {
             if !state.gate_notes.contains_key(&key) {
                 let input = cx.new(|cx| InputState::new(window, cx).placeholder("Note (optional)"));
+                let ids = key.clone();
+                let sub = cx.subscribe(&input, move |this, _, ev: &InputEvent, cx| {
+                    if matches!(ev, InputEvent::Change) {
+                        this.workflows.note_edited(&ids.0, &ids.1);
+                        cx.notify();
+                    }
+                });
+                state.note_subs.insert(key.clone(), sub);
                 state.gate_notes.insert(key, input);
             }
         }
     }
 
     fn select_pick(&mut self, pick: Pick, cx: &mut Context<Self>) {
-        self.workflows.chosen = Some(pick);
+        self.workflows.select(pick);
         cx.notify();
     }
 
     fn pick_step(&mut self, run_id: String, step_id: String, cx: &mut Context<Self>) {
-        self.workflows.step = Some((run_id, step_id));
+        self.workflows.select_step(run_id, step_id);
         cx.notify();
     }
 
     /// Opens the Workflows screen on one step of a run (the Inbox's "Open run").
     fn open_run(&mut self, run_id: String, step_id: String, cx: &mut Context<Self>) {
-        self.workflows.chosen = Some(Pick::Run(run_id.clone()));
-        self.workflows.step = Some((run_id, step_id));
-        self.screen = Screen::Workflows;
+        self.workflows.select(Pick::Run(run_id.clone()));
+        self.workflows.select_step(run_id, step_id);
+        self.set_screen(Screen::Workflows);
         cx.notify();
+    }
+
+    /// Shows a screen. Leaving one clears the error texts of the workflow buttons.
+    pub(super) fn set_screen(&mut self, screen: Screen) {
+        if self.screen != screen {
+            self.workflows.clear_errors();
+        }
+        self.screen = screen;
     }
 
     fn open_agent(&mut self, agent_id: String, cx: &mut Context<Self>) {
         self.selected = Some(agent_id);
         self.agent_scroll.scroll_to_bottom();
-        self.screen = Screen::Agents;
+        self.set_screen(Screen::Agents);
         cx.notify();
     }
 
@@ -517,7 +604,7 @@ impl AppView {
         tag.small().child(run_status_label(status))
     }
 
-    pub(super) fn render_workflows(&self, window_height: f32, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_workflows(&self, window_width: f32, window_height: f32, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let (border, muted, active, hover, warning, danger) =
             (theme.border, theme.muted_foreground, theme.list_active, theme.list_hover, theme.warning, theme.danger);
@@ -547,10 +634,11 @@ impl AppView {
         }
 
         let picked = selected_pick(&groups, state.chosen.as_ref());
-        let heading = |text: &'static str| div().px_2().pt_1p5().pb_1().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(muted).child(text);
+        let heading = |text: &'static str| div().flex_none().px_2().pt_1p5().pb_1().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(muted).child(text);
         let row = |id: SharedString, selected: bool, pick: Pick, title: String, line: String, line_color: Option<Hsla>, extra: Option<&'static str>, cx: &mut Context<Self>| {
             v_flex()
                 .id(id)
+                .flex_none()
                 .px_2()
                 .py_1p5()
                 .rounded_md()
@@ -590,8 +678,19 @@ impl AppView {
                 rows.push(row(format!("wf-lib-{}", def.name).into(), selected, pick, def.name.clone(), library_line(def), color, None, cx));
             }
         }
-        let list_card = v_flex().w(px(260.)).flex_none().p_1().rounded_lg().border_1().border_color(border).children(rows).child(
-            div().px_2().pt_2().pb_1().child(
+        let stacked = list_is_stacked(window_width);
+        let list_card = v_flex()
+            .id("workflows-list")
+            .w(px(LIST_WIDTH))
+            .flex_none()
+            .when(stacked, |d| d.max_h(px(stacked_list_max_height(window_height))).overflow_y_scroll())
+            .p_1()
+            .rounded_lg()
+            .border_1()
+            .border_color(border)
+            .children(rows)
+            .child(
+            div().flex_none().px_2().pt_2().pb_1().child(
                 Button::new("workflows-refresh")
                     .xsmall()
                     .label("Refresh")
@@ -948,7 +1047,7 @@ mod tests {
     use super::{
         agent_workflow_line, card_look, changes_newest_first, duration_text, gate_title, gates_waiting, groups, library_line, needs_text, picked_step,
         recent_line, role_text, run_time_line, running_line, runs_in_text, selected_pick, step_state_line, step_who, upsert_run, waiting_gates, Pick,
-        State, Tone,
+        ErrorKey, State, Tone, list_is_stacked, stacked_list_max_height,
     };
     use crate::resume_time::parse_iso;
     use metal_protocol::{
@@ -1237,5 +1336,77 @@ mod tests {
         assert_eq!(agent_workflow_line(&a, &runs).as_deref(), Some("Workflow: feature-build \u{b7} run 7 \u{b7} step Build"));
         a.workflow_run = Some("gone".into());
         assert_eq!(agent_workflow_line(&a, &runs), None);
+    }
+
+    fn state_with_errors() -> State {
+        let mut state = State::default();
+        state.apply_snapshot(
+            vec![def("a", WorkflowSource::Project, 1, None), def("b", WorkflowSource::Project, 1, None)],
+            vec![
+                run("w2", 2, RunStatus::Running, "14:30", vec![step("g", StepKind::Gate, StepStatus::Gate), step("x", StepKind::Agent, StepStatus::Pending)]),
+                run("w1", 1, RunStatus::Running, "14:00", vec![step("g", StepKind::Gate, StepStatus::Gate)]),
+            ],
+        );
+        state.errors.insert(ErrorKey::Start("a".into()), "start".into());
+        state.errors.insert(ErrorKey::Stop("w2".into()), "stop".into());
+        state.errors.insert(ErrorKey::Gate("w2".into(), "g".into()), "gate".into());
+        state.errors.insert(ErrorKey::Gate("w1".into(), "g".into()), "gate1".into());
+        state
+    }
+
+    #[test]
+    fn choosing_another_entry_clears_errors_but_the_same_one_keeps_them() {
+        let mut state = state_with_errors();
+        // The first entry is shown when nothing is chosen.
+        state.select(Pick::Run("w2".into()));
+        assert_eq!(state.errors.len(), 4);
+        state.select(Pick::Library("a".into()));
+        assert!(state.errors.is_empty());
+    }
+
+    #[test]
+    fn editing_a_box_clears_only_its_error() {
+        let mut state = state_with_errors();
+        state.input_edited("b");
+        assert_eq!(state.errors.len(), 4);
+        state.input_edited("a");
+        assert!(!state.errors.contains_key(&ErrorKey::Start("a".into())));
+        state.note_edited("w2", "g");
+        assert!(!state.errors.contains_key(&ErrorKey::Gate("w2".into(), "g".into())));
+        assert_eq!(state.errors.len(), 2);
+    }
+
+    #[test]
+    fn an_update_of_a_run_clears_its_stop_and_gate_errors_only() {
+        let mut state = state_with_errors();
+        state.upsert_run(run("w2", 2, RunStatus::Running, "14:30", vec![step("g", StepKind::Gate, StepStatus::Gate)]));
+        let mut left: Vec<&ErrorKey> = state.errors.keys().collect();
+        left.sort_by_key(|k| format!("{k:?}"));
+        assert_eq!(left, [&ErrorKey::Gate("w1".into(), "g".into()), &ErrorKey::Start("a".into())]);
+    }
+
+    #[test]
+    fn choosing_another_step_clears_the_gate_errors_of_that_run() {
+        let mut state = state_with_errors();
+        // The gate is the step shown by default: choosing it again changes nothing.
+        state.select_step("w2".into(), "g".into());
+        assert_eq!(state.errors.len(), 4);
+        state.select_step("w2".into(), "x".into());
+        assert!(!state.errors.contains_key(&ErrorKey::Gate("w2".into(), "g".into())));
+        assert!(state.errors.contains_key(&ErrorKey::Gate("w1".into(), "g".into())));
+        state.clear_errors();
+        assert!(state.errors.is_empty());
+    }
+
+    #[test]
+    fn the_list_stacks_above_the_detail_in_a_narrow_window_and_is_capped() {
+        assert!(list_is_stacked(1000.));
+        assert!(list_is_stacked(1087.));
+        assert!(!list_is_stacked(1100.));
+        assert!(!list_is_stacked(1360.));
+        // A third of the pane, never under the minimum.
+        assert_eq!(stacked_list_max_height(860.), 740. / 3.);
+        assert_eq!(stacked_list_max_height(600.), 160.);
+        assert_eq!(stacked_list_max_height(300.), 140.);
     }
 }

@@ -22,7 +22,12 @@ describe("buildEnv", () => {
 
   test("passes only the allowlist and sets the account's config directory", () => {
     const env = buildEnv("/accounts/work", {}, parent);
-    expect(env).toEqual({ PATH: "/usr/bin", HOME: "/Users/someone", CLAUDE_CONFIG_DIR: "/accounts/work" });
+    expect(env).toEqual({ PATH: "/usr/bin", HOME: "/Users/someone", CLAUDE_CONFIG_DIR: "/accounts/work", PYTHONDONTWRITEBYTECODE: "1" });
+  });
+
+  test("PYTHONDONTWRITEBYTECODE is fixed: not taken from the parent, not overridden by extras", () => {
+    expect(buildEnv("/a", {}, { ...parent, PYTHONDONTWRITEBYTECODE: "0" }).PYTHONDONTWRITEBYTECODE).toBe("1");
+    expect(buildEnv("/a", { PYTHONDONTWRITEBYTECODE: "" }, parent).PYTHONDONTWRITEBYTECODE).toBe("1");
   });
 
   test("no billing variable from the parent survives", () => {
@@ -165,10 +170,15 @@ test("only master and leader have the workflow tools", () => {
   }
 });
 
-test("developer and tester must leave a clean git status", () => {
+test("developer commits what belongs to the change, tester commits nothing, both leave caches alone", () => {
   const roles = loadRoles(null, { global: "/nonexistent" });
-  expect(roles.get("developer")!.prompt).toContain("`git status --short` must show nothing");
-  expect(roles.get("tester")!.prompt).toContain("`git status --short` must show nothing");
+  for (const name of ["developer", "tester"]) {
+    const prompt = roles.get(name)!.prompt;
+    expect(prompt, name).toContain("`__pycache__` alone: Metal ignores them. Do not use `rm` for them.");
+    expect(prompt, name).not.toContain("`git status --short` must show nothing");
+  }
+  expect(roles.get("developer")!.prompt).toContain("commit everything that belongs to the change");
+  expect(roles.get("tester")!.prompt).toContain("Commit nothing.");
 });
 
 describe("default roles for notes, tasks and worktrees", () => {

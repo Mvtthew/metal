@@ -5,7 +5,7 @@ mod resume_time;
 mod sidecar;
 mod view;
 
-use gpui_kit::component::{Theme, TitleBar};
+use gpui_kit::component::TitleBar;
 use gpui_kit::*;
 
 actions!(metal, [Quit]);
@@ -24,8 +24,11 @@ fn main() {
         // Must run before any gpui-component element is built. It selects the light theme,
         // so the system appearance is applied right after.
         init(cx);
-        Theme::sync_system_appearance(None, cx);
-        view::apply_brand(cx);
+        // METAL_APPEARANCE=light|dark forces that appearance and stops following the system.
+        if let Some(mode) = view::parse_appearance(std::env::var("METAL_APPEARANCE").ok().as_deref()) {
+            cx.set_global(view::AppearanceOverride(mode));
+        }
+        view::sync_appearance(None, cx);
 
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);

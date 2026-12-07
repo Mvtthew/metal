@@ -66,12 +66,48 @@ export function worktreePath(project: string, runId: string, role: string, n: nu
 
 export interface Inspection {
   ahead: number;
+  /** Uncommitted changes that count: tracked files changed or staged, or untracked files that are not generated junk. */
   dirty: boolean;
+  /** Untracked generated junk is left in the folder (see `isJunkPath`). It never makes the worktree dirty. */
+  junk: boolean;
 }
 
-/** Commits on `branch` that are not in `base`, and whether the worktree has uncommitted changes (untracked files count). */
+const JUNK_DIRS = new Set(["__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"]);
+
+/** True for an untracked path that is only generated junk: a cache folder anywhere in the path, a `.pyc` file, `.DS_Store`. */
+export function isJunkPath(path: string): boolean {
+  const parts = path.split("/").filter((p) => p !== "");
+  if (parts.length === 0) return false;
+  if (parts.some((p) => JUNK_DIRS.has(p))) return true;
+  const name = parts[parts.length - 1]!;
+  return name === ".DS_Store" || name.endsWith(".pyc");
+}
+
+/**
+ * Reads the output of `git status --porcelain -z`. Anything but an untracked file makes the worktree
+ * dirty; an untracked path counts only when it is not junk. A directory entry such as `__pycache__/`
+ * (git without `--untracked-files=all`) is judged by its own path.
+ */
+export function readStatus(porcelainZ: string): { dirty: boolean; junk: boolean } {
+  const entries = porcelainZ.split("\0").filter((e) => e !== "");
+  let dirty = false;
+  let junk = false;
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i]!;
+    const xy = entry.slice(0, 2);
+    const path = entry.slice(3);
+    if (xy[0] === "R" || xy[0] === "C" || xy[1] === "R" || xy[1] === "C") i++; // the next entry is the original path
+    if (xy === "??") {
+      if (isJunkPath(path)) junk = true;
+      else dirty = true;
+    } else if (xy !== "!!") dirty = true;
+  }
+  return { dirty, junk };
+}
+
+/** Commits on `branch` that are not in `base`, and whether the worktree has uncommitted changes (untracked files count, generated junk does not). */
 export async function inspect(project: string, row: Pick<WorktreeRow, "branch" | "path" | "base">): Promise<Inspection> {
-  const status = await gitOk(row.path, ["--no-optional-locks", "status", "--porcelain"]);
+  const status = readStatus(await gitOk(row.path, ["--no-optional-locks", "status", "--porcelain", "-z", "--untracked-files=all"]));
   let ahead: number;
   const count = await git(project, ["rev-list", "--count", `${row.base}..${row.branch}`]);
   if (count.code === 0) ahead = Number(count.stdout.trim());
@@ -81,12 +117,12 @@ export async function inspect(project: string, row: Pick<WorktreeRow, "branch" |
     // Unknown counts as "has commits", so nothing is removed on a guess.
     ahead = fallback.code === 0 ? Number(fallback.stdout.trim()) : 1;
   }
-  return { ahead, dirty: status.trim() !== "" };
+  return { ahead, dirty: status.dirty, junk: status.junk };
 }
 
 export type RawState = "active" | "dirty" | "unmerged" | "clean";
 
-export function stateOf(inUse: boolean, i: Inspection): RawState {
+export function stateOf(inUse: boolean, i: Pick<Inspection, "ahead" | "dirty">): RawState {
   if (inUse) return "active";
   if (i.dirty) return "dirty";
   if (i.ahead > 0) return "unmerged";
@@ -203,7 +239,7 @@ export class WorktreeManager {
         return false;
       }
       if (i.dirty || i.ahead > 0) return false;
-      await this.removeNow(row, false);
+      await this.removeNow(row, i.junk, false);
       return true;
     });
   }
@@ -258,12 +294,14 @@ export class WorktreeManager {
     return this.serial(async () => {
       const row = this.require(branch);
       if (this.deps.inUse(branch)) throw new Error(`${row.agent} is still working in ${branch}`);
+      let junkOnly = false;
       if (!force) {
         const i = await inspect(this.project, row);
         if (i.dirty) throw new Error(`${branch} has uncommitted changes. Remove it with force to discard them.`);
         if (i.ahead > 0) throw new Error(`${branch} has ${i.ahead} commit${i.ahead === 1 ? "" : "s"} that are not merged. Remove it with force to discard them.`);
+        junkOnly = i.junk;
       }
-      await this.removeNow(row, force);
+      await this.removeNow(row, force || junkOnly, force);
     });
   }
 
@@ -273,10 +311,14 @@ export class WorktreeManager {
     return row;
   }
 
-  private async removeNow(row: WorktreeRow, force: boolean) {
-    if (existsSync(row.path)) await gitOk(this.project, ["worktree", "remove", ...(force ? ["--force"] : []), row.path]);
+  /**
+   * `forceFolder` passes --force to git, which is needed when only generated junk is left (git refuses
+   * a worktree with untracked files). `discardBranch` deletes the branch even when it is not merged.
+   */
+  private async removeNow(row: WorktreeRow, forceFolder: boolean, discardBranch: boolean) {
+    if (existsSync(row.path)) await gitOk(this.project, ["worktree", "remove", ...(forceFolder ? ["--force"] : []), row.path]);
     else await git(this.project, ["worktree", "prune"]);
-    const del = await git(this.project, ["branch", force ? "-D" : "-d", row.branch]);
+    const del = await git(this.project, ["branch", discardBranch ? "-D" : "-d", row.branch]);
     this.rows.delete(row.branch);
     this.deps.store?.delete(row.branch);
     // `branch -d` only refuses a branch that is not merged; the worktree is gone either way.

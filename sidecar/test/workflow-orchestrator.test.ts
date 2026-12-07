@@ -268,18 +268,97 @@ test("when the Master that runs it closes, the run stops", async () => {
   expect(explorer.info.status).toBe("stopped");
   expect(run()).toMatchObject({ status: "stopped", note: "Master closed" });
   expect(step("explore").status).toBe("stopped");
-  // No Master is open any more.
-  await expect(o.workflowStartRequest("feature", "")).rejects.toThrow("Start a Master first: a workflow's agents run under it.");
+  // No Master is open any more: a user start makes a new idle one.
+  const again = await o.workflowStartRequest("feature", "");
+  const second = o.snapshot().agents.filter((a) => a.role === "master" && a.id !== master.id);
+  expect(second).toHaveLength(1);
+  expect(second[0]).toMatchObject({ status: "idle", parentId: null });
+  expect(run(again.runId).parentAgentId).toBe(second[0]!.id);
 });
 
-test("a user start without a Master fails with the message; unknown and invalid workflows too", async () => {
+const masters = () => o.snapshot().agents.filter((a) => a.role === "master");
+const startedMaster = () => started.filter((s) => s.agent === "Master");
+
+test("a user start without a Master creates an idle one, sends it nothing, and the run proceeds under it", async () => {
+  projectFile("feature", FEATURE);
+  o.openProject(project);
+  o.limits.maxConcurrent = 20;
+  const { runId } = await o.workflowStartRequest("feature", "the task");
+  const [master] = masters();
+  expect(masters()).toHaveLength(1);
+  expect(master).toMatchObject({ name: "Master", status: "idle", now: "waiting for a message", parentId: null, depth: 0, sessionId: null });
+  expect(events.some((e) => e.event === "agent.created" && e.agent.id === master!.id && e.agent.status === "idle")).toBe(true);
+  expect(startedMaster()).toEqual([]); // no session was opened, so no model turn
+  expect(sessions().get(master!.id)!.events).toEqual([]);
+  expect(run(runId).parentAgentId).toBe(master!.id);
+  const explorer = await agentOf("explore");
+  expect(explorer.info.parentId).toBe(master!.id);
+  expect(started1("Checker #1")).toBeDefined();
+  expect(master!.id).toBe(o.snapshot().agents.find((a) => a.role === "master")!.id);
+});
+
+test("a later master.send reaches the Master made for the run and opens its session with that message", async () => {
+  projectFile("feature", FEATURE);
+  o.openProject(project);
+  await o.workflowStartRequest("feature", "");
+  const [master] = masters();
+  const info = await o.sendToMaster("how is it going?");
+  expect(info.id).toBe(master!.id);
+  await waitFor("the Master to start", () => startedMaster().length > 0);
+  expect(masters()).toHaveLength(1);
+  expect(sessions().get(master!.id)!.isDormant).toBe(false);
+  expect(o.snapshot().messages.some((m) => m.text === "how is it going?")).toBe(true);
+  expect(sessions().get(master!.id)!.events.map((e) => e.text)).toContain("how is it going?");
+});
+
+test("a user start while a Master is open uses that one; two quick starts make one Master", async () => {
+  projectFile("feature", FEATURE);
+  const master = await open();
+  const { runId } = await o.workflowStartRequest("feature", "");
+  expect(run(runId).parentAgentId).toBe(master.id);
+  expect(masters()).toHaveLength(1);
+
+  o.stop(master.id);
+  const [a, b] = await Promise.all([o.workflowStartRequest("feature", ""), o.workflowStartRequest("feature", "")]);
+  const open2 = masters().filter((m) => m.status === "idle");
+  expect(open2).toHaveLength(1);
+  expect(run(a.runId).parentAgentId).toBe(open2[0]!.id);
+  expect(run(b.runId).parentAgentId).toBe(open2[0]!.id);
+});
+
+test("when the steps of a run finish, the idle Master is left open and the run is not stopped by it", async () => {
+  projectFile("feature", FEATURE);
+  o.openProject(project);
+  o.limits.maxConcurrent = 20;
+  await o.workflowStartRequest("feature", "");
+  const [master] = masters();
+  await end(await agentOf("explore"));
+  o.workflowGateRequest("w1", "approve", true, null);
+  await end(await agentOf("build"));
+  expect(run()).toMatchObject({ status: "done" });
+  expect(sessions().get(master!.id)!.isOpen).toBe(true);
+  expect(masters()[0]).toMatchObject({ id: master!.id, status: "idle" });
+  expect(startedMaster()).toEqual([]);
+  // The Master can still be used afterwards.
+  expect((await o.sendToMaster("thanks")).id).toBe(master!.id);
+});
+
+test("a dormant Master is stopped like any other: the run stops with it", async () => {
+  projectFile("feature", FEATURE);
+  o.openProject(project);
+  await o.workflowStartRequest("feature", "");
+  const [master] = masters();
+  o.stop(master!.id);
+  expect(run()).toMatchObject({ status: "stopped", note: "Master closed" });
+});
+
+test("a user start without a Master fails for an unknown or invalid workflow and makes no Master", async () => {
   projectFile("feature", FEATURE);
   projectFile("broken", "steps: []\n");
   o.openProject(project);
-  await expect(o.workflowStartRequest("feature", "")).rejects.toThrow("Start a Master first: a workflow's agents run under it.");
-  await o.sendToMaster("hello");
   await expect(o.workflowStartRequest("nope", "")).rejects.toThrow(/no workflow named "nope". Workflows: feature\./);
   await expect(o.workflowStartRequest("broken", "")).rejects.toThrow(/not valid: steps: needs 1 to 50 steps, found 0/);
+  expect(masters()).toEqual([]);
   expect(o.snapshot().workflowRuns).toEqual([]);
 });
 

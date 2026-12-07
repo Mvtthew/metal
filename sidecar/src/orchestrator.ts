@@ -67,10 +67,12 @@ interface HeldStart {
 }
 
 interface FirstMessage {
-  text: string;
+  /** Null for a dormant agent: its first input is already held by the session. */
+  text: string | null;
   from: string;
 }
 
+const MASTER_TASK = "Talk to the user and coordinate the work.";
 const RESUME_MESSAGE = "The usage limit has reset. Continue your task.";
 const MAX_TIMER_MS = 2 ** 31 - 1;
 
@@ -306,17 +308,39 @@ export class Orchestrator implements AgentHost {
       return this.sendToMaster(text);
     }
     const role = this.role("master");
-    this.masterStarting = this.createAgent(role, null, "Talk to the user and coordinate the work.", true, undefined, { text, from: "you" });
+    this.masterStarting = this.createAgent(role, null, MASTER_TASK, true, undefined, { text, from: "you" }).then((a) => (this.master = a));
     let agent: AgentSession;
     try {
       agent = await this.masterStarting;
     } finally {
       this.masterStarting = null;
     }
-    this.master = agent;
     this.logMessage(null, agent, "you", text);
     if (agent.info.status !== "held") this.launch(agent, text, "you");
     return agent.info;
+  }
+
+  /**
+   * The open Master, or a new one for a workflow the user starts. That Master is created idle, like
+   * any other, but its session is not opened and it is sent nothing: no model turn is spent. The
+   * session opens when the first message reaches it (see `wakeRequested`).
+   */
+  private async masterForRun(): Promise<AgentSession> {
+    for (;;) {
+      if (this.master?.isOpen) return this.master;
+      if (this.masterStarting) {
+        await this.masterStarting.catch(() => {});
+        continue;
+      }
+      this.masterStarting = this.createAgent(this.role("master"), null, MASTER_TASK, true, undefined, { text: null, from: "you" }, undefined, undefined, true).then(
+        (a) => (this.master = a),
+      );
+      try {
+        return await this.masterStarting;
+      } finally {
+        this.masterStarting = null;
+      }
+    }
   }
 
   sendToAgent(agentId: string, text: string) {
@@ -792,6 +816,7 @@ export class Orchestrator implements AgentHost {
     first: FirstMessage,
     workplace?: { cwd: string; branch: string },
     workflow?: { run: string; step: string },
+    dormant = false,
   ): Promise<AgentSession> {
     const account = this.accountFor(role);
     await this.ensureAccount(account);
@@ -799,8 +824,8 @@ export class Orchestrator implements AgentHost {
     this.counters.set(role.name, n);
     const name = persistent ? role.title : `${role.title} #${n}`;
     // MCP pre-flight: after the fan-out check, before the pause and the slot cap.
-    const missing = await this.preflight(role, account, name);
-    const resolved = missing.length ? null : await this.mcp.resolveForRole(role, account.name).catch(() => null);
+    const missing = dormant ? [] : await this.preflight(role, account, name);
+    const resolved = missing.length || dormant ? null : await this.mcp.resolveForRole(role, account.name).catch(() => null);
     const heldNow = missing.length ? holdNow(missing, account.name) : undefined;
     const queuedNow = heldNow === undefined ? (gate?.(account) ?? undefined) : undefined;
     const agent = new AgentSession(this, {
@@ -814,6 +839,7 @@ export class Orchestrator implements AgentHost {
       parent,
       task,
       persistent,
+      dormant,
       model: this.opts.modelOverride ?? role.model,
       queuedNow,
       heldNow,
@@ -824,15 +850,43 @@ export class Orchestrator implements AgentHost {
     this.agents.set(agent.info.id, agent);
     this.store?.saveAgent(agent.info);
     this.emit({ event: "agent.created", agent: { ...agent.info } });
-    if (missing.length) {
-      const time = localTime();
-      for (const m of missing) {
-        this.holds.push({ id: `h${this.nextHold++}`, agentId: agent.info.id, agentName: name, server: m.server, account: account.name, reason: m.reason, time });
-      }
-      this.heldStarts.push({ agent, account: account.name, first, parent });
-      this.emitHolds();
-    }
+    if (missing.length) this.registerHolds(agent, missing, first, parent);
     return agent;
+  }
+
+  private registerHolds(agent: AgentSession, missing: Missing[], first: FirstMessage, parent: AgentSession | null) {
+    const time = localTime();
+    for (const m of missing) {
+      this.holds.push({ id: `h${this.nextHold++}`, agentId: agent.info.id, agentName: agent.info.name, server: m.server, account: agent.account.name, reason: m.reason, time });
+    }
+    this.heldStarts.push({ agent, account: agent.account.name, first, parent });
+    this.emitHolds();
+  }
+
+  /**
+   * Input reached a dormant agent: its session is opened now, after the MCP pre-flight that a new
+   * agent goes through. The input itself is held by the session and sent as its first message.
+   */
+  wakeRequested(agent: AgentSession) {
+    void this.beginDormant(agent).catch((e) => {
+      this.emit({ event: "log", level: "error", message: `could not start ${agent.info.name}: ${(e as Error).message}` });
+      agent.stop(`could not start: ${(e as Error).message}`);
+    });
+  }
+
+  private async beginDormant(agent: AgentSession) {
+    agent.wake();
+    const missing = await this.preflight(agent.role, agent.account, agent.info.name);
+    if (!agent.isOpen) return;
+    if (missing.length) {
+      agent.hold(holdNow(missing, agent.account.name));
+      this.registerHolds(agent, missing, { text: null, from: "you" }, null);
+      return;
+    }
+    const resolved = await this.mcp.resolveForRole(agent.role, agent.account.name).catch(() => null);
+    if (!agent.isOpen) return;
+    if (resolved) agent.setMcp(resolved.servers, this.optionalOnly(agent.role, resolved.unavailable));
+    this.launch(agent, null, "you");
   }
 
   // ---- notes ---------------------------------------------------------------
@@ -1201,13 +1255,12 @@ export class Orchestrator implements AgentHost {
     return w;
   }
 
-  /** The user starts a run under the open Master. */
+  /** The user starts a run under the open Master; without one, an idle Master is created for it. */
   async workflowStartRequest(name: string, input: string): Promise<{ runId: string }> {
     this.requireProject();
-    if (!this.master?.isOpen && this.masterStarting) await this.masterStarting.catch(() => {});
-    const master = this.master;
-    if (!master?.isOpen) throw new Error("Start a Master first: a workflow's agents run under it.");
-    const run = this.runs.start(this.workflowNamed(name), input, { agentId: null, name: "You" }, master);
+    const workflow = this.workflowNamed(name);
+    const master = await this.masterForRun();
+    const run = this.runs.start(workflow, input, { agentId: null, name: "You" }, master);
     return { runId: run.id };
   }
 
@@ -1311,7 +1364,7 @@ export class Orchestrator implements AgentHost {
   }
 
   /** Starts an agent. One whose role wants a worktree gets it first. */
-  private launch(agent: AgentSession, text: string, from: string) {
+  private launch(agent: AgentSession, text: string | null, from: string) {
     if (agent.role.isolation !== "worktree" || agent.info.branch) {
       this.startNow(agent, text, from);
       return;
@@ -1328,7 +1381,7 @@ export class Orchestrator implements AgentHost {
       });
   }
 
-  private startNow(agent: AgentSession, text: string, from: string) {
+  private startNow(agent: AgentSession, text: string | null, from: string) {
     this.addMemoryToStart(agent);
     this.addArtifactsToStart(agent);
     this.addWorkflowsToStart(agent);
@@ -1519,7 +1572,7 @@ export class Orchestrator implements AgentHost {
       return;
     }
     agent.moveToQueue(wait);
-    this.queue.push({ agent, account: entry.account, task: first.text, from: first.from });
+    this.queue.push({ agent, account: entry.account, task: first.text ?? "", from: first.from });
     this.refresh();
   }
 

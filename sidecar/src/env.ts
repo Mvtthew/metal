@@ -39,6 +39,8 @@ export function buildEnv(
     if (isBillingVariable(k) || k === "CLAUDE_CONFIG_DIR") throw new Error(`refusing to pass ${k} to an agent`);
     env[k] = v;
   }
+  // Fixed, not copied: Python must not leave __pycache__ folders in an agent's worktree.
+  env.PYTHONDONTWRITEBYTECODE = "1";
   return env;
 }
 

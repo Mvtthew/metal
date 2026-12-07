@@ -182,6 +182,38 @@ describe("read-only rules of the default roles", () => {
   });
 });
 
+describe("python is pre-approved for developer and tester only", () => {
+  const roles = loadRoles(null, { global: "/nonexistent" });
+  const ok = (role: string, command: string) => isPreApproved(roles.get(role)!.allowedTools, "Bash", { command }, cwd);
+
+  test("python3 and python with any arguments, including -c and -m", () => {
+    for (const role of ["developer", "tester"]) {
+      for (const command of ['python3 -c "import app; print(app.f(2))"', "python3 -m pytest -q", "python3 script.py --flag 1", "python -m unittest", "python x.py"]) {
+        expect(ok(role, command), `${role}: ${command}`).toBe(true);
+      }
+    }
+  });
+
+  test("the semicolon inside quotes is not an operator, but a live one is", () => {
+    expect(hasNoLiveOperator('python3 -c "import app; print(app.f(2))"')).toBe(true);
+    expect(hasNoLiveOperator("python3 -c 'a; b'")).toBe(true);
+    expect(hasNoLiveOperator("python3 -c import app; rm x")).toBe(false);
+  });
+
+  test("compound commands and rm still go to the inbox", () => {
+    for (const role of ["developer", "tester"]) {
+      for (const command of ["python3 x.py && rm -rf /", "python3 x.py; rm -rf /", "python3 x.py | tee out", "python3 x.py > out.txt", "python3 -c \"$(whoami)\"", "rm -rf __pycache__", "pythonx evil"]) {
+        expect(ok(role, command), `${role}: ${command}`).toBe(false);
+      }
+    }
+  });
+
+  test("reviewer is asked", () => {
+    expect(ok("reviewer", 'python3 -c "import app; print(app.f(2))"')).toBe(false);
+    expect(ok("reviewer", "python3 x.py")).toBe(false);
+  });
+});
+
 describe("file readers stay inside the working folder", () => {
   const rules = ["Bash(cat *)", "Bash(head *)", "Bash(tail *)", "Bash(od *)", "Bash(wc *)", "Bash(ls)", "Bash(ls *)", "Bash(git status)"];
   const ok = (command: string, dir = cwd) => isPreApproved(rules, "Bash", { command }, dir);

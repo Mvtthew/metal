@@ -4,8 +4,8 @@
 //                                       then fetch the returned sign-in address, following redirects: this plays the browser against a fake OAuth server
 //     [--secret <server>:<account>:<key>=<value>]  send mcp.secret.set right after the project is open
 //     [--mcp-only]                      do not message Master (use "-" as the message); exit once no server is being checked
-//     [--workflow <name>]               start that workflow as the user, with the message as its input. A Master is opened first
-//                                       (with a throwaway message), the run starts when it is idle, and the driver exits when the run ends
+//     [--workflow <name>]               start that workflow as the user, with the message as its input. The sidecar makes an idle Master
+//                                       for it when none is open; the driver exits when the run ends
 //     [--gate approve|reject]           answer every gate of the run (default approve)
 // Also prints note, task, worktree and workflow changes (lines starting with #).
 // Prints one line per event and exits when Master is idle again.
@@ -60,7 +60,6 @@ let lastMcp = "";
 let lastNotes = "";
 let lastArtifacts = "";
 let mcpChecking = false;
-let workflowStarted = false;
 const printedChanges = new Set<string>();
 const answeredGates = new Set<string>();
 let finish!: () => void;
@@ -79,14 +78,6 @@ function onEvent(e: any) {
       if (say && !said && e.agent.status === "running" && e.agent.role === say.split("=")[0]) {
         said = true;
         void call("agent.send", { agentId: e.agent.id, text: say.slice(say.indexOf("=") + 1) }).then((r) => console.log(`${stamp()}   (sent a message to ${e.agent.name}: ${r.ok ? "ok" : r.error})`));
-      }
-      if (e.agent.id === masterId && workflowName) {
-        // The Master only has to exist: once it is idle, the workflow starts and the run decides when we are done.
-        if (e.agent.status === "idle" && !workflowStarted) {
-          workflowStarted = true;
-          void startWorkflow();
-        } else if (e.agent.status === "error" || e.agent.status === "stopped") finish();
-        break;
       }
       if (e.agent.id === masterId && (e.agent.status === "idle" || e.agent.status === "error" || e.agent.status === "stopped")) finish();
       break;
@@ -200,7 +191,7 @@ function onRun(run: any) {
     if (step.status !== "gate" || answeredGates.has(key)) continue;
     answeredGates.add(key);
     void call("workflow.gate", { runId: run.id, stepId: step.id, approve: gateAnswer === "approve", note: "answered by the driver" }).then((r) =>
-      console.log(`${stamp()} # ${run.id} gate ${step.id} ${gateAnswer}: ${r.ok ? "sent" : r.error}`),
+      console.log(`${stamp()} # ${run.id} gate ${step.id}: ${gateAnswer === "approve" ? "approved" : "rejected"} (${r.ok ? "sent" : r.error})`),
     );
   }
   if (run.status === "running") return;
@@ -270,14 +261,18 @@ if (mcpOnly) {
   await child.exited;
   process.exit(0);
 }
-const sent = await call("master.send", { text: workflowName ? "Reply with the single word ready and do nothing else." : message });
-if (!sent.ok) {
-  console.error("master.send failed:", sent.error);
-  child.kill();
-  process.exit(1);
+if (workflowName) {
+  await startWorkflow();
+} else {
+  const sent = await call("master.send", { text: message });
+  if (!sent.ok) {
+    console.error("master.send failed:", sent.error);
+    child.kill();
+    process.exit(1);
+  }
+  masterId = sent.result.id;
+  names.set(sent.result.id, sent.result.name);
 }
-masterId = sent.result.id;
-names.set(sent.result.id, sent.result.name);
 await finished;
 console.log(`${stamp()} done: ${JSON.stringify(counts)}`);
 child.stdin.end();

@@ -314,9 +314,9 @@ pub fn worktree_footer(worktrees: &[Worktree]) -> String {
 }
 
 /// Width of the window outside the screen: the source list and Master's pane.
-const SIDE_PANES: f32 = 200. + 320.;
+pub(super) const SIDE_PANES: f32 = 200. + 320.;
 /// Padding of the screen on both sides, and the gap between board columns.
-const SCREEN_PADDING: f32 = 32.;
+pub(super) const SCREEN_PADDING: f32 = 32.;
 const BOARD_GAP: f32 = 12.;
 /// A board column narrower than this is not worth it; the columns go two to a row instead.
 const MIN_BOARD_COLUMN: f32 = 160.;
@@ -403,7 +403,7 @@ pub fn conflict_heading(writer: &str, updated_at: &str, now: i64) -> String {
 }
 
 /// Height of the window taken by the toolbar, the status bar and the padding of the screen.
-const WINDOW_CHROME: f32 = 120.;
+pub(super) const WINDOW_CHROME: f32 = 120.;
 const MIN_VERSION_HEIGHT: f32 = 80.;
 
 /// Most height one version block of the conflict panel may take: 40% of the pane.

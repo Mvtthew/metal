@@ -76,6 +76,8 @@ export interface AgentHost {
   agentClosed(agent: AgentSession, result: string): Promise<string> | void;
   /** An agent's turn ended (it is idle again, or closed). */
   turnEnded(agent: AgentSession): void;
+  /** Input arrived for a dormant agent (see AgentSpec.dormant): the host prepares it and starts its session. */
+  wakeRequested(agent: AgentSession): void;
   /** The memory and task tools. They throw an Error whose message is the tool's error text. */
   memoryRead(agent: AgentSession, scope: NoteScope, path: string): string;
   memoryWrite(agent: AgentSession, scope: NoteScope, path: string, content: string): string;
@@ -131,6 +133,11 @@ export interface AgentSpec {
   workflowStep?: string;
   /** A Master stays open between turns. Other agents finish after their task. */
   persistent: boolean;
+  /**
+   * The agent exists and is shown as idle, but its session is not opened: that happens when the first
+   * input arrives (see `wakeRequested`). Nothing is sent to the model before that.
+   */
+  dormant?: boolean;
   model: string;
 }
 
@@ -175,6 +182,7 @@ export class AgentSession {
   /** Lines added to the first message after the MCP notes: role memory, a worktree warning. */
   private startNotes: string[] = [];
   private readonly persistent: boolean;
+  private dormant: boolean;
 
   constructor(
     private host: AgentHost,
@@ -184,20 +192,21 @@ export class AgentSession {
     this.account = spec.account;
     this.parent = spec.parent;
     this.persistent = spec.persistent;
+    this.dormant = spec.dormant === true;
     this.finished = new Promise((r) => (this.resolveFinished = r));
     this.info = {
       id: spec.id,
       parentId: spec.parent?.info.id ?? null,
       role: spec.role.name,
       name: spec.name,
-      status: spec.heldNow !== undefined ? "held" : spec.queuedNow !== undefined ? "queued" : "starting",
+      status: this.dormant ? "idle" : spec.heldNow !== undefined ? "held" : spec.queuedNow !== undefined ? "queued" : "starting",
       account: spec.account.name,
       model: spec.model,
       effort: spec.role.effort,
       cwd: spec.cwd,
       depth: spec.depth,
       task: spec.task,
-      now: spec.heldNow ?? spec.queuedNow ?? "starting",
+      now: this.dormant ? "waiting for a message" : (spec.heldNow ?? spec.queuedNow ?? "starting"),
       sessionId: null,
       tools: [...spec.role.tools, ...spec.role.metalTools],
       branch: spec.branch ?? null,
@@ -208,6 +217,24 @@ export class AgentSession {
 
   get isOpen(): boolean {
     return !this.settled;
+  }
+
+  /** True for an agent whose session has not been opened and that waits for its first input. */
+  get isDormant(): boolean {
+    return this.dormant;
+  }
+
+  /** A dormant agent leaves that state: the host is about to open (or hold) its session. */
+  wake(now = "starting") {
+    if (!this.dormant) return;
+    this.dormant = false;
+    if (!this.settled) this.setStatus("starting", now);
+  }
+
+  /** An agent that waits for an MCP server before its session can open. */
+  hold(now: string) {
+    if (this.settled || this.started) return;
+    this.setStatus("held", now);
   }
 
   /** True while a call is blocked waiting for a child (spawn_agent, wait_agent). */
@@ -281,6 +308,8 @@ export class AgentSession {
     const options = this.buildOptions();
     this.q = query({ prompt: this.input, options });
     void this.pump(this.q);
+    // A dormant agent woken by an input has no first message: that input, held until now, is its first one.
+    if (firstMessage === null && this.held.length > 0) this.held[0] = this.firstMessage(this.held[0]!);
     if (firstMessage !== null) {
       const full = this.firstMessage(firstMessage);
       // The user's own message is shown as typed; the start notes go to the agent only.
@@ -315,6 +344,12 @@ export class AgentSession {
   private push(recordText: string, from: string, inputText: string) {
     if (this.settled) throw new Error(`${this.info.name} has finished`);
     this.record("user", recordText, { from });
+    if (this.dormant) {
+      const first = this.held.length === 0;
+      this.held.push(inputText);
+      if (first) this.host.wakeRequested(this);
+      return;
+    }
     if (!this.started) {
       this.held.push(inputText); // queued: recorded now, delivered when a slot frees; status stays queued
       return;
