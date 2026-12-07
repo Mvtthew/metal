@@ -618,7 +618,7 @@ impl AppView {
             .child(self.render_nav_item("nav-timeline", "Timeline", Screen::Timeline, 0, cx))
             .child(div().px_2().pt_2().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(muted).child("Knowledge"))
             .child(self.render_nav_item("nav-memory", "Memory", Screen::Memory, 0, cx))
-            .child(self.render_nav_item("nav-workflows", "Workflows", Screen::Workflows, self.workflows.gates_waiting(), cx))
+            .child(self.render_nav_item("nav-workflows", "Workflows", Screen::Workflows, self.workflows.badge_count(), cx))
             .child(div().px_2().pt_2().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(muted).child("Configure"))
             .child(self.render_nav_item("nav-registry", "Registry", Screen::Registry, 0, cx))
             .child(self.render_nav_item("nav-settings", "Settings", Screen::Settings, 0, cx))

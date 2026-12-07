@@ -1,9 +1,10 @@
 // Workflows: files that name steps (agent steps and approval gates) and which steps need which.
 // This file is pure: parsing and validation of a file, the decisions of the engine, and the texts
 // built from a run. The orchestrator (workflow-runs.ts) does the side effects.
+import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import type { Workflow, WorkflowItem, WorkflowRun, WorkflowRunStep, WorkflowSource, WorkflowStepDef, WorkflowStepStatus } from "./protocol";
+import type { Workflow, WorkflowItem, WorkflowReview, WorkflowRun, WorkflowRunStep, WorkflowSource, WorkflowStepDef, WorkflowStepStatus } from "./protocol";
 
 export const MAX_STEPS = 50;
 export const MAX_CHANGES = 100;
@@ -158,6 +159,71 @@ export function ancestors(steps: readonly Pick<WorkflowStepDef, "id" | "needs">[
   return out;
 }
 
+// ---- agent-written files and their review -----------------------------------
+
+/** The names agents give to the workflows they write. A hand-made file may use more (see `NAME`). */
+export const AGENT_WORKFLOW_NAME = /^[a-z0-9][a-z0-9-]{0,39}$/;
+
+/** One line saying what is wrong with a name for a new workflow, or null when it is fine. */
+export function checkWorkflowName(name: string): string | null {
+  return AGENT_WORKFLOW_NAME.test(name) ? null : `"${name}" is not a good workflow name: use 1 to 40 lowercase letters, digits and - , starting with a letter or digit.`;
+}
+
+/** The names workflow_read accepts: any name a file in the library can have. */
+export const isReadableName = (name: string): boolean => NAME.test(name);
+
+/** What is kept in state.db for a workflow an agent wrote and the user has not accepted. */
+export interface ReviewRow {
+  name: string;
+  /** Hash of the text the agent wrote. */
+  hash: string;
+  by: string;
+  agentId: string;
+  time: string;
+  isNew: boolean;
+  /** The text before the agent's first write that is still in review; null for a file the agent made. */
+  previous: string | null;
+}
+
+export const textHash = (text: string): string => createHash("sha256").update(text).digest("hex");
+
+/** The review a workflow shows: set while the file's text is the one the agent wrote. `text` is the project file, null when there is none. */
+export function reviewOf(row: ReviewRow | undefined, text: string | null): WorkflowReview | null {
+  if (!row || text === null || textHash(text) !== row.hash) return null;
+  return { by: row.by, agentId: row.agentId, time: row.time, isNew: row.isNew };
+}
+
+/** Names whose row no longer matches the file: it was changed by hand or removed, so it is the user's now. */
+export function staleReviews(rows: readonly ReviewRow[], textOf: (name: string) => string | null): string[] {
+  return rows.filter((r) => reviewOf(r, textOf(r.name)) === null).map((r) => r.name);
+}
+
+/**
+ * The row for an agent's write. While the workflow is already in review the oldest `previous` (the
+ * last text the user accepted) and the first write's `isNew` stay; `current` is the file before this write.
+ */
+export function nextReview(existing: ReviewRow | undefined, w: { name: string; text: string; by: string; agentId: string; time: string; current: string | null }): ReviewRow {
+  const previous = existing ? existing.previous : w.current;
+  return { name: w.name, hash: textHash(w.text), by: w.by, agentId: w.agentId, time: w.time, isNew: existing ? existing.isNew : w.current === null, previous };
+}
+
+/** What the file format is, for the descriptions of workflow_create and workflow_update. */
+export function workflowFormat(roles: readonly string[]): string {
+  return [
+    "File format (YAML): `description` (text) and `steps` (1 to 50). Each step has `id` (letters, digits, - and _), optional `title`, and either `role` plus `prompt` (an agent step) or `gate: approval` (waits for the user; `prompt` is then the text shown to them).",
+    "Optional per step: `needs` (list of step ids that must be done first; steps with no unmet needs run in parallel), `in_worktree_of` (id of an earlier step whose agent works on its own git branch: this step's agent works in that folder), `for_each` (id of an earlier agent step that reports items: this step then runs once per item, one agent each).",
+    "A step's agent gets its prompt, the run's input and the results of the steps it needs. Unknown keys, unknown ids and circular needs are refused.",
+    `Roles that exist: ${roles.join(", ") || "none"}.`,
+    "Example:",
+    "description: Find, fix, check.",
+    "steps:",
+    "  - {id: find, role: explorer, prompt: List the files with lint warnings.}",
+    "  - {id: ok, gate: approval, needs: [find], prompt: Check the list.}",
+    "  - {id: fix, role: developer, prompt: Fix the warnings in the file named as the item., needs: [ok], for_each: find}",
+    "  - {id: test, role: tester, prompt: Run the checks., needs: [fix]}",
+  ].join("\n");
+}
+
 // ---- the library ------------------------------------------------------------
 
 /** The folder of the project's workflows. */
@@ -165,12 +231,12 @@ export function projectWorkflowsDir(project: string): string {
   return join(project, ".metal", "workflows");
 }
 
-function readLayer(dir: string, source: WorkflowSource, roles: ReadonlySet<string>): Workflow[] {
+function readLayer(dir: string, source: WorkflowSource, roles: ReadonlySet<string>, reviews?: ReadonlyMap<string, ReviewRow>): Workflow[] {
   if (!existsSync(dir)) return [];
   const out: Workflow[] = [];
   for (const file of readdirSync(dir).filter((f) => f.endsWith(".yaml")).sort()) {
     const name = file.slice(0, -".yaml".length);
-    const bad = (error: string): Workflow => ({ name, source, description: "", steps: [], error });
+    const bad = (error: string, review: WorkflowReview | null = null): Workflow => ({ name, source, description: "", steps: [], error, review });
     if (!NAME.test(name)) {
       out.push(bad("the file name may have letters, digits, - and _ only"));
       continue;
@@ -182,16 +248,29 @@ function readLayer(dir: string, source: WorkflowSource, roles: ReadonlySet<strin
       out.push(bad(`could not read the file: ${(e as Error).message.split("\n")[0]}`));
       continue;
     }
+    const review = reviews ? reviewOf(reviews.get(name), text) : null;
     const parsed = parseWorkflow(text, roles);
-    out.push(parsed.ok ? { name, source, description: parsed.description, steps: parsed.steps, error: null } : bad(parsed.error));
+    out.push(parsed.ok ? { name, source, description: parsed.description, steps: parsed.steps, error: null, review } : bad(parsed.error, review));
   }
   return out;
 }
 
-/** The global folder, then the project folder; a project file replaces the global one of the same name, valid or not. Sorted by name. */
-export function loadWorkflows(globalDir: string, projectDir: string | null, roles: ReadonlySet<string>): Workflow[] {
+/** The text of the project's file of that name, or null when there is none. */
+export function readProjectWorkflow(projectDir: string, name: string): string | null {
+  try {
+    return readFileSync(join(projectWorkflowsDir(projectDir), `${name}.yaml`), "utf8");
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The global folder, then the project folder; a project file replaces the global one of the same name, valid or not.
+ * Sorted by name. `reviews` are the stored rows of files agents wrote: a project file whose text still matches one shows it.
+ */
+export function loadWorkflows(globalDir: string, projectDir: string | null, roles: ReadonlySet<string>, reviews?: ReadonlyMap<string, ReviewRow>): Workflow[] {
   const byName = new Map<string, Workflow>();
-  const layers = [readLayer(globalDir, "global", roles), projectDir ? readLayer(projectWorkflowsDir(projectDir), "project", roles) : []];
+  const layers = [readLayer(globalDir, "global", roles), projectDir ? readLayer(projectWorkflowsDir(projectDir), "project", roles, reviews) : []];
   for (const layer of layers) for (const w of layer) byName.set(w.name, w);
   return [...byName.values()].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 }
@@ -385,11 +464,13 @@ export function runStatusText(run: WorkflowRun, results: ReadonlyMap<string, str
   return lines.join("\n");
 }
 
-/** workflow_list: one block per valid workflow. */
+/** workflow_list: one block per valid workflow; one an agent wrote that the user has not accepted is marked. */
 export function workflowListText(workflows: readonly Workflow[]): string {
   const valid = workflows.filter((w) => !w.error);
   if (!valid.length) return "There are no workflows.";
-  return valid.map((w) => `${w.name} (${w.source})${w.description ? `: ${w.description}` : ""}\n  Steps: ${w.steps.map((s) => s.title).join(" > ")}`).join("\n");
+  return valid
+    .map((w) => `${w.name} (${w.source})${w.review ? " (waiting for the user's approval)" : ""}${w.description ? `: ${w.description}` : ""}\n  Steps: ${w.steps.map((s) => s.title).join(" > ")}`)
+    .join("\n");
 }
 
 /** The items of a step that is being stopped: the ones not closed yet become stopped. */

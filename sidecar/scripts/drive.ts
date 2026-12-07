@@ -158,7 +158,7 @@ function onEvent(e: any) {
       break;
     }
     case "workflows.updated":
-      console.log(`${stamp()} # workflows ${e.workflows.length}: ${e.workflows.map((w: any) => `${w.name} (${w.source}${w.error ? `, INVALID: ${w.error}` : `, ${w.steps.length} steps`})`).join("; ")}`);
+      console.log(`${stamp()} # workflows ${e.workflows.length}: ${e.workflows.map((w: any) => `${w.name} (${w.source}${w.error ? `, INVALID: ${w.error}` : `, ${w.steps.length} steps`}${w.review ? `, IN REVIEW: ${w.review.isNew ? "written" : "changed"} by ${w.review.by}` : ""})`).join("; ")}`);
       break;
     case "workflow.updated":
       onRun(e.run);

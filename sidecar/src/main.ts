@@ -70,6 +70,8 @@ async function dispatch(req: Request): Promise<unknown> {
       return orchestrator.workflowGateRequest(req.params.runId, req.params.stepId, req.params.approve, req.params.note);
     case "workflows.refresh":
       return orchestrator.workflowsRefresh();
+    case "workflow.review":
+      return orchestrator.workflowReviewRequest(req.params.name, req.params.approve);
   }
 }
 

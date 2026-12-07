@@ -157,6 +157,12 @@ test("every protocol fixture parses", () => {
   const gate = Request.parse(read("request.workflow_gate.json"));
   if (gate.method !== "workflow.gate") throw new Error("wrong request");
   expect(gate.params).toMatchObject({ runId: "w1", stepId: "approve", approve: false });
+  const review = Event.parse(read("event.workflows_updated.review.json"));
+  if (review.event !== "workflows.updated") throw new Error("wrong event");
+  expect(review.workflows.map((w) => w.review?.isNew ?? null)).toEqual([true, false, null]);
+  const decision = Request.parse(read("request.workflow_review.json"));
+  if (decision.method !== "workflow.review") throw new Error("wrong request");
+  expect(decision.params).toEqual({ name: "lint-sweep", approve: true });
   const cancelled = Event.parse(read("event.approval_resolved_cancelled.json"));
   if (cancelled.event !== "approval.resolved") throw new Error("wrong event");
   expect(cancelled.approval.status).toBe("cancelled");
@@ -176,9 +182,8 @@ test("every protocol fixture parses", () => {
 test("only master and leader have the workflow tools", () => {
   const roles = loadRoles(null, { global: "/nonexistent" });
   for (const role of roles.values()) {
-    const has = ["workflow_list", "workflow_run", "workflow_status"].map((t) => (role.metalTools as string[]).includes(t));
-    expect(has, role.name).toEqual(["master", "leader"].includes(role.name) ? [true, true, true] : [false, false, false]);
-    expect(role.metalTools.includes("workflow_create" as never), role.name).toBe(false);
+    const has = ["workflow_list", "workflow_read", "workflow_create", "workflow_update", "workflow_run", "workflow_status"].map((t) => (role.metalTools as string[]).includes(t));
+    expect(has, role.name).toEqual(Array(6).fill(["master", "leader"].includes(role.name)));
   }
 });
 

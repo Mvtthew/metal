@@ -7,7 +7,7 @@ import { clip, isPreApproved, summarizeCall } from "./permissions";
 import type { AgentEvent, AgentInfo, AgentStatus, ArtifactKind, EventKind, NoteScope, TaskStatus } from "./protocol";
 import type { Role } from "./roles";
 import { unavailableNote } from "./mcp";
-import { MAX_ITEM_CHARS, MAX_ITEMS } from "./workflow";
+import { MAX_ITEM_CHARS, MAX_ITEMS, workflowFormat } from "./workflow";
 
 /** Push-style async iterable used as the session's prompt. */
 export class InputQueue implements AsyncIterable<SDKUserMessage> {
@@ -91,8 +91,16 @@ export interface AgentHost {
   taskList(agent: AgentSession, status: TaskStatus | undefined): string;
   /** The workflow tools. They throw an Error whose message is the tool's error text. */
   workflowList(agent: AgentSession): string;
+  /** The text of a workflow file, with a first line saying where it is. */
+  workflowRead(agent: AgentSession, name: string): string;
+  /** Writes the project's file after validating it; the user approves it before its first run. Returns the line for the tool result. */
+  workflowWrite(agent: AgentSession, mode: "create" | "update", name: string, yaml: string): string;
+  /** The names of the loaded roles, for the description of the tools that write workflows. */
+  roleNames(): string[];
   /** Starts a run with `agent` as the parent of its agents and returns what to wait for. */
   workflowStart(agent: AgentSession, name: string, input: string): Waitable;
+  /** The workflow_run call: like `workflowStart`, but a workflow the user has not approved yet first waits for their approval. */
+  workflowRun(agent: AgentSession, name: string, input: string): Promise<Waitable>;
   workflowStatus(agent: AgentSession, runId: string): string;
   workflowWaitable(agent: AgentSession, runId: string): Waitable;
   /** The agent of a source step reports its items. Throws an Error whose message is the tool's error text. Returns the line for the tool result. */
@@ -539,6 +547,33 @@ export class AgentSession {
         tool("workflow_list", "List the workflows you can run with workflow_run: name, where it comes from, what it is for and its steps.", {}, () => guarded("workflow_list", () => this.host.workflowList(this)), PARALLEL),
       );
     }
+    if (has("workflow_read")) {
+      tools.push(
+        tool(
+          "workflow_read",
+          "Read the text of a workflow file as it is (the project's file, else the global one). The first line says which. Use it to see the form before you write one.",
+          { name: z.string().describe("Workflow name from workflow_list") },
+          (args) => guarded("workflow_read", () => this.host.workflowRead(this, args.name)),
+          PARALLEL,
+        ),
+      );
+    }
+    for (const mode of ["create", "update"] as const) {
+      if (!has(`workflow_${mode}`)) continue;
+      const what =
+        mode === "create"
+          ? "Write a new workflow as .metal/workflows/<name>.yaml in the project. Refused when the project already has one of that name (use workflow_update). A global workflow of that name is overridden by it."
+          : "Replace the text of the project's workflow of that name. Refused when the project has none (for a global one, workflow_create makes a project copy that overrides it).";
+      tools.push(
+        tool(
+          `workflow_${mode}`,
+          `${what} The file is checked first; when it is not valid nothing is written and the error says what to fix. The user must approve the workflow before its first run; workflow_run then asks them. Write a workflow only for steps worth repeating.\n${workflowFormat(this.host.roleNames())}`,
+          { name: z.string().describe("Lowercase letters, digits and -, at most 40 characters, for example lint-sweep"), yaml: z.string().describe("The whole text of the file") },
+          (args) => guarded(`workflow_${mode}`, () => this.host.workflowWrite(this, mode, args.name.trim(), args.yaml)),
+          PARALLEL,
+        ),
+      );
+    }
     if (has("workflow_run")) {
       tools.push(
         tool(
@@ -547,7 +582,7 @@ export class AgentSession {
           { name: z.string().describe("Workflow name from workflow_list"), input: z.string().optional().describe("Free text the steps get as input for this run: the goal, the task, what to look at") },
           async (args) => {
             try {
-              return text(await this.awaitTarget(this.host.workflowStart(this, args.name.trim(), args.input ?? "")));
+              return text(await this.awaitTarget(await this.host.workflowRun(this, args.name.trim(), args.input ?? "")));
             } catch (e) {
               return { ...text(`workflow_run failed: ${(e as Error).message}`), isError: true };
             }

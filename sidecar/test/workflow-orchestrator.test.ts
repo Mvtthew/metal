@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AgentSession } from "../src/agent";
@@ -988,4 +988,235 @@ test("a status text shows K of N items done; a workflow can have two for_each st
   expect(text).toContain("- Fix (fix, dev): running, 1 of 2 items done");
   expect(text).toContain("- Doc (doc, other): running, 0 of 2 items done");
   expect(step("doc").items).toHaveLength(2); // both start from the same report
+});
+
+// ---- workflows written by agents ---------------------------------------------
+
+const V1 = "description: First.\nsteps:\n  - {id: a, role: checker, prompt: one}\n";
+const V2 = "description: Second.\nsteps:\n  - {id: a, role: checker, prompt: one}\n  - {id: b, role: checker, prompt: two, needs: [a]}\n";
+const V3 = "description: Third.\nsteps:\n  - {id: c, role: other, prompt: three}\n";
+const file = (name: string) => join(project, ".metal", "workflows", `${name}.yaml`);
+const library = (name: string) => o.snapshot().workflows.find((w) => w.name === name);
+const reviewRows = () => ((o as any).store.loadWorkflowReviews() as { name: string; previous: string | null; isNew: boolean }[]);
+const pendingApprovals = () => o.snapshot().approvals.filter((a) => a.status === "pending");
+const libraryEvents = () => events.filter((e) => e.event === "workflows.updated").length;
+
+test("workflow_create writes the project file, lists it in review and logs it", async () => {
+  await open();
+  const boss = caller();
+  const before = libraryEvents();
+  expect(o.workflowWrite(boss, "create", "lint", V2)).toBe("Saved lint (2 steps). The user must approve it before its first run; workflow_run will ask them.");
+  expect(readFileSync(file("lint"), "utf8")).toBe(V2);
+  expect(library("lint")).toMatchObject({ source: "project", error: null, review: { by: "Boss", agentId: "a0", isNew: true } });
+  expect(libraryEvents()).toBe(before + 1);
+  expect(o.workflowList(boss)).toContain("lint (project) (waiting for the user's approval): Second.");
+  expect(o.snapshot().messages.map((m) => m.text)).toContain("Boss created workflow lint");
+  expect(reviewRows()).toMatchObject([{ name: "lint", isNew: true, previous: null }]);
+  // Text without a final newline is saved with one; the global file of that name is overridden and the answer says so.
+  globalFile("shared", V1);
+  o.workflowsRefresh();
+  expect(o.workflowWrite(boss, "create", "shared", V1.trimEnd())).toContain("It overrides the global workflow named shared.");
+  expect(readFileSync(file("shared"), "utf8")).toBe(V1);
+  expect(library("shared")).toMatchObject({ source: "project", review: { isNew: true } });
+});
+
+test("workflow_create refuses a bad name, and invalid yaml writes nothing with the reason", async () => {
+  await open();
+  const boss = caller();
+  expect(() => o.workflowWrite(boss, "create", "Bad Name", V1)).toThrow(/not a good workflow name/);
+  expect(() => o.workflowWrite(boss, "create", "x", "steps:\n  - {id: a, role: ghost, prompt: p}\n")).toThrow('the workflow is not valid, nothing was written: steps[0].role: there is no role "ghost"');
+  expect(() => o.workflowWrite(boss, "create", "x", "steps: []\n")).toThrow(/needs 1 to 50 steps/);
+  expect(() => o.workflowWrite(boss, "create", "x", "{ not: [yaml")).toThrow(/not valid YAML/);
+  expect(existsSync(file("x"))).toBe(false);
+  expect(o.snapshot().workflows).toEqual([]);
+  expect(reviewRows()).toEqual([]);
+  // An update that is invalid leaves the file and its review as they were.
+  projectFile("keep", V1);
+  o.workflowsRefresh();
+  expect(() => o.workflowWrite(boss, "update", "keep", "steps: nope\n")).toThrow(/steps: must be a list/);
+  expect(readFileSync(file("keep"), "utf8")).toBe(V1);
+  expect(reviewRows()).toEqual([]);
+});
+
+test("workflow_create over an existing project file is refused; workflow_update needs a project file", async () => {
+  projectFile("mine", V1);
+  globalFile("theirs", V1);
+  await open();
+  const boss = caller();
+  expect(() => o.workflowWrite(boss, "create", "mine", V2)).toThrow('the project already has a workflow named "mine". Use workflow_update to change it.');
+  expect(readFileSync(file("mine"), "utf8")).toBe(V1);
+  expect(library("mine")!.review ?? null).toBeNull();
+  expect(() => o.workflowWrite(boss, "update", "theirs", V2)).toThrow('"theirs" is a global workflow; workflow_create makes a project copy that overrides it.');
+  expect(existsSync(file("theirs"))).toBe(false);
+  expect(() => o.workflowWrite(boss, "update", "nothing", V2)).toThrow(/there is no workflow named "nothing" to update/);
+});
+
+test("workflow_read gives the file with a first line saying where it is from", async () => {
+  projectFile("mine", V1);
+  globalFile("theirs", V2);
+  await open();
+  const boss = caller();
+  expect(o.workflowRead(boss, "mine")).toBe(`Project workflow mine (.metal/workflows/mine.yaml):\n\n${V1}`);
+  expect(o.workflowRead(boss, "theirs")).toMatch(new RegExp(`^Global workflow theirs[^\\n]*\\n\\n${V2.slice(0, 20)}`));
+  expect(() => o.workflowRead(boss, "ghost")).toThrow(/there is no workflow named "ghost"/);
+  expect(() => o.workflowRead(boss, "../secret")).toThrow(/is not a workflow name/);
+});
+
+test("two updates in a row keep the oldest previous text; rejecting restores the one the user had", async () => {
+  projectFile("w", V1);
+  await open();
+  const boss = caller();
+  o.workflowWrite(boss, "update", "w", V2);
+  expect(o.snapshot().messages.map((m) => m.text)).toContain("Boss changed workflow w");
+  expect(reviewRows()).toMatchObject([{ name: "w", isNew: false, previous: V1 }]);
+  o.workflowWrite(boss, "update", "w", V3);
+  expect(reviewRows()).toMatchObject([{ name: "w", isNew: false, previous: V1 }]); // not V2
+  expect(library("w")).toMatchObject({ description: "Third.", review: { by: "Boss", isNew: false } });
+  expect(o.workflowReviewRequest("w", false)).toBeNull();
+  expect(readFileSync(file("w"), "utf8")).toBe(V1);
+  expect(library("w")).toMatchObject({ description: "First.", review: null });
+  expect(reviewRows()).toEqual([]);
+  expect(libraryEvents()).toBeGreaterThan(0);
+});
+
+test("a second write to a new workflow keeps it new: rejecting deletes the file", async () => {
+  await open();
+  const boss = caller();
+  o.workflowWrite(boss, "create", "fresh", V1);
+  o.workflowWrite(boss, "update", "fresh", V2);
+  expect(reviewRows()).toMatchObject([{ name: "fresh", isNew: true, previous: null }]);
+  o.workflowReviewRequest("fresh", false);
+  expect(existsSync(file("fresh"))).toBe(false);
+  expect(library("fresh")).toBeUndefined();
+  expect(reviewRows()).toEqual([]);
+});
+
+test("workflow.review approve ends the review and sends the library; the file stays", async () => {
+  await open();
+  const boss = caller();
+  o.workflowWrite(boss, "create", "lint", V1);
+  const before = libraryEvents();
+  expect(o.workflowReviewRequest("lint", true)).toBeNull();
+  expect(library("lint")).toMatchObject({ error: null, review: null });
+  expect(readFileSync(file("lint"), "utf8")).toBe(V1);
+  expect(reviewRows()).toEqual([]);
+  expect(libraryEvents()).toBe(before + 1);
+  const last = events.filter((e) => e.event === "workflows.updated").at(-1) as any;
+  expect(last.workflows.find((w: any) => w.name === "lint").review).toBeNull();
+  // Not in review any more, or never was: refused.
+  expect(() => o.workflowReviewRequest("lint", true)).toThrow(/not waiting for your approval/);
+  expect(() => o.workflowReviewRequest("ghost", false)).toThrow(/not waiting for your approval/);
+});
+
+test("workflow.review reject of a new workflow deletes the file, and the global one it overrode shows again", async () => {
+  globalFile("lint", V1);
+  await open();
+  const boss = caller();
+  o.workflowWrite(boss, "create", "lint", V2);
+  expect(library("lint")).toMatchObject({ source: "project", description: "Second." });
+  o.workflowReviewRequest("lint", false);
+  expect(existsSync(file("lint"))).toBe(false);
+  expect(library("lint")).toMatchObject({ source: "global", description: "First.", review: null });
+});
+
+test("a hand edit of the file drops the review, and so does removing it", async () => {
+  await open();
+  const boss = caller();
+  o.workflowWrite(boss, "create", "lint", V1);
+  o.workflowWrite(boss, "create", "gone", V1);
+  writeFileSync(file("lint"), V3);
+  rmSync(file("gone"));
+  o.workflowsRefresh();
+  expect(library("lint")).toMatchObject({ description: "Third.", review: null });
+  expect(library("gone")).toBeUndefined();
+  expect(reviewRows()).toEqual([]);
+  expect(() => o.workflowReviewRequest("lint", false)).toThrow(/not waiting for your approval/);
+  expect(readFileSync(file("lint"), "utf8")).toBe(V3);
+  // A write after the user's edit starts from the user's text.
+  o.workflowWrite(boss, "update", "lint", V2);
+  expect(reviewRows()).toMatchObject([{ name: "lint", isNew: false, previous: V3 }]);
+  // The folder watcher notices an edit by hand without a refresh.
+  writeFileSync(file("lint"), V1);
+  await waitFor("the review to drop", () => library("lint")?.review === null);
+});
+
+test("workflow.start by the user approves a workflow in review and starts the run", async () => {
+  await open();
+  const boss = caller();
+  o.workflowWrite(boss, "create", "lint", V1);
+  expect(library("lint")!.review).not.toBeNull();
+  const { runId } = await o.workflowStartRequest("lint", "go");
+  expect(runId).toBe("w1");
+  expect(library("lint")!.review).toBeNull();
+  expect(reviewRows()).toEqual([]);
+  expect(run().status).toBe("running");
+  await agentOf("a");
+});
+
+test("workflow_run by an agent on a workflow in review raises an approval; Allow approves it and the run starts", async () => {
+  await open();
+  const boss = caller();
+  o.workflowWrite(boss, "create", "lint", V1);
+  const pending = o.workflowRun(boss, "lint", "the input");
+  const [approval] = await waitFor("the approval", () => pendingApprovals().length > 0 && pendingApprovals());
+  expect(approval).toMatchObject({ agentId: "a0", agentName: "Boss", tool: "workflow_run", summary: "Run workflow lint", reason: "Boss wrote this workflow and you have not approved it yet." });
+  expect(boss.info.status).toBe("needs_approval");
+  expect(o.snapshot().workflowRuns).toEqual([]);
+  o.resolveApproval(approval!.id, "allow");
+  const waitable = await pending;
+  expect(boss.info.status).not.toBe("needs_approval");
+  expect(library("lint")!.review).toBeNull();
+  expect(reviewRows()).toEqual([]);
+  expect(run()).toMatchObject({ id: "w1", name: "lint", input: "the input", startedBy: { agentId: "a0" } });
+  expect(o.snapshot().approvals.map((a) => a.status)).toEqual(["allowed"]);
+  const waiting = (boss as any).awaitTarget(waitable) as Promise<string>;
+  await end(await agentOf("a"), "done", "linted");
+  expect(await waiting).toContain("## a\nlinted");
+  // Workflow already approved: no second approval.
+  await o.workflowRun(boss, "lint", "");
+  expect(o.snapshot().approvals).toHaveLength(1);
+});
+
+test("workflow_run: Allow always is no more than Allow; Deny leaves the workflow in review and starts nothing", async () => {
+  await open();
+  const boss = caller();
+  o.workflowWrite(boss, "create", "lint", V1);
+  const denied = o.workflowRun(boss, "lint", "");
+  const [first] = await waitFor("the approval", () => pendingApprovals().length > 0 && pendingApprovals());
+  o.resolveApproval(first!.id, "deny");
+  const waitable = await denied;
+  expect(await waitable.finished).toBe("The user did not approve workflow lint.");
+  expect(library("lint")!.review).not.toBeNull();
+  expect(o.snapshot().workflowRuns).toEqual([]);
+  expect(o.snapshot().approvals.map((a) => a.status)).toEqual(["denied"]);
+  expect(boss.info.status).not.toBe("needs_approval");
+  // Asking again asks again; always-allow starts the run and adds no rule for the role.
+  const again = o.workflowRun(boss, "lint", "");
+  const [second] = await waitFor("the second approval", () => pendingApprovals().length > 0 && pendingApprovals());
+  o.resolveApproval(second!.id, "allow_always");
+  await again;
+  expect(run().id).toBe("w1");
+  expect((o as any).runtimeRules.size).toBe(0);
+});
+
+test("workflow_run waiting for approval resolves when the user approves or rejects the workflow on the Workflows screen", async () => {
+  await open();
+  const boss = caller();
+  o.workflowWrite(boss, "create", "lint", V1);
+  const viaScreen = o.workflowRun(boss, "lint", "");
+  await waitFor("the approval", () => pendingApprovals().length > 0);
+  o.workflowReviewRequest("lint", true);
+  expect(pendingApprovals()).toEqual([]);
+  await viaScreen;
+  expect(run().name).toBe("lint");
+  expect(o.snapshot().approvals.map((a) => a.status)).toEqual(["allowed"]);
+
+  o.workflowWrite(boss, "create", "other", V1);
+  const rejected = o.workflowRun(boss, "other", "").catch((e) => (e as Error).message);
+  await waitFor("the second approval", () => pendingApprovals().length > 0);
+  o.workflowReviewRequest("other", false);
+  expect(pendingApprovals()).toEqual([]);
+  expect(await rejected).toBe("the user rejected workflow other.");
+  expect(o.snapshot().approvals.map((a) => a.status)).toEqual(["allowed", "cancelled"]);
+  expect(o.snapshot().workflowRuns).toHaveLength(1);
 });

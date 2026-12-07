@@ -6,6 +6,7 @@ import type { WorkflowRun, WorkflowStepStatus } from "../src/protocol";
 import {
   ancestors,
   checkItems,
+  checkWorkflowName,
   cutWithNote,
   decide,
   failureNote,
@@ -17,6 +18,13 @@ import {
   itemsResult,
   itemsSection,
   loadWorkflows,
+  nextReview,
+  reviewOf,
+  staleReviews,
+  textHash,
+  workflowFormat,
+  workflowListText,
+  type ReviewRow,
   MAX_ITEM_CHARS,
   MAX_ITEMS,
   newItems,
@@ -443,5 +451,74 @@ describe("for_each", () => {
     expect(out.steps[0]).toMatchObject({ status: "stopped", endedAt: "now" });
     expect(out.steps[0]!.items!.map((i) => i.status)).toEqual(["done", "stopped", "stopped"]);
     expect(out.steps[1]!.items).toBeNull();
+  });
+});
+
+describe("agent-written workflows", () => {
+  test("checkWorkflowName: lowercase letters, digits and -, 1 to 40, starting with a letter or digit", () => {
+    for (const ok of ["a", "lint-sweep", "9-lives", "a".repeat(40)]) expect(checkWorkflowName(ok), ok).toBeNull();
+    for (const bad of ["", "Lint", "-x", "a_b", "a b", "a.b", "../x", "a/b", "a".repeat(41)]) expect(checkWorkflowName(bad), bad).toContain("is not a good workflow name");
+  });
+
+  const row = (text: string, extra: Partial<ReviewRow> = {}): ReviewRow => ({ name: "w", hash: textHash(text), by: "Master", agentId: "a1", time: "t1", isNew: true, previous: null, ...extra });
+
+  test("reviewOf: in review only while the file's hash equals the stored one", () => {
+    expect(reviewOf(row("one"), "one")).toEqual({ by: "Master", agentId: "a1", time: "t1", isNew: true });
+    expect(reviewOf(row("one"), "one edited")).toBeNull();
+    expect(reviewOf(row("one"), null)).toBeNull();
+    expect(reviewOf(undefined, "one")).toBeNull();
+  });
+
+  test("staleReviews names the rows whose file was changed or removed", () => {
+    const files: Record<string, string> = { a: "text a", b: "changed by hand" };
+    const rows = [row("text a", { name: "a" }), row("text b", { name: "b" }), row("text c", { name: "c" })];
+    expect(staleReviews(rows, (n) => files[n] ?? null)).toEqual(["b", "c"]);
+  });
+
+  test("nextReview keeps the oldest previous text and the first isNew while in review", () => {
+    const w = { name: "w", by: "Leader #1", agentId: "a2", time: "t2" };
+    const first = nextReview(undefined, { ...w, text: "v2", current: "v1" });
+    expect(first).toMatchObject({ isNew: false, previous: "v1", hash: textHash("v2"), by: "Leader #1" });
+    const second = nextReview(first, { ...w, text: "v3", current: "v2", time: "t3" });
+    expect(second).toMatchObject({ isNew: false, previous: "v1", hash: textHash("v3"), time: "t3" });
+    const made = nextReview(undefined, { ...w, text: "v1", current: null });
+    expect(made).toMatchObject({ isNew: true, previous: null });
+    expect(nextReview(made, { ...w, text: "v2", current: "v1" })).toMatchObject({ isNew: true, previous: null });
+  });
+
+  test("loadWorkflows shows the review of a project file that matches, never of a global one", () => {
+    const base = mkdtempSync(join(tmpdir(), "metal-wf-review-"));
+    const globalDir = join(base, "global");
+    const project = join(base, "project");
+    mkdirSync(globalDir);
+    mkdirSync(join(project, ".metal", "workflows"), { recursive: true });
+    const text = "steps:\n  - {id: a, role: dev, prompt: p}\n";
+    writeFileSync(join(globalDir, "g.yaml"), text);
+    writeFileSync(join(project, ".metal", "workflows", "p.yaml"), text);
+    writeFileSync(join(project, ".metal", "workflows", "edited.yaml"), `${text}# by hand\n`);
+    const rows = new Map([
+      ["g", row(text, { name: "g" })],
+      ["p", row(text, { name: "p" })],
+      ["edited", row(text, { name: "edited" })],
+    ]);
+    const list = loadWorkflows(globalDir, project, new Set(["dev"]), rows);
+    expect(list.map((w) => [w.name, w.review?.by ?? null])).toEqual([["edited", null], ["g", null], ["p", "Master"]]);
+    expect(loadWorkflows(globalDir, project, new Set(["dev"])).every((w) => w.review === null)).toBe(true);
+  });
+
+  test("workflow_list marks a workflow waiting for approval", () => {
+    const step = { id: "a", title: "A", kind: "agent" as const, role: "dev", prompt: "p", needs: [], inWorktreeOf: null, forEach: null };
+    const w = { name: "x", source: "project" as const, description: "Does x.", steps: [step], error: null };
+    expect(workflowListText([w])).toBe("x (project): Does x.\n  Steps: A");
+    expect(workflowListText([{ ...w, review: { by: "Master", agentId: "a1", time: "t", isNew: true } }])).toBe("x (project) (waiting for the user's approval): Does x.\n  Steps: A");
+  });
+
+  test("the example in the tool description is a valid workflow", () => {
+    const text = workflowFormat(["explorer", "developer", "tester"]);
+    expect(text).toContain("Roles that exist: explorer, developer, tester.");
+    const example = text.slice(text.indexOf("description: Find, fix, check."));
+    const parsed = parseWorkflow(example, new Set(["explorer", "developer", "tester"]));
+    expect(parsed).toMatchObject({ ok: true });
+    expect(parsed.ok && parsed.steps.map((s) => s.id)).toEqual(["find", "ok", "fix", "test"]);
   });
 });

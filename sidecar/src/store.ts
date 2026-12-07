@@ -7,6 +7,7 @@ import type { ArtifactAccessRow, ArtifactRow } from "./artifacts";
 import type { AccessRow, NoteVersionRow } from "./memory";
 import type { AgentEvent, AgentInfo, Approval, Message, Question, WorkflowRun } from "./protocol";
 import type { StoredTask } from "./tasks";
+import type { ReviewRow } from "./workflow";
 
 /** A worktree the sidecar made. Kept across runs; whether it still exists is checked against git. */
 export interface WorktreeRow {
@@ -51,6 +52,7 @@ export class Store {
       CREATE INDEX IF NOT EXISTS artifact_access_name ON artifact_access (name);
       CREATE TABLE IF NOT EXISTS tasks (id INTEGER PRIMARY KEY, owner_run TEXT, data TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS workflow_runs (number INTEGER PRIMARY KEY, id TEXT NOT NULL, status TEXT NOT NULL, data TEXT NOT NULL, results TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS workflow_reviews (name TEXT PRIMARY KEY, hash TEXT NOT NULL, by TEXT NOT NULL, agent_id TEXT NOT NULL, time TEXT NOT NULL, is_new INTEGER NOT NULL, previous TEXT);
       CREATE TABLE IF NOT EXISTS worktrees (branch TEXT PRIMARY KEY, path TEXT NOT NULL, base TEXT NOT NULL, agent TEXT NOT NULL, run_id TEXT NOT NULL, agent_id TEXT NOT NULL);
     `);
     const n = (this.db.query("SELECT COUNT(*) AS n FROM runs").get() as { n: number }).n;
@@ -200,6 +202,22 @@ export class Store {
       this.db.query("UPDATE workflow_runs SET status = ?, data = ? WHERE number = ?").run(run.status, JSON.stringify(run), run.number);
     }
     return rows.length;
+  }
+
+  /** A workflow an agent wrote that the user has not accepted; replaces the row of that name. */
+  saveWorkflowReview(r: ReviewRow) {
+    this.db
+      .query("INSERT OR REPLACE INTO workflow_reviews (name, hash, by, agent_id, time, is_new, previous) VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run(r.name, r.hash, r.by, r.agentId, r.time, r.isNew ? 1 : 0, r.previous);
+  }
+
+  loadWorkflowReviews(): ReviewRow[] {
+    const rows = this.db.query("SELECT name, hash, by, agent_id, time, is_new, previous FROM workflow_reviews ORDER BY name").all() as any[];
+    return rows.map((r) => ({ name: r.name, hash: r.hash, by: r.by, agentId: r.agent_id, time: r.time, isNew: r.is_new === 1, previous: r.previous }));
+  }
+
+  deleteWorkflowReview(name: string) {
+    this.db.query("DELETE FROM workflow_reviews WHERE name = ?").run(name);
   }
 
   close() {

@@ -354,6 +354,17 @@ export const WorkflowStepDef = z.object({
 });
 export type WorkflowStepDef = z.infer<typeof WorkflowStepDef>;
 
+/** A workflow file an agent wrote and the user has not accepted yet. */
+export const WorkflowReview = z.object({
+  /** Display name of the agent that wrote the file. */
+  by: z.string(),
+  agentId: z.string(),
+  time: z.string(),
+  /** True when the agent made the file; false when it replaced one the user had accepted. */
+  isNew: z.boolean(),
+});
+export type WorkflowReview = z.infer<typeof WorkflowReview>;
+
 /** A file of the workflow library. An invalid file is listed with `steps: []` and `error` set to one line. */
 export const Workflow = z.object({
   name: z.string(),
@@ -361,6 +372,8 @@ export const Workflow = z.object({
   description: z.string(),
   steps: z.array(WorkflowStepDef),
   error: z.string().nullable(),
+  /** Set while the project file is the text an agent wrote and the user has not accepted. Always sent; optional when parsing. */
+  review: WorkflowReview.nullable().optional(),
 });
 export type Workflow = z.infer<typeof Workflow>;
 
@@ -519,6 +532,8 @@ export const Request = z.discriminatedUnion("method", [
   req("workflow.gate", z.object({ runId: z.string(), stepId: z.string(), approve: z.boolean(), note: z.string().nullish() })),
   /** Reads the workflow folders again and sends `workflows.updated` when the list changed. Result: null. */
   req("workflows.refresh", z.object({})),
+  /** Approves or rejects a workflow an agent wrote. Reject puts back the earlier text, or deletes the file of a new one. Refused when the workflow is not in review. Result: null. */
+  req("workflow.review", z.object({ name: z.string(), approve: z.boolean() })),
 ]);
 export type Request = z.infer<typeof Request>;
 

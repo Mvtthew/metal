@@ -620,6 +620,19 @@ pub struct StepDef {
     pub for_each: Option<String>,
 }
 
+/// That an agent wrote or changed a workflow file and the user has not accepted it yet.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowReview {
+    /// The writing agent's name.
+    pub by: String,
+    pub agent_id: String,
+    /// ISO time of the write.
+    pub time: String,
+    /// The file did not exist before: rejecting deletes it.
+    pub is_new: bool,
+}
+
 /// A workflow from the library (a YAML file). An invalid file has `error` set and no steps.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkflowDef {
@@ -628,6 +641,9 @@ pub struct WorkflowDef {
     pub description: String,
     pub steps: Vec<StepDef>,
     pub error: Option<String>,
+    /// Set while the file waits for the user's approval; absent from older sidecars.
+    #[serde(default)]
+    pub review: Option<WorkflowReview>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -862,6 +878,10 @@ pub enum Command {
     /// Reads the workflow files again; `workflows.updated` follows.
     #[serde(rename = "workflows.refresh")]
     WorkflowsRefresh {},
+    /// Approves or rejects a workflow an agent wrote. Rejecting puts back the earlier text or
+    /// deletes the file; the answer is null or an error text, and `workflows.updated` follows.
+    #[serde(rename = "workflow.review")]
+    WorkflowReview { name: String, approve: bool },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1389,11 +1409,14 @@ mod tests {
         );
     }
 
-    /// Older fixtures omit the `for_each` keys; the sidecar always sends them, so serialising adds
-    /// them as null. Fills them into the expected JSON where they are missing.
+    /// Older fixtures omit the `for_each` and `review` keys; the sidecar always sends them, so
+    /// serialising adds them as null. Fills them into the expected JSON where they are missing.
     fn with_for_each_keys(value: &mut serde_json::Value) {
         match value {
             serde_json::Value::Object(map) => {
+                if map.contains_key("source") && map.contains_key("steps") {
+                    map.entry("review").or_insert(serde_json::Value::Null);
+                }
                 if map.contains_key("inWorktreeOf") {
                     map.entry("forEach").or_insert(serde_json::Value::Null);
                     if map.contains_key("agentIds") {
@@ -1444,6 +1467,32 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(def.for_each.as_deref(), Some("find"));
+    }
+
+    #[test]
+    fn workflow_review_decodes_and_round_trips() {
+        let name = "event.workflows_updated.review.json";
+        let Ok(Incoming::Event(Event::WorkflowsUpdated { workflows })) = parse_line(&by_name(name)) else {
+            panic!("not workflows.updated");
+        };
+        let new = workflows[0].review.as_ref().unwrap();
+        assert_eq!((new.by.as_str(), new.agent_id.as_str(), new.is_new), ("Leader #1", "a3", true));
+        assert_eq!(new.time, "2026-12-07T16:10:00.000+01:00");
+        assert!(!workflows[1].review.as_ref().unwrap().is_new);
+        assert!(workflows[2].review.is_none());
+        let expected: serde_json::Value = serde_json::from_str(&by_name(name)).unwrap();
+        let event: Event = serde_json::from_value(expected.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&event).unwrap(), expected, "{name}");
+        // The older fixture has no `review` key and still parses, with none set.
+        let Ok(Incoming::Event(Event::WorkflowsUpdated { workflows })) = parse_line(&by_name("event.workflows_updated.json")) else {
+            panic!("not workflows.updated");
+        };
+        assert!(workflows.iter().all(|w| w.review.is_none()));
+        let Request { command, .. } = serde_json::from_str(&by_name("request.workflow_review.json")).unwrap();
+        assert_eq!(command, Command::WorkflowReview { name: "lint-sweep".into(), approve: true });
+        let request = serde_json::from_str::<serde_json::Value>(&by_name("request.workflow_review.json")).unwrap();
+        let again = Request { id: 33, command };
+        assert_eq!(serde_json::to_value(&again).unwrap(), request);
     }
 
     #[test]

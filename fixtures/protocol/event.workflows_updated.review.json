@@ -1,0 +1,34 @@
+{
+  "event": "workflows.updated",
+  "workflows": [
+    {
+      "name": "lint-sweep",
+      "source": "project",
+      "description": "Fix lint warnings file by file.",
+      "steps": [
+        { "id": "find", "title": "Find files", "kind": "agent", "role": "explorer", "prompt": "List the files that have lint warnings.", "needs": [], "inWorktreeOf": null, "forEach": null },
+        { "id": "fix", "title": "Fix one file", "kind": "agent", "role": "developer", "prompt": "Fix the lint warnings in the file named as the item.", "needs": ["find"], "inWorktreeOf": null, "forEach": "find" }
+      ],
+      "error": null,
+      "review": { "by": "Leader #1", "agentId": "a3", "time": "2026-12-07T16:10:00.000+01:00", "isNew": true }
+    },
+    {
+      "name": "feature-build",
+      "source": "project",
+      "description": "Explore, approve, build, test.",
+      "steps": [
+        { "id": "explore", "title": "Explore", "kind": "agent", "role": "explorer", "prompt": "Map the code that the task touches.", "needs": [], "inWorktreeOf": null, "forEach": null }
+      ],
+      "error": null,
+      "review": { "by": "Master", "agentId": "a1", "time": "2026-12-07T16:12:00.000+01:00", "isNew": false }
+    },
+    {
+      "name": "research-report",
+      "source": "global",
+      "description": "",
+      "steps": [],
+      "error": null,
+      "review": null
+    }
+  ]
+}

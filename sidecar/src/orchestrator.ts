@@ -1,7 +1,7 @@
 import { localTime, type NoteVersion, type Artifact, type ArtifactKind, type Hold, type LimitKey, type LimitLayers, type Limits, type Message, type MessageKind, type Note, type NoteScope, type Task, type TaskStatus, type Workflow, type Worktree } from "./protocol";
 // Owns one project's run: accounts, roles, the agent tree and the approvals inbox.
 import { query } from "@anthropic-ai/claude-agent-sdk";
-import { existsSync, mkdirSync, readFileSync, statSync, watch, type FSWatcher } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, watch, writeFileSync, type FSWatcher } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { AgentSession, InputQueue, type AgentHost, type AskTarget, type IncomingQuestion, type Waitable } from "./agent";
@@ -47,7 +47,7 @@ import {
 import { MAX_NOTE_VERSIONS, buildNotes, formatSearch, memoryRoot, recordOutsideVersions, toVersion, noteConflict, readNote, resolveNote, scanNotes, scanScope, searchNotes, startMemory, validateRoleName, writeNote, type AccessRow, type NoteConflict, type NoteVersionRow } from "./memory";
 import { TaskBoard, formatTasks, type Person } from "./tasks";
 import { WorktreeManager, hasCommit } from "./worktree";
-import { loadWorkflows, projectWorkflowsDir, workflowListText } from "./workflow";
+import { isReadableName, checkWorkflowName, loadWorkflows, nextReview, parseWorkflow, projectWorkflowsDir, readProjectWorkflow, staleReviews, workflowListText, type ReviewRow } from "./workflow";
 import { WorkflowRuns } from "./workflow-runs";
 
 /** An agent created but waiting for a slot; its session is opened by `start`. */
@@ -87,6 +87,8 @@ interface PendingApproval {
   resolve: (d: "allow" | "deny") => void;
   /** "fan_out": the spawn_agent check in spawnChild; "allow_always" then means the whole role. */
   kind: "tool" | "fan_out";
+  /** Set for the approval to run a workflow the user has not accepted yet: the workflow's name. */
+  workflow?: string;
 }
 
 export class Orchestrator implements AgentHost {
@@ -383,7 +385,7 @@ export class Orchestrator implements AgentHost {
     if (!p) throw new Error(`no pending approval ${approvalId}`);
     if (decision === "allow_always" && p.kind === "fan_out") {
       this.fanOutAlways.add(p.agent.role.name);
-    } else if (decision === "allow_always") {
+    } else if (decision === "allow_always" && p.workflow === undefined) {
       const rule = ruleForAlways(p.tool, p.input);
       if (rule) {
         const list = this.runtimeRules.get(p.agent.role.name) ?? [];
@@ -479,6 +481,7 @@ export class Orchestrator implements AgentHost {
     summary: string,
     reason: string,
     kind: PendingApproval["kind"],
+    workflow?: string,
   ): Promise<"allow" | "deny"> {
     return new Promise((res) => {
       const approval: Approval = {
@@ -491,7 +494,7 @@ export class Orchestrator implements AgentHost {
         time: localTime(),
         status: "pending",
       };
-      this.approvals.set(approval.id, { approval, agent, tool, input, resolve: res, kind });
+      this.approvals.set(approval.id, { approval, agent, tool, input, resolve: res, kind, workflow });
       this.store?.saveApproval(approval);
       this.emit({ event: "approval.requested", approval });
       this.logMessage(agent, null, "you", `Approval needed: ${summary}`);
@@ -1216,7 +1219,7 @@ export class Orchestrator implements AgentHost {
     if (!this.project) return [];
     let list: Workflow[];
     try {
-      list = loadWorkflows(join(configRoot(), "workflows"), this.project, new Set(this.roles.keys()));
+      list = loadWorkflows(join(configRoot(), "workflows"), this.project, new Set(this.roles.keys()), this.liveReviews());
     } catch (e) {
       this.emit({ event: "log", level: "warn", message: `workflows not listed: ${(e as Error).message}` });
       return this.workflows;
@@ -1228,6 +1231,19 @@ export class Orchestrator implements AgentHost {
       this.emit({ event: "workflows.updated", workflows: structuredClone(list) });
     }
     return list;
+  }
+
+  /**
+   * The stored reviews that still match their file. A row whose file was changed by hand or removed
+   * is dropped here: the user's edit makes the file theirs.
+   */
+  private liveReviews(): Map<string, ReviewRow> {
+    const project = this.project;
+    if (!this.store || !project) return new Map();
+    const rows = this.store.loadWorkflowReviews();
+    const stale = new Set(staleReviews(rows, (name) => readProjectWorkflow(project, name)));
+    for (const name of stale) this.store.deleteWorkflowReview(name);
+    return new Map(rows.filter((r) => !stale.has(r.name)).map((r) => [r.name, r]));
   }
 
   /** Watches the project's workflow folder, so a file made, changed or deleted by hand shows without a restart. */
@@ -1276,9 +1292,36 @@ export class Orchestrator implements AgentHost {
   async workflowStartRequest(name: string, input: string): Promise<{ runId: string }> {
     this.requireProject();
     const workflow = this.workflowNamed(name);
+    if (workflow.review) this.acceptReview(workflow.name); // Run is the user's approval
     const master = await this.masterForRun();
     const run = this.runs.start(workflow, input, { agentId: null, name: "You" }, master);
     return { runId: run.id };
+  }
+
+  /** The user approves or rejects a workflow an agent wrote. */
+  workflowReviewRequest(name: string, approve: boolean): null {
+    this.requireProject();
+    this.reloadWorkflows(); // drops a row whose file was changed by hand
+    const row = this.store!.loadWorkflowReviews().find((r) => r.name === name);
+    if (!row) throw new Error(`workflow "${name}" is not waiting for your approval`);
+    if (approve) {
+      this.acceptReview(name);
+      return null;
+    }
+    const file = join(projectWorkflowsDir(this.project!), `${name}.yaml`);
+    if (row.isNew || row.previous === null) rmSync(file, { force: true });
+    else writeFileSync(file, row.previous);
+    this.store!.deleteWorkflowReview(name);
+    for (const p of [...this.approvals.values()]) if (p.workflow === name) this.finishApproval(p, "cancel");
+    this.reloadWorkflows(true);
+    return null;
+  }
+
+  /** The user's approval of a workflow: its review ends and the approvals of agents that wait to run it are allowed. */
+  private acceptReview(name: string) {
+    this.store?.deleteWorkflowReview(name);
+    this.reloadWorkflows(true);
+    for (const p of [...this.approvals.values()]) if (p.workflow === name) this.finishApproval(p, "allow");
   }
 
   workflowStopRequest(runId: string): null {
@@ -1300,6 +1343,76 @@ export class Orchestrator implements AgentHost {
   workflowList(_agent: AgentSession): string {
     this.reloadWorkflows();
     return workflowListText(this.workflows);
+  }
+
+  workflowRead(_agent: AgentSession, name: string): string {
+    const project = this.requireProject();
+    const n = name.trim();
+    if (!isReadableName(n)) throw new Error(`"${name}" is not a workflow name`);
+    const mine = readProjectWorkflow(project, n);
+    if (mine !== null) return `Project workflow ${n} (.metal/workflows/${n}.yaml):\n\n${mine}`;
+    try {
+      const theirs = readFileSync(join(configRoot(), "workflows", `${n}.yaml`), "utf8");
+      return `Global workflow ${n} (a project copy made with workflow_create overrides it):\n\n${theirs}`;
+    } catch {
+      const names = this.reloadWorkflows().map((w) => w.name);
+      throw new Error(`there is no workflow named "${n}". Workflows: ${names.join(", ") || "none"}.`);
+    }
+  }
+
+  workflowWrite(agent: AgentSession, mode: "create" | "update", name: string, yaml: string): string {
+    const project = this.requireProject();
+    const bad = checkWorkflowName(name);
+    if (bad) throw new Error(bad);
+    const library = this.reloadWorkflows(); // also drops the review of a file changed by hand
+    const current = readProjectWorkflow(project, name);
+    const global = library.find((w) => w.name === name && w.source === "global");
+    const globalFile = existsSync(join(configRoot(), "workflows", `${name}.yaml`));
+    if (mode === "create" && current !== null) throw new Error(`the project already has a workflow named "${name}". Use workflow_update to change it.`);
+    if (mode === "update" && current === null) {
+      if (global || globalFile) throw new Error(`"${name}" is a global workflow; workflow_create makes a project copy that overrides it.`);
+      throw new Error(`there is no workflow named "${name}" to update. workflow_create makes a new one.`);
+    }
+    const parsed = parseWorkflow(yaml, new Set(this.roles.keys()));
+    if (!parsed.ok) throw new Error(`the workflow is not valid, nothing was written: ${parsed.error}`);
+    const text = yaml.endsWith("\n") ? yaml : `${yaml}\n`;
+    const dir = projectWorkflowsDir(project);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, `${name}.yaml`), text);
+    const existing = this.store!.loadWorkflowReviews().find((r) => r.name === name);
+    this.store!.saveWorkflowReview(nextReview(existing, { name, text, by: agent.info.name, agentId: agent.info.id, time: localTime(), current }));
+    this.reloadWorkflows(true);
+    this.logMessage(agent, { id: null, name: "Workflows" }, "artifact", `${agent.info.name} ${mode === "create" ? "created" : "changed"} workflow ${name}`);
+    const n = parsed.steps.length;
+    const overrides = mode === "create" && (global || globalFile) ? ` It overrides the global workflow named ${name}.` : "";
+    return `Saved ${name} (${n} step${n === 1 ? "" : "s"}). The user must approve it before its first run; workflow_run will ask them.${overrides}`;
+  }
+
+  roleNames(): string[] {
+    return [...this.roles.keys()];
+  }
+
+  /** workflow_run: a workflow an agent wrote is first shown to the user, who allows or denies the run. */
+  async workflowRun(agent: AgentSession, name: string, input: string): Promise<Waitable> {
+    this.requireProject();
+    const w = this.workflowNamed(name);
+    if (!w.review) return this.workflowStart(agent, name, input);
+    const summary = `Run workflow ${w.name}`;
+    const reason = `${w.review.by} wrote this workflow and you have not approved it yet.`;
+    const decision = await agent.awaitingApproval(summary, () => this.openApproval(agent, "workflow_run", { name: w.name, input }, summary, reason, "tool", w.name));
+    const now = this.reloadWorkflows().find((x) => x.name === w.name && !x.error);
+    if (decision === "deny") {
+      if (!now?.review) throw new Error(`the user rejected workflow ${w.name}.`); // rejected on the Workflows screen meanwhile
+
+      const said = `The user did not approve workflow ${w.name}.`;
+      return { finished: Promise.resolve(said), owns: () => false, earlyText: () => said };
+    }
+    if (!now) throw new Error(`workflow ${w.name} is gone or not valid any more.`);
+    if (now.review) {
+      if (now.review.time !== w.review.time) throw new Error(`workflow ${w.name} was changed while you waited for the user. Call workflow_run again.`);
+      this.acceptReview(w.name);
+    }
+    return this.workflowStart(agent, name, input);
   }
 
   workflowStart(agent: AgentSession, name: string, input: string): Waitable {

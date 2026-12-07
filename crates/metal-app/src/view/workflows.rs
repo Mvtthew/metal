@@ -1,5 +1,6 @@
 //! The Workflows screen: the library of workflow files, the runs, and what the user can do about a
-//! run (start, stop, approve or reject a gate). Read-only: the files are edited outside the app.
+//! run (start, stop, approve or reject a gate) and on a workflow an agent wrote (approve or reject
+//! it). The files themselves are edited outside the app.
 //! The pure parts come first and are unit tested.
 
 use std::collections::HashMap;
@@ -8,7 +9,7 @@ use super::*;
 use gpui_kit::component::input::{Textarea, TextareaState};
 use proto::{
     AgentInfo, RunChange, RunStatus, StepDef, StepKind, StepRun, StepStatus, WorkflowDef, WorkflowItem, WorkflowItemStatus, WorkflowRun,
-    WorkflowSource, WorkflowStarted,
+    WorkflowReview, WorkflowSource, WorkflowStarted,
 };
 
 // ---- pure logic ---------------------------------------------------------------
@@ -60,12 +61,43 @@ impl Groups<'_> {
     }
 }
 
-/// Runs keep the order they are in (newest first); the library keeps its order.
+/// Whether an agent wrote the file and the user has not accepted it yet.
+pub fn in_review(def: &WorkflowDef) -> bool {
+    def.review.is_some()
+}
+
+/// How many workflows wait for the user's review.
+pub fn reviews_waiting(workflows: &[WorkflowDef]) -> usize {
+    workflows.iter().filter(|w| in_review(w)).count()
+}
+
+/// What the Workflows badge in the sidebar counts: waiting gates and workflows in review.
+pub fn badge_count(workflows: &[WorkflowDef], runs: &[WorkflowRun]) -> usize {
+    gates_waiting(runs) + reviews_waiting(workflows)
+}
+
+/// The notice above the steps of a workflow in review.
+pub fn review_notice(review: &WorkflowReview) -> String {
+    let clock = resume_time::clock(&review.time);
+    if review.is_new {
+        format!("Written by {} at {clock}. Not run yet.", review.by)
+    } else {
+        format!("Changed by {} at {clock}.", review.by)
+    }
+}
+
+/// The caption under Reject: what rejecting does to the file.
+pub fn reject_caption(review: &WorkflowReview) -> &'static str {
+    if review.is_new { "Deletes the file" } else { "Puts back the version before the change" }
+}
+
+/// Runs keep the order they are in (newest first); the library keeps its order, except that
+/// workflows in review come first.
 pub fn groups<'a>(workflows: &'a [WorkflowDef], runs: &'a [WorkflowRun]) -> Groups<'a> {
     Groups {
         running: runs.iter().filter(|r| r.status == RunStatus::Running).collect(),
         recent: runs.iter().filter(|r| r.status != RunStatus::Running).collect(),
-        library: workflows.iter().collect(),
+        library: workflows.iter().filter(|w| in_review(w)).chain(workflows.iter().filter(|w| !in_review(w))).collect(),
     }
 }
 
@@ -207,13 +239,41 @@ pub fn step_state_line(step: &StepRun, agents: &[AgentInfo], asking: &[&str]) ->
     }
 }
 
-/// The third line of a step card: the agents on the step by name, "You" for a gate.
-pub fn step_who(step: &StepRun, agents: &[AgentInfo]) -> String {
+/// A step that finished with an empty list of items: no agent ever worked on it.
+pub fn done_without_items(step: &StepRun) -> bool {
+    step.status == StepStatus::Done && step.items.as_ref().is_some_and(Vec::is_empty)
+}
+
+/// The third line of a step card: the agents on the step by name, "You" for a gate. `None` for a
+/// step that is done with no items, which has no agent to name.
+pub fn step_who(step: &StepRun, agents: &[AgentInfo]) -> Option<String> {
     if step.kind == StepKind::Gate {
-        return "You".into();
+        return Some("You".into());
     }
     let names: Vec<&str> = step.agent_ids.iter().filter_map(|id| agents.iter().find(|a| a.id == *id)).map(|a| a.name.as_str()).collect();
-    if names.is_empty() { "No agent yet".into() } else { names.join(", ") }
+    if !names.is_empty() {
+        Some(names.join(", "))
+    } else if done_without_items(step) {
+        None
+    } else {
+        Some("No agent yet".into())
+    }
+}
+
+/// What the detail says under "Agents on this step" when no agent worked on the step.
+pub fn no_agents_text(step: &StepRun) -> &'static str {
+    if step.kind == StepKind::Gate {
+        "None. A gate starts no agent."
+    } else if done_without_items(step) {
+        "None"
+    } else {
+        "None yet"
+    }
+}
+
+/// The result of a step to show: none when it is missing or only white space.
+pub fn result_text(step: &StepRun) -> Option<&str> {
+    step.result.as_deref().filter(|r| !r.trim().is_empty())
 }
 
 /// The step the detail card shows: the picked one while it is in the run; else the first step that
@@ -415,6 +475,7 @@ pub enum Call {
     Start { name: String },
     Stop { run_id: String },
     Gate { run_id: String, step_id: String },
+    Review { name: String },
 }
 
 /// What an error text belongs to.
@@ -423,6 +484,7 @@ enum ErrorKey {
     Start(String),
     Stop(String),
     Gate(String, String),
+    Review(String),
 }
 
 #[derive(Default)]
@@ -449,11 +511,13 @@ pub struct State {
 
 impl State {
     pub fn apply_snapshot(&mut self, workflows: Vec<WorkflowDef>, runs: Vec<WorkflowRun>) {
-        self.workflows = workflows;
+        self.set_workflows(workflows);
         self.runs = runs;
     }
 
+    /// The library changed: the error of a review goes once its workflow is no longer in review.
     pub fn set_workflows(&mut self, workflows: Vec<WorkflowDef>) {
+        self.errors.retain(|key, _| !matches!(key, ErrorKey::Review(name) if !workflows.iter().any(|w| w.name == *name && in_review(w))));
         self.workflows = workflows;
     }
 
@@ -507,6 +571,11 @@ impl State {
 
     pub fn gates_waiting(&self) -> usize {
         gates_waiting(&self.runs)
+    }
+
+    /// The number on the Workflows item of the sidebar.
+    pub fn badge_count(&self) -> usize {
+        badge_count(&self.workflows, &self.runs)
     }
 
     pub fn runs(&self) -> &[WorkflowRun] {
@@ -646,6 +715,15 @@ impl AppView {
         cx.notify();
     }
 
+    fn review_workflow(&mut self, name: String, approve: bool, cx: &mut Context<Self>) {
+        if self.workflows.busy(|c| matches!(c, Call::Review { name: n } if *n == name)) {
+            return;
+        }
+        let command = Command::WorkflowReview { name: name.clone(), approve };
+        self.workflow_request(command, Call::Review { name: name.clone() }, ErrorKey::Review(name));
+        cx.notify();
+    }
+
     fn refresh_workflows(&mut self, cx: &mut Context<Self>) {
         self.request(Command::WorkflowsRefresh {});
         cx.notify();
@@ -684,6 +762,11 @@ impl AppView {
                     state.errors.insert(ErrorKey::Gate(run_id, step_id), error);
                 }
             }
+            Call::Review { name } => {
+                if let Some(error) = error {
+                    state.errors.insert(ErrorKey::Review(name), error);
+                }
+            }
         }
     }
 
@@ -709,7 +792,7 @@ impl AppView {
     fn step_tag(step: &StepRun, agents: &[AgentInfo], asking: &[&str]) -> Tag {
         let tag = match step_look(step, agents, asking).text {
             Tone::Accent => Tag::primary(),
-            Tone::Warning => Tag::warning(),
+            Tone::Warning => Tag::warning().outline(),
             Tone::Danger => Tag::danger(),
             Tone::Plain | Tone::Muted => Tag::secondary(),
         };
@@ -757,7 +840,7 @@ impl AppView {
 
         let picked = selected_pick(&groups, state.chosen.as_ref());
         let heading = |text: &'static str| div().flex_none().px_2().pt_1p5().pb_1().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(muted).child(text);
-        let row = |id: SharedString, selected: bool, pick: Pick, title: String, line: String, line_color: Option<Hsla>, extra: Option<&'static str>, cx: &mut Context<Self>| {
+        let row = |id: SharedString, selected: bool, pick: Pick, title: String, line: String, line_color: Option<Hsla>, extra: Option<&'static str>, tagged: bool, cx: &mut Context<Self>| {
             v_flex()
                 .id(id)
                 .flex_none()
@@ -770,6 +853,7 @@ impl AppView {
                 .child(div().min_w_0().text_sm().font_weight(FontWeight::MEDIUM).child(title))
                 .child(div().min_w_0().text_xs().text_color(line_color.unwrap_or(muted)).child(line))
                 .when_some(extra, |d, text| d.child(div().min_w_0().text_xs().text_color(warning).child(text)))
+                .when(tagged, |d| d.child(h_flex().pt_1().child(Tag::warning().outline().small().child("Needs review"))))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.select_pick(pick.clone(), cx)))
                 .into_any_element()
         };
@@ -780,7 +864,7 @@ impl AppView {
                 let (line, waiting) = running_line(run);
                 let pick = Pick::Run(run.id.clone());
                 let selected = picked.as_ref() == Some(&pick);
-                rows.push(row(format!("wf-run-{}", run.id).into(), selected, pick, run.name.clone(), line, None, waiting.then_some("waiting for you"), cx));
+                rows.push(row(format!("wf-run-{}", run.id).into(), selected, pick, run.name.clone(), line, None, waiting.then_some("waiting for you"), false, cx));
             }
         }
         if !groups.recent.is_empty() {
@@ -788,7 +872,7 @@ impl AppView {
             for run in &groups.recent {
                 let pick = Pick::Run(run.id.clone());
                 let selected = picked.as_ref() == Some(&pick);
-                rows.push(row(format!("wf-run-{}", run.id).into(), selected, pick, run.name.clone(), recent_line(run, now), None, None, cx));
+                rows.push(row(format!("wf-run-{}", run.id).into(), selected, pick, run.name.clone(), recent_line(run, now), None, None, false, cx));
             }
         }
         if !groups.library.is_empty() {
@@ -797,7 +881,7 @@ impl AppView {
                 let pick = Pick::Library(def.name.clone());
                 let selected = picked.as_ref() == Some(&pick);
                 let color = def.error.is_some().then_some(danger);
-                rows.push(row(format!("wf-lib-{}", def.name).into(), selected, pick, def.name.clone(), library_line(def), color, None, cx));
+                rows.push(row(format!("wf-lib-{}", def.name).into(), selected, pick, def.name.clone(), library_line(def), color, None, in_review(def), cx));
             }
         }
         let stacked = list_is_stacked(window_width);
@@ -832,10 +916,12 @@ impl AppView {
 
     fn render_library_detail(&self, def: &WorkflowDef, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let (border, muted, danger) = (theme.border, theme.muted_foreground, theme.danger);
+        let (border, muted, danger, warning) = (theme.border, theme.muted_foreground, theme.danger, theme.warning);
         let name = def.name.clone();
         let busy = self.workflows.busy(|c| matches!(c, Call::Start { name: n } if *n == name));
         let error = self.workflows.errors.get(&ErrorKey::Start(def.name.clone())).cloned();
+        let review_error = self.workflows.errors.get(&ErrorKey::Review(def.name.clone())).cloned();
+        let reviewing = self.workflows.busy(|c| matches!(c, Call::Review { name: n } if *n == def.name));
         let source = match def.source {
             WorkflowSource::Project => "This project",
             WorkflowSource::Global => "Global",
@@ -882,9 +968,38 @@ impl AppView {
                     .gap_2()
                     .items_center()
                     .child(div().min_w_0().text_lg().font_weight(FontWeight::SEMIBOLD).child(def.name.clone()))
-                    .child(Tag::secondary().small().child(source)),
+                    .child(Tag::secondary().small().child(source))
+                    .when(in_review(def), |row| row.child(Tag::warning().outline().small().child("Needs review"))),
             )
             .when(!def.description.is_empty(), |col| col.child(div().text_sm().text_color(muted).child(def.description.clone())))
+            .when_some(def.review.as_ref(), |col, review| {
+                let name = def.name.clone();
+                let approve = {
+                    let name = name.clone();
+                    Button::new("workflow-review-approve")
+                        .small()
+                        .primary()
+                        .label("Approve")
+                        .disabled(reviewing)
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.review_workflow(name.clone(), true, cx)))
+                };
+                let reject = Button::new("workflow-review-reject")
+                    .small()
+                    .label("Reject")
+                    .disabled(reviewing)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.review_workflow(name.clone(), false, cx)));
+                col.child(
+                    v_flex()
+                        .gap_2()
+                        .child(div().text_sm().text_color(warning).child(review_notice(review)))
+                        .child(
+                            h_flex().flex_wrap().items_start().gap_2().child(approve).child(
+                                v_flex().gap_0p5().child(reject).child(div().text_xs().text_color(muted).child(reject_caption(review))),
+                            ),
+                        )
+                        .when_some(review_error, |col, error| col.child(div().text_xs().text_color(danger).child(error))),
+                )
+            })
             .map(|col| match &def.error {
                 Some(error) => col.child(div().text_sm().text_color(danger).child(error.clone())),
                 None => col
@@ -900,7 +1015,7 @@ impl AppView {
                             Button::new("workflow-run")
                                 .primary()
                                 .small()
-                                .label("Run")
+                                .label(if in_review(def) { "Approve and run" } else { "Run" })
                                 .disabled(busy)
                                 .on_click({
                                     let name = def.name.clone();
@@ -950,7 +1065,7 @@ impl AppView {
                         tone => Self::card_color(tone, cx),
                     }).child(step_state_line(step, &self.agents, &asking)))
                     .when_some(step_items_line(run, step), |card, text| card.child(div().min_w_0().text_xs().text_color(muted).child(text)))
-                    .child(div().min_w_0().text_xs().text_color(muted).child(step_who(step, &self.agents)))
+                    .when_some(step_who(step, &self.agents), |card, who| card.child(div().min_w_0().text_xs().text_color(muted).child(who)))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.pick_step(run_id.clone(), step_id.clone(), cx)))
                     .into_any_element()
             })
@@ -1040,7 +1155,7 @@ impl AppView {
                 .map(|item| {
                     let tag = match item_tone(item.status) {
                         Tone::Accent => Tag::primary(),
-                        Tone::Warning => Tag::warning(),
+                        Tone::Warning => Tag::warning().outline(),
                         Tone::Danger => Tag::danger(),
                         Tone::Plain | Tone::Muted => Tag::secondary(),
                     };
@@ -1067,7 +1182,7 @@ impl AppView {
                 })
                 .collect()
         });
-        let no_agents = if step.kind == StepKind::Gate { "None. A gate starts no agent." } else { "None yet" };
+        let no_agents = no_agents_text(step);
         let gate_waiting = step.status == StepStatus::Gate && run.status == RunStatus::Running;
 
         v_flex()
@@ -1123,7 +1238,7 @@ impl AppView {
                 }))
             })
             .when_some(step.note.clone(), |col, note| col.child(v_flex().gap_1().child(heading("Note")).child(div().text_sm().child(note))))
-            .when_some(step.result.clone(), |col, result| {
+            .when_some(result_text(step).map(str::to_string), |col, result| {
                 col.child(
                     v_flex().gap_1().child(heading("Result")).child(
                         div()
@@ -1210,14 +1325,15 @@ impl AppView {
 mod tests {
     // Not `super::*`: that would bring GPUI's `test` macro in and shadow the built-in attribute.
     use super::{
-        agent_workflow_line, card_look, def_for_each_text, item_outcome_text, item_status_label, item_tone, items_done, step_items_line, running_state, step_look, RunningState, changes_newest_first, duration_text, gate_title, gates_waiting, groups, library_line, needs_text, picked_step,
+        agent_workflow_line, badge_count, card_look, done_without_items, in_review, no_agents_text, reject_caption, result_text, review_notice, reviews_waiting,
+        def_for_each_text, item_outcome_text, item_status_label, item_tone, items_done, step_items_line, running_state, step_look, RunningState, changes_newest_first, duration_text, gate_title, gates_waiting, groups, library_line, needs_text, picked_step,
         recent_line, role_text, run_time_line, running_line, runs_in_text, selected_pick, step_state_line, step_who, upsert_run, waiting_gates, Pick,
         ErrorKey, State, Tone, list_is_stacked, stacked_list_max_height,
     };
     use crate::resume_time::parse_iso;
     use metal_protocol::{
         AgentInfo, AgentStatus, RunChange, RunStatus, StartedBy, StepKind, StepRun, StepStatus, WorkflowDef, WorkflowItem, WorkflowItemStatus,
-        WorkflowRun, WorkflowSource,
+        WorkflowReview, WorkflowRun, WorkflowSource,
     };
 
     /// 2026-12-07T15:00:00+01:00
@@ -1279,7 +1395,7 @@ mod tests {
                 for_each: None,
             })
             .collect();
-        WorkflowDef { name: name.into(), source, description: String::new(), steps, error: error.map(str::to_string) }
+        WorkflowDef { name: name.into(), source, description: String::new(), steps, error: error.map(str::to_string), review: None }
     }
 
     fn agent(id: &str, name: &str) -> AgentInfo {
@@ -1396,11 +1512,92 @@ mod tests {
     fn who_names_agents_and_a_gate_says_you() {
         let agents = vec![agent("a2", "Explorer #1"), agent("a3", "Explorer #2")];
         let mut s = step("a", StepKind::Agent, StepStatus::Running);
-        assert_eq!(step_who(&s, &agents), "No agent yet");
+        assert_eq!(step_who(&s, &agents).as_deref(), Some("No agent yet"));
         s.agent_ids = vec!["a2".into(), "gone".into(), "a3".into()];
-        assert_eq!(step_who(&s, &agents), "Explorer #1, Explorer #2");
+        assert_eq!(step_who(&s, &agents).as_deref(), Some("Explorer #1, Explorer #2"));
         let gate = step("g", StepKind::Gate, StepStatus::Gate);
-        assert_eq!(step_who(&gate, &agents), "You");
+        assert_eq!(step_who(&gate, &agents).as_deref(), Some("You"));
+    }
+
+    #[test]
+    fn a_step_done_with_no_items_names_no_agent_and_has_no_result() {
+        let mut s = step("fix", StepKind::Agent, StepStatus::Done);
+        s.for_each = Some("find".into());
+        s.items = Some(vec![]);
+        s.result = Some("  \n".into());
+        assert!(done_without_items(&s));
+        assert_eq!(step_who(&s, &[]), None);
+        assert_eq!(no_agents_text(&s), "None");
+        assert_eq!(result_text(&s), None);
+        // Still running with no items yet, or done with items: the old words.
+        s.status = StepStatus::Running;
+        assert_eq!((step_who(&s, &[]).as_deref(), no_agents_text(&s)), (Some("No agent yet"), "None yet"));
+        s.status = StepStatus::Done;
+        s.items = Some(vec![item(1, WorkflowItemStatus::Done)]);
+        assert_eq!(step_who(&s, &[]).as_deref(), Some("No agent yet"));
+        s.items = None;
+        assert!(!done_without_items(&s));
+        // A real result stays; a missing one is none.
+        s.result = Some("Done.".into());
+        assert_eq!(result_text(&s), Some("Done."));
+        s.result = None;
+        assert_eq!(result_text(&s), None);
+        assert_eq!(no_agents_text(&step("g", StepKind::Gate, StepStatus::Done)), "None. A gate starts no agent.");
+    }
+
+    fn review(by: &str, is_new: bool) -> WorkflowReview {
+        WorkflowReview { by: by.into(), agent_id: "a3".into(), time: at("16:10"), is_new }
+    }
+
+    fn reviewed(name: &str, is_new: bool) -> WorkflowDef {
+        WorkflowDef { review: Some(review("Leader #1", is_new)), ..def(name, WorkflowSource::Project, 1, None) }
+    }
+
+    #[test]
+    fn a_workflow_in_review_is_listed_first_in_the_library() {
+        let library = vec![
+            def("a", WorkflowSource::Project, 1, None),
+            reviewed("b", true),
+            def("c", WorkflowSource::Global, 1, None),
+            reviewed("d", false),
+        ];
+        let names: Vec<&str> = groups(&library, &[]).library.iter().map(|w| w.name.as_str()).collect();
+        assert_eq!(names, ["b", "d", "a", "c"]);
+        assert_eq!((in_review(&library[0]), in_review(&library[1])), (false, true));
+        assert_eq!(reviews_waiting(&library), 2);
+    }
+
+    #[test]
+    fn the_review_notice_and_reject_caption_follow_new_or_changed() {
+        assert_eq!(review_notice(&review("Leader #1", true)), "Written by Leader #1 at 16:10. Not run yet.");
+        assert_eq!(review_notice(&review("Master", false)), "Changed by Master at 16:10.");
+        assert_eq!(reject_caption(&review("Master", true)), "Deletes the file");
+        assert_eq!(reject_caption(&review("Master", false)), "Puts back the version before the change");
+    }
+
+    #[test]
+    fn the_workflows_badge_adds_reviews_to_waiting_gates() {
+        let runs = vec![run("w1", 1, RunStatus::Running, "14:00", vec![step("g", StepKind::Gate, StepStatus::Gate)])];
+        let library = vec![reviewed("a", true), def("b", WorkflowSource::Project, 1, None), reviewed("c", false)];
+        assert_eq!(badge_count(&library, &runs), 3);
+        assert_eq!(badge_count(&library, &[]), 2);
+        assert_eq!(badge_count(&[], &runs), 1);
+        let mut state = State::default();
+        state.apply_snapshot(library, runs);
+        assert_eq!((state.badge_count(), state.gates_waiting()), (3, 1));
+    }
+
+    #[test]
+    fn a_review_error_clears_when_the_workflow_leaves_review() {
+        let mut state = State::default();
+        state.apply_snapshot(vec![reviewed("a", true), reviewed("b", true)], vec![]);
+        state.errors.insert(ErrorKey::Review("a".into()), "gone".into());
+        state.errors.insert(ErrorKey::Review("b".into()), "other".into());
+        state.set_workflows(vec![reviewed("a", true), def("b", WorkflowSource::Project, 1, None)]);
+        assert_eq!(state.errors.keys().collect::<Vec<_>>(), [&ErrorKey::Review("a".into())]);
+        state.select(Pick::Library("a".into()));
+        state.select(Pick::Library("b".into()));
+        assert!(state.errors.is_empty());
     }
 
     #[test]
