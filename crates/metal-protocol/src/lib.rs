@@ -115,6 +115,8 @@ pub enum ApprovalStatus {
     Pending,
     Allowed,
     Denied,
+    /// The agent was stopped before the user answered.
+    Cancelled,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1043,6 +1045,16 @@ mod tests {
 
     fn by_name(wanted: &str) -> String {
         fixtures().into_iter().find(|(n, _)| n == wanted).unwrap_or_else(|| panic!("missing fixture {wanted}")).1
+    }
+
+    #[test]
+    fn cancelled_approval_decodes() {
+        let Ok(Incoming::Event(Event::ApprovalResolved { approval })) = parse_line(&by_name("event.approval_resolved_cancelled.json")) else {
+            panic!("not approval.resolved");
+        };
+        assert_eq!(approval.status, ApprovalStatus::Cancelled);
+        assert_eq!(approval.agent_name, "Explorer #1");
+        assert!(serde_json::to_string(&approval).unwrap().contains("\"status\":\"cancelled\""));
     }
 
     #[test]

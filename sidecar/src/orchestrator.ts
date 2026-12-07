@@ -261,8 +261,21 @@ export class Orchestrator implements AgentHost {
     this.initialCheck = setTimeout(() => {
       this.initialCheck = null;
       this.mcp.check(null, null).catch((e) => this.emit({ event: "log", level: "error", message: `MCP check failed: ${(e as Error).message}` }));
+      this.checkProjectAccount();
     }, 0);
     return snapshot;
+  }
+
+  /**
+   * Billing check and usage of the account the project uses, in the background, so the status bar has
+   * them before the first agent. It is the same check an agent start runs (`ensureAccount`, one /usage
+   * probe, no model turn) and its result is kept for PROBE_MAX_AGE_MS, so the first agent does not run
+   * it again. A failure is shown on the account (`problem`) and is checked again at the next start.
+   */
+  private checkProjectAccount() {
+    const account = this.defaultAccount ? this.accounts.get(this.defaultAccount) : undefined;
+    if (!account || this.closed) return;
+    this.ensureAccount(account).catch((e) => this.emit({ event: "log", level: "info", message: `account check at project open: ${(e as Error).message}` }));
   }
 
   /** Resolves when the worktrees of earlier runs have been checked (the list is complete after it). */
@@ -361,7 +374,7 @@ export class Orchestrator implements AgentHost {
     const agent = this.agent(agentId);
     // Stopping an agent stops everything it started.
     for (const child of this.agents.values()) if (child.parent === agent && child.isOpen) this.stop(child.info.id);
-    for (const p of [...this.approvals.values()]) if (p.agent === agent) this.finishApproval(p, "deny");
+    this.cancelApprovals(agent);
     agent.stop();
   }
 
@@ -613,6 +626,7 @@ export class Orchestrator implements AgentHost {
   }
 
   agentClosed(agent: AgentSession, result: string): Promise<string> | void {
+    this.cancelApprovals(agent);
     this.runs.parentClosed(agent);
     if (agent.parent) this.logMessage(agent, agent.parent, "result", result);
     this.router.agentClosed(agent.info.id);
@@ -625,6 +639,7 @@ export class Orchestrator implements AgentHost {
   }
 
   turnEnded(agent: AgentSession) {
+    this.cancelApprovals(agent); // the call that waited for the user is gone with the turn
     if (agent.info.branch) this.queueWorktreeRefresh();
   }
 
@@ -1625,15 +1640,21 @@ export class Orchestrator implements AgentHost {
     this.emit({ event: "question.answered", question: wire });
   }
 
-  private finishApproval(p: PendingApproval, decision: "allow" | "deny", always = false) {
+  /** The agent's pending approvals end without the user's decision: it was stopped, failed or closed, or its turn ended. */
+  private cancelApprovals(agent: AgentSession) {
+    for (const p of [...this.approvals.values()]) if (p.agent === agent) this.finishApproval(p, "cancel");
+  }
+
+  private finishApproval(p: PendingApproval, decision: "allow" | "deny" | "cancel", always = false) {
     this.approvals.delete(p.approval.id);
-    p.approval.status = decision === "allow" ? "allowed" : "denied";
+    p.approval.status = decision === "allow" ? "allowed" : decision === "deny" ? "denied" : "cancelled";
     this.resolvedApprovals.push(p.approval);
     this.store?.saveApproval(p.approval);
     this.emit({ event: "approval.resolved", approval: p.approval });
-    const verdict = decision === "deny" ? "Denied" : always ? "Allowed always for role" : "Allowed";
+    const verdict = decision === "cancel" ? "Cancelled" : decision === "deny" ? "Denied" : always ? "Allowed always for role" : "Allowed";
     this.logMessage(null, p.agent, "you", `${verdict}: ${p.approval.summary}`);
-    p.resolve(decision);
+    p.resolve(decision === "allow" ? "allow" : "deny"); // a cancelled call is refused; its agent is going away
+
   }
 
   /** Adds a message to the run's log. A null party is the user. */
@@ -1688,7 +1709,7 @@ export class Orchestrator implements AgentHost {
     if (seen && Date.now() - seen.at < PROBE_MAX_AGE_MS) {
       await seen.pending;
     } else {
-      const pending = this.opts.probe ? this.opts.probe(account, this.accountState.get(account.name)!) : this.probe(account);
+      const pending = this.runProbe(account);
       this.probed.set(account.name, { at: Date.now(), pending });
       await pending;
     }
@@ -1697,6 +1718,15 @@ export class Orchestrator implements AgentHost {
       this.probed.delete(account.name); // check again on the next attempt
       throw new Error(`account "${account.name}" is blocked: ${state.problem ?? "it could not be checked"}`);
     }
+  }
+
+  /** One billing/usage check; the pause threshold applies to what it found, then the account state is sent. */
+  private async runProbe(account: Account): Promise<void> {
+    const state = this.accountState.get(account.name)!;
+    await (this.opts.probe ? this.opts.probe(account, state) : this.probe(account));
+    if (this.closed) return;
+    this.checkThreshold(account.name);
+    this.emit({ event: "account.updated", account: { ...state } });
   }
 
   private async probe(account: Account): Promise<void> {
@@ -1753,7 +1783,6 @@ export class Orchestrator implements AgentHost {
       state.ok = false;
       state.problem = (e as Error).message;
     }
-    this.emit({ event: "account.updated", account: { ...state } });
   }
 }
 

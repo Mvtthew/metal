@@ -30,7 +30,7 @@ afterEach(() => {
 
 test("limits.set writes the file, merges, and sends limits.updated", () => {
   const events: Event[] = [];
-  const o = new Orchestrator((e) => events.push(e));
+  const o = new Orchestrator((e) => events.push(e), { probe: async (_a, state) => void Object.assign(state, { ok: true, checked: true }) });
   const snap = o.openProject(project);
   expect(snap.limitLayers).toEqual({ global: {}, project: {} });
   expect(snap.messages).toEqual([]);
@@ -68,7 +68,7 @@ test("a project limit needs an open project", () => {
 
 test("questions and approvals reach the message log", async () => {
   const events: Event[] = [];
-  const o = new Orchestrator((e) => events.push(e));
+  const o = new Orchestrator((e) => events.push(e), { probe: async (_a, state) => void Object.assign(state, { ok: true, checked: true }) });
   o.openProject(project);
   const agent = Object.assign(Object.create(AgentSession.prototype), { info: { id: "a2", name: "Explorer #1" }, role: { title: "Explorer", name: "explorer" } });
 

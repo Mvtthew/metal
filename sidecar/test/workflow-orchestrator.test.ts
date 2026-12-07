@@ -612,3 +612,64 @@ test("closing the agent that called workflow_run stops its run", async () => {
   await Bun.sleep(1);
   expect(a.info.status).toBe("stopped");
 });
+
+// ---- approvals of agents that end are cancelled, not denied ----------------
+
+const resolvedApprovals = () => events.flatMap((e) => (e.event === "approval.resolved" ? [e.approval] : []));
+
+test("stopping an agent that waits for an approval cancels it; the user's Deny is still denied", async () => {
+  const master = await open();
+  const session = sessions().get(master.id)!;
+  const first = o.requestApproval(session, "Bash", { command: "sleep 300" });
+  const second = o.requestApproval(session, "Bash", { command: "ls" });
+  const [a1, a2] = events.flatMap((e) => (e.event === "approval.requested" ? [e.approval] : []));
+  o.resolveApproval(a1!.id, "deny");
+  expect(await first).toBe("deny");
+  o.stop(master.id); // the user's Stop
+  await second; // refused internally: the agent is going away
+  expect(resolvedApprovals().map((a) => [a.id, a.status])).toEqual([[a1!.id, "denied"], [a2!.id, "cancelled"]]);
+  expect(o.snapshot().approvals.map((a) => a.status)).toEqual(["denied", "cancelled"]);
+  expect(o.snapshot().messages.map((m) => m.text)).toContain("Cancelled: Bash: ls");
+  expect(o.snapshot().messages.map((m) => m.text)).toContain("Denied: Bash: sleep 300");
+});
+
+test("an approval pending when its agent ends by itself, or its turn ends, is cancelled", async () => {
+  projectFile("one", `steps:\n${AGENT("a", "one")}`);
+  const master = await open();
+  const ended = o.requestApproval(sessions().get(master.id)!, "Bash", { command: "a" });
+  (sessions().get(master.id) as any).host.turnEnded(sessions().get(master.id)); // a turn that ends under the call
+  await ended;
+  await o.workflowStartRequest("one", "");
+  const agent = await agentOf("a");
+  void o.requestApproval(agent, "Bash", { command: "b" });
+  await end(agent, "error", "boom"); // the agent fails while the approval waits
+  expect(resolvedApprovals().map((a) => a.status)).toEqual(["cancelled", "cancelled"]);
+});
+
+test("stopping a workflow run whose step agent waits for an approval cancels the approval", async () => {
+  projectFile("one", `steps:\n${AGENT("a", "one")}`);
+  await open();
+  await o.workflowStartRequest("one", "");
+  const agent = await agentOf("a");
+  const decision = o.requestApproval(agent, "Bash", { command: "sleep 300" });
+  expect(o.snapshot().approvals.map((a) => a.status)).toEqual(["pending"]);
+  o.workflowStopRequest("w1");
+  await decision;
+  expect(agent.info.status).toBe("stopped");
+  expect(resolvedApprovals()).toHaveLength(1);
+  expect(resolvedApprovals()[0]).toMatchObject({ agentName: agent.info.name, summary: "Bash: sleep 300", status: "cancelled" });
+  expect(o.snapshot().approvals.some((a) => a.status === "pending")).toBe(false);
+});
+
+test("a fan-out approval of a parent that is stopped is cancelled, and a question it asked the user expires", async () => {
+  const master = await open();
+  const session = sessions().get(master.id)!;
+  void o.requestApproval(session, "spawn_agent", { role: "checker", task: "x" }, "fan-out");
+  const { answer } = o.askQuestion(session, { kind: "user" }, "Which file?");
+  const caught = answer.catch((e) => (e as Error).message);
+  o.stop(master.id);
+  expect(resolvedApprovals().map((a) => a.status)).toEqual(["cancelled"]);
+  expect(await caught).toContain("has finished");
+  const q = o.snapshot().questions[0]!;
+  expect(q.status).toBe("expired");
+});

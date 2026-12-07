@@ -158,11 +158,43 @@ pub fn run_time_line(run: &WorkflowRun, now: i64) -> String {
     }
 }
 
+/// What a step with status `running` really does, by the statuses of its agents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunningState {
+    NeedsYou,
+    Held,
+    Queued,
+    Running,
+}
+
+pub fn running_state(step: &StepRun, agents: &[AgentInfo], asking: &[&str]) -> RunningState {
+    let mine: Vec<&AgentInfo> = step.agent_ids.iter().filter_map(|id| agents.iter().find(|a| a.id == *id)).collect();
+    if mine.iter().any(|a| a.status == AgentStatus::NeedsApproval || asking.contains(&a.id.as_str())) {
+        RunningState::NeedsYou
+    } else if mine.iter().any(|a| a.status == AgentStatus::Held) {
+        RunningState::Held
+    } else if mine.iter().any(|a| a.status == AgentStatus::Queued) {
+        RunningState::Queued
+    } else {
+        RunningState::Running
+    }
+}
+
 /// The state line of a step card.
-pub fn step_state_line(step: &StepRun) -> String {
+///
+/// A running step follows its agents: one that needs the user (an approval or an open question)
+/// says "Needs you", else one that is held says "Held", else one that is queued says "Queued".
+/// `asking` holds the ids of the agents with an open question.
+pub fn step_state_line(step: &StepRun, agents: &[AgentInfo], asking: &[&str]) -> String {
     match step.status {
         StepStatus::Pending => "Not started".into(),
-        StepStatus::Running => "Running".into(),
+        StepStatus::Running => match running_state(step, agents, asking) {
+            RunningState::NeedsYou => "Needs you",
+            RunningState::Held => "Held",
+            RunningState::Queued => "Queued",
+            RunningState::Running => "Running",
+        }
+        .into(),
         StepStatus::Gate => "Waiting for you".into(),
         StepStatus::Done => match (step.started_at.as_deref(), step.ended_at.as_deref()) {
             (Some(start), Some(end)) => format!("Done \u{b7} {}", duration_text(epoch(end) - epoch(start))),
@@ -250,6 +282,19 @@ pub fn card_look(status: StepStatus) -> CardLook {
         StepStatus::Failed => look(Tone::Danger, false, Tone::Danger, false),
         StepStatus::Skipped | StepStatus::Stopped => look(Tone::Plain, false, Tone::Muted, true),
     }
+}
+
+/// The look of a step card, with the agents of a running step taken into account.
+pub fn step_look(step: &StepRun, agents: &[AgentInfo], asking: &[&str]) -> CardLook {
+    let mut look = card_look(step.status);
+    if step.status == StepStatus::Running {
+        match running_state(step, agents, asking) {
+            RunningState::NeedsYou | RunningState::Held => look.text = Tone::Warning,
+            RunningState::Queued => (look.border, look.text) = (Tone::Muted, Tone::Muted),
+            RunningState::Running => {}
+        }
+    }
+    look
 }
 
 /// The log of a run, newest first.
@@ -572,6 +617,11 @@ impl AppView {
 
     // ---- rendering ----------------------------------------------------------------
 
+    /// The ids of the agents with an open question for the user.
+    fn asking_ids(&self) -> Vec<&str> {
+        self.pending_questions().map(|q| q.agent_id.as_str()).collect()
+    }
+
     fn card_color(tone: Tone, cx: &App) -> Hsla {
         let theme = cx.theme();
         match tone {
@@ -584,14 +634,14 @@ impl AppView {
     }
 
     /// The small tag with the state of a step.
-    fn step_tag(step: &StepRun) -> Tag {
-        let tag = match card_look(step.status).text {
+    fn step_tag(step: &StepRun, agents: &[AgentInfo], asking: &[&str]) -> Tag {
+        let tag = match step_look(step, agents, asking).text {
             Tone::Accent => Tag::primary(),
             Tone::Warning => Tag::warning(),
             Tone::Danger => Tag::danger(),
             Tone::Plain | Tone::Muted => Tag::secondary(),
         };
-        tag.small().child(step_state_line(step))
+        tag.small().child(step_state_line(step, agents, asking))
     }
 
     fn run_tag(status: RunStatus) -> Tag {
@@ -798,13 +848,14 @@ impl AppView {
         let stop_error = self.workflows.errors.get(&ErrorKey::Stop(run.id.clone())).cloned();
         let chosen = self.workflows.step.as_ref().filter(|(r, _)| *r == run.id).map(|(_, s)| s.as_str());
         let picked = picked_step(run, chosen);
+        let asking = self.asking_ids();
 
         let cards: Vec<AnyElement> = run
             .steps
             .iter()
             .enumerate()
             .map(|(ix, step)| {
-                let look = card_look(step.status);
+                let look = step_look(step, &self.agents, &asking);
                 let selected = picked.is_some_and(|p| p.id == step.id);
                 let (run_id, step_id) = (run.id.clone(), step.id.clone());
                 v_flex()
@@ -824,7 +875,7 @@ impl AppView {
                     .child(div().min_w_0().text_xs().text_color(match look.text {
                         Tone::Plain => cx.theme().foreground,
                         tone => Self::card_color(tone, cx),
-                    }).child(step_state_line(step)))
+                    }).child(step_state_line(step, &self.agents, &asking)))
                     .child(div().min_w_0().text_xs().text_color(muted).child(step_who(step, &self.agents)))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.pick_step(run_id.clone(), step_id.clone(), cx)))
                     .into_any_element()
@@ -924,7 +975,7 @@ impl AppView {
                     .gap_2()
                     .items_center()
                     .child(div().min_w_0().font_weight(FontWeight::SEMIBOLD).child(step.title.clone()))
-                    .child(Self::step_tag(step)),
+                    .child(Self::step_tag(step, &self.agents, &self.asking_ids())),
             )
             .child(
                 h_flex()
@@ -1045,7 +1096,7 @@ impl AppView {
 mod tests {
     // Not `super::*`: that would bring GPUI's `test` macro in and shadow the built-in attribute.
     use super::{
-        agent_workflow_line, card_look, changes_newest_first, duration_text, gate_title, gates_waiting, groups, library_line, needs_text, picked_step,
+        agent_workflow_line, card_look, running_state, step_look, RunningState, changes_newest_first, duration_text, gate_title, gates_waiting, groups, library_line, needs_text, picked_step,
         recent_line, role_text, run_time_line, running_line, runs_in_text, selected_pick, step_state_line, step_who, upsert_run, waiting_gates, Pick,
         ErrorKey, State, Tone, list_is_stacked, stacked_list_max_height,
     };
@@ -1192,7 +1243,7 @@ mod tests {
     #[test]
     fn step_state_lines_use_plain_words() {
         let mut s = step("a", StepKind::Agent, StepStatus::Pending);
-        let line = |s: &StepRun| step_state_line(s);
+        let line = |s: &StepRun| step_state_line(s, &[], &[]);
         assert_eq!(line(&s), "Not started");
         for (status, text) in [
             (StepStatus::Running, "Running"),
@@ -1273,6 +1324,51 @@ mod tests {
         assert!(card_look(StepStatus::Pending).dashed && card_look(StepStatus::Pending).dim);
         assert_eq!(card_look(StepStatus::Failed).border, Tone::Danger);
         assert!(!card_look(StepStatus::Done).dim && card_look(StepStatus::Skipped).dim && card_look(StepStatus::Stopped).dim);
+    }
+
+    #[test]
+    fn a_running_step_follows_the_statuses_of_its_agents() {
+        let with = |status: AgentStatus, id: &str| {
+            let mut a = agent(id, id);
+            a.status = status;
+            a
+        };
+        let mut s = step("a", StepKind::Agent, StepStatus::Running);
+        let state = |s: &StepRun, agents: &[AgentInfo], asking: &[&str]| {
+            (step_state_line(s, agents, asking), running_state(s, agents, asking), step_look(s, agents, asking))
+        };
+        // No agent yet: as today.
+        let (line, kind, look) = state(&s, &[], &[]);
+        assert_eq!((line.as_str(), kind), ("Running", RunningState::Running));
+        assert_eq!((look.border, look.text), (Tone::Accent, Tone::Accent));
+
+        s.agent_ids = vec!["q".into(), "h".into(), "n".into(), "r".into(), "gone".into()];
+        let all = vec![
+            with(AgentStatus::Queued, "q"),
+            with(AgentStatus::Held, "h"),
+            with(AgentStatus::NeedsApproval, "n"),
+            with(AgentStatus::Running, "r"),
+        ];
+        // An approval beats held, which beats queued.
+        let (line, _, look) = state(&s, &all, &[]);
+        assert_eq!((line.as_str(), look.text, look.border), ("Needs you", Tone::Warning, Tone::Accent));
+        let (line, _, look) = state(&s, &[all[0].clone(), all[1].clone(), all[3].clone()], &[]);
+        assert_eq!((line.as_str(), look.text, look.border), ("Held", Tone::Warning, Tone::Accent));
+        let (line, _, look) = state(&s, &[all[0].clone(), all[3].clone()], &[]);
+        assert_eq!((line.as_str(), look.text, look.border), ("Queued", Tone::Muted, Tone::Muted));
+        // An open question counts like an approval.
+        let (line, _, look) = state(&s, &[all[0].clone(), all[3].clone()], &["r"]);
+        assert_eq!((line.as_str(), look.text), ("Needs you", Tone::Warning));
+        // Starting, running and idle agents, or agents that are not in the list: "Running".
+        for status in [AgentStatus::Starting, AgentStatus::Running, AgentStatus::Idle] {
+            let (line, _, look) = state(&s, &[with(status, "r")], &[]);
+            assert_eq!((line.as_str(), look.border), ("Running", Tone::Accent));
+        }
+        assert_eq!(state(&s, &[], &[]).0, "Running");
+        // Only a running step is affected.
+        s.status = StepStatus::Done;
+        assert_eq!(state(&s, &all, &["r"]).0, "Done");
+        assert_eq!(step_look(&s, &all, &["r"]), card_look(StepStatus::Done));
     }
 
     #[test]

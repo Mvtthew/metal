@@ -94,7 +94,7 @@ function onEvent(e: any) {
       void call("approval.resolve", { approvalId: e.approval.id, decision: approve });
       break;
     case "approval.resolved":
-      console.log(`${stamp()}   approval ${e.approval.id}: ${e.approval.status}`);
+      console.log(`${stamp()}   approval ${e.approval.id}: ${e.approval.status === "cancelled" ? `cancelled (${e.approval.agentName} ended): ${e.approval.summary}` : e.approval.status}`);
       break;
     case "question.asked":
       counts.questions += 1;

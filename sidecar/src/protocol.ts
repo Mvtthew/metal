@@ -69,7 +69,8 @@ export const Approval = z.object({
   summary: z.string(),
   reason: z.string(),
   time: z.string(),
-  status: z.enum(["pending", "allowed", "denied"]),
+  /** "cancelled": the agent ended (stopped, failed, closed) before the user decided; the user denied nothing. */
+  status: z.enum(["pending", "allowed", "denied", "cancelled"]),
 });
 export type Approval = z.infer<typeof Approval>;
 

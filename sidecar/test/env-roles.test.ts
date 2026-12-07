@@ -157,6 +157,9 @@ test("every protocol fixture parses", () => {
   const gate = Request.parse(read("request.workflow_gate.json"));
   if (gate.method !== "workflow.gate") throw new Error("wrong request");
   expect(gate.params).toMatchObject({ runId: "w1", stepId: "approve", approve: false });
+  const cancelled = Event.parse(read("event.approval_resolved_cancelled.json"));
+  if (cancelled.event !== "approval.resolved") throw new Error("wrong event");
+  expect(cancelled.approval.status).toBe("cancelled");
   // The agent events carry no workflow fields: they are optional when parsing.
   expect(Event.parse(read("event.agent_created.json"))).toMatchObject({ event: "agent.created" });
 });

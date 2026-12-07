@@ -1122,10 +1122,9 @@ impl AppView {
             .collect();
 
         // Resolved approvals and questions, newest first.
-        let mut resolved: Vec<(&str, String)> = Vec::new();
+        let mut resolved: Vec<(&str, String, Option<&'static str>)> = Vec::new();
         for a in self.approvals.iter().filter(|a| a.status != ApprovalStatus::Pending) {
-            let verdict = if a.status == ApprovalStatus::Allowed { "Allowed" } else { "Denied" };
-            resolved.push((a.time.as_str(), format!("{verdict} for {}: {}", a.agent_name, a.summary)));
+            resolved.push((a.time.as_str(), resolved_approval_line(a), resolved_approval_reason(a.status)));
         }
         for q in self.questions.iter().filter(|q| q.status != QuestionStatus::Pending) {
             let line = match (&q.status, &q.answer) {
@@ -1133,14 +1132,19 @@ impl AppView {
                 (QuestionStatus::Answered, None) => format!("Answered {}: {}", q.agent_name, q.text),
                 _ => format!("Expired {}: {}", q.agent_name, q.text),
             };
-            resolved.push((q.time.as_str(), line));
+            resolved.push((q.time.as_str(), line, None));
         }
         resolved.reverse();
         resolved.sort_by(|a, b| b.0.cmp(a.0));
         let history: Vec<AnyElement> = resolved
             .into_iter()
             .take(20)
-            .map(|(_, line)| div().text_sm().text_color(muted).truncate().child(line).into_any_element())
+            .map(|(_, line, reason)| {
+                v_flex()
+                    .child(div().text_sm().text_color(muted).truncate().child(line))
+                    .when_some(reason, |col, reason| col.child(div().text_xs().text_color(muted).truncate().child(reason)))
+                    .into_any_element()
+            })
             .collect();
         let empty = cards.is_empty();
         div()
@@ -1306,14 +1310,7 @@ impl AppView {
                 div().text_color(if a.ok { muted } else { danger }).child(text).into_any_element()
             })
             .collect();
-        let checked = self.accounts.iter().filter(|a| a.checked).count();
-        let billing = if checked == 0 {
-            "Accounts are checked when the first agent starts"
-        } else if self.accounts.iter().filter(|a| a.checked).all(|a| a.ok) {
-            "Subscription billing · no API key"
-        } else {
-            "An account failed the billing check"
-        };
+        let billing = billing_text(&self.accounts);
         h_flex()
             .h(px(26.))
             .flex_none()
@@ -1398,6 +1395,34 @@ fn elide_start(path: &str, max: usize) -> String {
     format!("\u{2026}{tail}")
 }
 
+/// The history line of a resolved approval: "Allowed for", "Denied for" or "Cancelled for" the agent.
+fn resolved_approval_line(a: &proto::Approval) -> String {
+    let verdict = match a.status {
+        ApprovalStatus::Allowed => "Allowed",
+        ApprovalStatus::Cancelled => "Cancelled",
+        ApprovalStatus::Denied | ApprovalStatus::Pending => "Denied",
+    };
+    format!("{verdict} for {}: {}", a.agent_name, a.summary)
+}
+
+/// The reason line under a resolved approval; only a cancelled one has one.
+fn resolved_approval_reason(status: ApprovalStatus) -> Option<&'static str> {
+    (status == ApprovalStatus::Cancelled).then_some("The agent was stopped before you answered.")
+}
+
+/// The right-hand text of the status bar: what the accounts' billing check found, from the accounts alone
+/// (it does not depend on an agent having started).
+fn billing_text(accounts: &[proto::AccountState]) -> &'static str {
+    let mut checked = accounts.iter().filter(|a| a.checked).peekable();
+    if checked.peek().is_none() {
+        "Checking account\u{2026}"
+    } else if checked.all(|a| a.ok) {
+        "Subscription billing · no API key"
+    } else {
+        "An account failed the billing check"
+    }
+}
+
 /// The toolbar line of the Agents screen: how many agents, how many run, how many wait.
 fn agents_subtitle(agents: &[proto::AgentInfo]) -> String {
     let count = |f: fn(AgentStatus) -> bool| agents.iter().filter(|a| f(a.status)).count();
@@ -1417,9 +1442,9 @@ fn agents_subtitle(agents: &[proto::AgentInfo]) -> String {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: that would bring GPUI's `test` macro in and shadow the built-in attribute.
-    use super::{agents_subtitle, elide_start, parse_appearance};
+    use super::{agents_subtitle, billing_text, elide_start, parse_appearance, resolved_approval_line, resolved_approval_reason};
     use gpui_kit::component::ThemeMode;
-    use metal_protocol::{AgentInfo, AgentStatus};
+    use metal_protocol::{AccountState, AgentInfo, AgentStatus, Approval, ApprovalStatus};
 
     fn agent(status: AgentStatus) -> AgentInfo {
         AgentInfo {
@@ -1468,5 +1493,55 @@ mod tests {
             .map(agent);
         assert_eq!(agents_subtitle(&all), "6 agents · 2 running · 1 queued · 2 held");
         assert_eq!(agents_subtitle(&all[..1]), "1 agent · 1 running");
+    }
+
+    fn approval(status: ApprovalStatus) -> Approval {
+        Approval {
+            id: "ap".into(),
+            agent_id: "a".into(),
+            agent_name: "Explorer #1".into(),
+            tool: "Bash".into(),
+            summary: "Bash: cargo tree".into(),
+            reason: "Not pre-approved.".into(),
+            time: "2026-12-07T09:00:00.000Z".into(),
+            status,
+        }
+    }
+
+    #[test]
+    fn resolved_approvals_read_by_verdict() {
+        assert_eq!(resolved_approval_line(&approval(ApprovalStatus::Allowed)), "Allowed for Explorer #1: Bash: cargo tree");
+        assert_eq!(resolved_approval_line(&approval(ApprovalStatus::Denied)), "Denied for Explorer #1: Bash: cargo tree");
+        assert_eq!(resolved_approval_line(&approval(ApprovalStatus::Cancelled)), "Cancelled for Explorer #1: Bash: cargo tree");
+        assert_eq!(resolved_approval_reason(ApprovalStatus::Cancelled), Some("The agent was stopped before you answered."));
+        assert_eq!(resolved_approval_reason(ApprovalStatus::Denied), None);
+        assert_eq!(resolved_approval_reason(ApprovalStatus::Allowed), None);
+    }
+
+    fn account(checked: bool, ok: bool) -> AccountState {
+        AccountState {
+            name: "work".into(),
+            config_dir: "/".into(),
+            plan: None,
+            ok,
+            checked,
+            problem: None,
+            usage: vec![],
+            paused: false,
+            pause_reason: None,
+            resumes_at: None,
+            active: 0,
+            queued: 0,
+        }
+    }
+
+    #[test]
+    fn billing_text_follows_the_accounts_only() {
+        assert_eq!(billing_text(&[]), "Checking account\u{2026}");
+        assert_eq!(billing_text(&[account(false, true)]), "Checking account\u{2026}");
+        assert_eq!(billing_text(&[account(true, true)]), "Subscription billing · no API key");
+        assert_eq!(billing_text(&[account(true, true), account(true, false)]), "An account failed the billing check");
+        // An unchecked account does not count against the others.
+        assert_eq!(billing_text(&[account(false, false), account(true, true)]), "Subscription billing · no API key");
     }
 }
