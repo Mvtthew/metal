@@ -510,7 +510,7 @@ impl AppView {
                             .rounded_lg()
                             .border_1()
                             .border_color(border)
-                            .child(TextView::markdown(
+                            .child(markdown(
                                 "billing-guard",
                                 "**Billing guard is on.** An agent starts only if its session reports a subscription login and no API key.",
                             )),

@@ -74,6 +74,14 @@ pub fn apply_brand(cx: &mut App) {
     cx.refresh_windows();
 }
 
+/// Markdown with the kit's theme style, except that a code block's top padding is 20 px.
+/// The kit gives a block with a language label 28 px, which leaves a large gap above the code.
+/// The kit folds this style onto the theme's, so only the padding changes.
+pub(crate) fn markdown(id: impl Into<ElementId>, text: impl Into<SharedString>) -> TextView {
+    let style = component::text::TextViewStyle::default().code_block(StyleRefinement::default().pt(px(20.)));
+    TextView::markdown(id, text).style(style)
+}
+
 /// One button of a segmented control. The caller adds `on_click` unless the button is disabled.
 fn seg_item(id: impl Into<ElementId>, label: String, active: bool, disabled: bool, cx: &App) -> Stateful<Div> {
     let theme = cx.theme();
@@ -808,7 +816,7 @@ impl AppView {
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(muted)
-                    .child(div().w(px(10.)).child(if open { "▾" } else { "▸" }))
+                    .child(div().w(px(14.)).text_sm().child(if open { "▾" } else { "▸" }))
                     .child(div().flex_1().child(title))
                     .child(runs.to_string())
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -896,7 +904,7 @@ impl AppView {
             .child(div().w(px(40.)).flex_none().text_xs().text_color(theme.muted_foreground).child(time))
             .child(div().w(px(52.)).flex_none().text_xs().text_color(color).child(label))
             .child(div().flex_1().min_w_0().overflow_hidden().text_sm().map(|d| match entry.kind {
-                EventKind::Assistant | EventKind::User => d.child(TextView::markdown(("event-md", ix), text)),
+                EventKind::Assistant | EventKind::User => d.child(markdown(("event-md", ix), text)),
                 _ => d.child(text),
             }))
             .into_any_element()
@@ -973,7 +981,7 @@ impl AppView {
                 .justify_center()
                 .px_4()
                 .text_color(muted)
-                .child(div().min_w_0().text_center().child("Select an agent to see what it is doing."))
+                .child(div().w_full().min_w_0().text_center().child("Select an agent to see what it is doing."))
                 .into_any_element();
         };
         let color = Self::status_color(agent.status, cx);
@@ -1003,6 +1011,7 @@ impl AppView {
         v_flex()
             .flex_1()
             .min_w_0()
+            .min_h_0()
             .h_full()
             .child(
                 v_flex()
@@ -1094,7 +1103,7 @@ impl AppView {
                                     .border_1()
                                     .border_color(border)
                                     .text_sm()
-                                    .child(TextView::markdown("task-md", agent.task.clone())),
+                                    .child(markdown("task-md", agent.task.clone())),
                             ),
                     ),
             )
@@ -1107,6 +1116,7 @@ impl AppView {
                     .overflow_y_scroll()
                     .track_scroll(&self.agent_scroll)
                     .px_3()
+                    .pt_1()
                     .children(events),
             )
             .when_some(approval, |col, approval| {
@@ -1136,7 +1146,7 @@ impl AppView {
                         .border_1()
                         .border_color(warning)
                         .child(div().font_weight(FontWeight::SEMIBOLD).text_color(warning).child("Waiting for your answer"))
-                        .child(div().text_sm().child(TextView::markdown(SharedString::from(format!("detail-question-md-{}", question.id)), question.text.clone())))
+                        .child(div().text_sm().child(markdown(SharedString::from(format!("detail-question-md-{}", question.id)), question.text.clone())))
                         .child(self.render_question_actions(&question, "detail", cx)),
                 )
             })
@@ -1236,7 +1246,7 @@ impl AppView {
                             .child(div().font_weight(FontWeight::SEMIBOLD).child(question.agent_name.clone()))
                             .child(div().text_xs().text_color(muted).child(question.time.get(11..16).unwrap_or(&question.time).to_string())),
                     )
-                    .child(div().child(TextView::markdown(SharedString::from(format!("inbox-question-md-{}", question.id)), question.text.clone())))
+                    .child(div().child(markdown(SharedString::from(format!("inbox-question-md-{}", question.id)), question.text.clone())))
                     .child(self.render_question_actions(question, "inbox", cx))
                     .child(h_flex().child(div().flex_1()).child(open_agent(question.id.clone(), question.agent_id.clone(), cx)))
                     .into_any_element(),
@@ -1338,7 +1348,7 @@ impl AppView {
                         EventKind::Assistant => Some(
                             h_flex()
                                 .id(("m", ix))
-                                .child(div().max_w(px(270.)).px_3().py_1().rounded_xl().bg(card).border_1().border_color(border).text_sm().child(TextView::markdown(("m-md", ix), e.text.clone())))
+                                .child(div().max_w(px(270.)).px_3().py_1().rounded_xl().bg(card).border_1().border_color(border).text_sm().child(markdown(("m-md", ix), e.text.clone())))
                                 .into_any_element(),
                         ),
                         EventKind::Tool => Some(div().id(("m", ix)).px_1().text_xs().text_color(muted).truncate().child(e.text.clone()).into_any_element()),
@@ -1510,7 +1520,7 @@ impl Render for AppView {
         let background = cx.theme().background;
         let foreground = cx.theme().foreground;
         let center = match self.screen {
-            Screen::Agents => h_flex().flex_1().min_w_0().h_full().child(self.render_tree(cx)).child(self.render_detail(cx)).into_any_element(),
+            Screen::Agents => h_flex().flex_1().min_w_0().min_h_0().h_full().child(self.render_tree(cx)).child(self.render_detail(cx)).into_any_element(),
             Screen::Inbox => self.render_inbox(cx),
             Screen::Timeline => self.render_timeline(cx),
             Screen::Memory => {

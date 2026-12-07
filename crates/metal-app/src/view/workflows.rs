@@ -841,10 +841,14 @@ pub fn pause_run_label(run: &WorkflowRun) -> Option<&'static str> {
 
 /// The step's pause button: "Pause step", or "Resume step" while it is paused. Only an agent or
 /// workflow step that has not finished, in a running run, has one (a gate that waits cannot be
-/// paused; a workflow step pauses its child runs).
+/// paused; a workflow step pauses its child runs). While the whole run is paused only a step
+/// that is itself paused keeps a button ("Resume step").
 pub fn pause_step_label(run: &WorkflowRun, step: &StepRun) -> Option<&'static str> {
     let open = matches!(step.status, StepStatus::Pending | StepStatus::Running);
-    (run.status == RunStatus::Running && step.kind != StepKind::Gate && open).then_some(if step.paused { "Resume step" } else { "Pause step" })
+    if run.status != RunStatus::Running || step.kind == StepKind::Gate || !open || (run.paused && !step.paused) {
+        return None;
+    }
+    Some(if step.paused { "Resume step" } else { "Pause step" })
 }
 
 /// The request behind a pause button; `step_id` `None` is the whole run.
@@ -2130,7 +2134,7 @@ impl AppView {
                             .rounded_lg()
                             .bg(fill)
                             .text_sm()
-                            .child(TextView::markdown(SharedString::from(format!("wf-result-md-{}-{}", run.id, step.id)), result)),
+                            .child(markdown(SharedString::from(format!("wf-result-md-{}-{}", run.id, step.id)), result)),
                     ),
                 )
             })
@@ -2778,7 +2782,8 @@ mod tests {
         r.steps[0].paused = true;
         r.paused = true;
         assert_eq!(pause_run_label(&r), Some("Resume run"));
-        assert_eq!(labels(&r)[0], Some("Resume step"));
+        // While the run is paused only a paused step keeps a button.
+        assert_eq!(labels(&r), [Some("Resume step"), None, None, None, None]);
         // A run that is over has neither button.
         r.status = RunStatus::Stopped;
         assert_eq!(pause_run_label(&r), None);
@@ -3565,6 +3570,9 @@ mod tests {
         running.status = StepStatus::Running;
         assert_eq!(pause_step_label(&r, &running), Some("Pause step"));
         assert!(!can_change_step(&r, &running));
+        let mut paused_run = r.clone();
+        paused_run.paused = true;
+        assert_eq!(pause_step_label(&paused_run, &running), None);
     }
     #[test]
     fn a_workflow_step_with_only_paused_open_children_shows_as_paused() {

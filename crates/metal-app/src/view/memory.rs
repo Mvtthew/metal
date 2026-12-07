@@ -178,10 +178,10 @@ pub fn artifact_size(size: u64) -> String {
     unreachable!()
 }
 
-/// The artifacts, the most recently changed first; ties keep the order of the list.
+/// The artifacts by name, ascending (plain string order), so the list does not move when one changes.
 pub fn artifacts_sorted(artifacts: &[Artifact]) -> Vec<&Artifact> {
     let mut list: Vec<&Artifact> = artifacts.iter().collect();
-    list.sort_by_key(|a| std::cmp::Reverse(epoch(&a.updated_at)));
+    list.sort_by(|a, b| a.name.cmp(&b.name));
     list
 }
 
@@ -1459,7 +1459,7 @@ impl AppView {
         };
         let text_block = match body {
             Some(ArtifactText { text: Some(text), .. }) if is_markdown(&artifact.name) => shell(
-                TextView::markdown(SharedString::from(format!("artifact-md-{}", artifact.name)), text.clone()).into_any_element(),
+                markdown(SharedString::from(format!("artifact-md-{}", artifact.name)), text.clone()).into_any_element(),
             )
             .into_any_element(),
             Some(ArtifactText { text: Some(text), .. }) => {
@@ -2045,13 +2045,14 @@ mod tests {
     }
 
     #[test]
-    fn artifacts_list_the_most_recently_changed_first() {
+    fn artifacts_list_by_name_whatever_their_change_time() {
         let list = [
-            artifact("old", ArtifactKind::Other, "2026-12-06T10:00:00.000+01:00"),
-            artifact("new", ArtifactKind::Other, "2026-12-07T14:20:00.000+01:00"),
+            artifact("b", ArtifactKind::Other, "2026-12-07T14:20:00.000+01:00"),
+            artifact("a", ArtifactKind::Other, "2026-12-06T10:00:00.000+01:00"),
+            artifact("B", ArtifactKind::Other, "2026-12-05T10:00:00.000+01:00"),
         ];
         let names: Vec<&str> = artifacts_sorted(&list).iter().map(|a| a.name.as_str()).collect();
-        assert_eq!(names, ["new", "old"]);
+        assert_eq!(names, ["B", "a", "b"]);
     }
 
     #[test]

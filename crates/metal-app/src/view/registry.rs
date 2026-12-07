@@ -2,7 +2,7 @@
 //! about it. The pure parts come first and are unit tested.
 
 use super::*;
-use proto::{Hold, McpAuth, McpConnState, McpConnection, McpConnectResult, McpKind, McpServer, McpUse};
+use proto::{Hold, McpAuth, McpConnState, McpConnection, McpConnectResult, McpKind, McpServer, McpSource, McpUse};
 
 /// How many tool names the detail pane lists before it says "N more".
 const MAX_TOOLS: usize = 8;
@@ -53,6 +53,14 @@ pub fn kind_label(kind: McpKind) -> &'static str {
         McpKind::Http => "HTTP",
         McpKind::Sse => "SSE",
         McpKind::Stdio => "Local command",
+    }
+}
+
+pub fn source_label(source: McpSource) -> &'static str {
+    match source {
+        McpSource::Builtin => "Built-in",
+        McpSource::Global => "Global",
+        McpSource::Project => "Project",
     }
 }
 
@@ -527,7 +535,8 @@ impl AppView {
                     .items_center()
                     .flex_wrap()
                     .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(server.name.clone()))
-                    .child(Tag::secondary().small().child(kind_label(server.kind))),
+                    .child(Tag::secondary().small().child(kind_label(server.kind)))
+                    .child(Tag::secondary().small().child(source_label(server.source))),
             )
             .child(
                 v_flex()
@@ -639,6 +648,7 @@ mod tests {
     // Not `super::*`: that would bring GPUI's `test` macro in and shadow the built-in attribute.
     use super::{
         Action, Tone, account_actions, account_columns, auth_label, auth_sentence, checked_text, clip_tools, hold_can_connect, kind_label,
+        source_label,
         column_width, policy_text, safe_auth_url, selected_server, state_label, state_tone, tool_count_text, used_by_text, waiting_count,
     };
     use metal_protocol::{Hold, McpAuth, McpConnState, McpConnection, McpKind, McpServer, McpSource, McpUse};
@@ -676,6 +686,7 @@ mod tests {
         assert_eq!(state_tone(Connected), Tone::Normal);
         assert_eq!([McpAuth::None, McpAuth::Browser, McpAuth::Token, McpAuth::Secret].map(auth_label), ["None", "Browser", "Token", "Secret"]);
         assert_eq!([McpKind::Http, McpKind::Sse, McpKind::Stdio].map(kind_label), ["HTTP", "SSE", "Local command"]);
+        assert_eq!([McpSource::Builtin, McpSource::Global, McpSource::Project].map(source_label), ["Built-in", "Global", "Project"]);
     }
 
     #[test]
