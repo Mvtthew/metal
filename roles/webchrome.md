@@ -8,7 +8,7 @@ account: inherit
 tools: []
 allowed_tools: ["mcp__chrome-devtools__*"]
 mcp_servers: [{name: chrome-devtools, optional: false}]
-metal_tools: [report_result, ask_parent]
+metal_tools: [report_result, ask_parent, memory_read, memory_write, memory_search, task_list, task_update]
 setting_sources: []
 can_spawn: []
 isolation: none
@@ -24,3 +24,5 @@ How you work:
 - When something fails, check the console messages and the failed network requests and include the relevant lines.
 - If a page needs a sign-in or a step is not possible, stop and report it. Ask with ask_parent only when a short answer would let you finish.
 - Your spawner sees only what you pass to report_result: whether the task succeeded, what you observed at each step, and the errors you saw.
+- Shared notes (memory_write, scope shared) are for facts other agents will need later: decisions, where things live, conventions. They are not progress reports. Role memory (scope role) is for what the next WebChrome should know about this project: commands that work, traps. Before you explore from scratch, run memory_search; read a note with memory_read before you rely on it.
+- When your task names a task id from the task board, move it to doing with task_update when you start, and to done when you finish. If you cannot finish it, move it to blocked with a note that says why.

@@ -66,6 +66,8 @@ pub struct AgentInfo {
     pub now: String,
     pub session_id: Option<String>,
     pub tools: Vec<String>,
+    /// The git branch of the agent's own worktree; `None` when it works in the project folder.
+    pub branch: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -240,6 +242,8 @@ pub enum MessageKind {
     Reply,
     /// Anything sent to or from the user.
     You,
+    /// An agent or the user wrote a note; `to` is "Shared notes" or "<Role> memory", `text` the path.
+    Memory,
 }
 
 /// One line of the run's message log: who wrote to whom.
@@ -407,6 +411,99 @@ impl std::fmt::Debug for Secret {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoteScope {
+    /// Shared by all agents in the project.
+    Shared,
+    /// Private to one role, kept across runs.
+    Role,
+}
+
+/// One read or write of a note.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Access {
+    /// `None` is the user (or an agent that no longer exists).
+    pub agent_id: Option<String>,
+    pub name: String,
+    /// Local ISO 8601 time with offset.
+    pub time: String,
+}
+
+/// A note in the project's memory. The body is not part of the list; ask for it with `memory.read`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Note {
+    pub scope: NoteScope,
+    /// The role of a role note; `None` for a shared note.
+    pub role: Option<String>,
+    /// Relative to the scope folder.
+    pub path: String,
+    pub title: String,
+    pub size: u64,
+    pub updated_at: String,
+    pub writers: Vec<Access>,
+    pub readers: Vec<Access>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStatus {
+    Todo,
+    Doing,
+    Blocked,
+    Done,
+}
+
+/// A card on the task board.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Task {
+    pub id: u64,
+    pub title: String,
+    pub detail: Option<String>,
+    pub status: TaskStatus,
+    pub owner_id: Option<String>,
+    pub owner: Option<String>,
+    pub created_by: String,
+    pub note: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorktreeState {
+    /// An agent is working in it.
+    Active,
+    /// No agent, but uncommitted changes.
+    Dirty,
+    /// No agent, clean, but commits not merged into the base.
+    Unmerged,
+}
+
+/// A git worktree one Developer works in.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Worktree {
+    pub branch: String,
+    pub path: String,
+    pub base: String,
+    pub agent_id: Option<String>,
+    pub agent: String,
+    pub state: WorktreeState,
+    /// Commits on the branch that the base does not have.
+    pub ahead: u32,
+    pub dirty: bool,
+}
+
+/// The answer to `memory.read`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MemoryBody {
+    pub body: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Snapshot {
@@ -423,6 +520,9 @@ pub struct Snapshot {
     pub mcp: Vec<McpServer>,
     /// Open holds only; a released hold disappears.
     pub holds: Vec<Hold>,
+    pub notes: Vec<Note>,
+    pub tasks: Vec<Task>,
+    pub worktrees: Vec<Worktree>,
 }
 
 /// What the app asks the sidecar to do. Serialized as `{"method": ..., "params": {...}}`;
@@ -480,6 +580,18 @@ pub enum Command {
     /// Reconnects the server in every running agent that uses it.
     #[serde(rename = "mcp.reconnect")]
     McpReconnect { server: String },
+    /// Reads one note; the answer is a [`MemoryBody`].
+    #[serde(rename = "memory.read")]
+    MemoryRead { scope: NoteScope, role: Option<String>, path: String },
+    /// Saves the user's edit of one note. The new list arrives as `memory.updated`.
+    #[serde(rename = "memory.write")]
+    MemoryWrite { scope: NoteScope, role: Option<String>, path: String, body: String },
+    /// Merges the branch into its base. The answer is null or an error text.
+    #[serde(rename = "worktree.merge")]
+    WorktreeMerge { branch: String },
+    /// Removes the worktree and its branch. `force` also drops unmerged commits and uncommitted changes.
+    #[serde(rename = "worktree.remove")]
+    WorktreeRemove { branch: String, force: bool },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -538,6 +650,15 @@ pub enum Event {
     /// All open holds.
     #[serde(rename = "holds.updated")]
     HoldsUpdated { holds: Vec<Hold> },
+    /// The whole list of notes.
+    #[serde(rename = "memory.updated")]
+    MemoryUpdated { notes: Vec<Note> },
+    /// Inserts the task, or replaces the one with the same id.
+    #[serde(rename = "task.updated")]
+    TaskUpdated { task: Task },
+    /// The whole list of worktrees.
+    #[serde(rename = "worktrees.updated")]
+    WorktreesUpdated { worktrees: Vec<Worktree> },
     #[serde(rename = "log")]
     Log { level: LogLevel, message: String },
 }
@@ -791,6 +912,63 @@ mod tests {
         assert_eq!(limits.asks_per_pair, 5);
         assert_eq!(limit_layers.project.pause_at_percent, Some(85.0));
         assert_eq!(limit_layers.project.max_depth, None);
+    }
+
+    #[test]
+    fn memory_task_and_worktree_shapes_decode() {
+        let Ok(Incoming::Event(Event::MemoryUpdated { notes })) = parse_line(&by_name("event.memory_updated.json")) else {
+            panic!("not memory.updated");
+        };
+        assert_eq!((notes[0].scope, notes[0].role.as_deref()), (NoteScope::Shared, None));
+        assert_eq!(notes[0].readers[1].agent_id, None);
+        assert_eq!((notes[1].scope, notes[1].role.as_deref()), (NoteScope::Role, Some("developer")));
+        assert!(notes[1].readers.is_empty());
+        let Ok(Incoming::Event(Event::TaskUpdated { task })) = parse_line(&by_name("event.task_updated.json")) else {
+            panic!("not task.updated");
+        };
+        assert_eq!((task.id, task.status), (3, TaskStatus::Blocked));
+        assert_eq!(task.owner.as_deref(), Some("Developer #2"));
+        let Ok(Incoming::Event(Event::TaskUpdated { task })) = parse_line(&by_name("event.task_updated_new.json")) else {
+            panic!("not task.updated");
+        };
+        assert_eq!((task.status, task.owner_id, task.note), (TaskStatus::Todo, None, None));
+        let Ok(Incoming::Event(Event::WorktreesUpdated { worktrees })) = parse_line(&by_name("event.worktrees_updated.json"))
+        else {
+            panic!("not worktrees.updated");
+        };
+        assert_eq!((worktrees[0].state, worktrees[0].ahead, worktrees[0].dirty), (WorktreeState::Active, 1, true));
+        assert_eq!(worktrees[1].agent_id, None);
+        let Ok(Incoming::Event(Event::MessageLogged { message })) = parse_line(&by_name("event.message_logged_memory.json"))
+        else {
+            panic!("not message.logged");
+        };
+        assert_eq!((message.kind, message.to_id), (MessageKind::Memory, None));
+        let Ok(Incoming::Response(response)) = parse_line(&by_name("response.memory_read.json")) else {
+            panic!("not a response");
+        };
+        let body: MemoryBody = serde_json::from_value(response.result).unwrap();
+        assert!(body.body.starts_with("# Build commands"));
+        let snapshot: Snapshot = {
+            let Ok(Incoming::Response(r)) = parse_line(&by_name("response.snapshot.json")) else { panic!() };
+            serde_json::from_value(r.result).unwrap()
+        };
+        assert_eq!((snapshot.notes.len(), snapshot.tasks.len(), snapshot.worktrees.len()), (2, 1, 2));
+        assert_eq!(snapshot.agents[0].branch, None);
+    }
+
+    #[test]
+    fn memory_and_worktree_events_round_trip_to_the_same_json() {
+        for name in [
+            "event.memory_updated.json",
+            "event.task_updated.json",
+            "event.task_updated_new.json",
+            "event.worktrees_updated.json",
+            "event.message_logged_memory.json",
+        ] {
+            let expected: serde_json::Value = serde_json::from_str(&by_name(name)).unwrap();
+            let event: Event = serde_json::from_value(expected.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&event).unwrap(), expected, "{name}");
+        }
     }
 
     #[test]

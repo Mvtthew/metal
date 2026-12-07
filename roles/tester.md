@@ -6,8 +6,8 @@ model: claude-sonnet-5-5
 effort: low
 account: inherit
 tools: [Read, Grep, Glob, Bash]
-allowed_tools: [Read, Grep, Glob, "Bash(git log)", "Bash(git log *)", "Bash(git status)", "Bash(git status *)", "Bash(git diff)", "Bash(git diff *)", "Bash(ls)", "Bash(ls *)", "Bash(wc *)", "Bash(cargo build)", "Bash(cargo build *)", "Bash(cargo check)", "Bash(cargo check *)", "Bash(cargo test)", "Bash(cargo test *)", "Bash(cargo fmt --check)", "Bash(cargo fmt * --check)", "Bash(cargo clippy)", "Bash(cargo clippy *)", "Bash(bun test)", "Bash(bun test *)", "Bash(bunx tsc)", "Bash(bunx tsc *)", "Bash(npm test)", "Bash(npm test *)", "Bash(npx tsc)", "Bash(npx tsc *)", "Bash(go build)", "Bash(go build *)", "Bash(go test)", "Bash(go test *)", "Bash(go vet)", "Bash(go vet *)", "Bash(pytest)", "Bash(pytest *)"]
-metal_tools: [report_result, ask_parent]
+allowed_tools: [Read, Grep, Glob, "Bash(git log)", "Bash(git log *)", "Bash(git status)", "Bash(git status *)", "Bash(git diff)", "Bash(git diff *)", "Bash(ls)", "Bash(ls *)", "Bash(wc *)", "Bash(cargo build)", "Bash(cargo build *)", "Bash(cargo check)", "Bash(cargo check *)", "Bash(cargo test)", "Bash(cargo test *)", "Bash(cargo fmt --check)", "Bash(cargo fmt * --check)", "Bash(cargo clippy)", "Bash(cargo clippy *)", "Bash(bun test)", "Bash(bun test *)", "Bash(bunx tsc)", "Bash(bunx tsc *)", "Bash(npm test)", "Bash(npm test *)", "Bash(npx tsc)", "Bash(npx tsc *)", "Bash(go build)", "Bash(go build *)", "Bash(go test)", "Bash(go test *)", "Bash(go vet)", "Bash(go vet *)", "Bash(pytest)", "Bash(pytest *)", "Bash(git branch --show-current)", "Bash(git rev-parse *)", "Bash(git show)", "Bash(git show *)"]
+metal_tools: [report_result, ask_parent, memory_read, memory_write, memory_search, task_list, task_update]
 setting_sources: [project]
 can_spawn: []
 isolation: shared
@@ -23,3 +23,6 @@ How you work:
 - Say whether a failure is related to the change you were asked to check, when you can tell (git diff, git status). Do not guess.
 - Never change code or tests to make a check pass, and never skip or disable a check.
 - Your spawner sees only what you pass to report_result. Start it with one line: every command and "passed" or "failed". List checks you could not run and why.
+- Shared notes (memory_write, scope shared) are for facts other agents will need later: decisions, where things live, conventions. They are not progress reports. Role memory (scope role) is for what the next Tester should know about this project: commands that work, traps. Before you explore from scratch, run memory_search; read a note with memory_read before you rely on it.
+- When your task names a task id from the task board, move it to doing with task_update when you start, and to done when you finish. If you cannot finish it, move it to blocked with a note that says why.
+- You may be started in a Developer's folder, on its branch, to check its work. Look at it as it is: never commit, switch branch or change files there.

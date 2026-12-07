@@ -4,7 +4,7 @@ import { createSdkMcpServer, query, tool, type McpServerConfig, type Options, ty
 import { z } from "zod";
 import { buildEnv, type Account } from "./env";
 import { clip, isPreApproved, summarizeCall } from "./permissions";
-import type { AgentEvent, AgentInfo, AgentStatus, EventKind } from "./protocol";
+import type { AgentEvent, AgentInfo, AgentStatus, EventKind, NoteScope, TaskStatus } from "./protocol";
 import type { Role } from "./roles";
 import { unavailableNote } from "./mcp";
 
@@ -47,7 +47,7 @@ export interface AgentHost {
   requestApproval(agent: AgentSession, toolName: string, input: Record<string, unknown>, reason?: string): Promise<"allow" | "deny">;
   rulesFor(role: Role): readonly string[];
   /** Starts a child and returns it; the caller waits for `child.finished`. */
-  spawnChild(parent: AgentSession, roleName: string, task: string): Promise<AgentSession>;
+  spawnChild(parent: AgentSession, roleName: string, task: string, inWorktreeOf?: string): Promise<AgentSession>;
   /** The description of a role from the role map; "" when it has none or the role is unknown. */
   roleDescription(roleName: string): string;
   childrenOf(agent: AgentSession): AgentInfo[];
@@ -59,8 +59,20 @@ export interface AgentHost {
   replyQuestion(agent: AgentSession, questionId: string, answer: string): string;
   /** Questions addressed to `agent` that nobody has answered yet. */
   pendingQuestionsFor(agent: AgentSession): IncomingQuestion[];
-  /** Called once when the agent has finished, failed or been stopped; `result` is what its spawner gets. */
-  agentClosed(agent: AgentSession, result: string): void;
+  /**
+   * Called once when the agent has finished, failed or been stopped; `result` is what its spawner gets.
+   * May return a paragraph that is added to that result (the state of the agent's worktree).
+   */
+  agentClosed(agent: AgentSession, result: string): Promise<string> | void;
+  /** An agent's turn ended (it is idle again, or closed). */
+  turnEnded(agent: AgentSession): void;
+  /** The memory and task tools. They throw an Error whose message is the tool's error text. */
+  memoryRead(agent: AgentSession, scope: NoteScope, path: string): string;
+  memoryWrite(agent: AgentSession, scope: NoteScope, path: string, content: string): string;
+  memorySearch(agent: AgentSession, query: string, scope: NoteScope | undefined): string;
+  taskCreate(agent: AgentSession, input: { title: string; detail?: string; owner?: string }): string;
+  taskUpdate(agent: AgentSession, input: { id: number; status?: TaskStatus; note?: string; owner?: string; title?: string; detail?: string }): string;
+  taskList(agent: AgentSession, status: TaskStatus | undefined): string;
   rateLimit(account: Account, info: unknown): void;
   /** `agent` blocked on or woke up from a child, so the number of agents holding a slot changed. */
   slotsChanged(): void;
@@ -86,6 +98,8 @@ export interface AgentSpec {
   role: Role;
   account: Account;
   cwd: string;
+  /** The git branch of the folder in `cwd` when it is a worktree. */
+  branch?: string | null;
   depth: number;
   parent: AgentSession | null;
   task: string;
@@ -136,6 +150,8 @@ export class AgentSession {
   private mcpConfigs: Record<string, McpServerConfig> = {};
   /** Optional servers that are left out; the first message says so. */
   private mcpUnavailable: string[] = [];
+  /** Lines added to the first message after the MCP notes: role memory, a worktree warning. */
+  private startNotes: string[] = [];
   private readonly persistent: boolean;
 
   constructor(
@@ -162,6 +178,7 @@ export class AgentSession {
       now: spec.heldNow ?? spec.queuedNow ?? "starting",
       sessionId: null,
       tools: [...spec.role.tools, ...spec.role.metalTools],
+      branch: spec.branch ?? null,
     };
   }
 
@@ -211,10 +228,28 @@ export class AgentSession {
     return server in this.mcpConfigs;
   }
 
-  /** The first message, with one line for each optional MCP server that is left out of this session. */
+  /** Text for the first message, after the MCP notes. */
+  addStartNote(text: string) {
+    if (text) this.startNotes.push(text);
+  }
+
+  /** The first message, with one line for each optional MCP server that is left out of this session, then the start notes. */
   firstMessage(text: string): string {
-    const notes = this.mcpUnavailable.map(unavailableNote);
-    return notes.length ? `${text}\n\n${notes.join("\n")}` : text;
+    const notes = [...this.mcpUnavailable.map(unavailableNote), ...this.startNotes];
+    return notes.length ? `${text}\n\n${notes.join("\n\n")}` : text;
+  }
+
+  /** The agent is being prepared (a worktree is made) before its session opens. Keeps a queued agent's slot counted. */
+  preparing(now: string) {
+    if (this.settled || this.started) return;
+    this.setStatus("starting", now);
+  }
+
+  /** The folder the agent works in, set before `start`. */
+  setWorkplace(cwd: string, branch: string | null) {
+    this.info.cwd = cwd;
+    this.info.branch = branch;
+    this.host.agentChanged(this.info);
   }
 
   start(firstMessage: string | null, from: string) {
@@ -407,10 +442,14 @@ export class AgentSession {
         tool(
           "spawn_agent",
           `Start another agent and wait for its result. If the agent asks you a question before it has finished, this returns early with the question; answer it with reply and call wait_agent. Roles you may start:\n${this.spawnableRoles()}\nThe agent has no context beyond the task you write. To run several agents side by side, call this tool several times in one message.`,
-          { role: z.string().describe("Role name"), task: z.string().describe("Complete, self-contained task description") },
+          {
+            role: z.string().describe("Role name"),
+            task: z.string().describe("Complete, self-contained task description"),
+            in_worktree_of: z.string().optional().describe("Agent id (for example \"a4\") of an agent that works on its own git branch: the new agent works in that agent's folder, on the same branch, instead of the project folder"),
+          },
           async (args) => {
             try {
-              const child = await this.host.spawnChild(this, args.role, args.task);
+              const child = await this.host.spawnChild(this, args.role, args.task, args.in_worktree_of?.trim() || undefined);
               return text(await this.awaitChild(child));
             } catch (e) {
               return { ...text(`spawn_agent failed: ${(e as Error).message}`), isError: true };
@@ -487,6 +526,74 @@ export class AgentSession {
             }
           },
         ),
+      );
+    }
+    const guarded = async (name: string, fn: () => string) => {
+      try {
+        return text(fn());
+      } catch (e) {
+        return { ...text(`${name} failed: ${(e as Error).message}`), isError: true };
+      }
+    };
+    const scope = z.enum(["shared", "role"]).optional().describe('"shared" (default): notes for every agent. "role": the memory of your own role.');
+    if (has("memory_read")) {
+      tools.push(
+        tool("memory_read", "Read one note. Use the path from memory_search or from the lists you were given.", { scope, path: z.string().describe("Path of the note, for example decisions/auth.md") }, (args) =>
+          guarded("memory_read", () => this.host.memoryRead(this, args.scope ?? "shared", args.path)), PARALLEL),
+      );
+    }
+    if (has("memory_write")) {
+      tools.push(
+        tool(
+          "memory_write",
+          "Write a whole note (it replaces the file; read it first to change it). Paths are relative, end in .md and may have folders. Shared notes are for facts other agents will need later; role memory is for what the next agent of your role should know about this project.",
+          { scope, path: z.string(), content: z.string().describe("The whole note, markdown, starting with a # title") },
+          (args) => guarded("memory_write", () => this.host.memoryWrite(this, args.scope ?? "shared", args.path, args.content)),
+        ),
+      );
+    }
+    if (has("memory_search")) {
+      tools.push(
+        tool(
+          "memory_search",
+          "Search the notes (case-insensitive, over path and text). Returns paths, titles and matching lines. An empty query lists every note. Without a scope it searches the shared notes and your role's memory.",
+          { query: z.string(), scope: scope },
+          (args) => guarded("memory_search", () => this.host.memorySearch(this, args.query, args.scope)),
+          PARALLEL,
+        ),
+      );
+    }
+    const status = z.enum(["todo", "doing", "blocked", "done"]);
+    if (has("task_create")) {
+      tools.push(
+        tool(
+          "task_create",
+          "Add a task to the project's task board. Returns its id. Use it to split a larger job into pieces that can be handed out and tracked.",
+          { title: z.string().describe("At most 200 characters"), detail: z.string().optional(), owner: z.string().optional().describe('Agent id of this run (for example "a4"), or "me" for yourself. Leave it out when nobody owns the task yet') },
+          (args) => guarded("task_create", () => this.host.taskCreate(this, args)),
+        ),
+      );
+    }
+    if (has("task_update")) {
+      tools.push(
+        tool(
+          "task_update",
+          "Change a task on the board: its status, a short note (for example why it is blocked), its owner, title or detail. Moving a task to doing with no owner makes you the owner.",
+          {
+            id: z.number().int(),
+            status: status.optional(),
+            note: z.string().optional().describe("At most 2000 characters; an empty string clears it"),
+            owner: z.string().optional().describe('Agent id (for example "a4"), "me" for yourself, or "none" for no owner. Setting status to doing with no owner also makes you the owner'),
+            title: z.string().optional(),
+            detail: z.string().optional(),
+          },
+          (args) => guarded("task_update", () => this.host.taskUpdate(this, args)),
+        ),
+      );
+    }
+    if (has("task_list")) {
+      tools.push(
+        tool("task_list", "List the tasks on the board: id, status, owner, title and note.", { status: status.optional() }, (args) => guarded("task_list", () => this.host.taskList(this, args.status)), PARALLEL),
       );
     }
     if (has("report_result")) {
@@ -653,10 +760,12 @@ export class AgentSession {
     if (this.settled) return;
     if (this.persistent || this.interrupted) {
       this.setStatus("idle", this.interrupted ? "interrupted, waiting for a message" : "waiting for a message");
+      this.host.turnEnded(this);
       return;
     }
     if (failed && this.host.suspendOnLimit(this)) {
       this.setStatus("idle", "paused: usage limit");
+      this.host.turnEnded(this);
       return;
     }
     this.settle(failed ? "error" : "done", this.reported ?? this.lastText ?? "", failed ? `ended: ${subtype}` : "finished");
@@ -674,8 +783,9 @@ export class AgentSession {
     }
     this.setStatus(status, now);
     const text = result || `${this.info.name} finished without a result.`;
-    this.host.agentClosed(this, text);
-    this.resolveFinished(text);
+    const extra = this.host.agentClosed(this, text);
+    if (extra) extra.then((note) => this.resolveFinished(note ? `${text}\n\n${note}` : text), () => this.resolveFinished(text));
+    else this.resolveFinished(text);
   }
 
   private setStatus(status: AgentStatus, now: string) {

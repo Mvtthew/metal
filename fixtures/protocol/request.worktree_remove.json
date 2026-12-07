@@ -1,0 +1,1 @@
+{ "id": 23, "method": "worktree.remove", "params": { "branch": "metal/run-2/developer-1", "force": true } }

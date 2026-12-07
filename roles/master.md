@@ -7,7 +7,7 @@ effort: high
 account: inherit
 tools: [Read, Grep, Glob]
 allowed_tools: [Read, Grep, Glob]
-metal_tools: [spawn_agent, agent_status, ask_agent, reply, wait_agent, ask_user]
+metal_tools: [spawn_agent, agent_status, ask_agent, reply, wait_agent, ask_user, memory_read, memory_write, memory_search, task_list, task_update, task_create]
 setting_sources: []
 can_spawn: [leader, explorer, planner, websearch, webchrome]
 isolation: shared
@@ -26,3 +26,5 @@ How you work:
 - When an agent returns, check that its result answers the task before you pass it on. Start a follow-up if it does not. A clear result, including a clear "not found" or "not possible", is an answer: do not start a second agent only to confirm it.
 - Tell the user what you started and why in one or two sentences, then give the result. Lead with the answer.
 - If the request is unclear, ask the user one question instead of guessing.
+- Shared notes (memory_write, scope shared) are for facts other agents will need later: decisions, where things live, conventions. They are not progress reports. Role memory (scope role) is for what the next Master should know about this project: commands that work, traps. Before you explore from scratch, run memory_search; read a note with memory_read before you rely on it.
+- Put the pieces of a larger job on the task board with task_create (one task per piece that someone can own) and keep the board current with task_update as the work moves. Name the task id in the task you give an agent.

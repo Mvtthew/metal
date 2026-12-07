@@ -1,0 +1,28 @@
+{
+  "event": "memory.updated",
+  "notes": [
+    {
+      "scope": "shared",
+      "role": null,
+      "path": "decisions/token-storage.md",
+      "title": "Token storage",
+      "size": 182,
+      "updatedAt": "2026-12-07T14:11:00.000+01:00",
+      "writers": [{ "agentId": "a5", "name": "Developer #2", "time": "2026-12-07T14:11:00.000+01:00" }],
+      "readers": [
+        { "agentId": "a4", "name": "Developer #1", "time": "2026-12-07T14:12:00.000+01:00" },
+        { "agentId": null, "name": "Leader #1", "time": "2026-12-06T10:02:00.000+01:00" }
+      ]
+    },
+    {
+      "scope": "role",
+      "role": "developer",
+      "path": "build-commands.md",
+      "title": "Build commands that work here",
+      "size": 140,
+      "updatedAt": "2026-12-02T09:30:00.000+01:00",
+      "writers": [{ "agentId": null, "name": "You", "time": "2026-12-02T09:30:00.000+01:00" }],
+      "readers": []
+    }
+  ]
+}

@@ -1,0 +1,357 @@
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { AgentSession } from "../src/agent";
+import { Orchestrator } from "../src/orchestrator";
+import { Event as EventSchema, Snapshot, type Event } from "../src/protocol";
+import { git } from "../src/worktree";
+
+let base: string;
+let project: string;
+let saved: string | undefined;
+let events: Event[];
+let started: { agent: string; text: string | null; message: string | null }[];
+let o: Orchestrator;
+const spies: { mockRestore(): void }[] = [];
+
+const ROLE = (name: string, extra = "") =>
+  `---\nname: ${name}\nmodel: claude-haiku-5-5\ntools: [Read]\nmetal_tools: [report_result, memory_read, memory_write, memory_search, task_create, task_update, task_list]\n${extra}---\nYou are ${name}.\n`;
+
+async function g(cwd: string, ...args: string[]) {
+  const r = await git(cwd, ["-c", "user.name=Test", "-c", "user.email=test@example.com", ...args]);
+  if (r.code !== 0) throw new Error(`git ${args.join(" ")}: ${r.stderr}`);
+  return r.stdout;
+}
+
+async function gitProject() {
+  await g(project, "init", "-b", "main");
+  await g(project, "config", "user.name", "Test");
+  await g(project, "config", "user.email", "test@example.com");
+  writeFileSync(join(project, "a.txt"), "one\n");
+  await g(project, "add", "a.txt");
+  await g(project, "commit", "-m", "first");
+}
+
+function makeOrchestrator() {
+  events = [];
+  return new Orchestrator((e) => events.push(e), {
+    probe: async (_a, state) => {
+      state.ok = true;
+      state.checked = true;
+    },
+  });
+}
+
+beforeEach(() => {
+  base = mkdtempSync(join(tmpdir(), "metal-m4-"));
+  project = join(base, "project");
+  mkdirSync(join(project, ".metal", "roles"), { recursive: true });
+  mkdirSync(join(base, "config"));
+  writeFileSync(join(base, "config", "accounts.toml"), `[accounts.me]\nconfig_dir = "${base}"\n`);
+  const roles = join(project, ".metal", "roles");
+  writeFileSync(join(roles, "dev.md"), ROLE("dev", "isolation: worktree\n"));
+  writeFileSync(join(roles, "checker.md"), ROLE("checker"));
+  writeFileSync(join(roles, "boss.md"), ROLE("boss", "can_spawn: [dev, checker]\n"));
+  saved = process.env.METAL_CONFIG_DIR;
+  process.env.METAL_CONFIG_DIR = join(base, "config");
+  process.env.METAL_REGISTRY_FILE = join(base, "no-builtin-registry.toml");
+  started = [];
+  spies.push(
+    spyOn(AgentSession.prototype, "start").mockImplementation(function (this: AgentSession, text: string | null, _from: string) {
+      started.push({ agent: this.info.name, text, message: text === null ? null : this.firstMessage(text) });
+    }),
+  );
+  o = makeOrchestrator();
+});
+
+afterEach(() => {
+  // Everything the orchestrator sent, and its snapshot, matches the wire schema.
+  for (const e of events) EventSchema.parse(e);
+  Snapshot.parse(o.snapshot());
+  o.shutdown();
+  for (const s of spies.splice(0)) s.mockRestore();
+  if (saved === undefined) delete process.env.METAL_CONFIG_DIR;
+  else process.env.METAL_CONFIG_DIR = saved;
+  delete process.env.METAL_REGISTRY_FILE;
+});
+
+const boss = () =>
+  Object.assign(Object.create(AgentSession.prototype), {
+    info: { id: "a0", name: "Boss", depth: 0 },
+    role: { name: "boss", title: "Boss", canSpawn: ["dev", "checker"] },
+  }) as AgentSession;
+
+const agent = (id: string, name: string, role: string, title: string) =>
+  Object.assign(Object.create(AgentSession.prototype), { info: { id, name }, role: { name: role, title, metalTools: [] } }) as AgentSession;
+
+const last = <T extends Event["event"]>(name: T) => events.filter((e) => e.event === name).at(-1) as Extract<Event, { event: T }>;
+
+// ---- notes -----------------------------------------------------------------
+
+test("an agent's write is on disk, tracked, logged as a memory message and sent as memory.updated", () => {
+  const snap = o.openProject(project);
+  expect(snap.notes).toEqual([]);
+  expect(last("memory.updated").notes).toEqual([]); // sent once at open
+  const dev = agent("a4", "Dev #1", "dev", "Dev");
+  expect(o.memoryWrite(dev, "shared", "decisions/auth.md", "# Auth\nuse the keychain\n")).toContain("Saved decisions/auth.md");
+  expect(readFileSync(join(project, ".metal/memory/shared/decisions/auth.md"), "utf8")).toContain("keychain");
+  const note = last("memory.updated").notes[0]!;
+  expect(note).toMatchObject({ scope: "shared", role: null, path: "decisions/auth.md", title: "Auth" });
+  expect(note.writers).toMatchObject([{ agentId: "a4", name: "Dev #1" }]);
+  expect(note.readers).toEqual([]);
+  expect(o.snapshot().messages.at(-1)).toMatchObject({ fromId: "a4", from: "Dev #1", toId: null, to: "Shared notes", kind: "memory", text: "decisions/auth.md" });
+
+  // A role write goes to the writer's own role folder.
+  o.memoryWrite(dev, "role", "cmd.md", "# Cmd\n");
+  expect(existsSync(join(project, ".metal/memory/roles/dev/cmd.md"))).toBe(true);
+  expect(o.snapshot().messages.at(-1)).toMatchObject({ to: "Dev memory" });
+
+  // Reading records the reader and sends the list; the user's own read does not.
+  const reader = agent("a5", "Checker #1", "checker", "Checker");
+  expect(o.memoryRead(reader, "shared", "decisions/auth.md")).toContain("keychain");
+  expect(last("memory.updated").notes.find((n) => n.path === "decisions/auth.md")!.readers).toMatchObject([{ agentId: "a5", name: "Checker #1" }]);
+  const before = events.length;
+  expect(o.memoryReadRequest("shared", null, "decisions/auth.md").body).toContain("keychain");
+  expect(events.length).toBe(before);
+  // A role's memory is not reachable by another role: its scope is always the caller's own folder.
+  expect(() => o.memoryRead(reader, "role", "cmd.md")).toThrow(/no note/);
+  expect(() => o.memoryRead(reader, "shared", "../x.md")).toThrow();
+  expect(() => o.memoryWrite(reader, "shared", "/etc/x.md", "x")).toThrow();
+});
+
+test("memory.search sees shared notes and the caller's role memory, and records no reads", () => {
+  o.openProject(project);
+  const dev = agent("a4", "Dev #1", "dev", "Dev");
+  const other = agent("a5", "Checker #1", "checker", "Checker");
+  o.memoryWrite(dev, "shared", "x.md", "# X\nKeychain\n");
+  o.memoryWrite(dev, "role", "mine.md", "# Mine\nkeychain too\n");
+  o.memoryWrite(other, "role", "theirs.md", "# Theirs\nkeychain also\n");
+  const out = o.memorySearch(dev, "keychain", undefined);
+  expect(out).toContain("[shared] x.md");
+  expect(out).toContain("[role] mine.md");
+  expect(out).not.toContain("theirs.md");
+  expect(o.memorySearch(dev, "keychain", "shared")).not.toContain("mine.md");
+  expect(o.snapshot().notes.every((n) => n.readers.length === 0)).toBe(true);
+});
+
+test("the user's read and write: write is recorded as You and logged as from You", () => {
+  o.openProject(project);
+  expect(o.memoryWriteRequest("shared", null, "conventions/errors.md", "# Errors\n")).toBeNull();
+  expect(o.memoryWriteRequest("role", "developer", "b.md", "# B\n")).toBeNull();
+  const notes = o.snapshot().notes;
+  expect(notes.map((n) => `${n.scope}/${n.role}/${n.path}`)).toEqual(["shared/null/conventions/errors.md", "role/developer/b.md"]);
+  expect(notes[0]!.writers).toMatchObject([{ agentId: null, name: "You" }]);
+  expect(o.snapshot().messages.map((m) => `${m.from}>${m.to} ${m.kind} ${m.text}`)).toEqual(["You>Shared notes memory conventions/errors.md", "You>Developer memory memory b.md"]);
+  expect(() => o.memoryWriteRequest("role", null, "b.md", "x")).toThrow(/role name/);
+  expect(() => o.memoryWriteRequest("role", "nonesuch", "b.md", "x")).toThrow(/no role "nonesuch"/);
+  expect(() => o.memoryReadRequest("role", "nonesuch", "b.md")).toThrow(/no role "nonesuch"/);
+  expect(o.memoryReadRequest("role", "developer", "b.md").body).toBe("# B\n");
+});
+
+test("accesses of earlier runs stay, with no agent id; hand-made files appear", () => {
+  o.openProject(project);
+  o.memoryWrite(agent("a4", "Dev #1", "dev", "Dev"), "shared", "x.md", "# X\n");
+  o.shutdown();
+  writeFileSync(join(project, ".metal/memory/shared/by-hand.md"), "# By hand\n");
+  o = makeOrchestrator();
+  const notes = o.openProject(project).notes;
+  expect(notes.map((n) => n.path)).toEqual(["by-hand.md", "x.md"]);
+  expect(notes[1]!.writers).toMatchObject([{ agentId: null, name: "Dev #1" }]);
+  expect(notes[0]!.writers).toEqual([]);
+});
+
+test("role memory goes into the first message and counts as read; a shared-notes line is added", async () => {
+  mkdirSync(join(project, ".metal/memory/roles/checker"), { recursive: true });
+  writeFileSync(join(project, ".metal/memory/roles/checker/cmd.md"), "# Commands\nrun bun test\n");
+  mkdirSync(join(project, ".metal/memory/shared"), { recursive: true });
+  writeFileSync(join(project, ".metal/memory/shared/a.md"), "# A\n");
+  o.openProject(project);
+  const child = await o.spawnChild(boss(), "checker", "check it");
+  expect(child.info.status).not.toBe("held");
+  expect(started).toHaveLength(1);
+  const m = started[0]!.message!;
+  expect(m.startsWith("check it\n\n")).toBe(true);
+  expect(m).toContain("## Checker memory");
+  expect(m).toContain("run bun test");
+  expect(m).toContain("There is 1 shared note in this project. Use memory_search");
+  const note = last("memory.updated").notes.find((n) => n.role === "checker")!;
+  expect(note.readers).toMatchObject([{ name: "Checker #1" }]);
+});
+
+// ---- tasks -----------------------------------------------------------------
+
+test("tasks: create, update, list, events, owner rules and persistence across runs", async () => {
+  o.openProject(project);
+  const lead = agent("a1", "Boss", "boss", "Boss");
+  const dev = await o.spawnChild(boss(), "checker", "x"); // an agent of this run, so it can own tasks
+  const devId = dev.info.id;
+  expect(o.taskCreate(lead, { title: "Token storage", detail: "keychain" })).toBe("Created task #1.");
+  expect(last("task.updated").task).toMatchObject({ id: 1, status: "todo", owner: null, createdBy: "Boss" });
+  expect(o.taskCreate(dev, { title: "Docs", owner: "me" })).toBe("Created task #2.");
+  expect(last("task.updated").task).toMatchObject({ ownerId: devId, owner: "Checker #1" }); // "me" is the caller
+  expect(() => o.taskCreate(lead, { title: "x", owner: "user" })).toThrow(/no agent "user"/);
+  expect(() => o.taskCreate(lead, { title: "x", owner: "none" })).toThrow(/no agent "none"/);
+  expect(() => o.taskCreate(lead, { title: "x", owner: "a99" })).toThrow(/no agent "a99"/);
+
+  o.taskUpdate(dev, { id: 1, status: "doing" });
+  expect(last("task.updated").task).toMatchObject({ status: "doing", ownerId: devId, owner: "Checker #1" });
+  o.taskUpdate(dev, { id: 1, status: "blocked", note: "waits for the decision" });
+  o.taskUpdate(lead, { id: 2, owner: "none" });
+  expect(last("task.updated").task).toMatchObject({ id: 2, owner: null, ownerId: null });
+  o.taskUpdate(dev, { id: 2, owner: "me" });
+  expect(last("task.updated").task).toMatchObject({ id: 2, ownerId: devId });
+  o.taskUpdate(lead, { id: 2, owner: devId });
+  expect(last("task.updated").task).toMatchObject({ ownerId: devId });
+  expect(() => o.taskUpdate(lead, { id: 7, status: "done" })).toThrow(/no task 7/);
+  expect(o.taskList(lead, "blocked")).toBe(`#1 [blocked] (Checker #1 ${devId}) Token storage - waits for the decision`);
+  expect(o.snapshot().tasks.map((t) => t.id)).toEqual([1, 2]);
+
+  // The next run sees the tasks, with the owner's name and no id.
+  o.shutdown();
+  o = makeOrchestrator();
+  const tasks = o.openProject(project).tasks;
+  expect(tasks).toHaveLength(2);
+  expect(tasks[0]).toMatchObject({ id: 1, owner: "Checker #1", ownerId: null, status: "blocked" });
+  expect(o.taskCreate(lead, { title: "third" })).toBe("Created task #3.");
+});
+
+// ---- worktrees -------------------------------------------------------------
+
+test("a project that is not a git repository: the agent works in the project folder with a note and a warning", async () => {
+  o.openProject(project);
+  const child = await o.spawnChild(boss(), "dev", "change it");
+  await Bun.sleep(30);
+  expect(started).toHaveLength(1);
+  expect(child.info).toMatchObject({ cwd: project, branch: null });
+  expect(started[0]!.message).toContain("not a git repository");
+  const warn = events.find((e) => e.event === "log" && e.level === "warn" && e.message.includes("no worktree"));
+  expect(warn).toBeDefined();
+  expect(o.snapshot().worktrees).toEqual([]);
+});
+
+test("a developer gets a worktree on metal/<run>/<role>-<n>; the list is sent; a clean one is removed when it closes", async () => {
+  await gitProject();
+  await o.openProject(project) && (await o.ready());
+  expect(last("worktrees.updated").worktrees).toEqual([]);
+  const child = await o.spawnChild(boss(), "dev", "change it");
+  await Bun.sleep(300);
+  const branch = "metal/run-1/dev-1";
+  const path = join(project, ".metal", "worktrees", "run-1-dev-1");
+  expect(child.info).toMatchObject({ cwd: path, branch });
+  expect(started).toHaveLength(1);
+  expect(started[0]!.message).not.toContain("not a git repository");
+  expect(existsSync(join(path, "a.txt"))).toBe(true);
+  expect(o.snapshot().worktrees).toEqual([{ branch, path, base: "main", agentId: child.info.id, agent: "Dev #1", state: "active", ahead: 0, dirty: false }]);
+  expect(last("worktrees.updated").worktrees).toHaveLength(1);
+
+  // It stops without changing anything: the worktree and branch go, and the spawner is told.
+  child.stop("done");
+  const result = await child.finished;
+  expect(result).toContain("had no commits and no changes, so it was removed");
+  expect(existsSync(path)).toBe(false);
+  expect(last("worktrees.updated").worktrees).toEqual([]);
+  expect((await g(project, "branch", "--list", branch)).trim()).toBe("");
+});
+
+test("committed work is kept and reported; in_worktree_of puts a checker in that folder; merge and remove through the requests", async () => {
+  await gitProject();
+  o.openProject(project);
+  await o.ready();
+  const dev = await o.spawnChild(boss(), "dev", "change it");
+  await Bun.sleep(300);
+  const wt = dev.info.cwd;
+  writeFileSync(join(wt, "b.txt"), "two\n");
+  await g(wt, "add", "b.txt");
+  await g(wt, "commit", "-m", "add b");
+
+  // A checker started in the developer's worktree: same folder and branch, and the developer's folder is not removed under it.
+  const checker = await o.spawnChild(boss(), "checker", "check b", dev.info.id);
+  await Bun.sleep(30);
+  expect(checker.info).toMatchObject({ cwd: wt, branch: dev.info.branch });
+  expect(started.map((s) => s.agent)).toEqual(["Dev #1", "Checker #1"]);
+  await expect(o.spawnChild(boss(), "checker", "x", "a99")).rejects.toThrow(/no agent "a99"/);
+  await expect(o.spawnChild(boss(), "checker", "x", "a0")).rejects.toThrow(/no agent "a0"/);
+
+  dev.stop("done");
+  const result = await dev.finished;
+  expect(result).toContain(`Worktree: branch ${dev.info.branch}, 1 commit ahead of main, no uncommitted changes`);
+  expect(result).toContain(`in_worktree_of "${dev.info.id}"`);
+  // Still used by the checker: active, not removable, not mergeable.
+  expect(o.snapshot().worktrees[0]).toMatchObject({ state: "active", ahead: 1 });
+  await expect(o.worktreeMerge(dev.info.branch!)).rejects.toThrow(/still working/);
+  checker.stop("done");
+  await checker.finished;
+  await Bun.sleep(100);
+  expect(o.snapshot().worktrees[0]).toMatchObject({ state: "unmerged", ahead: 1, dirty: false, agentId: dev.info.id });
+  expect(existsSync(wt)).toBe(true);
+
+  // A spawn into a worktree that is gone is refused.
+  await expect(o.worktreeRemove(dev.info.branch!, false)).rejects.toThrow(/not merged/);
+  expect(await o.worktreeMerge(dev.info.branch!)).toBeNull();
+  expect(readFileSync(join(project, "b.txt"), "utf8")).toBe("two\n");
+  expect(o.snapshot().worktrees).toEqual([]);
+  expect(existsSync(wt)).toBe(false);
+  expect(last("worktrees.updated").worktrees).toEqual([]);
+  await expect(o.spawnChild(boss(), "checker", "x", dev.info.id)).rejects.toThrow(/removed/);
+});
+
+test("dirty work is kept after the agent closes, and worktree.remove with force discards it", async () => {
+  await gitProject();
+  o.openProject(project);
+  await o.ready();
+  const dev = await o.spawnChild(boss(), "dev", "change it");
+  await Bun.sleep(300);
+  writeFileSync(join(dev.info.cwd, "wip.txt"), "wip");
+  dev.stop("done");
+  const result = await dev.finished;
+  expect(result).toContain("UNCOMMITTED changes");
+  expect(o.snapshot().worktrees[0]).toMatchObject({ state: "dirty", dirty: true });
+  await expect(o.worktreeMerge(dev.info.branch!)).rejects.toThrow(/uncommitted/);
+  await expect(o.worktreeRemove(dev.info.branch!, false)).rejects.toThrow(/uncommitted/);
+  expect(await o.worktreeRemove(dev.info.branch!, true)).toBeNull();
+  expect(o.snapshot().worktrees).toEqual([]);
+  expect(existsSync(dev.info.cwd)).toBe(false);
+});
+
+test("a worktree of an earlier run is listed with no agent id after the project is opened again", async () => {
+  await gitProject();
+  o.openProject(project);
+  await o.ready();
+  const dev = await o.spawnChild(boss(), "dev", "change it");
+  await Bun.sleep(300);
+  writeFileSync(join(dev.info.cwd, "wip.txt"), "wip");
+  o.shutdown(); // stops the agent; its worktree stays
+  await Bun.sleep(50);
+  o = makeOrchestrator();
+  o.openProject(project);
+  await o.ready();
+  expect(o.snapshot().worktrees).toMatchObject([{ branch: "metal/run-1/dev-1", agentId: null, agent: "Dev #1", state: "dirty" }]);
+  expect(last("worktrees.updated").worktrees).toHaveLength(1);
+});
+
+// ---- the metal tools ---------------------------------------------------------
+
+test("the memory, task and worktree tools are registered per role and call the host; errors come back as error text", async () => {
+  o.openProject(project);
+  const master = await o.spawnChild(boss(), "dev", "x");
+  const registered = (s: AgentSession) => ((s as any).metalServer().instance as any)._registeredTools as Record<string, { handler: (a: any, x: any) => Promise<any>; annotations?: any }>;
+  const tools = registered(master);
+  expect(Object.keys(tools).sort()).toEqual(["memory_read", "memory_search", "memory_write", "report_result", "task_create", "task_list", "task_update"]);
+  expect(tools.memory_read!.annotations?.readOnlyHint).toBe(true);
+  expect(tools.memory_search!.annotations?.readOnlyHint).toBe(true);
+  expect(tools.task_list!.annotations?.readOnlyHint).toBe(true);
+  expect(tools.memory_write!.annotations?.readOnlyHint).toBeUndefined();
+
+  const text = (r: any) => r.content[0].text as string;
+  expect(text(await tools.memory_write!.handler({ path: "a.md", content: "# A\nhello\n" }, {}))).toContain("Saved a.md");
+  expect(text(await tools.memory_read!.handler({ path: "a.md" }, {}))).toContain("hello");
+  expect(text(await tools.memory_search!.handler({ query: "hello" }, {}))).toContain("[shared] a.md");
+  const bad = await tools.memory_read!.handler({ scope: "shared", path: "../x.md" }, {});
+  expect(bad.isError).toBe(true);
+  expect(text(bad)).toContain("memory_read failed");
+  expect(text(await tools.task_create!.handler({ title: "t" }, {}))).toBe("Created task #1.");
+  expect(text(await tools.task_update!.handler({ id: 1, status: "doing" }, {}))).toContain("owner Dev #1");
+  expect(text(await tools.task_list!.handler({}, {}))).toContain("#1 [doing]");
+  expect((await tools.task_update!.handler({ id: 5, status: "done" }, {})).isError).toBe(true);
+});

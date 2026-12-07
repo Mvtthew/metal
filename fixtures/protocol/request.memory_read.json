@@ -1,0 +1,1 @@
+{ "id": 20, "method": "memory.read", "params": { "scope": "role", "role": "developer", "path": "build-commands.md" } }

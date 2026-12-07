@@ -1,0 +1,1 @@
+{ "id": 21, "method": "memory.write", "params": { "scope": "shared", "role": null, "path": "conventions/errors.md", "body": "# Errors\n\nNo unwrap outside tests.\n" } }

@@ -4,6 +4,7 @@
 //                                       then fetch the returned sign-in address, following redirects: this plays the browser against a fake OAuth server
 //     [--secret <server>:<account>:<key>=<value>]  send mcp.secret.set right after the project is open
 //     [--mcp-only]                      do not message Master (use "-" as the message); exit once no server is being checked
+// Also prints note, task and worktree changes (lines starting with #).
 // Prints one line per event and exits when Master is idle again.
 import { resolve } from "node:path";
 
@@ -41,11 +42,13 @@ function call(method: string, params: object = {}): Promise<any> {
 const t0 = Date.now();
 const stamp = () => `${((Date.now() - t0) / 1000).toFixed(1).padStart(6)}s`;
 const names = new Map<string, string>();
+const lastCwd = new Map<string, string>();
 const counts = { agents: 0, approvals: 0, toolCalls: 0, questions: 0 };
 let masterId: string | null = null;
 let said = false;
 let connected = false;
 let lastMcp = "";
+let lastNotes = "";
 let mcpChecking = false;
 let finish!: () => void;
 const finished = new Promise<void>((r) => (finish = r));
@@ -58,7 +61,8 @@ function onEvent(e: any) {
       console.log(`${stamp()} + ${e.agent.name} [${e.agent.role}, ${e.agent.account}, ${e.agent.model}] parent=${names.get(e.agent.parentId) ?? "-"} ${e.agent.status} - ${e.agent.now}`);
       break;
     case "agent.updated":
-      console.log(`${stamp()}   ${e.agent.name}: ${e.agent.status} - ${e.agent.now}`);
+      console.log(`${stamp()}   ${e.agent.name}: ${e.agent.status} - ${e.agent.now}${e.agent.branch && e.agent.cwd !== lastCwd.get(e.agent.id) ? ` [branch ${e.agent.branch} in ${e.agent.cwd}]` : ""}`);
+      lastCwd.set(e.agent.id, e.agent.cwd);
       if (say && !said && e.agent.status === "running" && e.agent.role === say.split("=")[0]) {
         said = true;
         void call("agent.send", { agentId: e.agent.id, text: say.slice(say.indexOf("=") + 1) }).then((r) => console.log(`${stamp()}   (sent a message to ${e.agent.name}: ${r.ok ? "ok" : r.error})`));
@@ -115,6 +119,23 @@ function onEvent(e: any) {
         void connectAndFollow(server!, account ?? h.account);
       }
       break;
+    case "memory.updated": {
+      // One line per change: the notes that were written or read since the last list.
+      const line = e.notes
+        .map((n: any) => `${n.scope === "role" ? `role/${n.role}/` : ""}${n.path} (${n.size}B, written by ${n.writers.map((w: any) => w.name).join(", ") || "-"}, read by ${n.readers.map((w: any) => w.name).join(", ") || "-"})`)
+        .join("; ");
+      if (line !== lastNotes) console.log(`${stamp()} # notes ${e.notes.length}: ${line}`);
+      lastNotes = line;
+      break;
+    }
+    case "task.updated":
+      console.log(`${stamp()} # task #${e.task.id} [${e.task.status}] ${e.task.owner ?? "no owner"}${e.task.ownerId ? ` (${e.task.ownerId})` : ""}: ${e.task.title}${e.task.note ? ` - ${e.task.note}` : ""} (by ${e.task.createdBy})`);
+      break;
+    case "worktrees.updated": {
+      const line = e.worktrees.map((w: any) => `${w.branch} ${w.state} ahead=${w.ahead} dirty=${w.dirty} base=${w.base} agent=${w.agent}${w.agentId ? `(${w.agentId})` : ""}`).join("; ");
+      console.log(`${stamp()} # worktrees ${e.worktrees.length}${line ? `: ${line}` : ""}`);
+      break;
+    }
     case "log":
       console.log(`${stamp()} ! ${e.level}: ${e.message}`);
       break;

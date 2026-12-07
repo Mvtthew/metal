@@ -32,6 +32,8 @@ export const AgentInfo = z.object({
   now: z.string(),
   sessionId: z.string().nullable(),
   tools: z.array(z.string()),
+  /** The git branch the agent works on (its own, or the one it was started in); null when it works in the project folder. */
+  branch: z.string().nullable(),
 });
 export type AgentInfo = z.infer<typeof AgentInfo>;
 
@@ -150,7 +152,7 @@ export type LimitLayers = z.infer<typeof LimitLayers>;
 export const LimitKey = z.enum(["maxDepth", "maxConcurrent", "maxConcurrentByAccount", "fanOutApproval", "pauseAtPercent", "asksPerPair", "askTimeoutMinutes"]);
 export type LimitKey = z.infer<typeof LimitKey>;
 
-export const MessageKind = z.enum(["spawn", "result", "ask", "reply", "you"]);
+export const MessageKind = z.enum(["spawn", "result", "ask", "reply", "you", "memory"]);
 export type MessageKind = z.infer<typeof MessageKind>;
 
 /** One message between the user and agents, or between agents, for the Timeline. */
@@ -226,6 +228,73 @@ export const Hold = z.object({
 });
 export type Hold = z.infer<typeof Hold>;
 
+export const NoteScope = z.enum(["shared", "role"]);
+export type NoteScope = z.infer<typeof NoteScope>;
+
+/** One read or write of a note. Newest first in `Note.writers` and `Note.readers`, one entry per name. */
+export const Access = z.object({
+  /** Set only when the agent belongs to the current run. */
+  agentId: z.string().nullable(),
+  /** Agent name, or "You". */
+  name: z.string(),
+  time: z.string(),
+});
+export type Access = z.infer<typeof Access>;
+
+/** A markdown file under .metal/memory/shared or .metal/memory/roles/<role>. */
+export const Note = z.object({
+  scope: NoteScope,
+  /** The role whose memory it is; null for shared notes. */
+  role: z.string().nullable(),
+  /** Relative to the scope folder (for role scope: to the role's folder). */
+  path: z.string(),
+  title: z.string(),
+  size: z.number().int(),
+  updatedAt: z.string(),
+  writers: z.array(Access),
+  readers: z.array(Access),
+});
+export type Note = z.infer<typeof Note>;
+
+export const TaskStatus = z.enum(["todo", "doing", "blocked", "done"]);
+export type TaskStatus = z.infer<typeof TaskStatus>;
+
+/** A card of the project's task board. Kept across runs. */
+export const Task = z.object({
+  id: z.number().int(),
+  title: z.string(),
+  detail: z.string().nullable(),
+  status: TaskStatus,
+  /** Null when there is no owner, the owner is the user, or the owner is from an earlier run. */
+  ownerId: z.string().nullable(),
+  /** The owner's name ("You" for the user); stays when the owner is from an earlier run. */
+  owner: z.string().nullable(),
+  createdBy: z.string(),
+  note: z.string().nullable(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type Task = z.infer<typeof Task>;
+
+/** active: its agent is open. dirty: closed with uncommitted changes. unmerged: closed, clean, with commits not in the base. */
+export const WorktreeState = z.enum(["active", "dirty", "unmerged"]);
+export type WorktreeState = z.infer<typeof WorktreeState>;
+
+export const Worktree = z.object({
+  branch: z.string(),
+  path: z.string(),
+  /** The branch checked out in the project when the worktree was made (the short commit id when HEAD was detached). */
+  base: z.string(),
+  /** Null for a worktree of an earlier run. */
+  agentId: z.string().nullable(),
+  agent: z.string(),
+  state: WorktreeState,
+  /** Commits on the branch that are not in the base. */
+  ahead: z.number().int(),
+  dirty: z.boolean(),
+});
+export type Worktree = z.infer<typeof Worktree>;
+
 export const Snapshot = z.object({
   project: z.string().nullable(),
   defaultAccount: z.string().nullable(),
@@ -240,6 +309,9 @@ export const Snapshot = z.object({
   mcp: z.array(McpServer),
   /** Open holds only; a released hold disappears. */
   holds: z.array(Hold),
+  notes: z.array(Note),
+  tasks: z.array(Task),
+  worktrees: z.array(Worktree),
 });
 export type Snapshot = z.infer<typeof Snapshot>;
 
@@ -282,6 +354,14 @@ export const Request = z.discriminatedUnion("method", [
   req("mcp.signout", z.object({ server: z.string(), account: z.string() })),
   /** Reconnects the server in every running agent that uses it. */
   req("mcp.reconnect", z.object({ server: z.string() })),
+  /** The user opens a note. Result: `{ body }`. Does not count as a read by an agent. */
+  req("memory.read", z.object({ scope: NoteScope, role: z.string().nullable(), path: z.string() })),
+  /** The user writes a whole note (recorded as "You"). Result: null. */
+  req("memory.write", z.object({ scope: NoteScope, role: z.string().nullable(), path: z.string(), body: z.string() })),
+  /** Merges the branch into the project folder (`git merge --no-ff`). Refused while the worktree is active or dirty. Result: null. */
+  req("worktree.merge", z.object({ branch: z.string() })),
+  /** Removes the worktree and its branch. Without `force` refused when dirty or unmerged. Result: null. */
+  req("worktree.remove", z.object({ branch: z.string(), force: z.boolean() })),
 ]);
 export type Request = z.infer<typeof Request>;
 
@@ -308,6 +388,12 @@ export const Event = z.discriminatedUnion("event", [
   z.object({ event: z.literal("mcp.updated"), servers: z.array(McpServer) }),
   /** All open holds. */
   z.object({ event: z.literal("holds.updated"), holds: z.array(Hold) }),
+  /** The whole note list. */
+  z.object({ event: z.literal("memory.updated"), notes: z.array(Note) }),
+  /** One task, after it was created or changed. */
+  z.object({ event: z.literal("task.updated"), task: Task }),
+  /** The whole worktree list. */
+  z.object({ event: z.literal("worktrees.updated"), worktrees: z.array(Worktree) }),
   z.object({ event: z.literal("log"), level: z.enum(["info", "warn", "error"]), message: z.string() }),
 ]);
 export type Event = z.infer<typeof Event>;

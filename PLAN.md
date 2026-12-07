@@ -2,7 +2,7 @@
 
 A Mac app (Rust, GPUI) that shows and drives a tree of Claude Code agents. A master session is always visible, agents have role-based tool lists, and their messages, shared memory and workflows are visible. Single-developer use only, never shared. All usage runs on flat-fee subscriptions, never on per-token API billing.
 
-Last updated: 2026-12-07. M2 (thin slice) is done; M3 is in progress.
+Last updated: 2026-12-07. M2 and M3 are done; M4 is in progress (notes, tasks and worktrees built; artifacts left).
 
 ## Status
 
@@ -14,7 +14,7 @@ Last updated: 2026-12-07. M2 (thin slice) is done; M3 is in progress.
 | M1 design prototype | Done. Second version (native macOS layout) approved on 2026-12-07 as the first version of the UI |
 | M2 thin slice | Done on 2026-12-07. Acceptance passed through the app on the personal account; one Master turn ran on the work account (Claude Team, no API key) |
 | M3 messaging and guardrails | Done on 2026-12-07. Questions, guardrails, the timeline, the settings screen, MCP and all nine roles. The new roles were run through the driver only, not through the window |
-| M4 memory | Not started |
+| M4 memory | In progress. Notes, role memory, task board and worktree isolation done on 2026-12-07 (see "M4 progress"). Artifacts not started |
 | M5 workflows | Not started |
 | M6 editors and resume | Not started |
 
@@ -27,19 +27,19 @@ The repository holds:
 
 ## Next session: start here
 
-State at the end of the fifth session on 2026-12-07: M3 closed with the roles slice (see "M3 progress"). Everything is committed (the roles slice is the second commit). Typing "continue" means: start M4 (memory) with the notes and the task board; worktree isolation for the Developer comes with it.
+State at the end of the sixth session on 2026-12-07: the first M4 slice is built and was run through the window (see "M4 progress"). Everything is committed (third commit). Typing "continue" means: build the artifacts slice of M4 (`artifact_put`, `artifact_get`, `artifact_list`, the index with writer and readers, the Artifacts tab of the Memory screen), then close the M4 gaps below.
 
-1. **M4 is next.** Notes, role memory, task board, artifacts, worktree isolation (see "Milestones").
+1. **M4, artifacts next.** Then the M4 gaps listed at the end of "M4 progress".
    - Working method (user's request, 2026-12-07): design and spec on the main thread, implementation by Sonnet subagents, to save session usage. What worked for the timeline slice: write the new protocol shapes as fixtures first, then one agent for `sidecar/` and one for `crates/` in parallel, then a Haiku agent that drives the real window on a scratch project whose `.metal/roles/` copies set the cheapest model.
 2. Accounts need no file: without `~/.config/metal/accounts.toml` the sidecar uses `~/.claude` as "personal" and `~/.claude-work` as "work". A project picks one with `account = "work"` in `.metal/project.toml`.
 3. **Known gaps, in order:**
-   - Roles: Planner and Reviewer have never run. The prompt changes made after the live runs (one plain command per Bash call for Developer and Tester, no re-check of a clear result for Master, no dictated shell commands for Leader) were not run again. The allow lists cover cargo, bun, npm, go and pytest only; a Python project without pytest asks for every `python3` call. Developer writes in the shared folder until M4 brings worktrees.
+   - Roles: Planner and Reviewer have never run. The prompt changes made after the live runs (one plain command per Bash call for Developer and Tester, no re-check of a clear result for Master, no dictated shell commands for Leader) were not run again. The allow lists cover cargo, bun, npm, go and pytest only; a Python project without pytest asks for every `python3` call. A Developer's `git commit` with a co-author line asked for approval although `Bash(git commit *)` is pre-approved (probably the `<` and `>` of the e-mail address in the permission matcher); not looked into.
    - The Registry screen does not show where a server comes from, so the built-in `chrome-devtools` appears without explanation; add a "Built-in" source label to the detail pane.
    - Closed runs in the tree: two stopped Masters are both named "Master" and differ only by their children; add the start time or the first message. The chevron is small. Newest-first order inside a group was built after the last look at the window.
    - Agents from earlier runs are not listed when the app starts again (resume belongs to M6).
    - Clipping of long inline code in Activity rows and truncation of a long Tools line were built but no run produced text long enough to show them.
    - The sidebar has only Agents and Inbox; the other screens of the design come with their milestones.
-   - Timeline and Settings leave out what has nothing behind it yet: the Memory filter (M4), the link to the graph, the "wait cycles refused" count, Mac notifications, and changing the default account (shown as text).
+   - Timeline and Settings leave out what has nothing behind it yet: the link to the graph, the "wait cycles refused" count, Mac notifications, and changing the default account (shown as text).
    - Never pressed in the window: a stepper in Global scope (it writes `~/.config/metal/settings.toml`, which does not exist yet); covered by unit tests on temp folders only. Light appearance of the two new screens was not looked at.
    - Registry: servers are added by editing `mcp.toml` by hand; "Add server", "Edit", "Import from a profile" and the "Plugins and skills" card are not built. A held spawn has no "Start without it" or "Cancel spawn" button (stop the agent instead) and released holds are not kept as "Resolved".
    - MCP, not exercised: a real provider and token refresh; whether a running agent sees a server's tools after `reconnectMcpServer`; "Reconnect running agents" through the app; a sign-in on the work account; the 5 minute connect timeout. The layout fixes made after the window check (table widths, account rows, one-line working folder) were not looked at in the window.
@@ -101,6 +101,30 @@ Checks: `cargo build -p metal-app`, `cargo test -p metal-app -p metal-protocol`,
   - App: `view/timeline.rs` (filters with counts, rows, "Who talks to whom", loop guard) and `view/settings.rs` (accounts and usage, billing guard, project section, limit steppers per scope with "Use global"). Pure parts have unit tests.
   - Seen in the window (dark, scratch project, cheapest model): a Master and Explorer run filled the timeline with `you`, `spawn` and `result`; the Spawns filter and footer; "Change limits" opening Settings; in project scope + on Spawn depth wrote `max_depth = 5` next to the existing key and "Use global" removed it again.
   - Fixed from that run and seen again in the window: the kind tag no longer wraps inside itself, pair labels wrap instead of being cut, the billing guard text wraps inside its card, and the timeline text drops under the other columns when the card is narrow. The Results and With you filters were seen with the right rows and footer.
+
+## M4 progress
+
+- Notes, tasks and worktrees, done on 2026-12-07. Fixtures first, then one Sonnet agent per side, then a Haiku agent on the window.
+- Notes. Shared notes in `.metal/memory/shared/**/*.md`, role memory in `.metal/memory/roles/<role>/**/*.md`; plain files, meant for git. Code: `sidecar/src/memory.ts`.
+  - Tools `memory_read`, `memory_write`, `memory_search` (all nine roles). Role scope always means the caller's own role. A write logs a timeline message of kind `memory`.
+  - Reads and writes are recorded in a project-wide `note_access` table (kept across runs); the user's edit is recorded as "You". `Note` carries `writers` and `readers`.
+  - At start an agent gets its role's notes in its first message (full text up to 6000 characters, otherwise the list) and a line with the number of shared notes.
+  - Requests `memory.read`, `memory.write`; event `memory.updated` (whole list); `notes` in the snapshot.
+- Tasks. Project-wide `tasks` table. Tools `task_create` (master, leader, planner), `task_update`, `task_list` (all). Status `todo`, `doing`, `blocked`, `done`. Owner `"me"` is the calling agent; a task is owned by an agent or nobody. Event `task.updated`; `tasks` in the snapshot. The board is read-only for the user.
+- Worktrees. `sidecar/src/worktree.ts`. A role with `isolation: worktree` (Developer) gets branch `metal/<run>/<role>-<n>` in `.metal/worktrees/<run>-<role>-<n>`, made from the project's HEAD when the agent starts; `AgentInfo.branch` arrives in the `agent.updated` after `agent.created`. No git repository or no commit: shared folder, with a warning.
+  - `spawn_agent` takes `in_worktree_of: <agent id>`, so a Tester or Reviewer runs in a Developer's folder. The spawner's result gets a line with branch, commits ahead and that id.
+  - States: `active` (any open agent uses it), `dirty`, `unmerged`. A clean worktree with nothing ahead is removed with its branch, also at project open. Unmerged or uncommitted work is never removed automatically.
+  - Merging is the user's: `worktree.merge` (`git merge --no-ff` into the project folder; refused when active, dirty, the project has uncommitted tracked changes or is not on the base; a conflict is aborted) and `worktree.remove { force }`. Event `worktrees.updated`; `worktrees` in the snapshot. Agents never merge.
+- App: `view/memory.rs`, sidebar item "Memory" under "Knowledge". Tabs Shared notes, Role memory, Tasks, Worktrees (Worktrees is an addition to the approved design). A worktree is a two-line row (branch with Merge and Remove, then "Developer #1 · from main · Not merged · 1 commit ahead"); a six-column table did not fit between the sidebar and the Master chat. Notes have Edit with Save and Cancel. Timeline has the Memory filter. Agent detail shows the branch.
+- Seen in the window (dark, scratch git project, cheapest model): the four tabs with counts; a note's body and its "Written by" / "Read by"; Edit and Save writing the file and adding "You"; the task board in four columns at 1360 and two per row at 1000; a Master, Leader, Developer run with the branch in the Developer's detail, the task owned by "Developer #1" and done; Remove asking "Remove 1 unmerged commit?" and Cancel; Merge making the merge commit and removing worktree and branch (twice); the Memory filter with the user's edit; the worktree row at 1360 and 1000; a worktree with an uncommitted file after a restart ("Uncommitted changes · 1 commit ahead", Merge disabled); a forced Remove after "Remove 1 unmerged commit and uncommitted changes?", which left `main` untouched. A Leader started two Testers after the Developer in that run.
+- Gaps:
+  - Artifacts (tools, index, tab) and note History are not built.
+  - Saving an edit overwrites a change an agent made to the same note meanwhile, without a warning; switching note or tab drops an open editor without asking.
+  - Not exercised live: role memory at start with existing notes, whether the Testers the Leader started were given `in_worktree_of` (not looked at), a project without git, a merge conflict, leftovers cleaned at open (unit tests cover them). Planner and Reviewer have still never run.
+  - Approvals in the last run (9 for one small job): the Developer's commit with a co-author line, and the Testers' `cat`, `od`, `git rev-list` and `git -C <project> …` calls. The Tester's allow list has no `cat` and the rules do not match `git -C <path>`; a Tester using `git -C <project>` looks at the project folder, not at the Developer's worktree, so its prompt needs a line about that.
+  - A worktree's state is refreshed on agent events only; a change made outside the app shows after a restart.
+  - Light appearance of the Memory screen was not looked at. The Edit button does not take keyboard focus.
+  - The user cannot add or move tasks. Done tasks from all runs accumulate on the board.
 
 - MCP, done on 2026-12-07.
   - Registry: `~/.config/metal/registry/mcp.toml`, overridden by server name by `.metal/mcp.toml`. `[servers.<name>]` with `type` (`http`, `sse`, `stdio`); `url`, `auth` (`none`, `browser`, `token`), `header`, `header_prefix` for remote servers; `command`, `args`, `env`, `secret_env` for local ones. Unknown keys, billing variables and the name `metal` are errors. Code: `sidecar/src/mcp.ts` (pure), `mcp-manager.ts` (checks, connect, states), `secrets.ts`.

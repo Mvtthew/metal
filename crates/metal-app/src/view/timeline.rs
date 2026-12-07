@@ -19,10 +19,12 @@ pub enum Filter {
     /// Asks and their replies.
     Asks,
     WithYou,
+    /// Notes written to the project's memory.
+    Memory,
 }
 
 impl Filter {
-    pub const ALL: [Filter; 5] = [Filter::All, Filter::Spawns, Filter::Results, Filter::Asks, Filter::WithYou];
+    pub const ALL: [Filter; 6] = [Filter::All, Filter::Spawns, Filter::Results, Filter::Asks, Filter::WithYou, Filter::Memory];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -31,6 +33,7 @@ impl Filter {
             Self::Results => "Results",
             Self::Asks => "Asks",
             Self::WithYou => "With you",
+            Self::Memory => "Memory",
         }
     }
 
@@ -41,12 +44,13 @@ impl Filter {
             Self::Results => kind == MessageKind::Result,
             Self::Asks => matches!(kind, MessageKind::Ask | MessageKind::Reply),
             Self::WithYou => kind == MessageKind::You,
+            Self::Memory => kind == MessageKind::Memory,
         }
     }
 }
 
 /// How many messages each filter shows, in the order of [`Filter::ALL`].
-pub fn counts(messages: &[Message]) -> [usize; 5] {
+pub fn counts(messages: &[Message]) -> [usize; 6] {
     Filter::ALL.map(|f| messages.iter().filter(|m| f.matches(m.kind)).count())
 }
 
@@ -57,6 +61,7 @@ pub fn kind_label(kind: MessageKind) -> &'static str {
         MessageKind::Ask => "ask",
         MessageKind::Reply => "reply",
         MessageKind::You => "you",
+        MessageKind::Memory => "memory",
     }
 }
 
@@ -75,7 +80,8 @@ pub fn pair_counts(messages: &[Message]) -> Vec<(String, usize)> {
     let mut pairs: Vec<(String, usize)> = Vec::new();
     for m in messages {
         let (from, to) = (m.from_id.as_deref(), m.to_id.as_deref());
-        if from == to {
+        // A note is written to the memory, not to the user, although it has no receiving agent.
+        if from == to || m.kind == MessageKind::Memory {
             continue;
         }
         let ix = *index.entry(pair_key(from, to)).or_insert_with(|| {
@@ -166,7 +172,7 @@ impl AppView {
             )
             .child(
                 // The tag keeps the width of its text: no shrinking, no wrapping.
-                h_flex().w(px(64.)).flex_none().child(
+                h_flex().w(px(72.)).flex_none().child(
                     div()
                         .flex_none()
                         .whitespace_nowrap()
@@ -326,6 +332,7 @@ mod tests {
             msg(4, Some("a3"), Some("a2"), Ask),
             msg(5, Some("a2"), Some("a1"), Result),
             msg(6, Some("a1"), None, You),
+            msg(7, Some("a3"), None, Memory),
         ]
     }
 
@@ -336,14 +343,18 @@ mod tests {
         assert!(!Filter::Asks.matches(MessageKind::Result));
         assert!(Filter::WithYou.matches(MessageKind::You));
         assert!(!Filter::Spawns.matches(MessageKind::You));
-        assert!(Filter::All.matches(MessageKind::Spawn));
+        assert!(Filter::All.matches(MessageKind::Memory));
+        assert!(Filter::Memory.matches(MessageKind::Memory));
+        assert!(!Filter::WithYou.matches(MessageKind::Memory));
+        assert!(!Filter::Memory.matches(MessageKind::You));
+        assert_eq!(super::kind_label(MessageKind::Memory), "memory");
     }
 
     #[test]
     fn counts_follow_the_filter_order() {
-        // All, Spawns, Results, Asks (ask + reply), With you
-        assert_eq!(counts(&sample()), [7, 1, 1, 3, 2]);
-        assert_eq!(counts(&[]), [0; 5]);
+        // All, Spawns, Results, Asks (ask + reply), With you, Memory
+        assert_eq!(counts(&sample()), [8, 1, 1, 3, 2, 1]);
+        assert_eq!(counts(&[]), [0; 6]);
     }
 
     #[test]
@@ -357,6 +368,11 @@ mod tests {
                 ("Agent a1 and Agent a2".to_string(), 2),
             ]
         );
+    }
+
+    #[test]
+    fn memory_writes_are_not_a_pair_with_the_user() {
+        assert!(pair_counts(&[msg(0, Some("a1"), None, MessageKind::Memory)]).is_empty());
     }
 
     #[test]

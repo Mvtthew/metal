@@ -13,8 +13,11 @@ async function dispatch(req: Request): Promise<unknown> {
   switch (req.method) {
     case "hello":
       return { protocol: PROTOCOL_VERSION, ...orchestrator.snapshot() };
-    case "project.open":
-      return orchestrator.openProject(req.params.path);
+    case "project.open": {
+      orchestrator.openProject(req.params.path);
+      await orchestrator.ready(); // the worktree list is part of the snapshot
+      return orchestrator.snapshot();
+    }
     case "snapshot":
       return orchestrator.snapshot();
     case "master.send":
@@ -45,6 +48,14 @@ async function dispatch(req: Request): Promise<unknown> {
       return orchestrator.mcpSignOut(req.params.server, req.params.account);
     case "mcp.reconnect":
       return orchestrator.mcpReconnect(req.params.server);
+    case "memory.read":
+      return orchestrator.memoryReadRequest(req.params.scope, req.params.role, req.params.path);
+    case "memory.write":
+      return orchestrator.memoryWriteRequest(req.params.scope, req.params.role, req.params.path, req.params.body);
+    case "worktree.merge":
+      return orchestrator.worktreeMerge(req.params.branch);
+    case "worktree.remove":
+      return orchestrator.worktreeRemove(req.params.branch, req.params.force);
   }
 }
 

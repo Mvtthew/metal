@@ -1,4 +1,4 @@
-import { localTime, type Hold, type LimitKey, type LimitLayers, type Limits, type Message, type MessageKind } from "./protocol";
+import { localTime, type Hold, type LimitKey, type LimitLayers, type Limits, type Message, type MessageKind, type Note, type NoteScope, type Task, type TaskStatus, type Worktree } from "./protocol";
 // Owns one project's run: accounts, roles, the agent tree and the approvals inbox.
 import { query } from "@anthropic-ai/claude-agent-sdk";
 import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
@@ -33,6 +33,9 @@ import type { AccountState, AgentEvent, AgentInfo, Approval, ApprovalDecision, E
 import { Router, RouterError, USER, type Outcome, type Party, type Resolution, type RoutedQuestion } from "./router";
 import { loadRoles, type Role } from "./roles";
 import { Store } from "./store";
+import { buildNotes, formatSearch, readNote, scanNotes, scanScope, searchNotes, startMemory, validateRoleName, writeNote, type AccessRow } from "./memory";
+import { TaskBoard, formatTasks, type Person } from "./tasks";
+import { WorktreeManager, hasCommit } from "./worktree";
 
 /** An agent created but waiting for a slot; its session is opened by `start`. */
 interface QueuedStart {
@@ -110,6 +113,13 @@ export class Orchestrator implements AgentHost {
   private heldStarts: HeldStart[] = [];
   private nextHold = 1;
   private masterStarting: Promise<AgentSession> | null = null;
+  private board: TaskBoard | null = null;
+  private worktrees: WorktreeManager | null = null;
+  /** The list last sent to the app (as JSON), so an unchanged list is not sent again. */
+  private worktreeJson: string | null = null;
+  private worktreeList: Worktree[] = [];
+  private worktreeChain: Promise<unknown> = Promise.resolve();
+  private reconciling: Promise<void> = Promise.resolve();
   private initialCheck: ReturnType<typeof setTimeout> | null = null;
 
   constructor(
@@ -171,6 +181,16 @@ export class Orchestrator implements AgentHost {
     this.project = dir;
     this.defaultAccount = this.readDefaultAccount(dir);
     this.store ??= new Store(dir);
+    this.board ??= new TaskBoard(this.store.runId, this.store.loadTasks());
+    this.worktrees ??= new WorktreeManager(dir, {
+      runId: this.store.runId,
+      store: {
+        save: (row) => this.store?.saveWorktree(row),
+        delete: (branch) => this.store?.deleteWorktree(branch),
+        load: () => this.store?.loadWorktrees() ?? [],
+      },
+      inUse: (branch) => this.branchInUse(branch),
+    });
     this.limitsChanged();
     try {
       this.mcp.reload();
@@ -178,6 +198,12 @@ export class Orchestrator implements AgentHost {
       this.emit({ event: "log", level: "error", message: `MCP registry not loaded: ${(e as Error).message}` });
     }
     const snapshot = this.snapshot();
+    this.emit({ event: "memory.updated", notes: snapshot.notes });
+    // Worktrees of earlier runs: drop what is gone, remove clean leftovers, then send the list.
+    this.reconciling = this.worktrees
+      .reconcile()
+      .catch((e) => this.emit({ event: "log", level: "warn", message: `worktrees not reconciled: ${(e as Error).message}` }))
+      .then(() => this.refreshWorktrees());
     // Every server is checked for every account, but the snapshot does not wait for it.
     if (this.initialCheck) clearTimeout(this.initialCheck);
     this.initialCheck = setTimeout(() => {
@@ -185,6 +211,11 @@ export class Orchestrator implements AgentHost {
       this.mcp.check(null, null).catch((e) => this.emit({ event: "log", level: "error", message: `MCP check failed: ${(e as Error).message}` }));
     }, 0);
     return snapshot;
+  }
+
+  /** Resolves when the worktrees of earlier runs have been checked (the list is complete after it). */
+  ready(): Promise<void> {
+    return this.reconciling;
   }
 
   snapshot(): Snapshot {
@@ -203,6 +234,9 @@ export class Orchestrator implements AgentHost {
       messages: this.messages.map((m) => ({ ...m })),
       mcp: this.mcp.list(),
       holds: this.holds.map((h) => ({ ...h })),
+      notes: this.project ? this.notes() : [],
+      tasks: this.board?.list() ?? [],
+      worktrees: this.worktreeList.map((w) => ({ ...w })),
     };
   }
 
@@ -228,7 +262,7 @@ export class Orchestrator implements AgentHost {
     }
     this.master = agent;
     this.logMessage(null, agent, "you", text);
-    if (agent.info.status !== "held") agent.start(text, "you");
+    if (agent.info.status !== "held") this.launch(agent, text, "you");
     return agent.info;
   }
 
@@ -317,6 +351,7 @@ export class Orchestrator implements AgentHost {
     this.router.dispose();
     for (const agent of this.agents.values()) if (agent.isOpen) agent.stop("the app is closing");
     this.store?.close();
+    this.store = null; // work still in flight (a git call) then has nowhere to write
   }
 
   // ---- AgentHost -----------------------------------------------------------
@@ -371,7 +406,7 @@ export class Orchestrator implements AgentHost {
     return extra ? [...role.allowedTools, ...extra] : role.allowedTools;
   }
 
-  async spawnChild(parent: AgentSession, roleName: string, task: string): Promise<AgentSession> {
+  async spawnChild(parent: AgentSession, roleName: string, task: string, inWorktreeOf?: string): Promise<AgentSession> {
     const name = roleName.trim().toLowerCase();
     if (!parent.role.canSpawn.includes(name)) {
       throw new Error(`the ${parent.role.title} role may not start "${roleName}". Allowed: ${parent.role.canSpawn.join(", ") || "none"}.`);
@@ -380,6 +415,7 @@ export class Orchestrator implements AgentHost {
       throw new Error(`spawn depth limit of ${this.limits.maxDepth} reached`);
     }
     if (!task.trim()) throw new Error("the task is empty");
+    const workplace = inWorktreeOf ? this.workplaceOf(inWorktreeOf) : undefined;
     const role = this.role(name);
     const open = this.openChildren(parent) + (this.reservedSpawns.get(parent) ?? 0);
     this.reservedSpawns.set(parent, (this.reservedSpawns.get(parent) ?? 0) + 1);
@@ -394,7 +430,7 @@ export class Orchestrator implements AgentHost {
           throw new Error("the user declined to start another agent. Continue your task with the agents you already have.");
         }
       }
-      child = await this.createAgent(role, parent, task, false, (account) => this.gate(account.name, parent), { text: task, from: parent.info.name });
+      child = await this.createAgent(role, parent, task, false, (account) => this.gate(account.name, parent), { text: task, from: parent.info.name }, workplace);
     } finally {
       const left = (this.reservedSpawns.get(parent) ?? 1) - 1;
       if (left > 0) this.reservedSpawns.set(parent, left);
@@ -407,8 +443,9 @@ export class Orchestrator implements AgentHost {
       this.queue.push({ agent: child, account: child.account.name, task, from: parent.info.name });
       this.refresh();
     } else {
-      child.start(task, parent.info.name);
+      this.launch(child, task, parent.info.name);
     }
+    if (workplace) this.queueWorktreeRefresh();
     return child;
   }
 
@@ -473,7 +510,7 @@ export class Orchestrator implements AgentHost {
     return this.router.pendingFor(agent.info.id);
   }
 
-  agentClosed(agent: AgentSession, result: string) {
+  agentClosed(agent: AgentSession, result: string): Promise<string> | void {
     if (agent.parent) this.logMessage(agent, agent.parent, "result", result);
     this.router.agentClosed(agent.info.id);
     this.suspended.delete(agent);
@@ -481,6 +518,11 @@ export class Orchestrator implements AgentHost {
     this.heldStarts = this.heldStarts.filter((h) => h.agent !== agent);
     this.dropHolds((h) => h.agentId === agent.info.id);
     this.refresh();
+    if (agent.info.branch) return this.worktreeClosed(agent);
+  }
+
+  turnEnded(agent: AgentSession) {
+    if (agent.info.branch) this.queueWorktreeRefresh();
   }
 
   childrenOf(agent: AgentSession): AgentInfo[] {
@@ -568,7 +610,7 @@ export class Orchestrator implements AgentHost {
         for (const entry of ready) {
           this.queue = this.queue.filter((q) => q !== entry);
           try {
-            entry.agent.start(entry.task, entry.from);
+            this.launch(entry.agent, entry.task, entry.from);
           } catch (e) {
             this.emit({ event: "log", level: "error", message: `could not start ${entry.agent.info.name}: ${(e as Error).message}` });
             entry.agent.stop(`could not start: ${(e as Error).message}`);
@@ -669,6 +711,7 @@ export class Orchestrator implements AgentHost {
     persistent: boolean,
     gate: ((account: Account) => string | null) | undefined,
     first: FirstMessage,
+    workplace?: { cwd: string; branch: string },
   ): Promise<AgentSession> {
     const account = this.accountFor(role);
     await this.ensureAccount(account);
@@ -685,7 +728,8 @@ export class Orchestrator implements AgentHost {
       name,
       role,
       account,
-      cwd: this.project!,
+      cwd: workplace?.cwd ?? this.project!,
+      branch: workplace?.branch ?? null,
       depth: parent ? parent.info.depth + 1 : 0,
       parent,
       task,
@@ -707,6 +751,262 @@ export class Orchestrator implements AgentHost {
       this.emitHolds();
     }
     return agent;
+  }
+
+  // ---- notes ---------------------------------------------------------------
+
+  private requireProject(): string {
+    if (!this.project) throw new Error("open a project first");
+    return this.project;
+  }
+
+  private notes(): Note[] {
+    return buildNotes(scanNotes(this.project!), this.store?.allAccess() ?? [], this.store?.runId ?? "");
+  }
+
+  private emitNotes() {
+    if (this.project) this.emit({ event: "memory.updated", notes: this.notes() });
+  }
+
+  private recordAccess(scope: NoteScope, role: string | null, path: string, kind: AccessRow["kind"], who: Person) {
+    this.store?.recordAccess({ scope, role, path, kind, runId: this.store.runId, agentId: who.id, agent: who.name, at: Date.now() });
+  }
+
+  private roleTitle(role: string): string {
+    return this.roles.get(role)?.title ?? role[0]!.toUpperCase() + role.slice(1);
+  }
+
+  private scopeLabel(scope: NoteScope, role: string | null): string {
+    return scope === "shared" ? "Shared notes" : `${this.roleTitle(role!)} memory`;
+  }
+
+  memoryRead(agent: AgentSession, scope: NoteScope, path: string): string {
+    const role = scope === "role" ? agent.role.name : null;
+    const body = readNote(this.requireProject(), scope, role, path);
+    this.recordAccess(scope, role, path, "read", { id: agent.info.id, name: agent.info.name });
+    this.emitNotes();
+    return body;
+  }
+
+  memoryWrite(agent: AgentSession, scope: NoteScope, path: string, content: string): string {
+    const role = scope === "role" ? agent.role.name : null;
+    writeNote(this.requireProject(), scope, role, path, content);
+    this.recordAccess(scope, role, path, "write", { id: agent.info.id, name: agent.info.name });
+    this.logMessage(agent, { id: null, name: this.scopeLabel(scope, role) }, "memory", path);
+    this.emitNotes();
+    return `Saved ${path} (${content.length} characters).`;
+  }
+
+  memorySearch(agent: AgentSession, query: string, scope: NoteScope | undefined): string {
+    const targets: { scope: NoteScope; role: string | null }[] = [];
+    if (scope !== "role") targets.push({ scope: "shared", role: null });
+    if (scope !== "shared") targets.push({ scope: "role", role: agent.role.name });
+    return formatSearch(searchNotes(this.requireProject(), targets, query), query);
+  }
+
+  /** The user opens a note in the app. This is not a read by an agent. */
+  /** The role of a request from the app: for scope role, one of the loaded roles. */
+  private requestRole(scope: NoteScope, role: string | null): string | null {
+    if (scope !== "role") return null;
+    const name = validateRoleName(role);
+    if (!this.roles.has(name)) throw new Error(`there is no role "${name}". Roles: ${[...this.roles.keys()].join(", ")}.`);
+    return name;
+  }
+
+  memoryReadRequest(scope: NoteScope, role: string | null, path: string): { body: string } {
+    return { body: readNote(this.requireProject(), scope, this.requestRole(scope, role), path) };
+  }
+
+  memoryWriteRequest(scope: NoteScope, role: string | null, path: string, body: string): null {
+    const folder = this.requestRole(scope, role);
+    writeNote(this.requireProject(), scope, folder, path, body);
+    this.recordAccess(scope, folder, path, "write", YOU);
+    this.logMessage(null, { id: null, name: this.scopeLabel(scope, folder) }, "memory", path);
+    this.emitNotes();
+    return null;
+  }
+
+  /** Adds what the agent should know at the start to its first message: its role's notes and the count of shared notes. */
+  private addMemoryToStart(agent: AgentSession) {
+    if (!this.project) return;
+    try {
+      const role = agent.role;
+      const entries = scanScope(this.project, "role", role.name).map((n) => ({ path: n.path, title: n.title, body: readNote(this.project!, "role", role.name, n.path) }));
+      const shared = scanScope(this.project, "shared", null).length;
+      const has = (t: string) => (role.metalTools as string[]).includes(t);
+      const start = startMemory(role.title, entries, shared, has("memory_read"), has("memory_search"));
+      if (!start.text) return;
+      agent.addStartNote(start.text);
+      for (const path of start.injected) this.recordAccess("role", role.name, path, "read", { id: agent.info.id, name: agent.info.name });
+      if (start.injected.length) this.emitNotes();
+    } catch (e) {
+      this.emit({ event: "log", level: "warn", message: `could not add memory to the start of ${agent.info.name}: ${(e as Error).message}` });
+    }
+  }
+
+  // ---- tasks ---------------------------------------------------------------
+
+  /** An owner named by a tool call: an agent id of this run, "me" (the caller) or, where allowed, "none". */
+  private person(id: string, caller: AgentSession, allowNone: boolean): Person | null {
+    const v = id.trim();
+    if (v.toLowerCase() === "me") return { id: caller.info.id, name: caller.info.name };
+    if (allowNone && v.toLowerCase() === "none") return null;
+    const a = this.agents.get(v);
+    if (!a) throw new Error(`there is no agent "${v}" in this run. Use an agent id such as a4, "me"${allowNone ? ' or "none"' : ""}.`);
+    return { id: a.info.id, name: a.info.name };
+  }
+
+  private saveTask(task: Task) {
+    this.store?.saveTask(this.board!.stored(task.id));
+    this.emit({ event: "task.updated", task });
+  }
+
+  taskCreate(agent: AgentSession, input: { title: string; detail?: string; owner?: string }): string {
+    if (!this.board) throw new Error("open a project first");
+    const owner = input.owner ? this.person(input.owner, agent, false) : null;
+    const task = this.board.create({ title: input.title, detail: input.detail, owner, createdBy: agent.info.name });
+    this.saveTask(task);
+    return `Created task #${task.id}.`;
+  }
+
+  taskUpdate(agent: AgentSession, input: { id: number; status?: TaskStatus; note?: string; owner?: string; title?: string; detail?: string }): string {
+    if (!this.board) throw new Error("open a project first");
+    const task = this.board.update(
+      input.id,
+      { status: input.status, note: input.note, title: input.title, detail: input.detail, owner: input.owner === undefined ? undefined : this.person(input.owner, agent, true) },
+      { id: agent.info.id, name: agent.info.name },
+    );
+    this.saveTask(task);
+    return `Task #${task.id} is ${task.status}${task.owner ? `, owner ${task.owner}` : ""}.`;
+  }
+
+  taskList(_agent: AgentSession, status: TaskStatus | undefined): string {
+    return formatTasks(this.board?.list(status) ?? []);
+  }
+
+  // ---- worktrees -----------------------------------------------------------
+
+  private branchInUse(branch: string): boolean {
+    for (const a of this.agents.values()) if (a.isOpen && a.info.branch === branch) return true;
+    return false;
+  }
+
+  /** The folder and branch of an agent's worktree, for a spawn with in_worktree_of. Throws a message for the spawner. */
+  private workplaceOf(agentId: string): { cwd: string; branch: string } {
+    const target = this.agents.get(agentId.trim());
+    if (!target) throw new Error(`in_worktree_of: there is no agent "${agentId}" in this run`);
+    const row = target.info.branch ? this.worktrees?.get(target.info.branch) : undefined;
+    if (!target.info.branch) throw new Error(`in_worktree_of: ${target.info.name} does not work in a worktree of its own`);
+    if (!row) throw new Error(`in_worktree_of: the worktree of ${target.info.name} (${target.info.branch}) has been removed`);
+    if (!existsSync(row.path)) throw new Error(`in_worktree_of: the worktree of ${target.info.name} (${row.branch}) has been removed`);
+    return { cwd: row.path, branch: row.branch };
+  }
+
+  /** Starts an agent. One whose role wants a worktree gets it first. */
+  private launch(agent: AgentSession, text: string, from: string) {
+    if (agent.role.isolation !== "worktree" || agent.info.branch) {
+      this.startNow(agent, text, from);
+      return;
+    }
+    agent.preparing("preparing its worktree");
+    this.prepareWorktree(agent)
+      .then(() => {
+        if (agent.isOpen) this.startNow(agent, text, from);
+        else void this.worktreeClosed(agent); // stopped while it was being prepared
+      })
+      .catch((e) => {
+        this.emit({ event: "log", level: "error", message: `could not start ${agent.info.name}: ${(e as Error).message}` });
+        agent.stop(`could not start: ${(e as Error).message}`);
+      });
+  }
+
+  private startNow(agent: AgentSession, text: string, from: string) {
+    this.addMemoryToStart(agent);
+    agent.start(text, from);
+  }
+
+  private async prepareWorktree(agent: AgentSession) {
+    const project = this.project!;
+    if (!this.worktrees || !(await hasCommit(project))) {
+      this.emit({ event: "log", level: "warn", message: `${agent.info.name} works in the project folder: it is not a git repository with a commit, so there is no worktree.` });
+      agent.addStartNote("Note: this project is not a git repository with at least one commit, so you work directly in the shared project folder, not on a branch of your own. Do not run git commands that change the repository.");
+      return;
+    }
+    try {
+      const row = await this.worktrees.create(agent.role.name, { id: agent.info.id, name: agent.info.name });
+      agent.setWorkplace(row.path, row.branch);
+    } catch (e) {
+      this.emit({ event: "log", level: "warn", message: `no worktree for ${agent.info.name}: ${(e as Error).message}` });
+      agent.addStartNote(`Note: a worktree of your own could not be made (${(e as Error).message.split("\n")[0]}), so you work directly in the shared project folder. Do not run git commands that change the repository.`);
+      return;
+    }
+    await this.refreshWorktrees();
+  }
+
+  /** An agent that works in a worktree has closed: remove the worktree when nothing is left to keep, and tell the spawner where the work is. */
+  private async worktreeClosed(agent: AgentSession): Promise<string> {
+    const wt = this.worktrees;
+    const branch = agent.info.branch;
+    if (!wt || !branch) return "";
+    const row = wt.get(branch);
+    if (!row) return "";
+    const owner = row.runId === this.store?.runId && row.agentId === agent.info.id;
+    let note = "";
+    try {
+      const removed = await wt.cleanup(branch);
+      if (owner) {
+        if (removed) note = `Worktree: branch ${branch} had no commits and no changes, so it was removed.`;
+        else {
+          const i = await wt.inspect(branch);
+          note = `Worktree: branch ${branch}, ${i.ahead} commit${i.ahead === 1 ? "" : "s"} ahead of ${row.base}, ${i.dirty ? "UNCOMMITTED changes in the folder" : "no uncommitted changes"}. To have this work tested or reviewed, start the agent with in_worktree_of "${agent.info.id}".`;
+        }
+      }
+    } catch (e) {
+      this.emit({ event: "log", level: "warn", message: `worktree ${branch}: ${(e as Error).message}` });
+    }
+    await this.refreshWorktrees();
+    return note;
+  }
+
+  private queueWorktreeRefresh() {
+    void this.refreshWorktrees();
+  }
+
+  /** Recomputes the list and sends it when it differs from the one sent before. Calls run one after another. */
+  private refreshWorktrees(): Promise<void> {
+    const run = this.worktreeChain.then(async () => {
+      if (!this.worktrees || !this.project) return;
+      const list = await this.worktrees.list();
+      const json = JSON.stringify(list);
+      if (json === this.worktreeJson) return;
+      this.worktreeJson = json;
+      this.worktreeList = list;
+      this.emit({ event: "worktrees.updated", worktrees: list.map((w) => ({ ...w })) });
+    });
+    this.worktreeChain = run.catch(() => {});
+    return run.catch((e) => this.emit({ event: "log", level: "warn", message: `worktrees not listed: ${(e as Error).message}` }));
+  }
+
+  async worktreeMerge(branch: string): Promise<null> {
+    if (!this.worktrees) throw new Error("open a project first");
+    try {
+      await this.worktrees.merge(branch);
+      // The merged branch is in the base now, so the worktree is clean and goes.
+      await this.worktrees.cleanup(branch).catch((e) => this.emit({ event: "log", level: "warn", message: `merged ${branch}, but could not remove it: ${(e as Error).message}` }));
+    } finally {
+      await this.refreshWorktrees();
+    }
+    return null;
+  }
+
+  async worktreeRemove(branch: string, force: boolean): Promise<null> {
+    if (!this.worktrees) throw new Error("open a project first");
+    try {
+      await this.worktrees.remove(branch, force);
+    } finally {
+      await this.refreshWorktrees();
+    }
+    return null;
   }
 
   // ---- MCP -----------------------------------------------------------------
@@ -779,7 +1079,7 @@ export class Orchestrator implements AgentHost {
     agent.setMcp(r.servers, this.optionalOnly(agent.role, r.unavailable));
     const wait = parent ? this.gate(entry.account, parent) : null;
     if (wait === null) {
-      agent.start(first.text, first.from);
+      this.launch(agent, first.text, first.from);
       return;
     }
     agent.moveToQueue(wait);
@@ -848,8 +1148,8 @@ export class Orchestrator implements AgentHost {
   }
 
   /** Adds a message to the run's log. A null party is the user. */
-  private logMessage(from: Party | AgentSession | null, to: Party | AgentSession | null, kind: MessageKind, text: string) {
-    const party = (p: Party | AgentSession | null) => (p === null ? { id: null, name: "You" } : p instanceof AgentSession ? { id: p.info.id, name: p.info.name } : p);
+  private logMessage(from: LogParty | AgentSession | null, to: LogParty | AgentSession | null, kind: MessageKind, text: string) {
+    const party = (p: LogParty | AgentSession | null): LogParty => (p === null ? { id: null, name: "You" } : p instanceof AgentSession ? { id: p.info.id, name: p.info.name } : p);
     const a = party(from);
     const b = party(to);
     const message: Message = { seq: this.messages.length, time: localTime(), fromId: a.id, from: a.name, toId: b.id, to: b.name, kind, text: clip(text, 300) };
@@ -966,6 +1266,15 @@ export class Orchestrator implements AgentHost {
     }
     this.emit({ event: "account.updated", account: { ...state } });
   }
+}
+
+/** The user as the writer of a note. */
+const YOU: Person = { id: null, name: "You" };
+
+/** A sender or receiver in the message log; a null id is not an agent (the user, the notes). */
+interface LogParty {
+  id: string | null;
+  name: string;
 }
 
 /** The `now` line of a held agent. */

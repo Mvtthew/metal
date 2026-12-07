@@ -1,0 +1,1038 @@
+//! The Memory screen: shared and role notes, the task board and the worktrees of the Developers.
+//! The pure parts come first and are unit tested.
+
+use std::collections::HashMap;
+
+use super::*;
+use gpui_kit::component::input::{Textarea, TextareaState};
+use proto::{Access, Note, NoteScope, Task, TaskStatus, Worktree, WorktreeState};
+
+/// Most cards the Done column lists; the rest is counted.
+const MAX_DONE: usize = 20;
+
+// ---- pure logic ---------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Tab {
+    Shared,
+    Role,
+    Tasks,
+    Worktrees,
+}
+
+impl Tab {
+    pub const ALL: [Tab; 4] = [Tab::Shared, Tab::Role, Tab::Tasks, Tab::Worktrees];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Shared => "Shared notes",
+            Self::Role => "Role memory",
+            Self::Tasks => "Tasks",
+            Self::Worktrees => "Worktrees",
+        }
+    }
+
+    /// The scope of the notes the tab lists; `None` for the tabs that list something else.
+    pub fn scope(self) -> Option<NoteScope> {
+        match self {
+            Self::Shared => Some(NoteScope::Shared),
+            Self::Role => Some(NoteScope::Role),
+            Self::Tasks | Self::Worktrees => None,
+        }
+    }
+}
+
+/// How many items each tab has, in the order of [`Tab::ALL`].
+pub fn tab_counts(notes: &[Note], tasks: &[Task], worktrees: &[Worktree]) -> [usize; 4] {
+    let in_scope = |scope| notes.iter().filter(|n| n.scope == scope).count();
+    [in_scope(NoteScope::Shared), in_scope(NoteScope::Role), tasks.len(), worktrees.len()]
+}
+
+/// Which note is meant: the scope, the role of a role note and the path inside the scope folder.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct NoteKey {
+    scope: NoteScope,
+    role: Option<String>,
+    path: String,
+}
+
+pub fn note_key(note: &Note) -> NoteKey {
+    NoteKey { scope: note.scope, role: note.role.clone(), path: note.path.clone() }
+}
+
+/// The path as the list shows it: a role note is shown as `<role>/<path>`.
+pub fn display_path(note: &Note) -> String {
+    match (note.scope, note.role.as_deref()) {
+        (NoteScope::Role, Some(role)) => format!("{role}/{}", note.path),
+        _ => note.path.clone(),
+    }
+}
+
+/// Epoch seconds of a time string; 0 when it cannot be read.
+fn epoch(time: &str) -> i64 {
+    resume_time::parse_iso(time).map_or(0, |t| t.epoch)
+}
+
+/// The notes of one tab, the most recently changed first.
+pub fn notes_in_tab(notes: &[Note], tab: Tab) -> Vec<&Note> {
+    let Some(scope) = tab.scope() else { return Vec::new() };
+    let mut list: Vec<&Note> = notes.iter().filter(|n| n.scope == scope).collect();
+    list.sort_by_key(|n| std::cmp::Reverse(epoch(&n.updated_at)));
+    list
+}
+
+/// The note shown in the detail pane: the chosen one, or the first when none is chosen or the
+/// chosen one is not in the list.
+pub fn selected_note<'a>(list: &[&'a Note], chosen: Option<&NoteKey>) -> Option<&'a Note> {
+    chosen.and_then(|key| list.iter().copied().find(|n| note_key(n) == *key)).or_else(|| list.first().copied())
+}
+
+fn month_name(month: u32) -> &'static str {
+    const NAMES: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    NAMES.get(month.wrapping_sub(1) as usize).copied().unwrap_or("")
+}
+
+/// The clock part of the time as written when it falls on today, else day and month ("2 Dec").
+/// `now` is epoch seconds.
+pub fn time_label(time: &str, now: i64) -> String {
+    match resume_time::parse_iso(time) {
+        Some(at) if !resume_time::is_today(now, &at) => format!("{} {}", at.day, month_name(at.month)),
+        _ => resume_time::clock(time),
+    }
+}
+
+/// The writer with the latest time; the later entry wins a tie.
+pub fn last_writer(note: &Note) -> Option<&Access> {
+    note.writers.iter().enumerate().max_by_key(|(ix, a)| (epoch(&a.time), *ix)).map(|(_, a)| a)
+}
+
+/// The second line of a list row: "<last writer> · <time> · read by N".
+pub fn note_meta(note: &Note, now: i64) -> String {
+    let (who, time) = match last_writer(note) {
+        Some(writer) => (writer.name.as_str(), time_label(&writer.time, now)),
+        None => ("Unknown writer", time_label(&note.updated_at, now)),
+    };
+    format!("{who} \u{b7} {time} \u{b7} read by {}", note.readers.len())
+}
+
+/// "Developer #1 (14:12), Leader #1 (2 Dec)", or "Nobody yet".
+pub fn access_text(list: &[Access], now: i64) -> String {
+    if list.is_empty() {
+        return "Nobody yet".into();
+    }
+    list.iter().map(|a| format!("{} ({})", a.name, time_label(&a.time, now))).collect::<Vec<_>>().join(", ")
+}
+
+pub fn list_title(tab: Tab) -> &'static str {
+    match tab {
+        Tab::Role => "Private to each role, kept across runs",
+        _ => "Shared by all agents in this project",
+    }
+}
+
+/// The empty state of a notes tab: what writes notes and where the files live.
+pub fn empty_notes_text(tab: Tab) -> &'static str {
+    match tab {
+        Tab::Role => "No role memory yet. Agents write notes here with memory_write; the files live in .metal/memory/roles/<role>/.",
+        _ => "No shared notes yet. Agents write notes here with memory_write; the files live in .metal/memory/shared/.",
+    }
+}
+
+/// One column of the task board.
+#[derive(Debug)]
+pub struct Column<'a> {
+    pub title: &'static str,
+    /// Every task of the status, also those not shown.
+    pub total: usize,
+    /// The cards shown, the most recently updated first.
+    pub cards: Vec<&'a Task>,
+    /// Cards left out of the Done column.
+    pub older: usize,
+}
+
+pub fn task_columns(tasks: &[Task]) -> [Column<'_>; 4] {
+    [(TaskStatus::Todo, "To do"), (TaskStatus::Doing, "Doing"), (TaskStatus::Blocked, "Blocked"), (TaskStatus::Done, "Done")].map(
+        |(status, title)| {
+            let mut cards: Vec<&Task> = tasks.iter().filter(|t| t.status == status).collect();
+            cards.sort_by_key(|t| std::cmp::Reverse((epoch(&t.updated_at), t.id)));
+            let total = cards.len();
+            let older = if status == TaskStatus::Done { total.saturating_sub(MAX_DONE) } else { 0 };
+            cards.truncate(total - older);
+            Column { title, total, cards, older }
+        },
+    )
+}
+
+pub fn owner_line(task: &Task) -> String {
+    task.owner.clone().unwrap_or_else(|| "Unassigned".into())
+}
+
+pub fn worktree_state_label(state: WorktreeState) -> &'static str {
+    match state {
+        WorktreeState::Active => "In use",
+        WorktreeState::Dirty => "Uncommitted changes",
+        WorktreeState::Unmerged => "Not merged",
+    }
+}
+
+fn commits(n: u32) -> String {
+    if n == 1 { "1 commit".into() } else { format!("{n} commits") }
+}
+
+fn unmerged(n: u32) -> String {
+    if n == 1 { "1 unmerged commit".into() } else { format!("{n} unmerged commits") }
+}
+
+/// "2 commits ahead \u{b7} uncommitted changes", or "No changes" when there is nothing.
+pub fn changes_text(worktree: &Worktree) -> String {
+    let mut parts = Vec::new();
+    if worktree.ahead > 0 {
+        parts.push(format!("{} ahead", commits(worktree.ahead)));
+    }
+    if worktree.dirty {
+        parts.push("uncommitted changes".into());
+    }
+    if parts.is_empty() { "No changes".into() } else { parts.join(" \u{b7} ") }
+}
+
+/// The second line of a worktree row: "Developer #1 \u{b7} from main \u{b7} Not merged \u{b7} 1 commit ahead".
+pub fn worktree_detail(worktree: &Worktree) -> String {
+    let state = worktree_state_label(worktree.state);
+    // A dirty worktree's state already says "Uncommitted changes"; only the commits are added.
+    let status = match (worktree.state, worktree.ahead) {
+        (WorktreeState::Dirty, 0) => state.to_string(),
+        (WorktreeState::Dirty, n) => format!("{state} \u{b7} {} ahead", commits(n)),
+        _ => format!("{state} \u{b7} {}", changes_text(worktree)),
+    };
+    format!("{} \u{b7} from {} \u{b7} {status}", worktree.agent, worktree.base)
+}
+
+/// Merge needs a worktree no agent works in and nothing uncommitted.
+pub fn can_merge(worktree: &Worktree) -> bool {
+    worktree.state != WorktreeState::Active && !worktree.dirty
+}
+
+pub fn can_remove(worktree: &Worktree) -> bool {
+    worktree.state != WorktreeState::Active
+}
+
+/// What removing would throw away, as the question the row asks. `None` when nothing is lost, so
+/// the removal needs no confirmation.
+pub fn removal_warning(worktree: &Worktree) -> Option<String> {
+    match (worktree.ahead, worktree.dirty) {
+        (0, false) => None,
+        (0, true) => Some("Remove uncommitted changes?".into()),
+        (n, false) => Some(format!("Remove {}?", unmerged(n))),
+        (n, true) => Some(format!("Remove {} and uncommitted changes?", unmerged(n))),
+    }
+}
+
+/// The note under the table. The base is named when all worktrees share one.
+pub fn worktree_footer(worktrees: &[Worktree]) -> String {
+    let base = match worktrees.first() {
+        Some(first) if worktrees.iter().all(|w| w.base == first.base) => first.base.as_str(),
+        _ => "its base",
+    };
+    format!("Each Developer works on its own branch. Merge brings the branch into {base}; a clean, merged worktree is removed by itself.")
+}
+
+/// Width of the window outside the screen: the source list and Master's pane.
+const SIDE_PANES: f32 = 200. + 320.;
+/// Padding of the screen on both sides, and the gap between board columns.
+const SCREEN_PADDING: f32 = 32.;
+const BOARD_GAP: f32 = 12.;
+/// A board column narrower than this is not worth it; the columns go two to a row instead.
+const MIN_BOARD_COLUMN: f32 = 160.;
+
+/// How many board columns sit side by side in a window of this width: all four while each is at
+/// least [`MIN_BOARD_COLUMN`] wide, else two.
+pub fn board_columns_per_row(window_width: f32) -> usize {
+    let column = (window_width - SIDE_PANES - SCREEN_PADDING - 3. * BOARD_GAP) / 4.;
+    if column >= MIN_BOARD_COLUMN { 4 } else { 2 }
+}
+
+// ---- state and requests ---------------------------------------------------------
+
+/// A request to the sidecar whose answer the screen waits for.
+#[derive(Clone, Debug)]
+pub enum Call {
+    Read { key: NoteKey, updated_at: String },
+    Write { key: NoteKey, body: String },
+    Merge { branch: String },
+    Remove { branch: String },
+}
+
+/// The text of the selected note, as far as it is known.
+struct Body {
+    key: NoteKey,
+    /// The `updatedAt` of the note this text was asked for.
+    updated_at: String,
+    text: Option<String>,
+    error: Option<String>,
+}
+
+struct Editor {
+    key: NoteKey,
+    input: Entity<TextareaState>,
+    saving: bool,
+    error: Option<String>,
+}
+
+pub struct State {
+    tab: Tab,
+    notes: Vec<Note>,
+    tasks: Vec<Task>,
+    worktrees: Vec<Worktree>,
+    /// The note the user picked; the first of the tab when `None` or gone.
+    selected: Option<NoteKey>,
+    body: Option<Body>,
+    editor: Option<Editor>,
+    pending: HashMap<u64, Call>,
+    /// The branch whose removal waits for a yes.
+    confirm: Option<String>,
+    /// The last error of an action, by branch; cleared by the next list of worktrees.
+    errors: HashMap<String, String>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            tab: Tab::Shared,
+            notes: Vec::new(),
+            tasks: Vec::new(),
+            worktrees: Vec::new(),
+            selected: None,
+            body: None,
+            editor: None,
+            pending: HashMap::new(),
+            confirm: None,
+            errors: HashMap::new(),
+        }
+    }
+}
+
+impl AppView {
+    pub(super) fn apply_memory_snapshot(&mut self, notes: Vec<Note>, tasks: Vec<Task>, worktrees: Vec<Worktree>) {
+        self.memory.tasks = tasks;
+        self.set_worktrees(worktrees);
+        self.set_notes(notes);
+    }
+
+    pub(super) fn set_notes(&mut self, notes: Vec<Note>) {
+        self.memory.notes = notes;
+        self.sync_memory_body();
+    }
+
+    pub(super) fn upsert_task(&mut self, task: Task) {
+        match self.memory.tasks.iter_mut().find(|t| t.id == task.id) {
+            Some(existing) => *existing = task,
+            None => self.memory.tasks.push(task),
+        }
+    }
+
+    pub(super) fn set_worktrees(&mut self, worktrees: Vec<Worktree>) {
+        self.memory.errors.clear();
+        self.memory.confirm = self.memory.confirm.take().filter(|b| worktrees.iter().any(|w| &w.branch == b && can_remove(w)));
+        self.memory.worktrees = worktrees;
+    }
+
+    /// The note the detail pane shows, as key and `updatedAt`; `None` on the other tabs.
+    fn shown_note(&self) -> Option<(NoteKey, String)> {
+        let list = notes_in_tab(&self.memory.notes, self.memory.tab);
+        selected_note(&list, self.memory.selected.as_ref()).map(|n| (note_key(n), n.updated_at.clone()))
+    }
+
+    /// Makes the text on screen belong to the note on screen: asks for it when the note changed or
+    /// was written again, and drops an editor that belongs to another note.
+    pub(super) fn sync_memory_body(&mut self) {
+        let Some((key, updated_at)) = self.shown_note() else { return };
+        if self.memory.editor.as_ref().is_some_and(|e| e.key != key) {
+            self.memory.editor = None;
+        }
+        if self.memory.body.as_ref().is_some_and(|b| b.key == key && b.updated_at == updated_at) {
+            return;
+        }
+        // Keep the old text while the new one loads, so the pane does not flash.
+        let text = self.memory.body.take().filter(|b| b.key == key).and_then(|b| b.text);
+        let command = Command::MemoryRead { scope: key.scope, role: key.role.clone(), path: key.path.clone() };
+        let error = match self.request(command) {
+            Some(id) => {
+                self.memory.pending.insert(id, Call::Read { key: key.clone(), updated_at: updated_at.clone() });
+                None
+            }
+            None => Some("The sidecar is not running.".to_string()),
+        };
+        self.memory.body = Some(Body { key, updated_at, text, error });
+    }
+
+    fn select_note(&mut self, key: NoteKey, cx: &mut Context<Self>) {
+        self.memory.selected = Some(key);
+        self.sync_memory_body();
+        cx.notify();
+    }
+
+    fn select_memory_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        self.memory.tab = tab;
+        self.sync_memory_body();
+        cx.notify();
+    }
+
+    fn start_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(body) = self.memory.body.as_ref() else { return };
+        let (Some(text), true) = (body.text.clone(), self.memory.editor.is_none()) else { return };
+        let key = body.key.clone();
+        let input = cx.new(|cx| TextareaState::new(window, cx));
+        input.update(cx, |state, cx| state.set_value(text, window, cx));
+        self.memory.editor = Some(Editor { key, input, saving: false, error: None });
+        cx.notify();
+    }
+
+    fn cancel_edit(&mut self, cx: &mut Context<Self>) {
+        self.memory.editor = None;
+        cx.notify();
+    }
+
+    fn save_edit(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = self.memory.editor.as_mut().filter(|e| !e.saving) else { return };
+        let (key, body) = (editor.key.clone(), editor.input.read(cx).value().to_string());
+        editor.saving = true;
+        editor.error = None;
+        let command = Command::MemoryWrite { scope: key.scope, role: key.role.clone(), path: key.path.clone(), body: body.clone() };
+        match self.request(command) {
+            Some(id) => {
+                self.memory.pending.insert(id, Call::Write { key, body });
+            }
+            None => {
+                if let Some(editor) = self.memory.editor.as_mut() {
+                    editor.saving = false;
+                    editor.error = Some("The sidecar is not running.".into());
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn worktree(&self, branch: &str) -> Option<&Worktree> {
+        self.memory.worktrees.iter().find(|w| w.branch == branch)
+    }
+
+    fn busy(&self, branch: &str) -> bool {
+        self.memory.pending.values().any(|c| matches!(c, Call::Merge { branch: b } | Call::Remove { branch: b } if b == branch))
+    }
+
+    fn merge_worktree(&mut self, branch: String, cx: &mut Context<Self>) {
+        if !self.worktree(&branch).is_some_and(can_merge) || self.busy(&branch) {
+            return;
+        }
+        self.memory.errors.remove(&branch);
+        self.memory.confirm = None;
+        if let Some(id) = self.request(Command::WorktreeMerge { branch: branch.clone() }) {
+            self.memory.pending.insert(id, Call::Merge { branch });
+        }
+        cx.notify();
+    }
+
+    /// The Remove button: asks first when something would be lost.
+    fn ask_remove_worktree(&mut self, branch: String, cx: &mut Context<Self>) {
+        let Some(worktree) = self.worktree(&branch).filter(|w| can_remove(w)) else { return };
+        if removal_warning(worktree).is_some() {
+            self.memory.errors.remove(&branch);
+            self.memory.confirm = Some(branch);
+            cx.notify();
+        } else {
+            self.remove_worktree(branch, false, cx);
+        }
+    }
+
+    fn remove_worktree(&mut self, branch: String, force: bool, cx: &mut Context<Self>) {
+        if !self.worktree(&branch).is_some_and(can_remove) || self.busy(&branch) {
+            return;
+        }
+        self.memory.errors.remove(&branch);
+        self.memory.confirm = None;
+        if let Some(id) = self.request(Command::WorktreeRemove { branch: branch.clone(), force }) {
+            self.memory.pending.insert(id, Call::Remove { branch });
+        }
+        cx.notify();
+    }
+
+    /// The pending call for this request id, if the memory screen made it.
+    pub(super) fn take_memory_call(&mut self, id: i64) -> Option<Call> {
+        u64::try_from(id).ok().and_then(|id| self.memory.pending.remove(&id))
+    }
+
+    /// Handles the answer to a request made by this screen.
+    pub(super) fn finish_memory_call(&mut self, call: Call, response: proto::Response) {
+        let error = (!response.ok).then(|| response.error.clone().unwrap_or_else(|| "The request failed.".into()));
+        match call {
+            Call::Read { key, updated_at } => {
+                let Some(body) = self.memory.body.as_mut().filter(|b| b.key == key && b.updated_at == updated_at) else { return };
+                match error {
+                    Some(error) => body.error = Some(error),
+                    None => match serde_json::from_value::<proto::MemoryBody>(response.result) {
+                        Ok(result) => (body.text, body.error) = (Some(result.body), None),
+                        Err(_) => body.error = Some("The sidecar answered without the text of the note.".into()),
+                    },
+                }
+            }
+            Call::Write { key, body } => {
+                let Some(editor) = self.memory.editor.as_mut().filter(|e| e.key == key) else { return };
+                match error {
+                    Some(error) => (editor.saving, editor.error) = (false, Some(error)),
+                    None => {
+                        self.memory.editor = None;
+                        // Show the saved text at once; `memory.updated` makes the screen read it again.
+                        if let Some(shown) = self.memory.body.as_mut().filter(|b| b.key == key) {
+                            (shown.text, shown.error) = (Some(body), None);
+                        }
+                    }
+                }
+            }
+            Call::Merge { branch } | Call::Remove { branch } => {
+                if let Some(error) = error {
+                    self.memory.errors.insert(branch, error);
+                }
+            }
+        }
+    }
+
+    // ---- rendering ----------------------------------------------------------------
+
+    /// The segmented control shown in the toolbar.
+    pub(super) fn render_memory_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let counts = tab_counts(&self.memory.notes, &self.memory.tasks, &self.memory.worktrees);
+        let items: Vec<AnyElement> = Tab::ALL
+            .iter()
+            .zip(counts)
+            .map(|(&tab, n)| {
+                seg_item(("memory-tab", tab as usize), format!("{} {n}", tab.label()), self.memory.tab == tab, false, cx)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.select_memory_tab(tab, cx)))
+                    .into_any_element()
+            })
+            .collect();
+        seg_group(items, cx)
+    }
+
+    pub(super) fn render_memory(&self, window_width: f32, cx: &mut Context<Self>) -> AnyElement {
+        let content = match self.memory.tab {
+            Tab::Shared | Tab::Role => self.render_notes(cx),
+            Tab::Tasks => self.render_tasks(window_width, cx),
+            Tab::Worktrees => self.render_worktrees(cx),
+        };
+        div().id("memory").flex_1().min_w_0().h_full().overflow_y_scroll().p_4().child(content).into_any_element()
+    }
+
+    fn render_notes(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let (border, muted, active, hover) = (theme.border, theme.muted_foreground, theme.list_active, theme.list_hover);
+        let mono = theme.mono_font_family.clone();
+        let tab = self.memory.tab;
+        let now = resume_time::now_epoch();
+        let list = notes_in_tab(&self.memory.notes, tab);
+        let selected = selected_note(&list, self.memory.selected.as_ref());
+        let selected_key = selected.map(note_key);
+
+        let rows: Vec<AnyElement> = list
+            .iter()
+            .enumerate()
+            .map(|(ix, note)| {
+                let key = note_key(note);
+                let is_selected = selected_key.as_ref() == Some(&key);
+                v_flex()
+                    .id(("note-row", ix))
+                    .px_2()
+                    .py_1p5()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .when(is_selected, |d| d.bg(active))
+                    .hover(move |s| s.bg(hover))
+                    .child(div().truncate().text_sm().font_family(mono.clone()).child(display_path(note)))
+                    .child(div().truncate().text_xs().text_color(muted).child(note_meta(note, now)))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.select_note(key.clone(), cx)))
+                    .into_any_element()
+            })
+            .collect();
+
+        let list_card = v_flex()
+            .w(px(260.))
+            .flex_none()
+            .p_1()
+            .rounded_lg()
+            .border_1()
+            .border_color(border)
+            .child(div().px_2().py_1p5().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(muted).child(list_title(tab)))
+            .children(rows);
+
+        let Some(note) = selected else {
+            return v_flex()
+                .gap_3()
+                .child(div().text_color(muted).child(empty_notes_text(tab)))
+                .into_any_element();
+        };
+        h_flex().flex_wrap().items_start().gap_4().child(list_card).child(self.render_note_detail(note, now, cx)).into_any_element()
+    }
+
+    fn render_note_detail(&self, note: &Note, now: i64, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (border, muted, danger, fill) = (theme.border, theme.muted_foreground, theme.danger, theme.secondary);
+        let mono = theme.mono_font_family.clone();
+        let key = note_key(note);
+        let body = self.memory.body.as_ref().filter(|b| b.key == key);
+        let editor = self.memory.editor.as_ref().filter(|e| e.key == key);
+        let loaded = body.is_some_and(|b| b.text.is_some());
+
+        let actions = match editor {
+            Some(editor) => h_flex()
+                .gap_2()
+                .child(
+                    Button::new("note-save")
+                        .primary()
+                        .small()
+                        .label("Save")
+                        .disabled(editor.saving)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save_edit(cx))),
+                )
+                .child(
+                    Button::new("note-cancel")
+                        .small()
+                        .label("Cancel")
+                        .disabled(editor.saving)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel_edit(cx))),
+                ),
+            None => h_flex().gap_2().child(
+                Button::new("note-edit")
+                    .small()
+                    .label("Edit")
+                    .disabled(!loaded)
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.start_edit(window, cx))),
+            ),
+        };
+
+        let text_block = match (editor, body) {
+            (Some(editor), _) => Textarea::new(&editor.input).h(px(300.)).font_family(mono.clone()).into_any_element(),
+            (None, Some(Body { text: Some(text), .. })) => {
+                div().p_3().rounded_lg().bg(fill).text_sm().font_family(mono.clone()).child(text.clone()).into_any_element()
+            }
+            (None, Some(Body { error: Some(error), .. })) => div().text_sm().text_color(danger).child(error.clone()).into_any_element(),
+            _ => div().text_sm().text_color(muted).child("Loading\u{2026}").into_any_element(),
+        };
+
+        let heading = |text: &'static str| div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(muted).child(text);
+        v_flex()
+            .flex_1()
+            .min_w(px(260.))
+            .gap_3()
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .items_center()
+                    .child(div().min_w_0().font_family(mono).font_weight(FontWeight::SEMIBOLD).child(display_path(note)))
+                    .child(div().flex_1())
+                    .child(actions),
+            )
+            .child(text_block)
+            .when_some(editor.and_then(|e| e.error.clone()), |col, error| col.child(div().text_xs().text_color(danger).child(error)))
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_3()
+                    .p_3()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(border)
+                    .child(v_flex().flex_1().min_w(px(160.)).child(heading("Written by")).child(div().text_sm().child(access_text(&note.writers, now))))
+                    .child(v_flex().flex_1().min_w(px(160.)).child(heading("Read by")).child(div().text_sm().child(access_text(&note.readers, now)))),
+            )
+    }
+
+    fn render_tasks(&self, window_width: f32, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let (border, muted) = (theme.border, theme.muted_foreground);
+        if self.memory.tasks.is_empty() {
+            return div().text_color(muted).child("No tasks yet. Master and Leader put tasks on this board.").into_any_element();
+        }
+        let columns: Vec<AnyElement> = task_columns(&self.memory.tasks)
+            .into_iter()
+            .map(|column| {
+                let cards: Vec<AnyElement> = column
+                    .cards
+                    .iter()
+                    .map(|task| {
+                        // `min_w_0` on every level lets the text wrap inside the card instead of
+                        // widening it.
+                        v_flex()
+                            .id(("task-card", task.id as usize))
+                            .w_full()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .px_3()
+                            .py_2()
+                            .gap_0p5()
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(border)
+                            .child(div().w_full().min_w_0().text_sm().child(task.title.clone()))
+                            .child(div().w_full().min_w_0().text_xs().text_color(muted).child(owner_line(task)))
+                            .when_some(task.note.clone(), |card, note| {
+                                card.child(div().w_full().min_w_0().text_xs().text_color(muted).line_clamp(2).text_ellipsis().child(note))
+                            })
+                            .into_any_element()
+                    })
+                    .collect();
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_2()
+                    .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(muted).child(format!("{} \u{b7} {}", column.title, column.total)))
+                    .children(cards)
+                    .when(column.older > 0, |col| col.child(div().text_xs().text_color(muted).child(format!("{} older", column.older))))
+                    .into_any_element()
+            })
+            .collect();
+        // Equal columns in rows of four, or of two when the window is too narrow for that.
+        let per_row = board_columns_per_row(window_width);
+        let mut rows: Vec<AnyElement> = Vec::new();
+        let mut columns = columns.into_iter().peekable();
+        while columns.peek().is_some() {
+            let row: Vec<AnyElement> = columns.by_ref().take(per_row).collect();
+            rows.push(h_flex().w_full().items_start().gap(px(BOARD_GAP)).children(row).into_any_element());
+        }
+        v_flex().w_full().gap_4().children(rows).into_any_element()
+    }
+
+    fn render_worktrees(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let (border, muted, warning, danger) = (theme.border, theme.muted_foreground, theme.warning, theme.danger);
+        let mono = theme.mono_font_family.clone();
+        let worktrees = &self.memory.worktrees;
+        if worktrees.is_empty() {
+            return div()
+                .text_color(muted)
+                .child("No worktrees. A Developer gets its own branch and folder when it starts.")
+                .into_any_element();
+        }
+        let last = worktrees.len() - 1;
+        let rows: Vec<AnyElement> = worktrees
+            .iter()
+            .enumerate()
+            .map(|(ix, w)| {
+                let busy = self.busy(&w.branch);
+                let confirming = self.memory.confirm.as_deref() == Some(w.branch.as_str());
+                let warning_text = removal_warning(w).filter(|_| confirming);
+                let error = self.memory.errors.get(&w.branch).cloned();
+                let (merge_branch, remove_branch, yes_branch) = (w.branch.clone(), w.branch.clone(), w.branch.clone());
+                v_flex()
+                    .id(("worktree-row", ix))
+                    .w_full()
+                    .min_w_0()
+                    .px_3()
+                    .py_2()
+                    .gap_1()
+                    .when(ix < last, |row| row.border_b_1().border_color(border))
+                    // Line 1: the branch takes what is left; the buttons keep their size.
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(div().flex_1().min_w_0().truncate().text_sm().font_family(mono.clone()).font_weight(FontWeight::MEDIUM).child(w.branch.clone()))
+                            .child(
+                                h_flex()
+                                    .flex_none()
+                                    .gap_1()
+                                    .child(
+                                        Button::new(("worktree-merge", ix))
+                                            .xsmall()
+                                            .label("Merge")
+                                            .disabled(!can_merge(w) || busy)
+                                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.merge_worktree(merge_branch.clone(), cx))),
+                                    )
+                                    .child(
+                                        Button::new(("worktree-remove", ix))
+                                            .xsmall()
+                                            .label("Remove")
+                                            .disabled(!can_remove(w) || busy || confirming)
+                                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.ask_remove_worktree(remove_branch.clone(), cx))),
+                                    ),
+                            ),
+                    )
+                    // Line 2: who, from where, in what state; wraps.
+                    .child(div().w_full().min_w_0().text_xs().text_color(muted).child(worktree_detail(w)))
+                    .when_some(warning_text, |col, text| {
+                        let cancel = cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.memory.confirm = None;
+                            cx.notify();
+                        });
+                        col.child(
+                            h_flex()
+                                .flex_wrap()
+                                .gap_2()
+                                .items_center()
+                                .child(div().min_w_0().text_sm().text_color(warning).child(text))
+                                .child(
+                                    h_flex()
+                                        .flex_none()
+                                        .gap_1()
+                                        .child(
+                                            Button::new(("worktree-remove-yes", ix))
+                                                .xsmall()
+                                                .danger()
+                                                .label("Remove")
+                                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.remove_worktree(yes_branch.clone(), true, cx))),
+                                        )
+                                        .child(Button::new(("worktree-remove-no", ix)).xsmall().label("Cancel").on_click(cancel)),
+                                ),
+                        )
+                    })
+                    .when_some(error, |col, error| col.child(div().w_full().min_w_0().text_xs().text_color(danger).child(error)))
+                    .into_any_element()
+            })
+            .collect();
+
+        v_flex()
+            .w_full()
+            .gap_3()
+            .child(v_flex().w_full().min_w_0().rounded_lg().border_1().border_color(border).overflow_hidden().children(rows))
+            .child(div().text_sm().text_color(muted).child(worktree_footer(worktrees)))
+            .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Not `super::*`: that would bring GPUI's `test` macro in and shadow the built-in attribute.
+    use super::{
+        Tab, access_text, can_merge, can_remove, changes_text, display_path, empty_notes_text, last_writer, list_title, note_key, note_meta,
+        notes_in_tab, owner_line, board_columns_per_row, worktree_detail, removal_warning, selected_note, tab_counts, task_columns, time_label, worktree_footer, worktree_state_label,
+    };
+    use crate::resume_time::parse_iso;
+    use metal_protocol::{Access, Note, NoteScope, Task, TaskStatus, Worktree, WorktreeState};
+
+    /// 2026-12-07T15:00:00+01:00
+    fn now() -> i64 {
+        parse_iso("2026-12-07T15:00:00.000+01:00").unwrap().epoch
+    }
+
+    fn access(name: &str, time: &str) -> Access {
+        Access { agent_id: None, name: name.into(), time: time.into() }
+    }
+
+    fn note(scope: NoteScope, role: Option<&str>, path: &str, updated: &str) -> Note {
+        Note {
+            scope,
+            role: role.map(str::to_string),
+            path: path.into(),
+            title: String::new(),
+            size: 0,
+            updated_at: updated.into(),
+            writers: vec![],
+            readers: vec![],
+        }
+    }
+
+    fn task(id: u64, status: TaskStatus, updated: &str) -> Task {
+        Task {
+            id,
+            title: format!("Task {id}"),
+            detail: None,
+            status,
+            owner_id: None,
+            owner: None,
+            created_by: "Master".into(),
+            note: None,
+            created_at: updated.into(),
+            updated_at: updated.into(),
+        }
+    }
+
+    fn worktree(state: WorktreeState, ahead: u32, dirty: bool) -> Worktree {
+        Worktree {
+            branch: "metal/run-2/developer-1".into(),
+            path: "/p".into(),
+            base: "main".into(),
+            agent_id: None,
+            agent: "Developer #1".into(),
+            state,
+            ahead,
+            dirty,
+        }
+    }
+
+    #[test]
+    fn times_show_the_clock_today_and_the_date_otherwise() {
+        assert_eq!(time_label("2026-12-07T14:11:00.000+01:00", now()), "14:11");
+        assert_eq!(time_label("2026-12-02T09:30:00.000+01:00", now()), "2 Dec");
+        assert_eq!(time_label("2026-11-28T09:30:00.000+01:00", now()), "28 Nov");
+        // Read in its own offset: 23:30 on the 6th in UTC-5 is already the 7th in UTC, but not for the writer.
+        assert_eq!(time_label("2026-12-06T23:30:00.000-05:00", now()), "6 Dec");
+        assert_eq!(time_label("not a time", now()), "");
+    }
+
+    #[test]
+    fn role_notes_show_their_role_in_the_path() {
+        assert_eq!(display_path(&note(NoteScope::Shared, None, "decisions/a.md", "")), "decisions/a.md");
+        assert_eq!(display_path(&note(NoteScope::Role, Some("developer"), "build.md", "")), "developer/build.md");
+    }
+
+    #[test]
+    fn tabs_list_their_own_scope_newest_first_and_count_it() {
+        let notes = vec![
+            note(NoteScope::Shared, None, "old.md", "2026-12-02T09:30:00.000+01:00"),
+            note(NoteScope::Role, Some("developer"), "r.md", "2026-12-03T09:30:00.000+01:00"),
+            note(NoteScope::Shared, None, "new.md", "2026-12-07T14:11:00.000+01:00"),
+        ];
+        let shared: Vec<&str> = notes_in_tab(&notes, Tab::Shared).iter().map(|n| n.path.as_str()).collect();
+        assert_eq!(shared, ["new.md", "old.md"]);
+        assert_eq!(notes_in_tab(&notes, Tab::Role).len(), 1);
+        assert!(notes_in_tab(&notes, Tab::Tasks).is_empty());
+        assert_eq!(tab_counts(&notes, &[task(1, TaskStatus::Done, "")], &[]), [2, 1, 1, 0]);
+    }
+
+    #[test]
+    fn the_selection_follows_the_key_and_falls_back_to_the_first() {
+        let notes = vec![note(NoteScope::Shared, None, "a.md", "2026-12-07T10:00:00.000+01:00"), note(NoteScope::Shared, None, "b.md", "2026-12-06T10:00:00.000+01:00")];
+        let list = notes_in_tab(&notes, Tab::Shared);
+        let b = note_key(&notes[1]);
+        assert_eq!(selected_note(&list, Some(&b)).unwrap().path, "b.md");
+        assert_eq!(selected_note(&list, None).unwrap().path, "a.md");
+        // Same path, other scope: not the same note.
+        let other = note_key(&note(NoteScope::Role, Some("developer"), "b.md", ""));
+        assert_eq!(selected_note(&list, Some(&other)).unwrap().path, "a.md");
+        assert!(selected_note(&[], Some(&b)).is_none());
+    }
+
+    #[test]
+    fn list_rows_name_the_last_writer_the_time_and_the_readers() {
+        let mut n = note(NoteScope::Shared, None, "a.md", "2026-12-07T14:11:00.000+01:00");
+        n.writers = vec![access("Explorer #1", "2026-12-07T13:00:00.000+01:00"), access("Developer #2", "2026-12-07T14:11:00.000+01:00")];
+        n.readers = vec![access("A", "2026-12-07T14:12:00.000+01:00"), access("B", "2026-12-06T10:02:00.000+01:00")];
+        assert_eq!(last_writer(&n).unwrap().name, "Developer #2");
+        assert_eq!(note_meta(&n, now()), "Developer #2 \u{b7} 14:11 \u{b7} read by 2");
+        n.writers = vec![access("You", "2026-12-02T09:30:00.000+01:00")];
+        n.readers.clear();
+        assert_eq!(note_meta(&n, now()), "You \u{b7} 2 Dec \u{b7} read by 0");
+        n.writers.clear();
+        assert_eq!(note_meta(&n, now()), "Unknown writer \u{b7} 14:11 \u{b7} read by 0");
+    }
+
+    #[test]
+    fn access_lists_name_each_with_a_time_or_say_nobody() {
+        assert_eq!(access_text(&[], now()), "Nobody yet");
+        let list = [access("Developer #1", "2026-12-07T14:12:00.000+01:00"), access("Leader #1", "2026-12-06T10:02:00.000+01:00")];
+        assert_eq!(access_text(&list, now()), "Developer #1 (14:12), Leader #1 (6 Dec)");
+    }
+
+    #[test]
+    fn list_titles_and_empty_states_follow_the_tab() {
+        assert_eq!(list_title(Tab::Shared), "Shared by all agents in this project");
+        assert_eq!(list_title(Tab::Role), "Private to each role, kept across runs");
+        assert!(empty_notes_text(Tab::Shared).contains(".metal/memory/shared/"));
+        assert!(empty_notes_text(Tab::Role).contains(".metal/memory/roles/<role>/"));
+        assert!(empty_notes_text(Tab::Role).contains("memory_write"));
+    }
+
+    #[test]
+    fn tasks_group_by_status_newest_update_first() {
+        let tasks = vec![
+            task(1, TaskStatus::Todo, "2026-12-07T10:00:00.000+01:00"),
+            task(2, TaskStatus::Doing, "2026-12-07T10:05:00.000+01:00"),
+            task(3, TaskStatus::Todo, "2026-12-07T11:00:00.000+01:00"),
+            task(4, TaskStatus::Blocked, "2026-12-07T09:00:00.000+01:00"),
+            task(5, TaskStatus::Todo, "2026-12-07T11:00:00.000+01:00"),
+        ];
+        let columns = task_columns(&tasks);
+        assert_eq!(columns.each_ref().map(|c| c.title), ["To do", "Doing", "Blocked", "Done"]);
+        assert_eq!(columns.each_ref().map(|c| c.total), [3, 1, 1, 0]);
+        // Equal times: the higher id first.
+        assert_eq!(columns[0].cards.iter().map(|t| t.id).collect::<Vec<_>>(), [5, 3, 1]);
+    }
+
+    #[test]
+    fn the_done_column_shows_twenty_and_counts_the_rest() {
+        let tasks: Vec<Task> = (1..=25).map(|i| task(i, TaskStatus::Done, &format!("2026-12-07T10:{:02}:00.000+01:00", i))).collect();
+        let columns = task_columns(&tasks);
+        assert_eq!((columns[3].total, columns[3].cards.len(), columns[3].older), (25, 20, 5));
+        assert_eq!(columns[3].cards[0].id, 25);
+        // Other columns are never cut.
+        let todo: Vec<Task> = (1..=25).map(|i| task(i, TaskStatus::Todo, "")).collect();
+        let columns = task_columns(&todo);
+        assert_eq!((columns[0].cards.len(), columns[0].older), (25, 0));
+    }
+
+    #[test]
+    fn the_board_keeps_four_columns_until_they_get_too_narrow() {
+        assert_eq!(board_columns_per_row(1360.), 4);
+        assert_eq!(board_columns_per_row(1240.), 4);
+        assert_eq!(board_columns_per_row(1000.), 2);
+    }
+
+    #[test]
+    fn a_worktree_row_names_agent_base_state_and_changes() {
+        assert_eq!(
+            worktree_detail(&worktree(WorktreeState::Unmerged, 1, false)),
+            "Developer #1 \u{b7} from main \u{b7} Not merged \u{b7} 1 commit ahead"
+        );
+        assert_eq!(
+            worktree_detail(&worktree(WorktreeState::Dirty, 0, true)),
+            "Developer #1 \u{b7} from main \u{b7} Uncommitted changes"
+        );
+        assert_eq!(
+            worktree_detail(&worktree(WorktreeState::Dirty, 2, true)),
+            "Developer #1 \u{b7} from main \u{b7} Uncommitted changes \u{b7} 2 commits ahead"
+        );
+    }
+
+    #[test]
+    fn a_task_without_an_owner_is_unassigned() {
+        let mut t = task(1, TaskStatus::Todo, "");
+        assert_eq!(owner_line(&t), "Unassigned");
+        t.owner = Some("Developer #2".into());
+        assert_eq!(owner_line(&t), "Developer #2");
+    }
+
+    #[test]
+    fn worktree_states_and_changes_have_words() {
+        assert_eq!(worktree_state_label(WorktreeState::Active), "In use");
+        assert_eq!(worktree_state_label(WorktreeState::Dirty), "Uncommitted changes");
+        assert_eq!(worktree_state_label(WorktreeState::Unmerged), "Not merged");
+        assert_eq!(changes_text(&worktree(WorktreeState::Unmerged, 2, false)), "2 commits ahead");
+        assert_eq!(changes_text(&worktree(WorktreeState::Unmerged, 1, false)), "1 commit ahead");
+        assert_eq!(changes_text(&worktree(WorktreeState::Active, 1, true)), "1 commit ahead \u{b7} uncommitted changes");
+        assert_eq!(changes_text(&worktree(WorktreeState::Dirty, 0, true)), "uncommitted changes");
+        assert_eq!(changes_text(&worktree(WorktreeState::Unmerged, 0, false)), "No changes");
+    }
+
+    #[test]
+    fn merge_and_remove_are_enabled_only_when_nobody_works_in_the_worktree() {
+        let active = worktree(WorktreeState::Active, 1, false);
+        assert!(!can_merge(&active) && !can_remove(&active));
+        let dirty = worktree(WorktreeState::Dirty, 0, true);
+        assert!(!can_merge(&dirty) && can_remove(&dirty));
+        let unmerged = worktree(WorktreeState::Unmerged, 2, false);
+        assert!(can_merge(&unmerged) && can_remove(&unmerged));
+    }
+
+    #[test]
+    fn removal_asks_only_when_something_would_be_lost() {
+        assert_eq!(removal_warning(&worktree(WorktreeState::Unmerged, 0, false)), None);
+        assert_eq!(
+            removal_warning(&worktree(WorktreeState::Dirty, 2, true)).as_deref(),
+            Some("Remove 2 unmerged commits and uncommitted changes?")
+        );
+        assert_eq!(removal_warning(&worktree(WorktreeState::Unmerged, 1, false)).as_deref(), Some("Remove 1 unmerged commit?"));
+        assert_eq!(removal_warning(&worktree(WorktreeState::Unmerged, 3, false)).as_deref(), Some("Remove 3 unmerged commits?"));
+        assert_eq!(removal_warning(&worktree(WorktreeState::Dirty, 0, true)).as_deref(), Some("Remove uncommitted changes?"));
+    }
+
+    #[test]
+    fn the_footer_names_the_base_when_there_is_one() {
+        let one = [worktree(WorktreeState::Unmerged, 1, false)];
+        assert_eq!(
+            worktree_footer(&one),
+            "Each Developer works on its own branch. Merge brings the branch into main; a clean, merged worktree is removed by itself."
+        );
+        let mut other = worktree(WorktreeState::Unmerged, 1, false);
+        other.base = "develop".into();
+        assert!(worktree_footer(&[one[0].clone(), other]).contains("into its base;"));
+    }
+}

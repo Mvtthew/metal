@@ -127,3 +127,20 @@ test("every protocol fixture parses", () => {
     if (!parsed.success) throw new Error(`${f}: ${parsed.error.message}`);
   }
 });
+
+describe("default roles for notes, tasks and worktrees", () => {
+  const roles = loadRoles(null, { global: "/nonexistent" });
+  test("every role can read, write and search notes and list and update tasks", () => {
+    for (const role of roles.values()) {
+      for (const t of ["memory_read", "memory_write", "memory_search", "task_list", "task_update"]) expect(role.metalTools as string[], `${role.name} ${t}`).toContain(t);
+      expect(role.metalTools.includes("task_create" as never), role.name).toBe(["master", "leader", "planner"].includes(role.name));
+    }
+  });
+  test("developer works in a worktree and may use the git commands it needs; the others do not", () => {
+    const dev = roles.get("developer")!;
+    expect(dev.isolation).toBe("worktree");
+    for (const rule of ["Bash(git add *)", "Bash(git commit *)", "Bash(git status *)", "Bash(git diff *)", "Bash(git log *)"]) expect(dev.allowedTools).toContain(rule);
+    for (const r of roles.values()) if (r.name !== "developer") expect(r.isolation, r.name).not.toBe("worktree");
+    expect(roles.get("leader")!.prompt).toContain("in_worktree_of");
+  });
+});

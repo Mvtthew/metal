@@ -1,0 +1,132 @@
+// The project's task board. Pure logic; the orchestrator persists each change and tells the app.
+import { localTime, type Task, type TaskStatus } from "./protocol";
+
+export const MAX_TITLE_CHARS = 200;
+export const MAX_TEXT_CHARS = 2000;
+
+export interface Person {
+  /** The agent id; null for the user. */
+  id: string | null;
+  name: string;
+}
+
+/** A task as stored: the owner's id is only valid in the run that set it. */
+export interface StoredTask {
+  task: Task;
+  ownerRun: string | null;
+}
+
+export interface TaskPatch {
+  status?: TaskStatus;
+  /** Undefined: leave it; null: no owner; otherwise the new owner. */
+  owner?: Person | null;
+  /** Undefined: leave it; "" or null clears it. */
+  note?: string | null;
+  title?: string;
+  detail?: string | null;
+}
+
+function limit(label: string, text: string, max: number): string {
+  if (text.length > max) throw new Error(`the ${label} is longer than ${max} characters`);
+  return text;
+}
+
+export class TaskBoard {
+  private items = new Map<number, StoredTask>();
+  private next = 1;
+
+  constructor(
+    private runId: string,
+    stored: StoredTask[] = [],
+  ) {
+    for (const s of stored) {
+      this.items.set(s.task.id, s);
+      this.next = Math.max(this.next, s.task.id + 1);
+    }
+  }
+
+  /** The tasks as sent to the app: an owner from an earlier run keeps its name but loses its id. */
+  list(status?: TaskStatus): Task[] {
+    return [...this.items.values()]
+      .filter((s) => !status || s.task.status === status)
+      .sort((a, b) => a.task.id - b.task.id)
+      .map((s) => this.wire(s));
+  }
+
+  get(id: number): Task | undefined {
+    const s = this.items.get(id);
+    return s ? this.wire(s) : undefined;
+  }
+
+  stored(id: number): StoredTask {
+    return this.items.get(id)!;
+  }
+
+  create(input: { title: string; detail?: string | null; owner?: Person | null; createdBy: string }): Task {
+    const title = limit("title", input.title.trim(), MAX_TITLE_CHARS);
+    if (!title) throw new Error("the title is empty");
+    const detail = input.detail?.trim() ? limit("detail", input.detail.trim(), MAX_TEXT_CHARS) : null;
+    const now = localTime();
+    const task: Task = {
+      id: this.next++,
+      title,
+      detail,
+      status: "todo",
+      ownerId: input.owner?.id ?? null,
+      owner: input.owner?.name ?? null,
+      createdBy: input.createdBy,
+      note: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+    const stored: StoredTask = { task, ownerRun: task.ownerId ? this.runId : null };
+    this.items.set(task.id, stored);
+    return this.wire(stored);
+  }
+
+  /**
+   * Applies a change. Moving a task to `doing` while it has no owner (and the patch names none)
+   * makes `caller` the owner.
+   */
+  update(id: number, patch: TaskPatch, caller: Person): Task {
+    const s = this.items.get(id);
+    if (!s) throw new Error(`there is no task ${id}`);
+    const t = { ...s.task };
+    if (patch.title !== undefined) {
+      t.title = limit("title", patch.title.trim(), MAX_TITLE_CHARS);
+      if (!t.title) throw new Error("the title is empty");
+    }
+    if (patch.detail !== undefined) t.detail = patch.detail?.trim() ? limit("detail", patch.detail.trim(), MAX_TEXT_CHARS) : null;
+    if (patch.note !== undefined) t.note = patch.note?.trim() ? limit("note", patch.note.trim(), MAX_TEXT_CHARS) : null;
+    let ownerRun = s.ownerRun;
+    if (patch.owner !== undefined) {
+      t.ownerId = patch.owner?.id ?? null;
+      t.owner = patch.owner?.name ?? null;
+      ownerRun = t.ownerId ? this.runId : null;
+    }
+    if (patch.status !== undefined) {
+      t.status = patch.status;
+      if (patch.status === "doing" && t.owner === null) {
+        t.ownerId = caller.id;
+        t.owner = caller.name;
+        ownerRun = caller.id ? this.runId : null;
+      }
+    }
+    t.updatedAt = localTime();
+    const stored: StoredTask = { task: t, ownerRun };
+    this.items.set(id, stored);
+    return this.wire(stored);
+  }
+
+  private wire(s: StoredTask): Task {
+    return { ...s.task, ownerId: s.ownerRun === this.runId ? s.task.ownerId : null };
+  }
+}
+
+/** The compact text list `task_list` returns. */
+export function formatTasks(tasks: Task[]): string {
+  if (!tasks.length) return "No tasks.";
+  return tasks
+    .map((t) => `#${t.id} [${t.status}] ${t.owner ? `(${t.owner}${t.ownerId ? ` ${t.ownerId}` : ""}) ` : ""}${t.title}${t.note ? ` - ${t.note}` : ""}`)
+    .join("\n");
+}

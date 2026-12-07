@@ -1,4 +1,4 @@
-//! The main window: toolbar, source list, agent tree and detail, inbox, timeline, settings, Master chat, status bar.
+//! The main window: toolbar, source list, agent tree and detail, inbox, timeline, memory, settings, Master chat, status bar.
 
 use std::collections::HashMap;
 
@@ -20,6 +20,7 @@ use proto::{AgentStatus, ApprovalDecision, ApprovalStatus, Command, EventKind, Q
 use crate::resume_time;
 use crate::sidecar::Sidecar;
 
+mod memory;
 mod registry;
 mod settings;
 mod timeline;
@@ -72,6 +73,7 @@ enum Screen {
     Agents,
     Inbox,
     Timeline,
+    Memory,
     Registry,
     Settings,
 }
@@ -98,6 +100,8 @@ pub struct AppView {
     has_project: bool,
     timeline_filter: timeline::Filter,
     timeline_scroll: ScrollHandle,
+    /// Notes, tasks and worktrees, and what the Memory screen shows of them.
+    memory: memory::State,
     /// MCP servers of the registry, with their state per account.
     mcp: Vec<proto::McpServer>,
     /// Agents that wait for an MCP server; open holds only.
@@ -206,6 +210,7 @@ impl AppView {
             has_project: false,
             timeline_filter: timeline::Filter::All,
             timeline_scroll: ScrollHandle::new(),
+            memory: memory::State::default(),
             mcp: Vec::new(),
             holds: Vec::new(),
             mcp_selected: None,
@@ -242,8 +247,11 @@ impl AppView {
     fn on_line(&mut self, line: &str, cx: &mut Context<Self>) {
         match proto::parse_line(line) {
             Ok(proto::Incoming::Response(response)) => {
-                let call = u64::try_from(response.id).ok().and_then(|id| self.mcp_pending.remove(&id));
-                if let Some(call) = call {
+                let memory_call = self.take_memory_call(response.id);
+                let call = if memory_call.is_some() { None } else { u64::try_from(response.id).ok().and_then(|id| self.mcp_pending.remove(&id)) };
+                if let Some(call) = memory_call {
+                    self.finish_memory_call(call, response);
+                } else if let Some(call) = call {
                     self.finish_mcp_call(call, response, cx);
                 } else if !response.ok {
                     self.notice = Some(response.error.unwrap_or_else(|| "request failed".into()));
@@ -277,6 +285,7 @@ impl AppView {
         self.holds = snapshot.holds;
         self.limits = snapshot.limits;
         self.limit_layers = snapshot.limit_layers;
+        self.apply_memory_snapshot(snapshot.notes, snapshot.tasks, snapshot.worktrees);
         self.timeline_scroll.scroll_to_bottom();
     }
 
@@ -346,6 +355,9 @@ impl AppView {
                 });
             }
             proto::Event::HoldsUpdated { holds } => self.holds = holds,
+            proto::Event::MemoryUpdated { notes } => self.set_notes(notes),
+            proto::Event::TaskUpdated { task } => self.upsert_task(task),
+            proto::Event::WorktreesUpdated { worktrees } => self.set_worktrees(worktrees),
             proto::Event::Log { level, message } => {
                 if level != proto::LogLevel::Info {
                     self.notice = Some(message);
@@ -497,6 +509,7 @@ impl AppView {
             Screen::Inbox => ("Inbox", "Approvals, questions and held spawns".to_string()),
             Screen::Registry => ("Registry", "MCP servers, checked per account".to_string()),
             Screen::Timeline => ("Timeline", "Who wrote to whom in this run".to_string()),
+            Screen::Memory => ("Memory", "Notes, tasks and worktrees of this project".to_string()),
             Screen::Settings => ("Settings", "Accounts, usage and limits".to_string()),
         };
         TitleBar::new().child(
@@ -508,6 +521,7 @@ impl AppView {
                 .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
                 .child(div().text_xs().text_color(muted).child(subtitle))
                 .when(self.screen == Screen::Timeline, |row| row.child(self.render_timeline_filter(cx)))
+                .when(self.screen == Screen::Memory, |row| row.child(self.render_memory_tabs(cx)))
                 .when(self.screen == Screen::Settings, |row| row.child(self.render_settings_scope(cx))),
         )
     }
@@ -554,6 +568,8 @@ impl AppView {
             .child(self.render_nav_item("nav-agents", "Agents", Screen::Agents, 0, cx))
             .child(self.render_nav_item("nav-inbox", "Inbox", Screen::Inbox, pending, cx))
             .child(self.render_nav_item("nav-timeline", "Timeline", Screen::Timeline, 0, cx))
+            .child(div().px_2().pt_2().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(muted).child("Knowledge"))
+            .child(self.render_nav_item("nav-memory", "Memory", Screen::Memory, 0, cx))
             .child(div().px_2().pt_2().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(muted).child("Configure"))
             .child(self.render_nav_item("nav-registry", "Registry", Screen::Registry, 0, cx))
             .child(self.render_nav_item("nav-settings", "Settings", Screen::Settings, 0, cx))
@@ -855,7 +871,10 @@ impl AppView {
                                     .child(Self::render_field("Model", model, muted))
                                     .child(Self::render_path_field("Working folder", agent.cwd.clone(), muted))
                                     .child(Self::render_field("Depth", agent.depth.to_string(), muted)),
-                            ),
+                            )
+                            .when_some(agent.branch.clone(), |card, branch| {
+                                card.child(h_flex().gap_3().child(Self::render_field("Branch", branch, muted)))
+                            }),
                     )
                     // A long task must not push the activity and the message box out of the window.
                     .child(div().truncate().child(Self::render_field("Tools", agent.tools.join(", "), muted)))
@@ -1279,6 +1298,7 @@ impl Render for AppView {
             Screen::Agents => h_flex().flex_1().min_w_0().h_full().child(self.render_tree(cx)).child(self.render_detail(cx)).into_any_element(),
             Screen::Inbox => self.render_inbox(cx),
             Screen::Timeline => self.render_timeline(cx),
+            Screen::Memory => self.render_memory(f32::from(window.viewport_size().width), cx),
             Screen::Registry => self.render_registry(cx),
             Screen::Settings => self.render_settings(cx),
         };
@@ -1351,6 +1371,7 @@ mod tests {
             now: String::new(),
             session_id: None,
             tools: vec![],
+            branch: None,
         }
     }
 

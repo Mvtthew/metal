@@ -1,0 +1,15 @@
+{
+  "event": "task.updated",
+  "task": {
+    "id": 4,
+    "title": "Update the CLI help text",
+    "detail": null,
+    "status": "todo",
+    "ownerId": null,
+    "owner": null,
+    "createdBy": "Master",
+    "note": null,
+    "createdAt": "2026-12-07T14:21:00.000+01:00",
+    "updatedAt": "2026-12-07T14:21:00.000+01:00"
+  }
+}

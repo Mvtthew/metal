@@ -1,0 +1,1 @@
+{ "id": 22, "method": "worktree.merge", "params": { "branch": "metal/run-2/developer-1" } }

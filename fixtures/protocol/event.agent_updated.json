@@ -20,6 +20,7 @@
       "Glob",
       "Bash",
       "report_result"
-    ]
+    ],
+    "branch": null
   }
 }

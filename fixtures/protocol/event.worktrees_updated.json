@@ -1,0 +1,25 @@
+{
+  "event": "worktrees.updated",
+  "worktrees": [
+    {
+      "branch": "metal/run-3/developer-1",
+      "path": "/Users/me/acme/.metal/worktrees/run-3-developer-1",
+      "base": "main",
+      "agentId": "a4",
+      "agent": "Developer #1",
+      "state": "active",
+      "ahead": 1,
+      "dirty": true
+    },
+    {
+      "branch": "metal/run-2/developer-1",
+      "path": "/Users/me/acme/.metal/worktrees/run-2-developer-1",
+      "base": "main",
+      "agentId": null,
+      "agent": "Developer #1",
+      "state": "unmerged",
+      "ahead": 2,
+      "dirty": false
+    }
+  ]
+}
