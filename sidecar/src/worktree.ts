@@ -159,6 +159,8 @@ export class WorktreeManager {
       store: WorktreeStore | null;
       /** True while an open agent works in the worktree (the owner, or one started with in_worktree_of). */
       inUse: (branch: string) => boolean;
+      /** True for an agent id that is known in this run (also one read back from an earlier run). */
+      knowsAgent?: (agentId: string) => boolean;
     },
   ) {
     for (const row of deps.store?.load() ?? []) this.rows.set(row.branch, row);
@@ -214,7 +216,7 @@ export class WorktreeManager {
         branch: row.branch,
         path: row.path,
         base: row.base,
-        agentId: row.runId === this.deps.runId ? row.agentId : null,
+        agentId: row.runId === this.deps.runId || this.deps.knowsAgent?.(row.agentId) ? row.agentId : null,
         agent: row.agent,
         state,
         ahead: i.ahead,

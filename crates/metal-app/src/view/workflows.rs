@@ -1060,8 +1060,7 @@ impl AppView {
     }
 
     fn open_agent(&mut self, agent_id: String, cx: &mut Context<Self>) {
-        self.selected = Some(agent_id);
-        self.agent_scroll.scroll_to_bottom();
+        self.select_agent(agent_id);
         self.set_screen(Screen::Agents);
         cx.notify();
     }
@@ -2238,6 +2237,8 @@ mod tests {
             workflow_run: None,
             workflow_step: None,
             workflow_item: None,
+            run: None,
+            created_at: None,
         }
     }
 

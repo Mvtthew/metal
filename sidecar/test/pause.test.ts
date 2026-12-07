@@ -251,13 +251,13 @@ test("a question and a child's result are kept while paused and delivered in ord
   expect(master.info.status).toBe("paused");
   await end(c, "The report.");
   expect(inputs(master)).toEqual([]);
-  expect(master.events.filter((e) => e.kind === "user").map((e) => e.text)).toEqual(["Question q1: Which file?", "Result from Checker #1: The report."]);
+  expect(master.events.filter((e) => e.kind === "user").map((e) => e.text)).toEqual(["Question q1.1: Which file?", "Result from Checker #1: The report."]);
 
   await o.resumeAgent(master.info.id);
   expect(status(master)).toBe("running");
   // One child is done, the other (which asked) is not: the Master is told to wait for it.
   expect(inputs(master)).toEqual([
-    "You were paused by the user. Continue where you stopped. Call wait_agent for the agents you started.\n\n[Question q1 from Other #1]\nWhich file?\nAnswer with the reply tool, id \"q1\".\n\n[Result from Checker #1]\nThe report.",
+    "You were paused by the user. Continue where you stopped. Call wait_agent for the agents you started.\n\n[Question q1.1 from Other #1]\nWhich file?\nAnswer with the reply tool, id \"q1.1\".\n\n[Result from Checker #1]\nThe report.",
   ]);
 });
 
@@ -280,7 +280,7 @@ test("a question to a paused agent keeps timing out, and the answer to a paused 
   const target = open(await child(master, "other"));
   await o.pauseAgent(target.info.id);
   const waiting = o.askQuestion(asker, { kind: "agent", name: target.info.name }, "Ready?");
-  expect(target.events.filter((e) => e.kind === "user").map((e) => e.text)).toEqual(["Question q1: Ready?"]);
+  expect(target.events.filter((e) => e.kind === "user").map((e) => e.text)).toEqual(["Question q1.1: Ready?"]);
   // The asker is paused while it waits; the user then answers a question it had asked.
   const fromUser = o.askQuestion(asker, { kind: "user" }, "Which?");
   await o.pauseAgent(asker.info.id);
@@ -289,7 +289,7 @@ test("a question to a paused agent keeps timing out, and the answer to a paused 
   o.answerQuestion(q.question.id, "That one.");
   expect(await fromUser.answer).toBe("That one.");
   await o.resumeAgent(asker.info.id);
-  expect(inputs(asker)).toEqual(["You were paused by the user. Continue where you stopped.\n\n[Answer to your question q2, from the user]\nThat one."]);
+  expect(inputs(asker)).toEqual(["You were paused by the user. Continue where you stopped.\n\n[Answer to your question q1.2, from the user]\nThat one."]);
   void waiting.answer.catch(() => {});
 });
 

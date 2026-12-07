@@ -567,11 +567,11 @@ test("workflow_run: an agent starts a run under itself and waits for the report;
   // The step's agent asks its parent: the call returns early with the question and the run goes on.
   const { answer } = o.askQuestion(a, { kind: "parent" }, "Which file?");
   const early = await waiting;
-  expect(early).toContain("Workflow run w1 has not ended. Checker #1 (step a) asks (question q1): Which file?");
+  expect(early).toContain("Workflow run w1 has not ended. Checker #1 (step a) asks (question q1.1): Which file?");
   expect(early).toContain('workflow_status with run_id "w1" and wait true');
   expect(boss.waitingOnChild).toBe(false);
   expect(run().status).toBe("running");
-  o.replyQuestion(boss, "q1", "cli.py");
+  o.replyQuestion(boss, "q1.1", "cli.py");
   expect(await answer).toBe("cli.py");
 
   // workflow_status wait:true waits again, and ends with the report.

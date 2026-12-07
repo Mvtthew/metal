@@ -19,6 +19,39 @@ export interface WorktreeRow {
   agentId: string;
 }
 
+/** The number in a run id: 7 for "run-7". */
+export function runNumber(runId: string): number {
+  const n = Number(runId.slice(4));
+  return Number.isInteger(n) ? n : 0;
+}
+
+/**
+ * Ids of agents were `a<n>` and restarted at 1 in every run. They are `a<run>.<n>` now. A stored id without a dot
+ * belongs to the run it was stored in and is presented with that run's number. This is the only place that maps them;
+ * stored rows are not rewritten.
+ */
+export function presentAgentId(id: string, runId: string): string;
+export function presentAgentId(id: string | null, runId: string): string | null;
+export function presentAgentId(id: string | null, runId: string): string | null {
+  if (id === null || id.includes(".")) return id;
+  const m = /^a(\d+)$/.exec(id);
+  return m ? `a${runNumber(runId)}.${m[1]}` : id;
+}
+
+/** What a resume needs and AgentInfo does not hold. Stored with the agent, never sent to the app. */
+export interface ResumeData {
+  persistent: boolean;
+  reportsItems: boolean;
+  /** Input not delivered yet (kept while paused or interrupted, held before the start), in the form it is sent to the session. */
+  pending: string[];
+}
+
+/** An agent row of an earlier run, ids mapped. */
+export interface StoredAgent {
+  info: AgentInfo;
+  resume: ResumeData | null;
+}
+
 export interface StoredWorkflowRun {
   run: WorkflowRun;
   results: Record<string, string>;
@@ -27,6 +60,7 @@ export interface StoredWorkflowRun {
 export class Store {
   private db: Database;
   readonly runId: string;
+  readonly runNumber: number;
 
   constructor(projectDir: string) {
     const dir = join(projectDir, ".metal");
@@ -57,11 +91,84 @@ export class Store {
     `);
     const n = (this.db.query("SELECT COUNT(*) AS n FROM runs").get() as { n: number }).n;
     this.runId = `run-${n + 1}`;
+    this.runNumber = n + 1;
     this.db.query("INSERT INTO runs (id, started_at) VALUES (?, ?)").run(this.runId, new Date().toISOString());
   }
 
-  saveAgent(agent: AgentInfo) {
-    this.db.query("INSERT OR REPLACE INTO agents (run_id, id, data) VALUES (?, ?, ?)").run(this.runId, agent.id, JSON.stringify(agent));
+  /** The row stays with the run that created the agent, also when a later run resumes it. */
+  saveAgent(agent: AgentInfo, resume?: ResumeData) {
+    this.db
+      .query("INSERT OR REPLACE INTO agents (run_id, id, data) VALUES (?, ?, ?)")
+      .run(agent.run ?? this.runId, agent.id, JSON.stringify(resume ? { ...agent, resume } : agent));
+  }
+
+  private agentRow(runId: string, data: string): StoredAgent {
+    const raw = JSON.parse(data);
+    const { resume, ...rest } = raw;
+    const info = rest as AgentInfo;
+    info.id = presentAgentId(info.id, runId);
+    info.parentId = presentAgentId(info.parentId ?? null, runId);
+    info.run = info.run ?? runId;
+    info.createdAt = info.createdAt ?? null;
+    return { info, resume: resume ?? null };
+  }
+
+  private earlierRuns(): string[] {
+    const rows = this.db.query("SELECT DISTINCT run_id FROM agents WHERE run_id != ?").all(this.runId) as { run_id: string }[];
+    return rows.map((r) => r.run_id).sort((a, b) => runNumber(b) - runNumber(a));
+  }
+
+  /**
+   * The agents of the `runs` most recent earlier runs that have any, oldest first, then the ancestors of those that
+   * are in older runs. A row stored with an old id and one stored with a new id for the same agent are one agent.
+   */
+  loadAgents(runs: number): StoredAgent[] {
+    const found = new Map<string, StoredAgent>();
+    const add = (runId: string, data: string, id: string) => {
+      const a = this.agentRow(runId, data);
+      // Prefer the row written with the new id: it is the later one.
+      if (!found.has(a.info.id) || id.includes(".")) found.set(a.info.id, a);
+    };
+    const query = this.db.query("SELECT id, data FROM agents WHERE run_id = ?");
+    for (const run of this.earlierRuns().slice(0, runs)) for (const r of query.all(run) as { id: string; data: string }[]) add(run, r.data, r.id);
+    for (;;) {
+      const missing = [...found.values()].map((a) => a.info.parentId).find((p): p is string => p !== null && !found.has(p));
+      if (!missing) break;
+      const row = this.loadAgent(missing);
+      if (!row) break;
+      found.set(row.info.id, row);
+    }
+    return [...found.values()].sort((a, b) => agentOrder(a.info.id) - agentOrder(b.info.id));
+  }
+
+  private loadAgent(id: string): StoredAgent | null {
+    const m = /^a(\d+)\.(\d+)$/.exec(id);
+    if (!m) return null;
+    const run = `run-${m[1]}`;
+    const r = this.db.query("SELECT data FROM agents WHERE run_id = ? AND id IN (?, ?) ORDER BY id DESC").get(run, id, `a${m[2]}`) as { data: string } | null;
+    return r ? this.agentRow(run, r.data) : null;
+  }
+
+  /** The stored events of an agent (every run it had events in), in order, with the agent id as it is presented. */
+  eventsOf(agentId: string): AgentEvent[] {
+    const m = /^a(\d+)\.(\d+)$/.exec(agentId);
+    const rows = (
+      m
+        ? this.db.query("SELECT data FROM events WHERE agent_id = ? OR (run_id = ? AND agent_id = ?) ORDER BY seq").all(agentId, `run-${m[1]}`, `a${m[2]}`)
+        : this.db.query("SELECT data FROM events WHERE agent_id = ? ORDER BY seq").all(agentId)
+    ) as { data: string }[];
+    return rows.map((r) => ({ ...(JSON.parse(r.data) as AgentEvent), agentId }));
+  }
+
+  /** The highest stored seq of an agent's events; 0 without any. */
+  maxEventSeq(agentId: string): number {
+    const m = /^a(\d+)\.(\d+)$/.exec(agentId);
+    const r = (
+      m
+        ? this.db.query("SELECT MAX(seq) AS n FROM events WHERE agent_id = ? OR (run_id = ? AND agent_id = ?)").get(agentId, `run-${m[1]}`, `a${m[2]}`)
+        : this.db.query("SELECT MAX(seq) AS n FROM events WHERE agent_id = ?").get(agentId)
+    ) as { n: number | null };
+    return r.n ?? 0;
   }
 
   saveEvent(entry: AgentEvent) {
@@ -80,6 +187,24 @@ export class Store {
 
   saveMessage(message: Message) {
     this.db.query("INSERT OR REPLACE INTO messages (run_id, seq, data) VALUES (?, ?, ?)").run(this.runId, message.seq, JSON.stringify(message));
+  }
+
+  /** The `limit` newest messages of every run, oldest first, ids mapped. */
+  loadMessages(limit: number): Message[] {
+    const rows = this.db
+      .query("SELECT run_id, data FROM messages ORDER BY CAST(SUBSTR(run_id, 5) AS INTEGER) DESC, seq DESC LIMIT ?")
+      .all(limit) as { run_id: string; data: string }[];
+    return rows
+      .reverse()
+      .map((r) => {
+        const m = JSON.parse(r.data) as Message;
+        return { ...m, fromId: presentAgentId(m.fromId, r.run_id), toId: presentAgentId(m.toId, r.run_id) };
+      });
+  }
+
+  /** The highest stored message seq of any run; -1 without messages. */
+  maxMessageSeq(): number {
+    return (this.db.query("SELECT MAX(seq) AS n FROM messages").get() as { n: number | null }).n ?? -1;
   }
 
   recordAccess(row: AccessRow) {
@@ -153,7 +278,11 @@ export class Store {
 
   loadTasks(): StoredTask[] {
     const rows = this.db.query("SELECT owner_run, data FROM tasks ORDER BY id").all() as { owner_run: string | null; data: string }[];
-    return rows.map((r) => ({ task: JSON.parse(r.data), ownerRun: r.owner_run }));
+    return rows.map((r) => {
+      const task = JSON.parse(r.data) as StoredTask["task"];
+      if (r.owner_run) task.ownerId = presentAgentId(task.ownerId, r.owner_run);
+      return { task, ownerRun: r.owner_run };
+    });
   }
 
   saveWorktree(w: WorktreeRow) {
@@ -168,7 +297,7 @@ export class Store {
 
   loadWorktrees(): WorktreeRow[] {
     const rows = this.db.query("SELECT branch, path, base, agent, run_id, agent_id FROM worktrees").all() as any[];
-    return rows.map((r) => ({ branch: r.branch, path: r.path, base: r.base, agent: r.agent, runId: r.run_id, agentId: r.agent_id }));
+    return rows.map((r) => ({ branch: r.branch, path: r.path, base: r.base, agent: r.agent, runId: r.run_id, agentId: presentAgentId(r.agent_id as string, r.run_id) }));
   }
 
   /** `results` are the full texts the steps reported (the run keeps them cut to 2000 characters). */
@@ -236,4 +365,10 @@ export class Store {
   close() {
     this.db.close();
   }
+}
+
+/** Sort key of an agent id `a<run>.<n>`: creation order. */
+function agentOrder(id: string): number {
+  const m = /^a(\d+)\.(\d+)$/.exec(id);
+  return m ? Number(m[1]) * 1_000_000 + Number(m[2]) : Number.MAX_SAFE_INTEGER;
 }

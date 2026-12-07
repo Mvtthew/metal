@@ -1,6 +1,6 @@
 //! The main window: toolbar, source list, agent tree and detail, inbox, timeline, memory, settings, Master chat, status bar.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _, TitleBar,
@@ -155,6 +155,11 @@ pub struct AppView {
     agent_scroll: ScrollHandle,
     /// Groups of closed agents the user has opened in the tree. They start collapsed.
     expanded_groups: Vec<AgentStatus>,
+    /// Agents whose events were asked for with `agent.events` (answered or on the way). The events
+    /// of an agent from an earlier run are not streamed, so the first look at it requests them.
+    events_requested: HashSet<String>,
+    /// Request id of each `agent.events` call in flight, with the agent it is for.
+    events_pending: HashMap<u64, String>,
     _subs: Vec<Subscription>,
 }
 
@@ -252,7 +257,10 @@ impl AppView {
             agent_input,
             master_scroll: ScrollHandle::new(),
             agent_scroll: ScrollHandle::new(),
-            expanded_groups: Vec::new(),
+            // Interrupted agents wait for the user, so their group starts open; the closed ones start collapsed.
+            expanded_groups: vec![AgentStatus::Interrupted],
+            events_requested: HashSet::new(),
+            events_pending: HashMap::new(),
             _subs: subs,
         }
     }
@@ -273,6 +281,11 @@ impl AppView {
     fn on_line(&mut self, line: &str, cx: &mut Context<Self>) {
         match proto::parse_line(line) {
             Ok(proto::Incoming::Response(response)) => {
+                if let Some(agent_id) = u64::try_from(response.id).ok().and_then(|id| self.events_pending.remove(&id)) {
+                    self.finish_events_call(agent_id, response);
+                    cx.notify();
+                    return;
+                }
                 let memory_call = self.take_memory_call(response.id);
                 let workflow_call = if memory_call.is_some() { None } else { self.take_workflow_call(response.id) };
                 let call = if memory_call.is_some() || workflow_call.is_some() {
@@ -322,6 +335,50 @@ impl AppView {
         self.workflows.set_roles(snapshot.roles);
         self.workflows.apply_snapshot(snapshot.workflows, snapshot.workflow_runs);
         self.timeline_scroll.scroll_to_bottom();
+        // Master's chat is in view from the start, and an interrupted Master of an earlier run has no streamed events.
+        if let Some(master) = self.master().map(|m| m.id.clone()) {
+            self.request_events(&master);
+        }
+    }
+
+    /// Asks for the stored events of an agent once; the answer fills the activity and Master's chat.
+    fn request_events(&mut self, agent_id: &str) {
+        if !self.events_requested.insert(agent_id.to_string()) {
+            return;
+        }
+        match self.request(Command::AgentEvents { agent_id: agent_id.to_string() }) {
+            Some(id) => {
+                self.events_pending.insert(id, agent_id.to_string());
+            }
+            None => {
+                self.events_requested.remove(agent_id);
+            }
+        }
+    }
+
+    fn finish_events_call(&mut self, agent_id: String, response: proto::Response) {
+        let stored = response.ok.then(|| serde_json::from_value::<Vec<proto::AgentEvent>>(response.result).ok()).flatten();
+        let Some(stored) = stored else {
+            // Try again at the next look.
+            self.events_requested.remove(&agent_id);
+            self.notice = Some(response.error.unwrap_or_else(|| "The sidecar answered without the events of the agent.".into()));
+            return;
+        };
+        let list = self.events.entry(agent_id.clone()).or_default();
+        merge_events(list, stored);
+        if self.selected.as_deref() == Some(agent_id.as_str()) {
+            self.agent_scroll.scroll_to_bottom();
+        }
+        if self.master().is_some_and(|m| m.id == agent_id) {
+            self.master_scroll.scroll_to_bottom();
+        }
+    }
+
+    /// Opens an agent in the detail and loads its events when they were not seen yet.
+    fn select_agent(&mut self, agent_id: String) {
+        self.request_events(&agent_id);
+        self.selected = Some(agent_id);
+        self.agent_scroll.scroll_to_bottom();
     }
 
     fn on_event(&mut self, event: proto::Event) {
@@ -331,6 +388,8 @@ impl AppView {
                 if agent.parent_id.is_some() && self.selected.is_none() {
                     self.selected = Some(agent.id.clone());
                 }
+                // A new agent's events all arrive as events; there is nothing stored to ask for.
+                self.events_requested.insert(agent.id.clone());
                 self.upsert_agent(agent);
             }
             proto::Event::AgentUpdated { agent } => self.upsert_agent(agent),
@@ -458,25 +517,9 @@ impl AppView {
     }
 
     /// Agents in tree order: each agent is followed by the agents it started.
-    /// `closed` picks the trees whose top agent ended with that status; `None` picks the open ones.
+    /// `closed` picks the trees whose top agent has that status; `None` picks the open ones that are not interrupted.
     fn tree(&self, closed: Option<AgentStatus>) -> Vec<&proto::AgentInfo> {
-        fn walk<'a>(all: &'a [proto::AgentInfo], parent: Option<&str>, out: &mut Vec<&'a proto::AgentInfo>) {
-            for agent in all.iter().filter(|a| a.parent_id.as_deref() == parent) {
-                out.push(agent);
-                walk(all, Some(&agent.id), out);
-            }
-        }
-        let mut out = Vec::with_capacity(self.agents.len());
-        let mut roots: Vec<&proto::AgentInfo> =
-            self.agents.iter().filter(|a| a.parent_id.is_none() && closed.map_or(a.status.is_open(), |s| a.status == s)).collect();
-        if closed.is_some() {
-            roots.reverse(); // newest closed run first
-        }
-        for root in roots {
-            out.push(root);
-            walk(&self.agents, Some(&root.id), &mut out);
-        }
-        out
+        agent_tree(&self.agents, closed)
     }
 
     fn project_name(&self) -> String {
@@ -536,7 +579,7 @@ impl AppView {
             AgentStatus::Starting | AgentStatus::Running => accent(cx),
             AgentStatus::NeedsApproval | AgentStatus::Held => theme.warning,
             AgentStatus::Error => theme.danger,
-            AgentStatus::Queued | AgentStatus::Paused | AgentStatus::Idle | AgentStatus::Done | AgentStatus::Stopped => theme.muted_foreground,
+            AgentStatus::Queued | AgentStatus::Paused | AgentStatus::Interrupted | AgentStatus::Idle | AgentStatus::Done | AgentStatus::Stopped => theme.muted_foreground,
         }
     }
 
@@ -631,10 +674,13 @@ impl AppView {
     fn render_tree(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let (border, muted, active, hover) = (theme.border, theme.muted_foreground, theme.list_active, theme.list_hover);
-        let row = |agent: &proto::AgentInfo| {
+        let now = resume_time::now_epoch();
+        let row = |agent: &proto::AgentInfo, show_created: bool| {
                 let color = Self::status_color(agent.status, cx);
                 let id = agent.id.clone();
                 let selected = self.selected.as_deref() == Some(agent.id.as_str());
+                // The creation time tells two rows of the same name apart (every Master of an earlier run is "Master").
+                let created = show_created.then(|| created_label(agent.created_at.as_deref(), now)).flatten();
                 div()
                     .id(SharedString::from(format!("agent-{}", agent.id)))
                     .pl(px(8. + 18. * agent.depth as f32))
@@ -650,20 +696,25 @@ impl AppView {
                             .items_center()
                             .child(div().size(px(8.)).flex_none().rounded_full().bg(color))
                             .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(agent.name.clone()))
+                            .when_some(created, |row, created| row.child(div().flex_none().text_xs().text_color(muted).child(created)))
                             .child(div().flex_none().text_xs().text_color(color).child(agent.status.label())),
                     )
                     .child(div().pl_4().text_xs().text_color(muted).truncate().child(agent.now.clone()))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.selected = Some(id.clone());
-                        this.agent_scroll.scroll_to_bottom();
+                        this.select_agent(id.clone());
                         cx.notify();
                     }))
                     .into_any_element()
         };
-        let rows: Vec<AnyElement> = self.tree(None).into_iter().map(&row).collect();
-        // Closed runs, one collapsible group per outcome.
+        let rows: Vec<AnyElement> = self.tree(None).into_iter().map(|a| row(a, false)).collect();
+        // Interrupted runs, then closed ones, one collapsible group per outcome.
         let mut groups: Vec<AnyElement> = Vec::new();
-        for (status, title) in [(AgentStatus::Done, "Finished"), (AgentStatus::Stopped, "Stopped"), (AgentStatus::Error, "Failed")] {
+        for (status, title) in [
+            (AgentStatus::Interrupted, "Interrupted"),
+            (AgentStatus::Done, "Finished"),
+            (AgentStatus::Stopped, "Stopped"),
+            (AgentStatus::Error, "Failed"),
+        ] {
             let agents = self.tree(Some(status));
             if agents.is_empty() {
                 continue;
@@ -696,7 +747,7 @@ impl AppView {
                     .into_any_element(),
             );
             if open {
-                groups.extend(agents.into_iter().map(&row));
+                groups.extend(agents.into_iter().map(|a| row(a, a.parent_id.is_none())));
             }
         }
         let empty = rows.is_empty() && groups.is_empty();
@@ -861,7 +912,8 @@ impl AppView {
         let approval = self.pending_approvals().find(|a| a.agent_id == agent.id).cloned();
         let question = self.pending_questions().find(|q| q.agent_id == agent.id).cloned();
         let hold = self.holds.iter().find(|h| h.agent_id == agent.id).cloned();
-        let (interrupt_id, stop_id, pause_id) = (agent.id.clone(), agent.id.clone(), agent.id.clone());
+        let interrupted = agent.status == AgentStatus::Interrupted;
+        let (interrupt_id, stop_id, pause_id, resume_id) = (agent.id.clone(), agent.id.clone(), agent.id.clone(), agent.id.clone());
         let (pause_label, pause_enabled) = pause_button(agent.status);
         let parent = agent
             .parent_id
@@ -889,21 +941,32 @@ impl AppView {
                             .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(agent.name.clone()))
                             .child(div().text_sm().text_color(color).child(agent.status.label()))
                             .child(div().flex_1())
-                            .child(Button::new("pause").small().label(pause_label).disabled(!pause_enabled).on_click(cx.listener(
-                                move |this, _: &ClickEvent, _, cx| {
-                                    let agent_id = pause_id.clone();
-                                    this.request(pause_command(agent_id, pause_label));
-                                    cx.notify();
-                                },
-                            )))
-                            .child(
-                                Button::new("interrupt").small().label("Interrupt").disabled(agent.status != AgentStatus::Running).on_click(
-                                    cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                        this.request(Command::AgentInterrupt { agent_id: interrupt_id.clone() });
+                            // An interrupted agent has no session: it can be resumed or stopped, not paused or interrupted.
+                            .when(interrupted, |row| {
+                                row.child(Button::new("resume").primary().small().label("Resume").on_click(cx.listener(
+                                    move |this, _: &ClickEvent, _, cx| {
+                                        this.request(Command::AgentResume { agent_id: resume_id.clone() });
                                         cx.notify();
-                                    }),
-                                ),
-                            )
+                                    },
+                                )))
+                            })
+                            .when(!interrupted, |row| {
+                                row.child(Button::new("pause").small().label(pause_label).disabled(!pause_enabled).on_click(cx.listener(
+                                    move |this, _: &ClickEvent, _, cx| {
+                                        let agent_id = pause_id.clone();
+                                        this.request(pause_command(agent_id, pause_label));
+                                        cx.notify();
+                                    },
+                                )))
+                                .child(
+                                    Button::new("interrupt").small().label("Interrupt").disabled(agent.status != AgentStatus::Running).on_click(
+                                        cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                            this.request(Command::AgentInterrupt { agent_id: interrupt_id.clone() });
+                                            cx.notify();
+                                        }),
+                                    ),
+                                )
+                            })
                             .child(Button::new("stop").small().label("Stop").disabled(!open).on_click(cx.listener(
                                 move |this, _: &ClickEvent, _, cx| {
                                     this.request(Command::AgentStop { agent_id: stop_id.clone() });
@@ -911,6 +974,7 @@ impl AppView {
                                 },
                             ))),
                     )
+                    .when(interrupted, |col| col.child(div().text_sm().text_color(muted).child("Interrupted when the app closed.")))
                     .child(
                         v_flex()
                             .gap_2()
@@ -1052,7 +1116,7 @@ impl AppView {
         let open_agent = |id: String, agent_id: String, cx: &mut Context<Self>| {
             Button::new(SharedString::from(format!("open-{id}"))).small().ghost().label("Open agent").on_click(cx.listener(
                 move |this, _: &ClickEvent, _, cx| {
-                    this.selected = Some(agent_id.clone());
+                    this.select_agent(agent_id.clone());
                     this.set_screen(Screen::Agents);
                     cx.notify();
                 },
@@ -1243,6 +1307,18 @@ impl AppView {
                         col.child(div().text_sm().text_color(muted).child("Tell Master what you want done. It starts other agents when the work needs them."))
                     })),
             )
+            .when(status == Some(AgentStatus::Interrupted), |col| {
+                col.child(
+                    div()
+                        .px_3()
+                        .py_1()
+                        .border_t_1()
+                        .border_color(border)
+                        .text_xs()
+                        .text_color(muted)
+                        .child("Interrupted when the app closed. Send a message to continue."),
+                )
+            })
             .child(
                 h_flex()
                     .gap_2()
@@ -1432,6 +1508,53 @@ fn billing_text(accounts: &[proto::AccountState]) -> &'static str {
     }
 }
 
+/// Agents in tree order: each agent is followed by the agents it started. `closed` picks the trees whose top
+/// agent has that status, newest first; `None` picks the open ones, interrupted agents having a group of their own.
+fn agent_tree(all: &[proto::AgentInfo], closed: Option<AgentStatus>) -> Vec<&proto::AgentInfo> {
+    fn walk<'a>(all: &'a [proto::AgentInfo], parent: Option<&str>, out: &mut Vec<&'a proto::AgentInfo>) {
+        for agent in all.iter().filter(|a| a.parent_id.as_deref() == parent) {
+            out.push(agent);
+            walk(all, Some(&agent.id), out);
+        }
+    }
+    let mut out = Vec::with_capacity(all.len());
+    let mut roots: Vec<&proto::AgentInfo> = all
+        .iter()
+        .filter(|a| a.parent_id.is_none() && closed.map_or(a.status.is_open() && a.status != AgentStatus::Interrupted, |s| a.status == s))
+        .collect();
+    if closed.is_some() {
+        roots.reverse(); // newest run first
+    }
+    for root in roots {
+        out.push(root);
+        walk(all, Some(&root.id), &mut out);
+    }
+    out
+}
+
+/// Puts the stored events of an agent in front of the ones that streamed in while the request was on its way.
+fn merge_events(list: &mut Vec<proto::AgentEvent>, stored: Vec<proto::AgentEvent>) {
+    let last = stored.iter().map(|e| e.seq).max();
+    let newer: Vec<proto::AgentEvent> = list.drain(..).filter(|e| last.is_none_or(|last| e.seq > last)).collect();
+    *list = stored;
+    list.extend(newer);
+}
+
+/// When an agent was created, for the closed groups: the clock, with the date before it when it was not today
+/// ("14:03", "6 Dec 14:03", and the year too when it is not this one). `None` for a missing or unreadable time.
+fn created_label(created_at: Option<&str>, now: i64) -> Option<String> {
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let text = created_at?;
+    let at = resume_time::parse_iso(text)?;
+    let clock = resume_time::clock(text);
+    if resume_time::is_today(now, &at) {
+        return Some(clock);
+    }
+    let this_year = resume_time::year_at(now, at.offset);
+    let month = MONTHS[(at.month - 1) as usize];
+    Some(if this_year == at.year { format!("{} {month} {clock}", at.day) } else { format!("{} {month} {} {clock}", at.day, at.year) })
+}
+
 /// The toolbar line of the Agents screen: how many agents, how many run, how many wait.
 fn agents_subtitle(agents: &[proto::AgentInfo]) -> String {
     let count = |f: fn(AgentStatus) -> bool| agents.iter().filter(|a| f(a.status)).count();
@@ -1439,6 +1562,7 @@ fn agents_subtitle(agents: &[proto::AgentInfo]) -> String {
     let queued = count(|s| s == AgentStatus::Queued);
     let held = count(|s| s == AgentStatus::Held);
     let paused = count(|s| s == AgentStatus::Paused);
+    let interrupted = count(|s| s == AgentStatus::Interrupted);
     let mut subtitle = format!("{} {} · {running} running", agents.len(), if agents.len() == 1 { "agent" } else { "agents" });
     if queued > 0 {
         subtitle.push_str(&format!(" · {queued} queued"));
@@ -1448,6 +1572,9 @@ fn agents_subtitle(agents: &[proto::AgentInfo]) -> String {
     }
     if paused > 0 {
         subtitle.push_str(&format!(" · {paused} paused"));
+    }
+    if interrupted > 0 {
+        subtitle.push_str(&format!(" · {interrupted} interrupted"));
     }
     subtitle
 }
@@ -1459,7 +1586,7 @@ fn pause_button(status: AgentStatus) -> (&'static str, bool) {
     match status {
         AgentStatus::Paused => ("Resume", true),
         AgentStatus::Running | AgentStatus::NeedsApproval | AgentStatus::Queued | AgentStatus::Held | AgentStatus::Starting => ("Pause", true),
-        AgentStatus::Idle | AgentStatus::Done | AgentStatus::Error | AgentStatus::Stopped => ("Pause", false),
+        AgentStatus::Idle | AgentStatus::Interrupted | AgentStatus::Done | AgentStatus::Error | AgentStatus::Stopped => ("Pause", false),
     }
 }
 
@@ -1475,7 +1602,7 @@ fn pause_command(agent_id: String, label: &str) -> Command {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: that would bring GPUI's `test` macro in and shadow the built-in attribute.
-    use super::{agents_subtitle, billing_text, pause_button, pause_command, elide_start, parse_appearance, resolved_approval_line, resolved_approval_reason};
+    use super::{agent_tree, agents_subtitle, billing_text, created_label, merge_events, pause_button, pause_command, elide_start, parse_appearance, resolved_approval_line, resolved_approval_reason};
     use gpui_kit::component::ThemeMode;
     use metal_protocol::{AccountState, AgentInfo, AgentStatus, Approval, ApprovalStatus};
 
@@ -1499,6 +1626,8 @@ mod tests {
             workflow_run: None,
             workflow_step: None,
             workflow_item: None,
+            run: None,
+            created_at: None,
         }
     }
 
@@ -1596,5 +1725,59 @@ mod tests {
         assert_eq!(billing_text(&[account(true, true), account(true, false)]), "An account failed the billing check");
         // An unchecked account does not count against the others.
         assert_eq!(billing_text(&[account(false, false), account(true, true)]), "Subscription billing · no API key");
+    }
+
+    fn event(seq: u32) -> metal_protocol::AgentEvent {
+        metal_protocol::AgentEvent {
+            agent_id: "a7.1".into(),
+            seq,
+            time: "2026-12-07T14:00:00.000+01:00".into(),
+            kind: metal_protocol::EventKind::Assistant,
+            text: String::new(),
+            tool: None,
+            from: None,
+        }
+    }
+
+    fn top(id: &str, status: AgentStatus) -> AgentInfo {
+        AgentInfo { id: id.into(), status, ..agent(status) }
+    }
+
+    #[test]
+    fn interrupted_agents_count_apart_from_running_and_paused() {
+        let all = [AgentStatus::Running, AgentStatus::Paused, AgentStatus::Interrupted, AgentStatus::Interrupted].map(agent);
+        assert_eq!(agents_subtitle(&all), "4 agents · 1 running · 1 paused · 2 interrupted");
+        assert_eq!(pause_button(AgentStatus::Interrupted), ("Pause", false));
+    }
+
+    #[test]
+    fn interrupted_trees_have_their_own_group_newest_first() {
+        let child = AgentInfo { parent_id: Some("a6.1".into()), ..top("a6.2", AgentStatus::Done) };
+        let all = [top("a6.1", AgentStatus::Interrupted), child, top("a7.1", AgentStatus::Interrupted), top("a8.1", AgentStatus::Running)];
+        let ids = |tree: Vec<&AgentInfo>| tree.iter().map(|a| a.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(agent_tree(&all, None)), ["a8.1"]);
+        assert_eq!(ids(agent_tree(&all, Some(AgentStatus::Interrupted))), ["a7.1", "a6.1", "a6.2"]);
+        assert!(agent_tree(&all, Some(AgentStatus::Done)).is_empty());
+    }
+
+    #[test]
+    fn stored_events_come_first_and_streamed_ones_are_not_doubled() {
+        let mut list = vec![event(3), event(4)];
+        merge_events(&mut list, vec![event(1), event(2), event(3)]);
+        assert_eq!(list.iter().map(|e| e.seq).collect::<Vec<_>>(), [1, 2, 3, 4]);
+        let mut list = vec![event(1)];
+        merge_events(&mut list, vec![]);
+        assert_eq!(list.len(), 1);
+    }
+
+    #[test]
+    fn closed_groups_label_the_creation_time() {
+        // 2026-12-07T15:20:00Z
+        let now = 1_796_656_800;
+        assert_eq!(created_label(Some("2026-12-07T14:03:00.000+01:00"), now).as_deref(), Some("14:03"));
+        assert_eq!(created_label(Some("2026-12-06T09:30:00.000+01:00"), now).as_deref(), Some("6 Dec 09:30"));
+        assert_eq!(created_label(Some("2025-11-30T09:30:00.000+01:00"), now).as_deref(), Some("30 Nov 2025 09:30"));
+        assert_eq!(created_label(None, now), None);
+        assert_eq!(created_label(Some("yesterday"), now), None);
     }
 }

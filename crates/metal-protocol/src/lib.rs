@@ -21,6 +21,8 @@ pub enum AgentStatus {
     NeedsApproval,
     /// Paused by the user: open, holds no slot and runs no turn until resumed.
     Paused,
+    /// Open when the sidecar ended: no live session, holds no slot, can be resumed.
+    Interrupted,
     Done,
     Error,
     Stopped,
@@ -30,7 +32,7 @@ impl AgentStatus {
     /// True while the agent can still receive messages.
     pub fn is_open(self) -> bool {
         match self {
-            Self::Queued | Self::Held | Self::Starting | Self::Running | Self::Idle | Self::NeedsApproval | Self::Paused => true,
+            Self::Queued | Self::Held | Self::Starting | Self::Running | Self::Idle | Self::NeedsApproval | Self::Paused | Self::Interrupted => true,
             Self::Done | Self::Error | Self::Stopped => false,
         }
     }
@@ -44,6 +46,7 @@ impl AgentStatus {
             Self::Idle => "idle",
             Self::NeedsApproval => "needs approval",
             Self::Paused => "paused",
+            Self::Interrupted => "interrupted",
             Self::Done => "done",
             Self::Error => "error",
             Self::Stopped => "stopped",
@@ -80,6 +83,12 @@ pub struct AgentInfo {
     /// The index (from 1) of the `for_each` item this agent works on.
     #[serde(default)]
     pub workflow_item: Option<u32>,
+    /// The sidecar run that created the agent, for example `run-7`; absent from older sidecars.
+    #[serde(default)]
+    pub run: Option<String>,
+    /// Local ISO time of creation; null for rows stored before it was recorded.
+    #[serde(default)]
+    pub created_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -889,7 +898,7 @@ pub enum Command {
     /// Pauses an open agent that is not idle; the answer is null or an error text.
     #[serde(rename = "agent.pause", rename_all = "camelCase")]
     AgentPause { agent_id: String },
-    /// Resumes a paused agent; the answer is null or an error text.
+    /// Resumes a paused or interrupted agent; the answer is null or an error text.
     #[serde(rename = "agent.resume", rename_all = "camelCase")]
     AgentResume { agent_id: String },
     #[serde(rename = "agent.stop", rename_all = "camelCase")]
@@ -1568,6 +1577,32 @@ mod tests {
         assert!(!run.paused && run.steps.iter().all(|s| !s.paused));
         let status: AgentStatus = serde_json::from_str("\"paused\"").unwrap();
         assert_eq!((status, status.is_open(), status.label()), (AgentStatus::Paused, true, "paused"));
+    }
+
+    #[test]
+    fn interrupted_agents_decode_with_their_run_and_creation_time() {
+        // The spec's shape, inline, so this holds before or without the shared fixture.
+        let line = r#"{"event":"agent.updated","agent":{"id":"a7.2","parentId":"a7.1","role":"explorer","name":"Explorer #1",
+            "status":"interrupted","account":"personal","model":"claude-haiku-5-5","effort":null,"cwd":"/work/project","depth":1,
+            "task":"Map the auth module.","now":"","sessionId":"0b1c","tools":["Read"],"branch":null,
+            "run":"run-7","createdAt":"2026-12-07T14:03:00.000+01:00"}}"#;
+        let Ok(Incoming::Event(Event::AgentUpdated { agent })) = parse_line(line) else { panic!("not agent.updated") };
+        assert_eq!((agent.id.as_str(), agent.parent_id.as_deref(), agent.status), ("a7.2", Some("a7.1"), AgentStatus::Interrupted));
+        assert_eq!((agent.run.as_deref(), agent.created_at.as_deref()), (Some("run-7"), Some("2026-12-07T14:03:00.000+01:00")));
+        assert_eq!((AgentStatus::Interrupted.is_open(), AgentStatus::Interrupted.label()), (true, "interrupted"));
+        // Older sidecars and rows leave both out.
+        let Ok(Incoming::Event(Event::AgentUpdated { agent })) = parse_line(&by_name("event.agent_updated.json")) else {
+            panic!("not agent.updated")
+        };
+        assert_eq!((agent.run, agent.created_at), (None, None));
+        // The fixture the sidecar writes for this shape, when it exists.
+        if let Ok(text) = std::fs::read_to_string(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/protocol/event.agent_updated.interrupted.json"),
+        ) {
+            let Ok(Incoming::Event(Event::AgentUpdated { agent })) = parse_line(&text) else { panic!("not agent.updated") };
+            assert_eq!((agent.id.as_str(), agent.status, agent.run.as_deref()), ("a7.2", AgentStatus::Interrupted, Some("run-7")));
+            assert!(agent.created_at.is_some());
+        }
     }
 
     #[test]

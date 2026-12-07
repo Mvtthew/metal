@@ -320,12 +320,14 @@ test("tasks: create, update, list, events, owner rules and persistence across ru
   expect(o.taskList(lead, "blocked")).toBe(`#1 [blocked] (Checker #1 ${devId}) Token storage - waits for the decision`);
   expect(o.snapshot().tasks.map((t) => t.id)).toEqual([1, 2]);
 
-  // The next run sees the tasks, with the owner's name and no id.
+  // The next run sees the tasks. The owner was open at shutdown, so it is interrupted and keeps its id; once it is stopped the task has the name only.
   o.shutdown();
   o = makeOrchestrator();
   const tasks = o.openProject(project).tasks;
   expect(tasks).toHaveLength(2);
-  expect(tasks[0]).toMatchObject({ id: 1, owner: "Checker #1", ownerId: null, status: "blocked" });
+  expect(tasks[0]).toMatchObject({ id: 1, owner: "Checker #1", ownerId: devId, status: "blocked" });
+  o.stop(devId);
+  expect(o.snapshot().tasks[0]).toMatchObject({ id: 1, owner: "Checker #1", ownerId: null, status: "blocked" });
   expect(o.taskCreate(lead, { title: "third" })).toBe("Created task #3.");
 });
 
@@ -434,7 +436,9 @@ test("a worktree of an earlier run is listed with no agent id after the project 
   const dev = await o.spawnChild(boss(), "dev", "change it");
   await Bun.sleep(300);
   writeFileSync(join(dev.info.cwd, "wip.txt"), "wip");
-  o.shutdown(); // stops the agent; its worktree stays
+  dev.stop("done"); // a closed agent: its worktree stays, with no agent id in the next run
+  await dev.finished;
+  o.shutdown();
   await Bun.sleep(50);
   o = makeOrchestrator();
   o.openProject(project);

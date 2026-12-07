@@ -1,0 +1,31 @@
+{
+  "event": "agent.updated",
+  "agent": {
+    "id": "a7.2",
+    "parentId": "a7.1",
+    "role": "explorer",
+    "name": "Explorer #1",
+    "status": "interrupted",
+    "account": "personal",
+    "model": "claude-haiku-5-5",
+    "effort": "low",
+    "cwd": "/work/project",
+    "depth": 1,
+    "task": "Map the auth module.",
+    "now": "interrupted when the app closed",
+    "sessionId": "0b1c",
+    "tools": [
+      "Read",
+      "Grep",
+      "Glob",
+      "Bash",
+      "report_result"
+    ],
+    "branch": null,
+    "workflowRun": null,
+    "workflowStep": null,
+    "workflowItem": null,
+    "run": "run-7",
+    "createdAt": "2026-12-07T10:15:30.123+01:00"
+  }
+}

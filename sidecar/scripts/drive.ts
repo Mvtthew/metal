@@ -7,14 +7,20 @@
 //     [--workflow <name>]               start that workflow as the user, with the message as its input. The sidecar makes an idle Master
 //                                       for it when none is open; the driver exits when the run ends
 //     [--gate approve|reject]           answer every gate of the run and of its child runs (default approve)
+//     [--resume <agentId>]              resume that interrupted agent (and its interrupted descendants) instead of messaging Master; the message is
+//                                       then optional (a message after the flags is sent to Master as usual only without --resume). Exits when the agent is idle or closed
+// At start the driver prints the agents of earlier runs: one line per interrupted agent and a count of the rest.
 // Also prints note, task, worktree and workflow changes (lines starting with #). A child run (a workflow step that runs
 // another workflow) is printed indented, two spaces per level, under the step that started it.
 // Prints one line per event and exits when Master is idle again.
 import { resolve } from "node:path";
 
-const [projectArg, message, ...rest] = process.argv.slice(2);
-if (!projectArg || !message) {
-  console.error('usage: bun scripts/drive.ts <project-dir> "<message>" [--approve allow|deny|allow_always]');
+const args = process.argv.slice(2);
+const projectArg = args[0];
+const message = args[1] !== undefined && !args[1].startsWith("--") ? args[1] : undefined;
+const rest = args.slice(message === undefined ? 1 : 2);
+if (!projectArg || (message === undefined && !rest.includes("--resume"))) {
+  console.error('usage: bun scripts/drive.ts <project-dir> "<message>" [--approve allow|deny|allow_always]   or   bun scripts/drive.ts <project-dir> --resume <agentId>');
   process.exit(2);
 }
 const flag = (name: string) => {
@@ -27,6 +33,11 @@ const say = flag("--say"); // e.g. "explorer=Also count the lines."
 const connect = flag("--connect"); // e.g. "fake-oauth" or "fake-oauth:personal"
 const secret = flag("--secret"); // e.g. "pg:personal:DATABASE_URL=postgres://x"
 const mcpOnly = rest.includes("--mcp-only");
+const resumeId = flag("--resume"); // an interrupted agent of an earlier run
+if (rest.includes("--resume") && !resumeId) {
+  console.error("--resume needs an agent id");
+  process.exit(2);
+}
 const workflowName = flag("--workflow");
 const gateAnswer = flag("--gate") ?? "approve";
 if (gateAnswer !== "approve" && gateAnswer !== "reject") {
@@ -55,6 +66,7 @@ const names = new Map<string, string>();
 const lastCwd = new Map<string, string>();
 const counts = { agents: 0, approvals: 0, toolCalls: 0, questions: 0 };
 let masterId: string | null = null;
+let resumed = false; // agent.resume was sent
 let said = false;
 let connected = false;
 let lastMcp = "";
@@ -84,6 +96,7 @@ function onEvent(e: any) {
         void call("agent.send", { agentId: e.agent.id, text: say.slice(say.indexOf("=") + 1) }).then((r) => console.log(`${stamp()}   (sent a message to ${e.agent.name}: ${r.ok ? "ok" : r.error})`));
       }
       if (e.agent.id === masterId && (e.agent.status === "idle" || e.agent.status === "error" || e.agent.status === "stopped")) finish();
+      if (e.agent.id === resumeId && resumed && ["idle", "done", "error", "stopped"].includes(e.agent.status)) finish();
       break;
     case "agent.event": {
       const x = e.entry;
@@ -173,7 +186,7 @@ function onEvent(e: any) {
 }
 
 async function startWorkflow() {
-  const r = await call("workflow.start", { name: workflowName, input: message === "-" ? "" : message });
+  const r = await call("workflow.start", { name: workflowName, input: message === undefined || message === "-" ? "" : message });
   if (!r.ok) {
     console.log(`${stamp()} # workflow.start failed: ${r.error}`);
     finish();
@@ -267,6 +280,11 @@ if (!opened.ok) {
   process.exit(1);
 }
 console.log(`${stamp()} project ${opened.result.project}, default account ${opened.result.defaultAccount}, roles ${opened.result.roles.map((r: any) => r.name).join(", ")}`);
+// The agents of earlier runs: interrupted ones one by one, the others as a count.
+for (const a of opened.result.agents as any[]) names.set(a.id, a.name);
+const interrupted = (opened.result.agents as any[]).filter((a) => a.status === "interrupted");
+for (const a of interrupted) console.log(`${stamp()} # earlier agent ${a.id} ${a.name} [${a.role}] interrupted (${a.run ?? "?"}${a.createdAt ? `, created ${a.createdAt}` : ""}) session=${a.sessionId ?? "none"} - ${a.task.replace(/\s+/g, " ").slice(0, 80)}`);
+console.log(`${stamp()} # earlier agents: ${interrupted.length} interrupted, ${opened.result.agents.length - interrupted.length} other (${opened.result.messages.length} messages)`);
 if (secret) {
   const m = secret.match(/^([^:]+):([^:]+):([^=]+)=(.*)$/s);
   if (!m) {
@@ -287,7 +305,21 @@ if (mcpOnly) {
   await child.exited;
   process.exit(0);
 }
-if (workflowName) {
+if (resumeId) {
+  if (!names.has(resumeId)) {
+    console.error(`no agent ${resumeId} in this project`);
+    child.kill();
+    process.exit(1);
+  }
+  resumed = true;
+  const r = await call("agent.resume", { agentId: resumeId });
+  if (!r.ok) {
+    console.error("agent.resume failed:", r.error);
+    child.kill();
+    process.exit(1);
+  }
+  console.log(`${stamp()} # resumed ${resumeId} (${names.get(resumeId)})`);
+} else if (workflowName) {
   await startWorkflow();
 } else {
   const sent = await call("master.send", { text: message });

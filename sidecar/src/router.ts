@@ -43,6 +43,8 @@ export interface RouterOptions {
   /** Live values, read at every ask so an edit applies to the next question. */
   limits?: () => { asksPerPair: number; askTimeoutMinutes: number };
   now?: () => string;
+  /** The text before the counter in a question id (default "q"): ids are unique across sidecar runs when it holds the run. */
+  idPrefix?: () => string;
   /** Called when a question leaves the pending state, whatever the reason. */
   onResolved?: (q: RoutedQuestion, how: Resolution, outcome: Outcome) => void;
 }
@@ -105,7 +107,7 @@ export class Router {
     }
     this.perPair.set(pair, (this.perPair.get(pair) ?? 0) + 1);
     const question: RoutedQuestion = {
-      id: `q${this.next++}`,
+      id: `${this.opts.idPrefix?.() ?? "q"}${this.next++}`,
       askerId: asker.id,
       askerName: asker.name,
       targetId: target.id,

@@ -38,6 +38,8 @@ export class TaskBoard {
   constructor(
     private runId: string,
     stored: StoredTask[] = [],
+    /** True for an agent of an earlier run that is not closed: a task it owns keeps its owner. */
+    private keepOwner: (agentId: string) => boolean = () => false,
   ) {
     for (const s of stored) {
       this.items.set(s.task.id, s);
@@ -45,7 +47,7 @@ export class TaskBoard {
     }
   }
 
-  /** The tasks as sent to the app: an owner from an earlier run keeps its name but loses its id. */
+  /** The tasks as sent to the app: an owner from an earlier run keeps its name but loses its id, unless that agent is not closed. */
   list(status?: TaskStatus): Task[] {
     return [...this.items.values()]
       .filter((s) => !status || s.task.status === status)
@@ -119,7 +121,8 @@ export class TaskBoard {
   }
 
   private wire(s: StoredTask): Task {
-    return { ...s.task, ownerId: s.ownerRun === this.runId ? s.task.ownerId : null };
+    const keep = s.task.ownerId !== null && (s.ownerRun === this.runId || this.keepOwner(s.task.ownerId));
+    return { ...s.task, ownerId: keep ? s.task.ownerId : null };
   }
 }
 

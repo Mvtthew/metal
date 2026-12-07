@@ -11,6 +11,7 @@ export const AgentStatus = z.enum([
   "idle", // waiting for a message (Master between turns, or an interrupted agent)
   "needs_approval", // blocked on an inbox item
   "paused", // paused by the user: no slot held, kept messages are delivered on resume
+  "interrupted", // open when the sidecar ended: no live session, holds no slot, can be resumed (agent.resume, agent.send, master.send)
   "done", // finished and reported to its spawner
   "error",
   "stopped", // stopped by the user
@@ -40,6 +41,10 @@ export const AgentInfo = z.object({
   workflowStep: z.string().nullable().optional(),
   /** The item (counting from 1) of a for_each step that the agent was started for; null otherwise. Always sent; optional when parsing. */
   workflowItem: z.number().int().nullable().optional(),
+  /** The sidecar run that created the agent, for example "run-7". Always sent; optional when parsing. */
+  run: z.string().nullable().optional(),
+  /** Local ISO time (see localTime) of creation; null for rows stored before this field existed. Always sent; optional when parsing. */
+  createdAt: z.string().nullable().optional(),
 });
 export type AgentInfo = z.infer<typeof AgentInfo>;
 
@@ -164,7 +169,7 @@ export type MessageKind = z.infer<typeof MessageKind>;
 
 /** One message between the user and agents, or between agents, for the Timeline. */
 export const Message = z.object({
-  /** Run-wide, starts at 0. */
+  /** Unique and increasing in what the app receives: messages of earlier runs are presented as 0, 1, 2, ... in order, new ones continue after the last. */
   seq: z.number().int(),
   time: z.string(),
   /** Agent id; null when the user. */

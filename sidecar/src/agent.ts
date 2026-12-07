@@ -77,6 +77,8 @@ export interface AgentHost {
   agentClosed(agent: AgentSession, result: string): Promise<string> | void;
   /** An agent's turn ended (it is idle again, or closed). */
   turnEnded(agent: AgentSession): void;
+  /** Input was kept or held for `agent` (it is paused, interrupted or not opened yet): what survives a restart changed. */
+  inputKept?(agent: AgentSession): void;
   /** Input arrived for a dormant agent (see AgentSpec.dormant): the host prepares it and starts its session. */
   wakeRequested(agent: AgentSession): void;
   /** The memory and task tools. They throw an Error whose message is the tool's error text. */
@@ -154,6 +156,11 @@ export interface AgentSpec {
    */
   dormant?: boolean;
   model: string;
+  /** The sidecar run that created the agent and the time it did. */
+  run?: string | null;
+  createdAt?: string | null;
+  /** An agent read back from the store: `info` is what was stored (`interrupted` when it was open), `pending` the input not yet delivered, `lastSeq` the highest stored event seq. */
+  restored?: { info: AgentInfo; pending: string[]; lastSeq: number };
 }
 
 export class BillingGuardError extends Error {}
@@ -162,6 +169,8 @@ const METAL_PREFIX = "mcp__metal__";
 
 /** The states `pause` accepts. */
 const PAUSABLE: readonly AgentStatus[] = ["running", "needs_approval", "queued", "held", "starting"];
+/** The states an agent is closed in. */
+const CLOSED: readonly AgentStatus[] = ["done", "error", "stopped"];
 /** How long `pause` waits for the interrupted turn to report its result. */
 const PAUSE_WAIT_MS = 5000;
 
@@ -218,6 +227,13 @@ export class AgentSession {
   /** Has the report_items tool, which no role lists: the engine gives it to the agent of a source step. */
   readonly reportsItems: boolean;
   private dormant: boolean;
+  /** Read back from the store: its events are in the store, not in `events`. */
+  readonly restored: boolean;
+  private lastSeq = 0;
+  /** An interrupted agent that is being resumed and has not opened its session yet: results and messages are kept for the first message. */
+  private restarting = false;
+  /** The SDK session the next `start` continues (the option `resume`). */
+  private resumeFrom: string | null = null;
 
   constructor(
     private host: AgentHost,
@@ -229,6 +245,18 @@ export class AgentSession {
     this.persistent = spec.persistent;
     this.dormant = spec.dormant === true;
     this.finished = new Promise((r) => (this.resolveFinished = r));
+    this.restored = spec.restored !== undefined;
+    if (spec.restored) {
+      this.info = { ...spec.restored.info, tools: [...spec.restored.info.tools] };
+      this.held = [...spec.restored.pending];
+      this.lastSeq = spec.restored.lastSeq;
+      this.reportsItems = spec.reportsItems === true;
+      if (CLOSED.includes(this.info.status)) {
+        this.settled = true;
+        this.resolveFinished(`${this.info.name} had already ended before the app was restarted.`);
+      }
+      return;
+    }
     this.info = {
       id: spec.id,
       parentId: spec.parent?.info.id ?? null,
@@ -248,12 +276,30 @@ export class AgentSession {
       workflowRun: spec.workflowRun ?? null,
       workflowStep: spec.workflowStep ?? null,
       workflowItem: spec.workflowItem ?? null,
+      run: spec.run ?? null,
+      createdAt: spec.createdAt ?? null,
     };
     this.reportsItems = spec.reportsItems === true;
   }
 
+  /** Alive: not closed and not waiting to be resumed after a restart. */
   get isOpen(): boolean {
-    return !this.settled;
+    return !this.settled && this.info.status !== "interrupted";
+  }
+
+  /** Open when the sidecar ended: no session, can be resumed or stopped. */
+  get isInterrupted(): boolean {
+    return this.info.status === "interrupted";
+  }
+
+  /** A Master stays open between turns; other agents finish after their task. */
+  get isPersistent(): boolean {
+    return this.persistent;
+  }
+
+  /** The input that was not delivered yet, in the form it is sent to the session. */
+  pendingInput(): string[] {
+    return [...this.kept, ...this.held];
   }
 
   get isPaused(): boolean {
@@ -354,10 +400,15 @@ export class AgentSession {
     this.host.agentChanged(this.info);
   }
 
+  /** Opens the SDK session. The one place a query is made, so a test can replace it. */
+  protected openSession(options: Options): Query {
+    return query({ prompt: this.input, options });
+  }
+
   start(firstMessage: string | null, from: string) {
     this.started = true;
     const options = this.buildOptions();
-    this.q = query({ prompt: this.input, options });
+    this.q = this.openSession(options);
     void this.pump(this.q);
     // A dormant agent woken by an input has no first message: that input, held until now, is its first one.
     if (firstMessage === null && this.held.length > 0) this.held[0] = this.firstMessage(this.held[0]!);
@@ -368,6 +419,75 @@ export class AgentSession {
       else this.send(full, from);
     }
     for (const text of this.held.splice(0)) this.deliver(text);
+  }
+
+  /**
+   * An interrupted agent is being resumed: it leaves `interrupted` for `to`. Until its session is opened, results and
+   * messages that arrive are kept for its first message.
+   */
+  leaveInterrupted(to: "starting" | "queued" | "held", now: string) {
+    if (this.settled || this.info.status !== "interrupted") return;
+    this.restarting = true;
+    this.record("system", "resumed after the app restarted");
+    this.setStatus(to, now);
+  }
+
+  /** An agent that is being resumed waits for a slot. */
+  queueForRestart(now: string) {
+    if (this.settled || !this.restarting || !["starting", "held"].includes(this.info.status)) return;
+    this.setStatus("queued", now);
+  }
+
+  /** A Master that was never opened goes back to waiting for its first message, like a new one for a workflow run. */
+  becomeDormant() {
+    if (this.settled || this.info.status !== "interrupted") return;
+    this.restarting = false;
+    this.dormant = true;
+    this.record("system", "resumed after the app restarted");
+    this.setStatus("idle", "waiting for a message");
+  }
+
+  /**
+   * Opens the session of a resumed agent that had one: the SDK option `resume` continues it. The first message is
+   * "The app was restarted. A command that was running at that moment was cut off: run it again if you still need its result. Continue where you stopped." (with the wait_agent hint when children are not closed),
+   * followed by what was kept (results of children, messages). When the user's message resumed the agent, that
+   * message replaces the first line.
+   */
+  startResumed(fromUser: boolean) {
+    if (this.settled) return;
+    this.started = true;
+    this.restarting = false;
+    this.resumeFrom = this.info.sessionId;
+    const options = this.buildOptions();
+    this.q = this.openSession(options);
+    void this.pump(this.q);
+    const open = this.host.childrenOf(this).some((c) => !CLOSED.includes(c.status));
+    const hint = (this.role.metalTools as string[]).includes("wait_agent") && open ? " Call wait_agent for the agents you started." : "";
+    const head = fromUser ? (hint ? `The app was restarted.${hint}` : null) : `The app was restarted. A command that was running at that moment was cut off: run it again if you still need its result. Continue where you stopped.${hint}`;
+    const notes = this.mcpUnavailable.map(unavailableNote);
+    this.deliver([...(head === null ? [] : [head]), ...this.held.splice(0), ...notes].join("\n\n"));
+  }
+
+  /**
+   * The sidecar is closing: the session is closed and the agent is left `interrupted` (its input that was not
+   * delivered stays in `pendingInput`). Nothing is sent to the agent that started it.
+   */
+  suspend() {
+    if (this.settled) return;
+    this.record("system", "interrupted when the app closed");
+    this.clearGrace();
+    this.settled = true;
+    this.resuming = false;
+    this.restarting = false;
+    this.pausing = false;
+    this.interruptResult?.();
+    this.input.close();
+    try {
+      this.q?.close();
+    } catch {
+      // already closed
+    }
+    this.setStatus("interrupted", "interrupted when the app closed");
   }
 
   /** Delivers a message into the running session. */
@@ -403,18 +523,20 @@ export class AgentSession {
     }
     if (this.started && (this.info.status === "paused" || this.resuming)) {
       this.kept.push(inputText); // paused: recorded now, delivered with the resume message
+      this.host.inputKept?.(this);
       return;
     }
     if (!this.started) {
-      this.held.push(inputText); // queued or paused before it was opened: recorded now, delivered at the start
+      this.held.push(inputText); // queued, paused or interrupted before it was opened: recorded now, delivered at the start
+      this.host.inputKept?.(this);
       return;
     }
     this.deliver(inputText);
   }
 
-  /** Keeps a delivery (a child's result, an answer) for the resume of a paused agent. False when the agent is not paused. */
+  /** Keeps a delivery (a child's result, an answer) for the resume of a paused or interrupted agent. False when the agent is neither. */
   keepIfPaused(label: string, text: string, from: string): boolean {
-    if (this.settled || !(this.info.status === "paused" || this.resuming)) return false;
+    if (this.settled || !(this.info.status === "paused" || this.resuming || this.info.status === "interrupted" || this.restarting)) return false;
     this.push(`${label}: ${text}`, from, `[${label}]\n${text}`);
     return true;
   }
@@ -566,6 +688,7 @@ export class AgentSession {
       },
     };
     if (role.effort) options.effort = role.effort;
+    if (this.resumeFrom) options.resume = this.resumeFrom;
     return options;
   }
 
@@ -640,7 +763,7 @@ export class AgentSession {
           {
             role: z.string().describe("Role name"),
             task: z.string().describe("Complete, self-contained task description"),
-            in_worktree_of: z.string().optional().describe("Agent id (for example \"a4\") of an agent that works on its own git branch: the new agent works in that agent's folder, on the same branch, instead of the project folder"),
+            in_worktree_of: z.string().optional().describe("Agent id (for example \"a7.4\") of an agent that works on its own git branch: the new agent works in that agent's folder, on the same branch, instead of the project folder"),
           },
           async (args) => {
             try {
@@ -872,7 +995,7 @@ export class AgentSession {
         tool(
           "task_create",
           "Add a task to the project's task board. Returns its id. Use it to split a larger job into pieces that can be handed out and tracked.",
-          { title: z.string().describe("At most 200 characters"), detail: z.string().optional(), owner: z.string().optional().describe('Agent id of this run (for example "a4"), or "me" for yourself. Leave it out when nobody owns the task yet') },
+          { title: z.string().describe("At most 200 characters"), detail: z.string().optional(), owner: z.string().optional().describe('Agent id (for example "a7.4"), or "me" for yourself. Leave it out when nobody owns the task yet') },
           (args) => guarded("task_create", () => this.host.taskCreate(this, args)),
         ),
       );
@@ -886,7 +1009,7 @@ export class AgentSession {
             id: z.number().int(),
             status: status.optional(),
             note: z.string().optional().describe("At most 2000 characters; an empty string clears it"),
-            owner: z.string().optional().describe('Agent id (for example "a4"), "me" for yourself, or "none" for no owner. Setting status to doing with no owner also makes you the owner'),
+            owner: z.string().optional().describe('Agent id (for example "a7.4"), "me" for yourself, or "none" for no owner. Setting status to doing with no owner also makes you the owner'),
             title: z.string().optional(),
             detail: z.string().optional(),
           },
@@ -1141,7 +1264,7 @@ export class AgentSession {
   private record(kind: EventKind, text: string, extra: { tool?: string; from?: string } = {}) {
     const entry: AgentEvent = {
       agentId: this.info.id,
-      seq: this.events.length + 1,
+      seq: ++this.lastSeq,
       time: localTime(),
       kind,
       text,

@@ -152,6 +152,11 @@ pub fn is_today(now: i64, at: &IsoTime) -> bool {
     civil_from_days((now + at.offset as i64).div_euclid(86_400)) == (at.year, at.month, at.day)
 }
 
+/// The calendar year of `now` read in the given UTC offset (seconds).
+pub fn year_at(now: i64, offset: i32) -> i64 {
+    civil_from_days((now + offset as i64).div_euclid(86_400)).0
+}
+
 /// Three-letter weekday of the calendar date of `at`.
 pub fn weekday_name(at: &IsoTime) -> &'static str {
     // 1970-01-01 was a Thursday.

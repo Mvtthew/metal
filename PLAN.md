@@ -2,7 +2,7 @@
 
 A Mac app (Rust, GPUI) that shows and drives a tree of Claude Code agents. A master session is always visible, agents have role-based tool lists, and their messages, shared memory and workflows are visible. Single-developer use only, never shared. All usage runs on flat-fee subscriptions, never on per-token API billing.
 
-Last updated: 2026-12-07. M2, M3, M4 and M5 are done; of M5 the engine, gates, run tracker, `for_each`, workflows written by agents, editing of steps that have not started, pause and resume, and sub-workflows are built and were checked live.
+Last updated: 2026-12-07. M2, M3, M4 and M5 are done and M6 is started (restart and resume of agents); of M5 the engine, gates, run tracker, `for_each`, workflows written by agents, editing of steps that have not started, pause and resume, and sub-workflows are built and were checked live.
 
 ## Status
 
@@ -16,7 +16,7 @@ Last updated: 2026-12-07. M2, M3, M4 and M5 are done; of M5 the engine, gates, r
 | M3 messaging and guardrails | Done on 2026-12-07. Questions, guardrails, the timeline, the settings screen, MCP and all nine roles. The new roles were run through the driver only, not through the window |
 | M4 memory | Done on 2026-12-07. Notes with History, role memory, task board, worktree isolation and artifacts (see "M4 progress"); small gaps listed there |
 | M5 workflows | Done on 2026-12-07. First slice: files, engine, gates, tools, Workflows screen. Second slice: `for_each`, workflows written by agents, editing of steps that have not started, pause and resume, sub-workflows (see "M5 progress"; small gaps listed there) |
-| M6 editors and resume | Not started |
+| M6 editors and resume | Started on 2026-12-07. Part 1 done: restart and resume of agents (see "M6 progress"). Open: resume of workflow runs, role catalogue and editor, workflow editor, Mac notifications, multiple project windows |
 
 The repository holds:
 
@@ -27,16 +27,15 @@ The repository holds:
 
 ## Next session: start here
 
-State at the end of the ninth session on 2026-12-07: M5 is done: the whole second slice is built, checked live through the driver and the window, and committed: `for_each` steps, workflows written by agents, editing of steps that have not started, pause and resume of an agent, a step and a run, and sub-workflows (see "Second slice" in "M5 progress"). The allowance of live runs up to 95% of the session window was for the eighth session only; the ninth stayed under the default 85% (it reached 18%). Typing "continue" means: start M6 (editors and resume). Its scope is the M6 line under "Milestones"; nothing of it is designed yet, so begin with the design on the main thread and ask the user which part comes first if the milestone text leaves it open.
+State at the end of the tenth session on 2026-12-07: M6 is started. Its first part, restart and resume of agents, is built, checked live through the driver and the window, and committed (see "M6 progress"). The order of the M6 parts was chosen by Claude, not by the user: resume first because the store changes under the other parts. Typing "continue" means: go on with M6 part 2, resume of interrupted workflow runs; after it the role catalogue and editor, the workflow editor, Mac notifications and multiple project windows, unless the user names another order.
 
-1. **Next: M6, editors and resume.** The small open items of M5 are listed at the end of each part in "M5 progress"; none blocks M6.
+1. **Next: M6 part 2, continuing an interrupted workflow run.** Today a run left `running` is marked interrupted at start (`recoverInterrupted`) and cannot continue, while its agents are now `interrupted` and resumable one by one. Design it on the main thread first: rebuild the engine's live state from the stored run (done steps keep their results, running steps resume their interrupted agents, pending steps go on), "Resume run" in the run's detail.
    - Working method (user's request, 2026-12-07): design and spec on the main thread, implementation by Sonnet subagents, to save session usage. What worked: write the new protocol shapes as fixtures first, then one agent for `sidecar/` and one for `crates/` in parallel, then the four checks through the runner, then Haiku agents that drive the driver and the real window on scratch projects whose `.metal/roles/` copies set the cheapest model (copy the roles again after a role file changes). Two specs written to the scratchpad, one per feature, kept both implementers on the same shapes. Do not start the live agents while implementers are still editing `sidecar/`. Live runs use the personal account's session window, so keep them few.
 2. Accounts need no file: without `~/.config/metal/accounts.toml` the sidecar uses `~/.claude` as "personal" and `~/.claude-work` as "work". A project picks one with `account = "work"` in `.metal/project.toml`.
 3. **Known gaps, in order:**
    - Roles: Planner and Reviewer each ran once through the driver (eighth session). The prompt changes made after the live runs (one plain command per Bash call for Developer and Tester, no re-check of a clear result for Master, no dictated shell commands for Leader) were not run again. The allow lists cover cargo, bun, npm, go and pytest only; a Python project without pytest asks for every `python3` call.
    - The Registry screen does not show where a server comes from, so the built-in `chrome-devtools` appears without explanation; add a "Built-in" source label to the detail pane.
    - Closed runs in the tree: two stopped Masters are both named "Master" and differ only by their children; add the start time or the first message. The chevron is small. Newest-first order inside a group was built after the last look at the window.
-   - Agents from earlier runs are not listed when the app starts again (resume belongs to M6).
    - Clipping of long inline code in Activity rows and truncation of a long Tools line were built but no run produced text long enough to show them.
    - The sidebar has only Agents and Inbox; the other screens of the design come with their milestones.
    - Timeline and Settings leave out what has nothing behind it yet: the link to the graph, the "wait cycles refused" count, Mac notifications, and changing the default account (shown as text).
@@ -245,6 +244,19 @@ Checks: `cargo build -p metal-app`, `cargo test -p metal-app -p metal-protocol`,
   - Fixed after that look, not seen again: a workflow step whose child runs are paused reads "Paused"; a paused run shows only the "Paused" tag; Add step, Pause run and Stop run sit in one group; the form's prompt label for a workflow step is "Extra input for the workflow (optional)"; the item index has a fixed width.
   - Not seen: Resume of a paused parent with a child (the click hit Stop; unit tests only); children under a run while it is still running with `for_each`; a failed child. Not exercised at all: a child created while its parent step is paused; the nesting limit live.
 - M5 is done. What the survey listed and is still missing: Mac notifications (with the Timeline and Settings leftovers in "Known gaps") shown under their parent run (they would also allow a chain of steps per item).
+
+## M6 progress
+
+- Part 1, done on 2026-12-07 (tenth session): restart and resume of agents.
+  - Status `interrupted`: an agent that was open when the sidecar ended (shutdown or crash) has no live session and can be resumed or stopped. `AgentInfo` has `run` and `createdAt`.
+  - Ids carry the run number: `a7.1`, `ap7.1`, `q7.1`, `h7.1`. Rows stored before the change are presented as `a<run>.<n>` through one mapping in `store.ts` (`presentAgentId`); old rows are not rewritten. Messages loaded at start are renumbered 0, 1, 2… and new ones continue after them.
+  - At `openProject` the sidecar loads the agents of the 20 most recent runs that have any and the 500 most recent messages. Events of an earlier agent are read from the store by `agent.events`; the app asks for them the first time an agent's detail opens. Open approvals and questions are not restored (they are cancelled at shutdown), nor are "always for role" rules, the account pause override and the question budgets.
+  - Resume: `agent.resume`, `agent.send` or `master.send` on an interrupted agent reopens it with the SDK option `resume` and its stored session id, through the MCP hold, the cap and the queue, together with its interrupted descendants. An agent that never opened a session starts fresh with its task; a Master that never opened one goes back to idle. A child result that arrives while the parent is still interrupted is stored and delivered on the parent's resume. The first message says the app was restarted, that a running command was cut off and should be run again if its result is needed, and adds the `wait_agent` hint when children are open. `master.send` starts a new Master only when the newest one is closed.
+  - A stored agent whose role or account is gone is listed as `error` with the reason. An interrupted agent keeps its worktree in use (merge and remove are refused until it is stopped) and its tasks keep their owner.
+  - App: group "Interrupted" above the closed groups, expanded; "Interrupted when the app closed." with Resume and Stop in the detail; the note above the Master chat input; "· N interrupted" in the toolbar; the creation time after the name of top-level rows in the groups.
+  - Driver: `--resume <agentId>`, and a listing of the interrupted agents at start.
+  - Verified live through the driver (cheapest model): an Explorer cut off in the middle of a command and its Master both came back interrupted, `--resume` of the Master resumed both with their ids and sessions, the result reached Master. Seen in the window (dark): the group, the detail, the chat note, Resume from the window, a quit with an approval pending (both agents interrupted after reopening, Inbox empty), Stop on an interrupted Master (it and its interrupted child went to Stopped), no processes left after Cmd-Q.
+  - Not exercised live: the reworded first message (changed after the driver run; unit tests only), a resume that queues under a full cap or is held for an MCP server, a kept child result delivered to a parent resumed later, resume by sending a message, a crash (kill -9) in place of a clean quit, an agent with a worktree, rows stored before the id change, light appearance.
 
 ## Decisions from the survey
 
