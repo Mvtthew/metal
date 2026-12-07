@@ -7,7 +7,7 @@ effort: high
 account: inherit
 tools: [Read, Grep, Glob]
 allowed_tools: [Read, Grep, Glob]
-metal_tools: [spawn_agent, agent_status, report_result, ask_parent, ask_agent, reply, wait_agent, memory_read, memory_write, memory_search, task_list, task_update, task_create]
+metal_tools: [spawn_agent, agent_status, report_result, ask_parent, ask_agent, reply, wait_agent, memory_read, memory_write, memory_search, artifact_put, artifact_get, artifact_list, task_list, task_update, task_create]
 setting_sources: [project]
 can_spawn: [explorer, planner, developer, reviewer, tester, websearch]
 isolation: shared

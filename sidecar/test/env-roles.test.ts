@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { buildEnv, isBillingVariable, loadAccounts } from "../src/env";
-import { Event, Request, Response } from "../src/protocol";
+import { Event, Request, Response, Snapshot } from "../src/protocol";
 import { builtinRolesDir, loadRoles, parseRole } from "../src/roles";
 
 describe("buildEnv", () => {
@@ -126,6 +126,9 @@ test("every protocol fixture parses", () => {
     const parsed = schema.safeParse(value);
     if (!parsed.success) throw new Error(`${f}: ${parsed.error.message}`);
   }
+  for (const f of ["event.artifacts_updated.json", "event.message_logged_artifact.json", "request.artifact_read.json", "response.artifact_read.json"]) expect(files, f).toContain(f);
+  const snapshot = JSON.parse(readFileSync(join(dir, "response.snapshot.json"), "utf8"));
+  expect(Snapshot.parse(snapshot.result).artifacts.length).toBeGreaterThan(0);
 });
 
 describe("default roles for notes, tasks and worktrees", () => {
@@ -135,6 +138,10 @@ describe("default roles for notes, tasks and worktrees", () => {
       for (const t of ["memory_read", "memory_write", "memory_search", "task_list", "task_update"]) expect(role.metalTools as string[], `${role.name} ${t}`).toContain(t);
       expect(role.metalTools.includes("task_create" as never), role.name).toBe(["master", "leader", "planner"].includes(role.name));
     }
+  });
+  test("every role has the three artifact tools", () => {
+    for (const role of roles.values()) for (const t of ["artifact_put", "artifact_get", "artifact_list"]) expect(role.metalTools as string[], `${role.name} ${t}`).toContain(t);
+    for (const name of ["planner", "explorer"]) expect(roles.get(name)!.prompt, name).toContain("artifact_put");
   });
   test("developer works in a worktree and may use the git commands it needs; the others do not", () => {
     const dev = roles.get("developer")!;

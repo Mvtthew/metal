@@ -1,11 +1,11 @@
-//! The Memory screen: shared and role notes, the task board and the worktrees of the Developers.
+//! The Memory screen: shared and role notes, the task board, artifacts and the worktrees of the Developers.
 //! The pure parts come first and are unit tested.
 
 use std::collections::HashMap;
 
 use super::*;
 use gpui_kit::component::input::{Textarea, TextareaState};
-use proto::{Access, Note, NoteScope, Task, TaskStatus, Worktree, WorktreeState};
+use proto::{Access, Artifact, ArtifactKind, Note, NoteScope, Task, TaskStatus, Worktree, WorktreeState};
 
 /// Most cards the Done column lists; the rest is counted.
 const MAX_DONE: usize = 20;
@@ -17,17 +17,19 @@ pub enum Tab {
     Shared,
     Role,
     Tasks,
+    Artifacts,
     Worktrees,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 4] = [Tab::Shared, Tab::Role, Tab::Tasks, Tab::Worktrees];
+    pub const ALL: [Tab; 5] = [Tab::Shared, Tab::Role, Tab::Tasks, Tab::Artifacts, Tab::Worktrees];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Shared => "Shared notes",
             Self::Role => "Role memory",
             Self::Tasks => "Tasks",
+            Self::Artifacts => "Artifacts",
             Self::Worktrees => "Worktrees",
         }
     }
@@ -37,15 +39,15 @@ impl Tab {
         match self {
             Self::Shared => Some(NoteScope::Shared),
             Self::Role => Some(NoteScope::Role),
-            Self::Tasks | Self::Worktrees => None,
+            Self::Tasks | Self::Artifacts | Self::Worktrees => None,
         }
     }
 }
 
 /// How many items each tab has, in the order of [`Tab::ALL`].
-pub fn tab_counts(notes: &[Note], tasks: &[Task], worktrees: &[Worktree]) -> [usize; 4] {
+pub fn tab_counts(notes: &[Note], tasks: &[Task], artifacts: &[Artifact], worktrees: &[Worktree]) -> [usize; 5] {
     let in_scope = |scope| notes.iter().filter(|n| n.scope == scope).count();
-    [in_scope(NoteScope::Shared), in_scope(NoteScope::Role), tasks.len(), worktrees.len()]
+    [in_scope(NoteScope::Shared), in_scope(NoteScope::Role), tasks.len(), artifacts.len(), worktrees.len()]
 }
 
 /// Which note is meant: the scope, the role of a role note and the path inside the scope folder.
@@ -103,7 +105,12 @@ pub fn time_label(time: &str, now: i64) -> String {
 
 /// The writer with the latest time; the later entry wins a tie.
 pub fn last_writer(note: &Note) -> Option<&Access> {
-    note.writers.iter().enumerate().max_by_key(|(ix, a)| (epoch(&a.time), *ix)).map(|(_, a)| a)
+    newest_access(&note.writers)
+}
+
+/// The entry with the latest time; the later entry wins a tie.
+pub fn newest_access(list: &[Access]) -> Option<&Access> {
+    list.iter().enumerate().max_by_key(|(ix, a)| (epoch(&a.time), *ix)).map(|(_, a)| a)
 }
 
 /// The second line of a list row: "<last writer> · <time> · read by N".
@@ -115,10 +122,10 @@ pub fn note_meta(note: &Note, now: i64) -> String {
     format!("{who} \u{b7} {time} \u{b7} read by {}", note.readers.len())
 }
 
-/// "Developer #1 (14:12), Leader #1 (2 Dec)", or "Nobody yet".
-pub fn access_text(list: &[Access], now: i64) -> String {
+/// "Developer #1 (14:12), Leader #1 (2 Dec)", or `empty` when the list has nobody.
+pub fn access_text(list: &[Access], now: i64, empty: &str) -> String {
     if list.is_empty() {
-        return "Nobody yet".into();
+        return empty.into();
     }
     list.iter().map(|a| format!("{} ({})", a.name, time_label(&a.time, now))).collect::<Vec<_>>().join(", ")
 }
@@ -136,6 +143,76 @@ pub fn empty_notes_text(tab: Tab) -> &'static str {
         Tab::Role => "No role memory yet. Agents write notes here with memory_write; the files live in .metal/memory/roles/<role>/.",
         _ => "No shared notes yet. Agents write notes here with memory_write; the files live in .metal/memory/shared/.",
     }
+}
+
+// ---- artifacts: pure logic -----------------------------------------------------
+
+/// The line under the list, and the second line of the empty state.
+pub const ARTIFACTS_HINT: &str = "Agents pass artifacts by name. The content is not pasted into messages, so a reader's context only grows when it opens one.";
+
+pub const ARTIFACT_TRUNCATED: &str = "Showing the first part only. Open the file in .metal/artifacts to see all of it.";
+
+/// The small tag of a list row; none for a file of no known kind.
+pub fn artifact_tag(kind: ArtifactKind) -> Option<&'static str> {
+    match kind {
+        ArtifactKind::Plan => Some("Plan"),
+        ArtifactKind::Report => Some("Report"),
+        ArtifactKind::Diff => Some("Diff"),
+        ArtifactKind::Other => None,
+    }
+}
+
+/// "812 B", "5.2 KB", "1.4 MB".
+pub fn artifact_size(size: u64) -> String {
+    if size < 1024 {
+        return format!("{size} B");
+    }
+    let mut value = size as f64 / 1024.;
+    for unit in ["KB", "MB"] {
+        // 1023.96 KB would print as "1024.0 KB": it is 1.0 MB.
+        if (value * 10.).round() < 10240. || unit == "MB" {
+            return format!("{value:.1} {unit}");
+        }
+        value /= 1024.;
+    }
+    unreachable!()
+}
+
+/// The artifacts, the most recently changed first; ties keep the order of the list.
+pub fn artifacts_sorted(artifacts: &[Artifact]) -> Vec<&Artifact> {
+    let mut list: Vec<&Artifact> = artifacts.iter().collect();
+    list.sort_by_key(|a| std::cmp::Reverse(epoch(&a.updated_at)));
+    list
+}
+
+/// The second line of a list row: "Made by <newest writer>", or a file somebody added by hand.
+pub fn artifact_meta(artifact: &Artifact) -> String {
+    match newest_access(&artifact.writers) {
+        Some(writer) => format!("Made by {}", writer.name),
+        None => "Added outside Metal".into(),
+    }
+}
+
+/// Whether the body is shown as markdown: the name ends in `.md`.
+pub fn is_markdown(name: &str) -> bool {
+    name.len() >= 3 && name.is_char_boundary(name.len() - 3) && name[name.len() - 3..].eq_ignore_ascii_case(".md")
+}
+
+/// Whether the body of `artifact` must be asked for. `have` is the name and the `updatedAt` the
+/// body on screen (or on its way) was asked for. Only a new name or a new `updatedAt` asks again:
+/// the readers changing, which the user's own read causes, must not.
+pub fn needs_read(have: Option<(&str, &str)>, artifact: &Artifact) -> bool {
+    have != Some((artifact.name.as_str(), artifact.updated_at.as_str()))
+}
+
+/// The chosen artifact while it is still in the list; the selection is cleared when it is gone.
+pub fn kept_selection(chosen: Option<&str>, artifacts: &[Artifact]) -> Option<String> {
+    chosen.filter(|name| artifacts.iter().any(|a| a.name == *name)).map(str::to_string)
+}
+
+/// Most height the body of an artifact may take before it scrolls: 60% of the pane.
+pub fn artifact_body_max_height(window_height: f32) -> f32 {
+    ((window_height - WINDOW_CHROME) * 0.6).max(MIN_VERSION_HEIGHT * 3.)
 }
 
 /// One column of the task board.
@@ -341,6 +418,7 @@ pub fn version_block_max_height(window_height: f32) -> f32 {
 pub enum Call {
     Read { key: NoteKey, updated_at: String },
     Write { key: NoteKey, body: String },
+    ReadArtifact { name: String, updated_at: String },
     Merge { branch: String },
     Remove { branch: String },
 }
@@ -355,6 +433,16 @@ struct Body {
     /// loads.
     loaded_at: Option<String>,
     text: Option<String>,
+    error: Option<String>,
+}
+
+/// The text of the selected artifact, as far as it is known.
+struct ArtifactText {
+    name: String,
+    /// The `updatedAt` of the artifact this text was asked for.
+    updated_at: String,
+    text: Option<String>,
+    truncated: bool,
     error: Option<String>,
 }
 
@@ -382,7 +470,11 @@ pub struct State {
     tab: Tab,
     notes: Vec<Note>,
     tasks: Vec<Task>,
+    artifacts: Vec<Artifact>,
     worktrees: Vec<Worktree>,
+    /// The artifact the user picked, by name; none is shown until one is picked.
+    artifact_selected: Option<String>,
+    artifact_body: Option<ArtifactText>,
     /// The note the user picked; the first of the tab when `None` or gone.
     selected: Option<NoteKey>,
     body: Option<Body>,
@@ -402,7 +494,10 @@ impl Default for State {
             tab: Tab::Shared,
             notes: Vec::new(),
             tasks: Vec::new(),
+            artifacts: Vec::new(),
             worktrees: Vec::new(),
+            artifact_selected: None,
+            artifact_body: None,
             selected: None,
             body: None,
             editor: None,
@@ -414,9 +509,31 @@ impl Default for State {
     }
 }
 
+/// A small rounded tag with the text of a kind.
+fn kind_tag(text: &'static str, fill: Hsla, color: Hsla) -> Div {
+    div().flex_none().whitespace_nowrap().px_2().rounded_full().bg(fill).text_xs().text_color(color).child(text)
+}
+
+/// The panel under a note or an artifact: who wrote it and who read it.
+fn access_panel(written: &'static str, no_writers: &'static str, writers: &[Access], readers: &[Access], now: i64, border: Hsla, muted: Hsla) -> Div {
+    let heading = |text: &'static str| div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(muted).child(text);
+    h_flex()
+        .flex_wrap()
+        .gap_3()
+        .p_3()
+        .rounded_lg()
+        .border_1()
+        .border_color(border)
+        .child(v_flex().flex_1().min_w(px(160.)).child(heading(written)).child(div().text_sm().child(access_text(writers, now, no_writers))))
+        .child(v_flex().flex_1().min_w(px(160.)).child(heading("Read by")).child(div().text_sm().child(access_text(readers, now, "Nobody yet"))))
+}
+
 impl AppView {
-    pub(super) fn apply_memory_snapshot(&mut self, notes: Vec<Note>, tasks: Vec<Task>, worktrees: Vec<Worktree>) {
+    pub(super) fn apply_memory_snapshot(&mut self, notes: Vec<Note>, tasks: Vec<Task>, artifacts: Vec<Artifact>, worktrees: Vec<Worktree>) {
         self.memory.tasks = tasks;
+        // A new sidecar knows nothing of the requests of the old one: ask for the body again.
+        self.memory.artifact_body = None;
+        self.set_artifacts(artifacts);
         self.set_worktrees(worktrees);
         self.set_notes(notes);
     }
@@ -424,6 +541,56 @@ impl AppView {
     pub(super) fn set_notes(&mut self, notes: Vec<Note>) {
         self.memory.notes = notes;
         self.sync_memory_body();
+    }
+
+    pub(super) fn set_artifacts(&mut self, artifacts: Vec<Artifact>) {
+        self.memory.artifacts = artifacts;
+        self.memory.artifact_selected = kept_selection(self.memory.artifact_selected.as_deref(), &self.memory.artifacts);
+        if self.memory.artifact_selected.is_none() {
+            self.memory.artifact_body = None;
+        }
+        self.sync_artifact_body();
+    }
+
+    /// Makes the text on screen belong to the artifact on screen: asks for it when the artifact was
+    /// picked or written again. Nothing is asked while another tab is open; picking the tab asks.
+    fn sync_artifact_body(&mut self) {
+        if self.memory.tab != Tab::Artifacts {
+            return;
+        }
+        let Some(artifact) = self.memory.artifact_selected.as_deref().and_then(|n| self.memory.artifacts.iter().find(|a| a.name == n)) else {
+            return;
+        };
+        let have = self.memory.artifact_body.as_ref().map(|b| (b.name.as_str(), b.updated_at.as_str()));
+        if !needs_read(have, artifact) {
+            return;
+        }
+        let (name, updated_at) = (artifact.name.clone(), artifact.updated_at.clone());
+        // Keep the old text while the new one loads, so the pane does not flash.
+        let (text, truncated) = match self.memory.artifact_body.take().filter(|b| b.name == name) {
+            Some(b) => (b.text, b.truncated),
+            None => (None, false),
+        };
+        let error = match self.request(Command::ArtifactRead { name: name.clone() }) {
+            Some(id) => {
+                self.memory.pending.insert(id, Call::ReadArtifact { name: name.clone(), updated_at: updated_at.clone() });
+                None
+            }
+            None => Some("The sidecar is not running.".to_string()),
+        };
+        self.memory.artifact_body = Some(ArtifactText { name, updated_at, text, truncated, error });
+    }
+
+    fn select_artifact(&mut self, name: String, cx: &mut Context<Self>) {
+        let failed = self.memory.artifact_body.as_ref().is_some_and(|b| b.error.is_some());
+        if self.memory.artifact_selected.as_deref() == Some(name.as_str()) && !failed {
+            return;
+        }
+        self.memory.artifact_selected = Some(name);
+        // Another artifact, or the same one after a failure: start over.
+        self.memory.artifact_body = None;
+        self.sync_artifact_body();
+        cx.notify();
     }
 
     pub(super) fn upsert_task(&mut self, task: Task) {
@@ -506,6 +673,7 @@ impl AppView {
         self.memory.tab = tab;
         self.memory.selected = selected;
         self.sync_memory_body();
+        self.sync_artifact_body();
         if to_worktrees {
             self.refresh_worktrees();
         }
@@ -680,6 +848,19 @@ impl AppView {
                     },
                 }
             }
+            Call::ReadArtifact { name, updated_at } => {
+                if self.memory.artifact_selected.as_deref() != Some(name.as_str()) {
+                    return;
+                }
+                let Some(body) = self.memory.artifact_body.as_mut().filter(|b| b.name == name && b.updated_at == updated_at) else { return };
+                match error {
+                    Some(error) => body.error = Some(error),
+                    None => match serde_json::from_value::<proto::ArtifactBody>(response.result) {
+                        Ok(result) => (body.text, body.truncated, body.error) = (Some(result.body), result.truncated, None),
+                        Err(_) => body.error = Some("The sidecar answered without the text of the artifact.".into()),
+                    },
+                }
+            }
             Call::Write { key, body } => {
                 let Some(editor) = self.memory.editor.as_mut().filter(|e| e.key == key) else { return };
                 if let Some(error) = error {
@@ -711,7 +892,7 @@ impl AppView {
 
     /// The segmented control shown in the toolbar.
     pub(super) fn render_memory_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let counts = tab_counts(&self.memory.notes, &self.memory.tasks, &self.memory.worktrees);
+        let counts = tab_counts(&self.memory.notes, &self.memory.tasks, &self.memory.artifacts, &self.memory.worktrees);
         let items: Vec<AnyElement> = Tab::ALL
             .iter()
             .zip(counts)
@@ -721,13 +902,15 @@ impl AppView {
                     .into_any_element()
             })
             .collect();
-        seg_group(items, cx)
+        // Wraps onto a second line when the title bar is too narrow; a label never breaks inside itself.
+        h_flex().flex_wrap().gap_x_0p5().gap_y_0p5().p_0p5().rounded_lg().bg(cx.theme().secondary).whitespace_nowrap().min_w_0().children(items)
     }
 
     pub(super) fn render_memory(&self, window_width: f32, window_height: f32, cx: &mut Context<Self>) -> AnyElement {
         let content = match self.memory.tab {
             Tab::Shared | Tab::Role => self.render_notes(window_height, cx),
             Tab::Tasks => self.render_tasks(window_width, cx),
+            Tab::Artifacts => self.render_artifacts(window_height, cx),
             Tab::Worktrees => self.render_worktrees(cx),
         };
         div().id("memory").flex_1().min_w_0().h_full().overflow_y_scroll().p_4().child(content).into_any_element()
@@ -913,7 +1096,6 @@ impl AppView {
             _ => div().text_sm().text_color(muted).child("Loading\u{2026}").into_any_element(),
         };
 
-        let heading = |text: &'static str| div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(muted).child(text);
         v_flex()
             .flex_1()
             .min_w(px(260.))
@@ -931,17 +1113,118 @@ impl AppView {
             .when_some(notice, |col, text| col.child(div().text_sm().text_color(warning).child(text)))
             .child(text_block)
             .when_some(editor.and_then(|e| e.error.clone()), |col, error| col.child(div().text_xs().text_color(danger).child(error)))
+            .child(access_panel("Written by", "Nobody yet", &note.writers, &note.readers, now, border, muted))
+    }
+
+    fn render_artifacts(&self, window_height: f32, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let (border, muted, active, hover, secondary) = (theme.border, theme.muted_foreground, theme.list_active, theme.list_hover, theme.secondary);
+        let mono = theme.mono_font_family.clone();
+        let now = resume_time::now_epoch();
+        if self.memory.artifacts.is_empty() {
+            return v_flex()
+                .gap_1()
+                .child(div().font_weight(FontWeight::SEMIBOLD).child("No artifacts yet"))
+                .child(div().text_color(muted).child(ARTIFACTS_HINT))
+                .into_any_element();
+        }
+        let list = artifacts_sorted(&self.memory.artifacts);
+        let selected = self.memory.artifact_selected.as_deref().and_then(|n| list.iter().copied().find(|a| a.name == n));
+
+        let rows: Vec<AnyElement> = list
+            .iter()
+            .enumerate()
+            .map(|(ix, artifact)| {
+                let name = artifact.name.clone();
+                let is_selected = selected.is_some_and(|s| s.name == artifact.name);
+                v_flex()
+                    .id(("artifact-row", ix))
+                    .px_2()
+                    .py_1p5()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .when(is_selected, |d| d.bg(active))
+                    .hover(move |s| s.bg(hover))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(div().flex_1().min_w_0().truncate().text_sm().font_family(mono.clone()).child(artifact.name.clone()))
+                            .when_some(artifact_tag(artifact.kind), |row, tag| row.child(kind_tag(tag, secondary, muted)))
+                            .child(div().flex_none().whitespace_nowrap().text_xs().text_color(muted).child(time_label(&artifact.updated_at, now))),
+                    )
+                    .child(div().truncate().text_xs().text_color(muted).child(artifact_meta(artifact)))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.select_artifact(name.clone(), cx)))
+                    .into_any_element()
+            })
+            .collect();
+
+        let list_card = v_flex()
+            .w(px(260.))
+            .flex_none()
+            .p_1()
+            .rounded_lg()
+            .border_1()
+            .border_color(border)
+            .child(div().px_2().py_1p5().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(muted).child("Handed between agents by name"))
+            .children(rows)
+            .child(div().px_2().py_1p5().text_xs().text_color(muted).child(ARTIFACTS_HINT));
+
+        let detail = match selected {
+            Some(artifact) => self.render_artifact_detail(artifact, now, window_height, cx).into_any_element(),
+            None => div().flex_1().min_w(px(260.)).text_color(muted).child("Pick an artifact to read it.").into_any_element(),
+        };
+        h_flex().flex_wrap().items_start().gap_4().child(list_card).child(detail).into_any_element()
+    }
+
+    fn render_artifact_detail(&self, artifact: &Artifact, now: i64, window_height: f32, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (border, muted, danger, fill) = (theme.border, theme.muted_foreground, theme.danger, theme.secondary);
+        let mono = theme.mono_font_family.clone();
+        let body = self.memory.artifact_body.as_ref().filter(|b| b.name == artifact.name);
+        let shell = |content: AnyElement| {
+            div()
+                .id("artifact-body")
+                .w_full()
+                .max_h(px(artifact_body_max_height(window_height)))
+                .overflow_y_scroll()
+                .p_3()
+                .rounded_lg()
+                .bg(fill)
+                .text_sm()
+                .child(content)
+        };
+        let text_block = match body {
+            Some(ArtifactText { text: Some(text), .. }) if is_markdown(&artifact.name) => shell(
+                TextView::markdown(SharedString::from(format!("artifact-md-{}", artifact.name)), text.clone()).into_any_element(),
+            )
+            .into_any_element(),
+            Some(ArtifactText { text: Some(text), .. }) => {
+                // Plain text keeps its line breaks and its spaces.
+                shell(div().font_family(mono.clone()).child(text.clone()).into_any_element()).into_any_element()
+            }
+            Some(ArtifactText { error: Some(error), .. }) => div().text_sm().text_color(danger).child(error.clone()).into_any_element(),
+            _ => div().text_sm().text_color(muted).child("Loading\u{2026}").into_any_element(),
+        };
+        let truncated = body.is_some_and(|b| b.text.is_some() && b.truncated);
+
+        v_flex()
+            .flex_1()
+            .min_w(px(260.))
+            .gap_3()
             .child(
                 h_flex()
                     .flex_wrap()
-                    .gap_3()
-                    .p_3()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(border)
-                    .child(v_flex().flex_1().min_w(px(160.)).child(heading("Written by")).child(div().text_sm().child(access_text(&note.writers, now))))
-                    .child(v_flex().flex_1().min_w(px(160.)).child(heading("Read by")).child(div().text_sm().child(access_text(&note.readers, now)))),
+                    .gap_2()
+                    .items_center()
+                    .child(div().min_w_0().font_family(mono).font_weight(FontWeight::SEMIBOLD).child(artifact.name.clone()))
+                    
+                    .when_some(artifact_tag(artifact.kind), |row, tag| row.child(kind_tag(tag, fill, muted)))
+                    .child(div().text_xs().text_color(muted).child(artifact_size(artifact.size))),
             )
+            .child(text_block)
+            .when(truncated, |col| col.child(div().text_xs().text_color(muted).child(ARTIFACT_TRUNCATED)))
+            .child(access_panel("Made by", "Added outside Metal", &artifact.writers, &artifact.readers, now, border, muted))
     }
 
     fn render_tasks(&self, window_width: f32, cx: &mut Context<Self>) -> AnyElement {
@@ -1101,10 +1384,11 @@ mod tests {
     // Not `super::*`: that would bring GPUI's `test` macro in and shadow the built-in attribute.
     use super::{
         Decision, Leave, Tab, changed_notice, conflict_heading, decide_leave, discard_prompt, is_unsaved, landing, version_block_max_height, access_text, can_merge, can_remove, changes_text, display_path, empty_notes_text, last_writer, list_title, note_key, note_meta,
+        ARTIFACTS_HINT, artifact_body_max_height, artifact_meta, artifact_size, artifact_tag, artifacts_sorted, is_markdown, kept_selection, needs_read,
         notes_in_tab, owner_line, board_columns_per_row, worktree_detail, removal_warning, selected_note, tab_counts, task_columns, time_label, worktree_footer, worktree_state_label,
     };
     use crate::resume_time::parse_iso;
-    use metal_protocol::{Access, Note, NoteScope, Task, TaskStatus, Worktree, WorktreeState};
+    use metal_protocol::{Access, Artifact, ArtifactKind, Note, NoteScope, Task, TaskStatus, Worktree, WorktreeState};
 
     /// 2026-12-07T15:00:00+01:00
     fn now() -> i64 {
@@ -1183,7 +1467,12 @@ mod tests {
         assert_eq!(shared, ["new.md", "old.md"]);
         assert_eq!(notes_in_tab(&notes, Tab::Role).len(), 1);
         assert!(notes_in_tab(&notes, Tab::Tasks).is_empty());
-        assert_eq!(tab_counts(&notes, &[task(1, TaskStatus::Done, "")], &[]), [2, 1, 1, 0]);
+        assert_eq!(tab_counts(&notes, &[task(1, TaskStatus::Done, "")], &[], &[]), [2, 1, 1, 0, 0]);
+        let artifacts = [artifact("a.md", ArtifactKind::Plan, "2026-12-07T14:01:00.000+01:00"), artifact("b.diff", ArtifactKind::Diff, "2026-12-07T14:20:00.000+01:00")];
+        assert_eq!(tab_counts(&notes, &[], &artifacts, &[worktree(WorktreeState::Dirty, 0, true)]), [2, 1, 0, 2, 1]);
+        // Artifacts sit after Tasks and before Worktrees.
+        let labels: Vec<&str> = Tab::ALL.iter().map(|t| t.label()).collect();
+        assert_eq!(labels, ["Shared notes", "Role memory", "Tasks", "Artifacts", "Worktrees"]);
     }
 
     #[test]
@@ -1215,9 +1504,10 @@ mod tests {
 
     #[test]
     fn access_lists_name_each_with_a_time_or_say_nobody() {
-        assert_eq!(access_text(&[], now()), "Nobody yet");
+        assert_eq!(access_text(&[], now(), "Nobody yet"), "Nobody yet");
+        assert_eq!(access_text(&[], now(), "Added outside Metal"), "Added outside Metal");
         let list = [access("Developer #1", "2026-12-07T14:12:00.000+01:00"), access("Leader #1", "2026-12-06T10:02:00.000+01:00")];
-        assert_eq!(access_text(&list, now()), "Developer #1 (14:12), Leader #1 (6 Dec)");
+        assert_eq!(access_text(&list, now(), "Nobody yet"), "Developer #1 (14:12), Leader #1 (6 Dec)");
     }
 
     #[test]
@@ -1396,5 +1686,107 @@ mod tests {
     fn a_version_block_takes_at_most_forty_percent_of_the_pane() {
         assert_eq!(version_block_max_height(920.), 320.);
         assert_eq!(version_block_max_height(100.), 80.);
+    }
+
+    fn artifact(name: &str, kind: ArtifactKind, updated: &str) -> Artifact {
+        Artifact {
+            name: name.into(),
+            kind,
+            size: 0,
+            created_at: updated.into(),
+            updated_at: updated.into(),
+            writers: vec![],
+            readers: vec![],
+        }
+    }
+
+    #[test]
+    fn artifact_rows_tag_the_kind_and_name_the_newest_writer() {
+        assert_eq!(artifact_tag(ArtifactKind::Plan), Some("Plan"));
+        assert_eq!(artifact_tag(ArtifactKind::Report), Some("Report"));
+        assert_eq!(artifact_tag(ArtifactKind::Diff), Some("Diff"));
+        assert_eq!(artifact_tag(ArtifactKind::Other), None);
+        let mut a = artifact("plan.md", ArtifactKind::Plan, "2026-12-07T14:11:00.000+01:00");
+        assert_eq!(artifact_meta(&a), "Added outside Metal");
+        a.writers = vec![access("Planner #1", "2026-12-07T14:01:00.000+01:00"), access("Planner #2", "2026-12-07T14:11:00.000+01:00")];
+        assert_eq!(artifact_meta(&a), "Made by Planner #2");
+        assert_eq!(time_label(&a.updated_at, now()), "14:11");
+        assert_eq!(time_label("2026-12-02T14:11:00.000+01:00", now()), "2 Dec");
+    }
+
+    #[test]
+    fn artifacts_list_the_most_recently_changed_first() {
+        let list = [
+            artifact("old", ArtifactKind::Other, "2026-12-06T10:00:00.000+01:00"),
+            artifact("new", ArtifactKind::Other, "2026-12-07T14:20:00.000+01:00"),
+        ];
+        let names: Vec<&str> = artifacts_sorted(&list).iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["new", "old"]);
+    }
+
+    #[test]
+    fn sizes_read_in_bytes_kilobytes_and_megabytes() {
+        assert_eq!(artifact_size(0), "0 B");
+        assert_eq!(artifact_size(812), "812 B");
+        assert_eq!(artifact_size(1023), "1023 B");
+        assert_eq!(artifact_size(1024), "1.0 KB");
+        assert_eq!(artifact_size(5310), "5.2 KB");
+        assert_eq!(artifact_size(1024 * 1024 - 1), "1.0 MB");
+        assert_eq!(artifact_size(3 * 1024 * 1024 / 2), "1.5 MB");
+    }
+
+    #[test]
+    fn only_names_ending_in_md_are_markdown() {
+        assert!(is_markdown("plan-v2.md"));
+        assert!(is_markdown("reports/auth-map.MD"));
+        assert!(!is_markdown("dev-1.diff"));
+        assert!(!is_markdown("notes.md.txt"));
+        assert!(!is_markdown("md"));
+        assert!(!is_markdown("\u{e9}.m"));
+    }
+
+    #[test]
+    fn a_body_is_read_again_only_for_a_new_artifact_or_a_new_updated_at() {
+        let mut a = artifact("plan.md", ArtifactKind::Plan, "2026-12-07T14:01:00.000+01:00");
+        // Nothing on screen yet, or another artifact.
+        assert!(needs_read(None, &a));
+        assert!(needs_read(Some(("other.md", "2026-12-07T14:01:00.000+01:00")), &a));
+        // The same version.
+        assert!(!needs_read(Some(("plan.md", "2026-12-07T14:01:00.000+01:00")), &a));
+        // The user's own read adds a reader and makes `artifacts.updated` follow: no new request.
+        a.readers = vec![access("You", "2026-12-07T14:05:00.000+01:00")];
+        assert!(!needs_read(Some(("plan.md", "2026-12-07T14:01:00.000+01:00")), &a));
+        // Written again.
+        a.updated_at = "2026-12-07T14:30:00.000+01:00".into();
+        assert!(needs_read(Some(("plan.md", "2026-12-07T14:01:00.000+01:00")), &a));
+    }
+
+    #[test]
+    fn the_selection_goes_when_the_artifact_leaves_the_list() {
+        let list = [artifact("a.md", ArtifactKind::Plan, ""), artifact("reports/b.md", ArtifactKind::Report, "")];
+        assert_eq!(kept_selection(Some("reports/b.md"), &list).as_deref(), Some("reports/b.md"));
+        assert_eq!(kept_selection(Some("gone.md"), &list), None);
+        assert_eq!(kept_selection(None, &list), None);
+        assert_eq!(kept_selection(Some("a.md"), &[]), None);
+    }
+
+    #[test]
+    fn the_artifact_hint_says_content_is_not_pasted_into_messages() {
+        assert!(ARTIFACTS_HINT.starts_with("Agents pass artifacts by name."));
+        assert!(ARTIFACTS_HINT.contains("only grows when it opens one"));
+    }
+
+    #[test]
+    fn an_artifact_body_takes_at_most_sixty_percent_of_the_pane() {
+        assert!((artifact_body_max_height(920.) - 480.).abs() < 0.01);
+        assert_eq!(artifact_body_max_height(100.), 240.);
+    }
+
+    #[test]
+    fn leaving_for_the_artifacts_tab_asks_when_the_editor_has_unsaved_text() {
+        let a = key("a.md");
+        assert_eq!(decide_leave(&Leave::Tab(Tab::Artifacts), Tab::Shared, Some(&a), true), Decision::Ask);
+        assert_eq!(decide_leave(&Leave::Tab(Tab::Artifacts), Tab::Shared, Some(&a), false), Decision::Now);
+        assert_eq!(landing(&Leave::Tab(Tab::Artifacts), Tab::Shared, Some(a.clone())), (Tab::Artifacts, Some(a)));
     }
 }

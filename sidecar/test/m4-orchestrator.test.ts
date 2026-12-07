@@ -16,7 +16,7 @@ let o: Orchestrator;
 const spies: { mockRestore(): void }[] = [];
 
 const ROLE = (name: string, extra = "") =>
-  `---\nname: ${name}\nmodel: claude-haiku-5-5\ntools: [Read]\nmetal_tools: [report_result, memory_read, memory_write, memory_search, task_create, task_update, task_list]\n${extra}---\nYou are ${name}.\n`;
+  `---\nname: ${name}\nmodel: claude-haiku-5-5\ntools: [Read]\nmetal_tools: [report_result, memory_read, memory_write, memory_search, artifact_put, artifact_get, artifact_list, task_create, task_update, task_list]\n${extra}---\nYou are ${name}.\n`;
 
 async function g(cwd: string, ...args: string[]) {
   const r = await git(cwd, ["-c", "user.name=Test", "-c", "user.email=test@example.com", ...args]);
@@ -180,6 +180,118 @@ test("role memory goes into the first message and counts as read; a shared-notes
   expect(note.readers).toMatchObject([{ name: "Checker #1" }]);
 });
 
+// ---- artifacts -------------------------------------------------------------
+
+test("artifact_put: on disk, tracked, logged as an artifact message, sent as artifacts.updated; the kind is guessed and kept", () => {
+  const snap = o.openProject(project);
+  expect(snap.artifacts).toEqual([]);
+  expect(last("artifacts.updated").artifacts).toEqual([]); // sent once at open
+  const dev = agent("a4", "Dev #1", "dev", "Dev");
+  expect(o.artifactPut(dev, "dev-1.diff", "--- a\n+++ b\n", undefined)).toBe("Saved artifact dev-1.diff (12 bytes). Pass this name to others instead of the content.");
+  expect(readFileSync(join(project, ".metal/artifacts/dev-1.diff"), "utf8")).toBe("--- a\n+++ b\n");
+  const a = last("artifacts.updated").artifacts[0]!;
+  expect(a).toMatchObject({ name: "dev-1.diff", kind: "diff", size: 12 });
+  expect(a.writers).toMatchObject([{ agentId: "a4", name: "Dev #1" }]);
+  expect(a.readers).toEqual([]);
+  expect(o.snapshot().messages.at(-1)).toMatchObject({ fromId: "a4", from: "Dev #1", toId: null, to: "Artifacts", kind: "artifact", text: "dev-1.diff" });
+
+  // A kind given wins; an overwrite without one keeps the stored kind, and by another agent too.
+  o.artifactPut(dev, "reports/x.md", "# X", "report");
+  expect(last("artifacts.updated").artifacts.find((x) => x.name === "reports/x.md")!.kind).toBe("report");
+  const other = agent("a5", "Checker #1", "checker", "Checker");
+  o.artifactPut(other, "reports/x.md", "# X2", undefined);
+  const x = last("artifacts.updated").artifacts.find((n) => n.name === "reports/x.md")!;
+  expect(x.kind).toBe("report");
+  expect(x.writers.map((w) => w.name)).toEqual(["Checker #1", "Dev #1"]);
+  o.artifactPut(other, "reports/x.md", "# X3", "plan");
+  expect(last("artifacts.updated").artifacts.find((n) => n.name === "reports/x.md")!.kind).toBe("plan");
+
+  // Refused: bad names, too large.
+  expect(() => o.artifactPut(dev, "../x.md", "x", undefined)).toThrow();
+  expect(() => o.artifactPut(dev, "big.txt", "a".repeat(1_000_001), undefined)).toThrow(/1 MB/);
+  expect(existsSync(join(project, ".metal/artifacts/big.txt"))).toBe(false);
+});
+
+test("artifact_get pages, records the reader and sends the list; artifact_list names who made it", () => {
+  o.openProject(project);
+  const dev = agent("a4", "Dev #1", "dev", "Dev");
+  const reader = agent("a5", "Checker #1", "checker", "Checker");
+  expect(o.artifactList(reader)).toBe("No artifacts yet.");
+  o.artifactPut(dev, "plan.md", "p".repeat(25_000), "plan");
+  const page = o.artifactGet(reader, "plan.md", undefined, undefined);
+  expect(page.startsWith("p".repeat(20_000) + "\n[5000 more characters remain")).toBe(true);
+  expect(page).toContain("offset 20000");
+  expect(last("artifacts.updated").artifacts[0]!.readers).toMatchObject([{ agentId: "a5", name: "Checker #1" }]);
+  expect(o.artifactGet(reader, "plan.md", 20_000, 100_000)).toBe("p".repeat(5000));
+  expect(o.artifactList(reader)).toMatch(/^plan\.md \| plan \| by Dev #1 \| 25000 bytes \| updated /);
+  expect(() => o.artifactGet(reader, "nope.md", undefined, undefined)).toThrow(/Existing artifacts: plan\.md/);
+  expect(() => o.artifactGet(reader, "../x", undefined, undefined)).toThrow();
+});
+
+test("the user's artifact.read is a read by You, cut at 200 000 characters", () => {
+  o.openProject(project);
+  const dev = agent("a4", "Dev #1", "dev", "Dev");
+  o.artifactPut(dev, "a.md", "# A\n", undefined);
+  const before = events.filter((e) => e.event === "artifacts.updated").length;
+  expect(o.artifactReadRequest("a.md")).toEqual({ body: "# A\n", truncated: false });
+  expect(events.filter((e) => e.event === "artifacts.updated").length).toBe(before + 1);
+  expect(last("artifacts.updated").artifacts[0]!.readers).toMatchObject([{ agentId: null, name: "You" }]);
+  writeFileSync(join(project, ".metal/artifacts/long.txt"), "x".repeat(200_001));
+  const r = o.artifactReadRequest("long.txt");
+  expect(r.truncated).toBe(true);
+  expect(r.body).toHaveLength(200_000);
+  expect(() => o.artifactReadRequest("missing.md")).toThrow(/no artifact/);
+});
+
+test("hand-made files are listed without writers; deleted ones drop out; earlier runs keep their accesses", () => {
+  o.openProject(project);
+  const dev = agent("a4", "Dev #1", "dev", "Dev");
+  o.artifactPut(dev, "kept.md", "# K", undefined);
+  o.artifactPut(dev, "gone.md", "# G", undefined);
+  o.shutdown();
+  writeFileSync(join(project, ".metal/artifacts/by-hand.patch"), "x");
+  rmSync(join(project, ".metal/artifacts/gone.md"));
+  o = makeOrchestrator();
+  const list = o.openProject(project).artifacts;
+  expect(list.map((a) => a.name).sort()).toEqual(["by-hand.patch", "kept.md"]);
+  expect(list.find((a) => a.name === "by-hand.patch")).toMatchObject({ kind: "diff", writers: [] });
+  expect(list.find((a) => a.name === "kept.md")!.writers).toMatchObject([{ agentId: null, name: "Dev #1" }]);
+});
+
+test("the artifacts watcher sends outside changes once, and nothing for the sidecar's own writes", async () => {
+  o.openProject(project);
+  await Bun.sleep(50);
+  const count = () => events.filter((e) => e.event === "artifacts.updated").length;
+  const start = count();
+  const file = join(project, ".metal/artifacts/hand.md");
+  writeFileSync(file, "# Hand\n");
+  await Bun.sleep(400);
+  expect(count()).toBe(start + 1);
+  expect(last("artifacts.updated").artifacts.map((a) => a.name)).toEqual(["hand.md"]);
+  o.artifactPut(agent("a4", "Dev #1", "dev", "Dev"), "own.md", "x", undefined);
+  await Bun.sleep(400);
+  expect(count()).toBe(start + 2);
+  rmSync(file);
+  await Bun.sleep(400);
+  expect(count()).toBe(start + 3);
+  expect(last("artifacts.updated").artifacts.map((a) => a.name)).toEqual(["own.md"]);
+  o.shutdown();
+  const n = events.length;
+  writeFileSync(join(project, ".metal/artifacts/late.md"), "x");
+  await Bun.sleep(200);
+  expect(events.length).toBe(n);
+});
+
+test("the first message says how many artifacts exist, when the role has artifact_list", async () => {
+  o.openProject(project);
+  await o.spawnChild(boss(), "checker", "first"); // none yet
+  expect(started[0]!.message).not.toContain("artifact");
+  o.artifactPut(agent("a4", "Dev #1", "dev", "Dev"), "a.md", "x", undefined);
+  o.artifactPut(agent("a4", "Dev #1", "dev", "Dev"), "b.md", "x", undefined);
+  await o.spawnChild(boss(), "checker", "second");
+  expect(started[1]!.message).toContain("2 artifacts exist; artifact_list shows them.");
+});
+
 // ---- tasks -----------------------------------------------------------------
 
 test("tasks: create, update, list, events, owner rules and persistence across runs", async () => {
@@ -338,7 +450,10 @@ test("the memory, task and worktree tools are registered per role and call the h
   const master = await o.spawnChild(boss(), "dev", "x");
   const registered = (s: AgentSession) => ((s as any).metalServer().instance as any)._registeredTools as Record<string, { handler: (a: any, x: any) => Promise<any>; annotations?: any }>;
   const tools = registered(master);
-  expect(Object.keys(tools).sort()).toEqual(["memory_read", "memory_search", "memory_write", "report_result", "task_create", "task_list", "task_update"]);
+  expect(Object.keys(tools).sort()).toEqual(["artifact_get", "artifact_list", "artifact_put", "memory_read", "memory_search", "memory_write", "report_result", "task_create", "task_list", "task_update"]);
+  expect(tools.artifact_get!.annotations?.readOnlyHint).toBe(true);
+  expect(tools.artifact_list!.annotations?.readOnlyHint).toBe(true);
+  expect(tools.artifact_put!.annotations?.readOnlyHint).toBeUndefined();
   expect(tools.memory_read!.annotations?.readOnlyHint).toBe(true);
   expect(tools.memory_search!.annotations?.readOnlyHint).toBe(true);
   expect(tools.task_list!.annotations?.readOnlyHint).toBe(true);
@@ -351,6 +466,14 @@ test("the memory, task and worktree tools are registered per role and call the h
   const bad = await tools.memory_read!.handler({ scope: "shared", path: "../x.md" }, {});
   expect(bad.isError).toBe(true);
   expect(text(bad)).toContain("memory_read failed");
+  expect(text(await tools.artifact_list!.handler({}, {}))).toBe("No artifacts yet.");
+  expect(text(await tools.artifact_put!.handler({ name: "plan.md", content: "# P\nstep one\n", kind: "plan" }, {}))).toBe("Saved artifact plan.md (13 bytes). Pass this name to others instead of the content.");
+  expect(text(await tools.artifact_get!.handler({ name: "plan.md" }, {}))).toContain("step one");
+  expect(text(await tools.artifact_list!.handler({}, {}))).toContain("plan.md | plan | by Dev #1");
+  const noArt = await tools.artifact_get!.handler({ name: "nope.md" }, {});
+  expect(noArt.isError).toBe(true);
+  expect(text(noArt)).toContain("plan.md");
+  expect((await tools.artifact_put!.handler({ name: "../x", content: "x" }, {})).isError).toBe(true);
   expect(text(await tools.task_create!.handler({ title: "t" }, {}))).toBe("Created task #1.");
   expect(text(await tools.task_update!.handler({ id: 1, status: "doing" }, {}))).toContain("owner Dev #1");
   expect(text(await tools.task_list!.handler({}, {}))).toContain("#1 [doing]");

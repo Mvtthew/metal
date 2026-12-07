@@ -274,8 +274,8 @@ export interface AccessRow {
 }
 
 /** One entry per name with its latest time, newest first. */
-export function latestPerName(rows: AccessRow[], currentRun: string): Access[] {
-  const byName = new Map<string, AccessRow>();
+export function latestPerName<R extends Pick<AccessRow, "runId" | "agentId" | "agent" | "at">>(rows: R[], currentRun: string): Access[] {
+  const byName = new Map<string, R>();
   for (const r of rows) {
     const seen = byName.get(r.agent);
     if (!seen || r.at >= seen.at) byName.set(r.agent, r);

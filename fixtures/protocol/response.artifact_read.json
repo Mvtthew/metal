@@ -1,0 +1,8 @@
+{
+  "id": 31,
+  "ok": true,
+  "result": {
+    "body": "# Plan v2\n\n1. Move token storage behind a trait.\n",
+    "truncated": false
+  }
+}

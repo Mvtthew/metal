@@ -3,6 +3,7 @@
 import { Database } from "bun:sqlite";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import type { ArtifactAccessRow, ArtifactRow } from "./artifacts";
 import type { AccessRow } from "./memory";
 import type { AgentEvent, AgentInfo, Approval, Message, Question } from "./protocol";
 import type { StoredTask } from "./tasks";
@@ -35,9 +36,12 @@ export class Store {
       CREATE TABLE IF NOT EXISTS approvals (run_id TEXT NOT NULL, id TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY (run_id, id));
       CREATE TABLE IF NOT EXISTS questions (run_id TEXT NOT NULL, id TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY (run_id, id));
       CREATE TABLE IF NOT EXISTS messages (run_id TEXT NOT NULL, seq INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY (run_id, seq));
-      -- The three below belong to the project, not to one run.
+      -- The ones below belong to the project, not to one run.
       CREATE TABLE IF NOT EXISTS note_access (scope TEXT NOT NULL, role TEXT NOT NULL, path TEXT NOT NULL, kind TEXT NOT NULL, run_id TEXT NOT NULL, agent_id TEXT, agent TEXT NOT NULL, at INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS note_access_note ON note_access (scope, role, path);
+      CREATE TABLE IF NOT EXISTS artifacts (name TEXT PRIMARY KEY, kind TEXT NOT NULL, created_at INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS artifact_access (name TEXT NOT NULL, kind TEXT NOT NULL, run_id TEXT NOT NULL, agent_id TEXT, agent TEXT NOT NULL, at INTEGER NOT NULL);
+      CREATE INDEX IF NOT EXISTS artifact_access_name ON artifact_access (name);
       CREATE TABLE IF NOT EXISTS tasks (id INTEGER PRIMARY KEY, owner_run TEXT, data TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS worktrees (branch TEXT PRIMARY KEY, path TEXT NOT NULL, base TEXT NOT NULL, agent TEXT NOT NULL, run_id TEXT NOT NULL, agent_id TEXT NOT NULL);
     `);
@@ -78,6 +82,36 @@ export class Store {
   allAccess(): AccessRow[] {
     const rows = this.db.query("SELECT scope, role, path, kind, run_id, agent_id, agent, at FROM note_access").all() as any[];
     return rows.map((r) => ({ scope: r.scope, role: r.role === "" ? null : r.role, path: r.path, kind: r.kind, runId: r.run_id, agentId: r.agent_id, agent: r.agent, at: r.at }));
+  }
+
+  /** Creates the index row of an artifact, or changes its kind (the creation time of an existing row stays). */
+  saveArtifact(row: ArtifactRow) {
+    this.db
+      .query("INSERT INTO artifacts (name, kind, created_at) VALUES (?, ?, ?) ON CONFLICT(name) DO UPDATE SET kind = excluded.kind")
+      .run(row.name, row.kind, row.createdAt);
+  }
+
+  allArtifacts(): ArtifactRow[] {
+    const rows = this.db.query("SELECT name, kind, created_at FROM artifacts").all() as any[];
+    return rows.map((r) => ({ name: r.name, kind: r.kind, createdAt: r.created_at }));
+  }
+
+  /** Forgets an artifact whose file is gone: its row and its reads and writes. */
+  deleteArtifact(name: string) {
+    this.db.query("DELETE FROM artifacts WHERE name = ?").run(name);
+    this.db.query("DELETE FROM artifact_access WHERE name = ?").run(name);
+  }
+
+  recordArtifactAccess(row: ArtifactAccessRow) {
+    this.db
+      .query("INSERT INTO artifact_access (name, kind, run_id, agent_id, agent, at) VALUES (?, ?, ?, ?, ?, ?)")
+      .run(row.name, row.kind, row.runId, row.agentId, row.agent, row.at);
+  }
+
+  /** Every recorded read and write of artifacts, of every run. */
+  allArtifactAccess(): ArtifactAccessRow[] {
+    const rows = this.db.query("SELECT name, kind, run_id, agent_id, agent, at FROM artifact_access").all() as any[];
+    return rows.map((r) => ({ name: r.name, kind: r.kind, runId: r.run_id, agentId: r.agent_id, agent: r.agent, at: r.at }));
   }
 
   saveTask(stored: StoredTask) {

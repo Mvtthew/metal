@@ -1,0 +1,7 @@
+{
+  "id": 31,
+  "method": "artifact.read",
+  "params": {
+    "name": "plan-v2.md"
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "event": "message.logged",
+  "message": {
+    "seq": 9,
+    "time": "2026-12-07T14:01:00.000+01:00",
+    "fromId": "a3",
+    "from": "Planner #1",
+    "toId": null,
+    "to": "Artifacts",
+    "kind": "artifact",
+    "text": "plan-v2.md"
+  }
+}

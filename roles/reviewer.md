@@ -7,7 +7,7 @@ effort: high
 account: inherit
 tools: [Read, Grep, Glob, Bash]
 allowed_tools: [Read, Grep, Glob, "Bash(git log)", "Bash(git log *)", "Bash(git status)", "Bash(git status *)", "Bash(git diff)", "Bash(git diff *)", "Bash(git show *)", "Bash(git blame *)", "Bash(ls)", "Bash(ls *)", "Bash(wc *)", "Bash(git branch --show-current)", "Bash(git rev-parse *)", "Bash(git show)", "Bash(cat *)", "Bash(head *)", "Bash(tail *)", "Bash(od *)", "Bash(git rev-list *)", "Bash(git worktree list)"]
-metal_tools: [report_result, ask_parent, memory_read, memory_write, memory_search, task_list, task_update]
+metal_tools: [report_result, ask_parent, memory_read, memory_write, memory_search, artifact_put, artifact_get, artifact_list, task_list, task_update]
 setting_sources: [project]
 can_spawn: []
 isolation: shared

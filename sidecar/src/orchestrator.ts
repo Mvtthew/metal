@@ -1,4 +1,4 @@
-import { localTime, type Hold, type LimitKey, type LimitLayers, type Limits, type Message, type MessageKind, type Note, type NoteScope, type Task, type TaskStatus, type Worktree } from "./protocol";
+import { localTime, type Artifact, type ArtifactKind, type Hold, type LimitKey, type LimitLayers, type Limits, type Message, type MessageKind, type Note, type NoteScope, type Task, type TaskStatus, type Worktree } from "./protocol";
 // Owns one project's run: accounts, roles, the agent tree and the approvals inbox.
 import { query } from "@anthropic-ai/claude-agent-sdk";
 import { existsSync, mkdirSync, readFileSync, statSync, watch, type FSWatcher } from "node:fs";
@@ -33,6 +33,17 @@ import type { AccountState, AgentEvent, AgentInfo, Approval, ApprovalDecision, E
 import { Router, RouterError, USER, type Outcome, type Party, type Resolution, type RoutedQuestion } from "./router";
 import { loadRoles, type Role } from "./roles";
 import { Store } from "./store";
+import {
+  artifactsRoot,
+  buildArtifacts,
+  clipForApp,
+  formatArtifacts,
+  guessKind,
+  pageText,
+  readArtifactText,
+  scanArtifacts,
+  writeArtifact,
+} from "./artifacts";
 import { buildNotes, formatSearch, memoryRoot, noteConflict, readNote, resolveNote, scanNotes, scanScope, searchNotes, startMemory, validateRoleName, writeNote, type AccessRow, type NoteConflict } from "./memory";
 import { TaskBoard, formatTasks, type Person } from "./tasks";
 import { WorktreeManager, hasCommit } from "./worktree";
@@ -126,6 +137,10 @@ export class Orchestrator implements AgentHost {
   private notesJson: string | null = null;
   private notesWatcher: FSWatcher | null = null;
   private notesDebounce: ReturnType<typeof setTimeout> | null = null;
+  /** The artifacts last sent to the app (as JSON), so a change on disk that is already known sends nothing. */
+  private artifactsJson: string | null = null;
+  private artifactsWatcher: FSWatcher | null = null;
+  private artifactsDebounce: ReturnType<typeof setTimeout> | null = null;
   private closed = false;
   private initialCheck: ReturnType<typeof setTimeout> | null = null;
 
@@ -210,6 +225,9 @@ export class Orchestrator implements AgentHost {
     this.notesJson = JSON.stringify(snapshot.notes);
     this.emit({ event: "memory.updated", notes: snapshot.notes });
     this.watchNotes();
+    this.artifactsJson = JSON.stringify(snapshot.artifacts);
+    this.emit({ event: "artifacts.updated", artifacts: snapshot.artifacts });
+    this.watchArtifacts();
     // Worktrees of earlier runs: drop what is gone, remove clean leftovers, then send the list.
     this.reconciling = this.worktrees
       .reconcile()
@@ -246,6 +264,7 @@ export class Orchestrator implements AgentHost {
       mcp: this.mcp.list(),
       holds: this.holds.map((h) => ({ ...h })),
       notes: this.project ? this.notes() : [],
+      artifacts: this.project ? this.artifacts() : [],
       tasks: this.board?.list() ?? [],
       worktrees: this.worktreeList.map((w) => ({ ...w })),
     };
@@ -362,6 +381,7 @@ export class Orchestrator implements AgentHost {
     if (this.worktreePoll) clearInterval(this.worktreePoll);
     this.worktreePoll = null;
     this.stopWatchingNotes();
+    this.stopWatchingArtifacts();
     this.mcp.shutdown();
     this.router.dispose();
     for (const agent of this.agents.values()) if (agent.isOpen) agent.stop("the app is closing");
@@ -929,6 +949,117 @@ export class Orchestrator implements AgentHost {
     }
   }
 
+  // ---- artifacts -----------------------------------------------------------
+
+  /** The wire list. Index rows of files that are gone are forgotten. */
+  private artifacts(): Artifact[] {
+    const files = scanArtifacts(this.project!);
+    const rows = this.store?.allArtifacts() ?? [];
+    const present = new Set(files.map((f) => f.name));
+    for (const row of rows) if (!present.has(row.name)) this.store?.deleteArtifact(row.name);
+    return buildArtifacts(files, rows, this.store?.allArtifactAccess() ?? [], this.store?.runId ?? "");
+  }
+
+  private emitArtifacts() {
+    if (!this.project) return;
+    const artifacts = this.artifacts();
+    this.artifactsJson = JSON.stringify(artifacts);
+    this.emit({ event: "artifacts.updated", artifacts });
+  }
+
+  /** Watches the artifacts folder, so a file made, changed or deleted by hand shows without a restart. */
+  private watchArtifacts() {
+    if (this.artifactsWatcher || !this.project) return;
+    const root = artifactsRoot(this.project);
+    try {
+      mkdirSync(root, { recursive: true });
+      this.artifactsWatcher = watch(root, { recursive: true }, () => {
+        if (this.artifactsDebounce) clearTimeout(this.artifactsDebounce);
+        this.artifactsDebounce = setTimeout(() => {
+          this.artifactsDebounce = null;
+          this.artifactsChangedOnDisk();
+        }, this.opts.watch?.notesDebounceMs ?? 300);
+      });
+      this.artifactsWatcher.on("error", (e) => this.emit({ event: "log", level: "warn", message: `artifacts folder not watched any more: ${(e as Error).message}` }));
+    } catch (e) {
+      this.emit({ event: "log", level: "warn", message: `artifacts folder not watched: ${(e as Error).message}` });
+    }
+  }
+
+  private stopWatchingArtifacts() {
+    if (this.artifactsDebounce) clearTimeout(this.artifactsDebounce);
+    this.artifactsDebounce = null;
+    try {
+      this.artifactsWatcher?.close();
+    } catch {
+      // already closed
+    }
+    this.artifactsWatcher = null;
+  }
+
+  /** Rebuilds the list and sends it only when it differs from the last one sent. */
+  private artifactsChangedOnDisk() {
+    if (this.closed || !this.project) return;
+    let artifacts: Artifact[];
+    try {
+      artifacts = this.artifacts();
+    } catch (e) {
+      this.emit({ event: "log", level: "warn", message: `artifacts not listed: ${(e as Error).message}` });
+      return;
+    }
+    const json = JSON.stringify(artifacts);
+    if (json === this.artifactsJson) return;
+    this.artifactsJson = json;
+    this.emit({ event: "artifacts.updated", artifacts });
+  }
+
+  private recordArtifactAccess(name: string, kind: "read" | "write", who: Person) {
+    this.store?.recordArtifactAccess({ name, kind, runId: this.store.runId, agentId: who.id, agent: who.name, at: Date.now() });
+  }
+
+  artifactPut(agent: AgentSession, name: string, content: string, kind: ArtifactKind | undefined): string {
+    const project = this.requireProject();
+    const existing = this.store?.allArtifacts().find((r) => r.name === name);
+    const written = writeArtifact(project, name, content);
+    // Without a kind an artifact keeps the one it has; a new one is guessed from its name.
+    this.store?.saveArtifact({ name, kind: kind ?? existing?.kind ?? guessKind(name), createdAt: existing?.createdAt ?? written.createdMs });
+    this.recordArtifactAccess(name, "write", { id: agent.info.id, name: agent.info.name });
+    this.logMessage(agent, { id: null, name: "Artifacts" }, "artifact", name);
+    this.emitArtifacts();
+    return `Saved artifact ${name} (${written.size} bytes). Pass this name to others instead of the content.`;
+  }
+
+  artifactGet(agent: AgentSession, name: string, offset: number | undefined, limit: number | undefined): string {
+    const text = readArtifactText(this.requireProject(), name);
+    const page = pageText(text, offset ?? 0, limit ?? undefined);
+    this.recordArtifactAccess(name, "read", { id: agent.info.id, name: agent.info.name });
+    this.emitArtifacts();
+    return page;
+  }
+
+  artifactList(_agent: AgentSession): string {
+    return formatArtifacts(this.artifacts());
+  }
+
+  /** The user opens an artifact in the app: a read by "You". */
+  artifactReadRequest(name: string): { body: string; truncated: boolean } {
+    const result = clipForApp(readArtifactText(this.requireProject(), name));
+    this.recordArtifactAccess(name, "read", YOU);
+    this.emitArtifacts();
+    return result;
+  }
+
+  /** One line for the first message when artifacts exist and the role can list them. */
+  private addArtifactsToStart(agent: AgentSession) {
+    if (!this.project || !(agent.role.metalTools as string[]).includes("artifact_list")) return;
+    try {
+      const n = scanArtifacts(this.project).length;
+      if (n > 0) agent.addStartNote(n === 1 ? "1 artifact exists; artifact_list shows it." : `${n} artifacts exist; artifact_list shows them.`);
+    } catch (e) {
+      this.emit({ event: "log", level: "warn", message: `could not count artifacts for ${agent.info.name}: ${(e as Error).message}` });
+    }
+  }
+
   // ---- tasks ---------------------------------------------------------------
 
   /** An owner named by a tool call: an agent id of this run, "me" (the caller) or, where allowed, "none". */
@@ -1007,6 +1138,7 @@ export class Orchestrator implements AgentHost {
 
   private startNow(agent: AgentSession, text: string, from: string) {
     this.addMemoryToStart(agent);
+    this.addArtifactsToStart(agent);
     agent.start(text, from);
   }
 

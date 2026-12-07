@@ -7,7 +7,7 @@ effort: high
 account: inherit
 tools: [Read, Edit, Write, Grep, Glob, Bash]
 allowed_tools: [Read, Grep, Glob, Edit, Write, "Bash(git log)", "Bash(git log *)", "Bash(git status)", "Bash(git status *)", "Bash(git diff)", "Bash(git diff *)", "Bash(git show *)", "Bash(git add *)", "Bash(git commit *)", "Bash(ls)", "Bash(ls *)", "Bash(wc *)", "Bash(cargo build)", "Bash(cargo build *)", "Bash(cargo check)", "Bash(cargo check *)", "Bash(cargo test)", "Bash(cargo test *)", "Bash(cargo fmt)", "Bash(cargo fmt *)", "Bash(cargo clippy)", "Bash(cargo clippy *)", "Bash(bun test)", "Bash(bun test *)", "Bash(bunx tsc)", "Bash(bunx tsc *)", "Bash(npm test)", "Bash(npm test *)", "Bash(npx tsc)", "Bash(npx tsc *)", "Bash(go build)", "Bash(go build *)", "Bash(go test)", "Bash(go test *)", "Bash(go vet)", "Bash(go vet *)", "Bash(pytest)", "Bash(pytest *)", "Bash(git branch --show-current)", "Bash(git rev-parse *)", "Bash(git show)", "Bash(cat *)", "Bash(head *)", "Bash(tail *)", "Bash(od *)", "Bash(git rev-list *)", "Bash(git worktree list)"]
-metal_tools: [report_result, ask_parent, reply, memory_read, memory_write, memory_search, task_list, task_update]
+metal_tools: [report_result, ask_parent, reply, memory_read, memory_write, memory_search, artifact_put, artifact_get, artifact_list, task_list, task_update]
 setting_sources: [project]
 can_spawn: []
 isolation: worktree

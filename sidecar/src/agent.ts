@@ -4,7 +4,7 @@ import { createSdkMcpServer, query, tool, type McpServerConfig, type Options, ty
 import { z } from "zod";
 import { buildEnv, type Account } from "./env";
 import { clip, isPreApproved, summarizeCall } from "./permissions";
-import type { AgentEvent, AgentInfo, AgentStatus, EventKind, NoteScope, TaskStatus } from "./protocol";
+import type { AgentEvent, AgentInfo, AgentStatus, ArtifactKind, EventKind, NoteScope, TaskStatus } from "./protocol";
 import type { Role } from "./roles";
 import { unavailableNote } from "./mcp";
 
@@ -70,6 +70,9 @@ export interface AgentHost {
   memoryRead(agent: AgentSession, scope: NoteScope, path: string): string;
   memoryWrite(agent: AgentSession, scope: NoteScope, path: string, content: string): string;
   memorySearch(agent: AgentSession, query: string, scope: NoteScope | undefined): string;
+  artifactPut(agent: AgentSession, name: string, content: string, kind: ArtifactKind | undefined): string;
+  artifactGet(agent: AgentSession, name: string, offset: number | undefined, limit: number | undefined): string;
+  artifactList(agent: AgentSession): string;
   taskCreate(agent: AgentSession, input: { title: string; detail?: string; owner?: string }): string;
   taskUpdate(agent: AgentSession, input: { id: number; status?: TaskStatus; note?: string; owner?: string; title?: string; detail?: string }): string;
   taskList(agent: AgentSession, status: TaskStatus | undefined): string;
@@ -257,7 +260,12 @@ export class AgentSession {
     const options = this.buildOptions();
     this.q = query({ prompt: this.input, options });
     void this.pump(this.q);
-    if (firstMessage !== null) this.send(this.firstMessage(firstMessage), from);
+    if (firstMessage !== null) {
+      const full = this.firstMessage(firstMessage);
+      // The user's own message is shown as typed; the start notes go to the agent only.
+      if (from === "you") this.push(firstMessage, from, full);
+      else this.send(full, from);
+    }
     for (const text of this.held.splice(0)) this.deliver(text);
   }
 
@@ -559,6 +567,46 @@ export class AgentSession {
           "Search the notes (case-insensitive, over path and text). Returns paths, titles and matching lines. An empty query lists every note. Without a scope it searches the shared notes and your role's memory.",
           { query: z.string(), scope: scope },
           (args) => guarded("memory_search", () => this.host.memorySearch(this, args.query, args.scope)),
+          PARALLEL,
+        ),
+      );
+    }
+    if (has("artifact_put")) {
+      tools.push(
+        tool(
+          "artifact_put",
+          "Save a long output (a plan, a report, a diff) as an artifact, a file the whole project can read by name, and pass its name instead of the content in your result and in the tasks and questions you send. Writes the whole file; an artifact with the same name is replaced. Names are relative paths such as plan-auth.md or reports/auth-map.md. Content is at most 1 MB.",
+          {
+            name: z.string().describe("For example plan-v2.md or reports/auth-map.md: letters, digits, . _ - and / between folders"),
+            content: z.string().describe("The whole content"),
+            kind: z.enum(["plan", "report", "diff", "other"]).optional().describe("Defaults to diff for .diff and .patch names, else other; an existing artifact keeps its kind"),
+          },
+          (args) => guarded("artifact_put", () => this.host.artifactPut(this, args.name, args.content, args.kind)),
+        ),
+      );
+    }
+    if (has("artifact_get")) {
+      tools.push(
+        tool(
+          "artifact_get",
+          "Read an artifact that someone handed you by name. Read it only when you need its content; do not copy it into other messages, pass its name. Returns at most 20000 characters at a time; when more remains the result says which offset to ask for next.",
+          {
+            name: z.string(),
+            offset: z.number().int().min(0).optional().describe("Character offset to start at (default 0)"),
+            limit: z.number().int().min(1).optional().describe("Characters to return (default and maximum 20000)"),
+          },
+          (args) => guarded("artifact_get", () => this.host.artifactGet(this, args.name, args.offset, args.limit)),
+          PARALLEL,
+        ),
+      );
+    }
+    if (has("artifact_list")) {
+      tools.push(
+        tool(
+          "artifact_list",
+          "List the project's artifacts (files agents hand to each other by name): name, kind, who saved it last, size and time. Use it to find a name you were not given.",
+          {},
+          () => guarded("artifact_list", () => this.host.artifactList(this)),
           PARALLEL,
         ),
       );

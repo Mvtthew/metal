@@ -7,7 +7,7 @@ effort: medium
 account: inherit
 tools: [WebSearch, WebFetch]
 allowed_tools: [WebSearch, WebFetch]
-metal_tools: [report_result, ask_parent, memory_read, memory_write, memory_search, task_list, task_update]
+metal_tools: [report_result, ask_parent, memory_read, memory_write, memory_search, artifact_put, artifact_get, artifact_list, task_list, task_update]
 setting_sources: []
 can_spawn: []
 isolation: none

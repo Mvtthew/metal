@@ -152,7 +152,7 @@ export type LimitLayers = z.infer<typeof LimitLayers>;
 export const LimitKey = z.enum(["maxDepth", "maxConcurrent", "maxConcurrentByAccount", "fanOutApproval", "pauseAtPercent", "asksPerPair", "askTimeoutMinutes"]);
 export type LimitKey = z.infer<typeof LimitKey>;
 
-export const MessageKind = z.enum(["spawn", "result", "ask", "reply", "you", "memory"]);
+export const MessageKind = z.enum(["spawn", "result", "ask", "reply", "you", "memory", "artifact"]);
 export type MessageKind = z.infer<typeof MessageKind>;
 
 /** One message between the user and agents, or between agents, for the Timeline. */
@@ -256,6 +256,23 @@ export const Note = z.object({
 });
 export type Note = z.infer<typeof Note>;
 
+export const ArtifactKind = z.enum(["plan", "report", "diff", "other"]);
+export type ArtifactKind = z.infer<typeof ArtifactKind>;
+
+/** A file agents hand to each other by name: .metal/artifacts/<name>. */
+export const Artifact = z.object({
+  /** The path relative to .metal/artifacts. */
+  name: z.string(),
+  kind: ArtifactKind,
+  /** Bytes. */
+  size: z.number().int(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+  writers: z.array(Access),
+  readers: z.array(Access),
+});
+export type Artifact = z.infer<typeof Artifact>;
+
 export const TaskStatus = z.enum(["todo", "doing", "blocked", "done"]);
 export type TaskStatus = z.infer<typeof TaskStatus>;
 
@@ -312,6 +329,7 @@ export const Snapshot = z.object({
   notes: z.array(Note),
   tasks: z.array(Task),
   worktrees: z.array(Worktree),
+  artifacts: z.array(Artifact),
 });
 export type Snapshot = z.infer<typeof Snapshot>;
 
@@ -363,6 +381,8 @@ export const Request = z.discriminatedUnion("method", [
    * (nothing is written). A note deleted meanwhile is recreated.
    */
   req("memory.write", z.object({ scope: NoteScope, role: z.string().nullable(), path: z.string(), body: z.string(), baseUpdatedAt: z.string().nullable() })),
+  /** The user opens an artifact. Result: `{ body, truncated }`; the body is cut at 200 000 characters. Counts as a read by "You" and so sends `artifacts.updated`. */
+  req("artifact.read", z.object({ name: z.string() })),
   /** Recomputes the worktree states now and sends `worktrees.updated` when they changed. Result: null. */
   req("worktrees.refresh", z.object({})),
   /** Merges the branch into the project folder (`git merge --no-ff`). Refused while the worktree is active or dirty. Result: null. */
@@ -397,6 +417,8 @@ export const Event = z.discriminatedUnion("event", [
   z.object({ event: z.literal("holds.updated"), holds: z.array(Hold) }),
   /** The whole note list. */
   z.object({ event: z.literal("memory.updated"), notes: z.array(Note) }),
+  /** The whole artifact list. */
+  z.object({ event: z.literal("artifacts.updated"), artifacts: z.array(Artifact) }),
   /** One task, after it was created or changed. */
   z.object({ event: z.literal("task.updated"), task: Task }),
   /** The whole worktree list. */

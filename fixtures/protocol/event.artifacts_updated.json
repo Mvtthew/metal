@@ -1,0 +1,75 @@
+{
+  "event": "artifacts.updated",
+  "artifacts": [
+    {
+      "name": "plan-v2.md",
+      "kind": "plan",
+      "size": 2140,
+      "createdAt": "2026-12-07T13:58:00.000+01:00",
+      "updatedAt": "2026-12-07T14:01:00.000+01:00",
+      "writers": [
+        {
+          "agentId": "a3",
+          "name": "Planner #1",
+          "time": "2026-12-07T14:01:00.000+01:00"
+        }
+      ],
+      "readers": [
+        {
+          "agentId": null,
+          "name": "You",
+          "time": "2026-12-07T14:05:00.000+01:00"
+        },
+        {
+          "agentId": "a4",
+          "name": "Developer #1",
+          "time": "2026-12-07T14:03:00.000+01:00"
+        },
+        {
+          "agentId": "a2",
+          "name": "Leader #1",
+          "time": "2026-12-07T14:02:00.000+01:00"
+        }
+      ]
+    },
+    {
+      "name": "reports/auth-map.md",
+      "kind": "report",
+      "size": 5310,
+      "createdAt": "2026-12-06T10:00:00.000+01:00",
+      "updatedAt": "2026-12-06T10:00:00.000+01:00",
+      "writers": [
+        {
+          "agentId": null,
+          "name": "Explorer #1",
+          "time": "2026-12-06T10:00:00.000+01:00"
+        }
+      ],
+      "readers": []
+    },
+    {
+      "name": "dev-1.diff",
+      "kind": "diff",
+      "size": 812,
+      "createdAt": "2026-12-07T14:20:00.000+01:00",
+      "updatedAt": "2026-12-07T14:20:00.000+01:00",
+      "writers": [
+        {
+          "agentId": "a4",
+          "name": "Developer #1",
+          "time": "2026-12-07T14:20:00.000+01:00"
+        }
+      ],
+      "readers": []
+    },
+    {
+      "name": "notes-by-hand.txt",
+      "kind": "other",
+      "size": 40,
+      "createdAt": "2026-12-07T15:00:00.000+01:00",
+      "updatedAt": "2026-12-07T15:00:00.000+01:00",
+      "writers": [],
+      "readers": []
+    }
+  ]
+}

@@ -49,6 +49,7 @@ let said = false;
 let connected = false;
 let lastMcp = "";
 let lastNotes = "";
+let lastArtifacts = "";
 let mcpChecking = false;
 let finish!: () => void;
 const finished = new Promise<void>((r) => (finish = r));
@@ -126,6 +127,14 @@ function onEvent(e: any) {
         .join("; ");
       if (line !== lastNotes) console.log(`${stamp()} # notes ${e.notes.length}: ${line}`);
       lastNotes = line;
+      break;
+    }
+    case "artifacts.updated": {
+      const line = e.artifacts
+        .map((a: any) => `${a.name} [${a.kind}] (${a.size}B, written by ${a.writers.map((w: any) => w.name).join(", ") || "-"}, read by ${a.readers.map((w: any) => w.name).join(", ") || "-"})`)
+        .join("; ");
+      if (line !== lastArtifacts) console.log(`${stamp()} # artifacts ${e.artifacts.length}: ${line}`);
+      lastArtifacts = line;
       break;
     }
     case "task.updated":

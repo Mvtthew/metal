@@ -52,6 +52,8 @@ async function dispatch(req: Request): Promise<unknown> {
       return orchestrator.memoryReadRequest(req.params.scope, req.params.role, req.params.path);
     case "memory.write":
       return orchestrator.memoryWriteRequest(req.params.scope, req.params.role, req.params.path, req.params.body, req.params.baseUpdatedAt);
+    case "artifact.read":
+      return orchestrator.artifactReadRequest(req.params.name);
     case "worktrees.refresh":
       return orchestrator.worktreesRefresh();
     case "worktree.merge":

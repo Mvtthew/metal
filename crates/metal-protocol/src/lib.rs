@@ -244,6 +244,8 @@ pub enum MessageKind {
     You,
     /// An agent or the user wrote a note; `to` is "Shared notes" or "<Role> memory", `text` the path.
     Memory,
+    /// An agent wrote an artifact; `to` is "Artifacts", `text` the artifact's name.
+    Artifact,
 }
 
 /// One line of the run's message log: who wrote to whom.
@@ -449,6 +451,30 @@ pub struct Note {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum ArtifactKind {
+    Plan,
+    Report,
+    Diff,
+    Other,
+}
+
+/// A file that agents hand to each other by name (`.metal/artifacts/<name>`). The body is not part
+/// of the list; ask for it with `artifact.read`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Artifact {
+    /// Relative to the artifacts folder; may contain slashes.
+    pub name: String,
+    pub kind: ArtifactKind,
+    pub size: u64,
+    pub created_at: String,
+    pub updated_at: String,
+    pub writers: Vec<Access>,
+    pub readers: Vec<Access>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TaskStatus {
     Todo,
     Doing,
@@ -504,6 +530,13 @@ pub struct MemoryBody {
     pub body: String,
 }
 
+/// The answer to `artifact.read`: `truncated` is true when only the first part of the file is in `body`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ArtifactBody {
+    pub body: String,
+    pub truncated: bool,
+}
+
 /// The note as it is now, when it changed after the version a `memory.write` started from.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -540,6 +573,9 @@ pub struct Snapshot {
     pub notes: Vec<Note>,
     pub tasks: Vec<Task>,
     pub worktrees: Vec<Worktree>,
+    /// Absent from a sidecar that predates artifacts.
+    #[serde(default)]
+    pub artifacts: Vec<Artifact>,
 }
 
 /// What the app asks the sidecar to do. Serialized as `{"method": ..., "params": {...}}`;
@@ -605,6 +641,9 @@ pub enum Command {
     /// started from; `None` writes regardless.
     #[serde(rename = "memory.write", rename_all = "camelCase")]
     MemoryWrite { scope: NoteScope, role: Option<String>, path: String, body: String, base_updated_at: Option<String> },
+    /// Reads one artifact; the answer is an [`ArtifactBody`].
+    #[serde(rename = "artifact.read")]
+    ArtifactRead { name: String },
     /// Asks the sidecar to look at the worktrees again; `worktrees.updated` follows if something
     /// changed. The answer is null.
     #[serde(rename = "worktrees.refresh")]
@@ -676,6 +715,9 @@ pub enum Event {
     /// The whole list of notes.
     #[serde(rename = "memory.updated")]
     MemoryUpdated { notes: Vec<Note> },
+    /// The whole list of artifacts.
+    #[serde(rename = "artifacts.updated")]
+    ArtifactsUpdated { artifacts: Vec<Artifact> },
     /// Inserts the task, or replaces the one with the same id.
     #[serde(rename = "task.updated")]
     TaskUpdated { task: Task },
@@ -977,6 +1019,48 @@ mod tests {
         };
         assert_eq!((snapshot.notes.len(), snapshot.tasks.len(), snapshot.worktrees.len()), (2, 1, 2));
         assert_eq!(snapshot.agents[0].branch, None);
+    }
+
+    #[test]
+    fn artifact_shapes_decode() {
+        let Ok(Incoming::Event(Event::ArtifactsUpdated { artifacts })) = parse_line(&by_name("event.artifacts_updated.json"))
+        else {
+            panic!("not artifacts.updated");
+        };
+        assert_eq!(artifacts.len(), 4);
+        assert_eq!((artifacts[0].kind, artifacts[0].size), (ArtifactKind::Plan, 2140));
+        assert_eq!(artifacts[0].readers[0].agent_id, None);
+        assert_eq!(artifacts[2].kind, ArtifactKind::Diff);
+        assert_eq!((artifacts[3].kind, artifacts[3].writers.len()), (ArtifactKind::Other, 0));
+        let expected: serde_json::Value = serde_json::from_str(&by_name("event.artifacts_updated.json")).unwrap();
+        let event = Event::ArtifactsUpdated { artifacts };
+        assert_eq!(serde_json::to_value(&event).unwrap(), expected);
+        let Ok(Incoming::Event(Event::MessageLogged { message })) = parse_line(&by_name("event.message_logged_artifact.json"))
+        else {
+            panic!("not message.logged");
+        };
+        assert_eq!((message.kind, message.text.as_str()), (MessageKind::Artifact, "plan-v2.md"));
+        let Request { command, .. } = serde_json::from_str(&by_name("request.artifact_read.json")).unwrap();
+        assert_eq!(command, Command::ArtifactRead { name: "plan-v2.md".to_string() });
+        let Ok(Incoming::Response(response)) = parse_line(&by_name("response.artifact_read.json")) else {
+            panic!("not a response");
+        };
+        let body: ArtifactBody = serde_json::from_value(response.result).unwrap();
+        assert!(body.body.starts_with("# Plan v2") && !body.truncated);
+        let snapshot: Snapshot = {
+            let Ok(Incoming::Response(r)) = parse_line(&by_name("response.snapshot.json")) else { panic!() };
+            serde_json::from_value(r.result).unwrap()
+        };
+        assert_eq!(snapshot.artifacts.len(), 2);
+    }
+
+    #[test]
+    fn a_snapshot_without_artifacts_still_parses() {
+        let Ok(Incoming::Response(r)) = parse_line(&by_name("response.snapshot.json")) else { panic!() };
+        let mut result = r.result;
+        assert!(result.as_object_mut().unwrap().remove("artifacts").is_some());
+        let snapshot: Snapshot = serde_json::from_value(result).unwrap();
+        assert!(snapshot.artifacts.is_empty());
     }
 
     #[test]

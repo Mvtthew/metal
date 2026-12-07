@@ -8,7 +8,7 @@ account: inherit
 tools: []
 allowed_tools: ["mcp__chrome-devtools__*"]
 mcp_servers: [{name: chrome-devtools, optional: false}]
-metal_tools: [report_result, ask_parent, memory_read, memory_write, memory_search, task_list, task_update]
+metal_tools: [report_result, ask_parent, memory_read, memory_write, memory_search, artifact_put, artifact_get, artifact_list, task_list, task_update]
 setting_sources: []
 can_spawn: []
 isolation: none

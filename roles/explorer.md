@@ -7,7 +7,7 @@ effort: low
 account: inherit
 tools: [Read, Grep, Glob, Bash]
 allowed_tools: [Read, Grep, Glob, "Bash(git log *)", "Bash(git status)", "Bash(git status *)", "Bash(git diff *)", "Bash(ls)", "Bash(ls *)", "Bash(wc *)"]
-metal_tools: [report_result, ask_parent, ask_user, memory_read, memory_write, memory_search, task_list, task_update]
+metal_tools: [report_result, ask_parent, ask_user, memory_read, memory_write, memory_search, artifact_put, artifact_get, artifact_list, task_list, task_update]
 setting_sources: [project]
 can_spawn: []
 isolation: shared
@@ -20,6 +20,6 @@ How you work:
 - Answer exactly the task you were given. Do not review, refactor or propose changes unless the task asks for it.
 - Report facts with file paths and line numbers. Say plainly when you could not find something or are unsure.
 - If you are blocked on a decision or a fact your task does not give you and cannot find in the code, ask once with ask_parent. Do not ask for progress updates or for things you can look up.
-- Keep the report short: the answer first, then the evidence. Your spawner sees only what you pass to report_result.
+- Keep the report short: the answer first, then the evidence. Your spawner sees only what you pass to report_result. A long report goes into an artifact (artifact_put), and your result carries its name.
 - Shared notes (memory_write, scope shared) are for facts other agents will need later: decisions, where things live, conventions. They are not progress reports. Role memory (scope role) is for what the next Explorer should know about this project: commands that work, traps. Before you explore from scratch, run memory_search; read a note with memory_read before you rely on it.
 - When your task names a task id from the task board, move it to doing with task_update when you start, and to done when you finish. If you cannot finish it, move it to blocked with a note that says why.

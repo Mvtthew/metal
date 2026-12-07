@@ -100,7 +100,7 @@ pub struct AppView {
     has_project: bool,
     timeline_filter: timeline::Filter,
     timeline_scroll: ScrollHandle,
-    /// Notes, tasks and worktrees, and what the Memory screen shows of them.
+    /// Notes, tasks, artifacts and worktrees, and what the Memory screen shows of them.
     memory: memory::State,
     /// MCP servers of the registry, with their state per account.
     mcp: Vec<proto::McpServer>,
@@ -285,7 +285,7 @@ impl AppView {
         self.holds = snapshot.holds;
         self.limits = snapshot.limits;
         self.limit_layers = snapshot.limit_layers;
-        self.apply_memory_snapshot(snapshot.notes, snapshot.tasks, snapshot.worktrees);
+        self.apply_memory_snapshot(snapshot.notes, snapshot.tasks, snapshot.artifacts, snapshot.worktrees);
         self.timeline_scroll.scroll_to_bottom();
     }
 
@@ -356,6 +356,7 @@ impl AppView {
             }
             proto::Event::HoldsUpdated { holds } => self.holds = holds,
             proto::Event::MemoryUpdated { notes } => self.set_notes(notes),
+            proto::Event::ArtifactsUpdated { artifacts } => self.set_artifacts(artifacts),
             proto::Event::TaskUpdated { task } => self.upsert_task(task),
             proto::Event::WorktreesUpdated { worktrees } => self.set_worktrees(worktrees),
             proto::Event::Log { level, message } => {
@@ -509,17 +510,23 @@ impl AppView {
             Screen::Inbox => ("Inbox", "Approvals, questions and held spawns".to_string()),
             Screen::Registry => ("Registry", "MCP servers, checked per account".to_string()),
             Screen::Timeline => ("Timeline", "Who wrote to whom in this run".to_string()),
-            Screen::Memory => ("Memory", "Notes, tasks and worktrees of this project".to_string()),
+            Screen::Memory => ("Memory", "Notes, tasks, artifacts and worktrees of this project".to_string()),
             Screen::Settings => ("Settings", "Accounts, usage and limits".to_string()),
         };
-        TitleBar::new().child(
+        // The bar grows past its usual height when the controls do not fit one line and wrap.
+        TitleBar::new().h_auto().min_h(px(34.)).child(
             h_flex()
-                .gap_3()
+                .flex_1()
+                .min_w_0()
+                .flex_wrap()
+                .gap_x_3()
+                .gap_y_1()
+                .py_1()
                 .items_center()
-                .child(div().font_weight(FontWeight::SEMIBOLD).child(self.project_name()))
+                .child(div().flex_shrink_0().whitespace_nowrap().font_weight(FontWeight::SEMIBOLD).child(self.project_name()))
                 .when_some(self.default_account.clone(), |row, account| row.child(Tag::secondary().small().child(account)))
-                .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
-                .child(div().text_xs().text_color(muted).child(subtitle))
+                .child(div().flex_shrink_0().whitespace_nowrap().font_weight(FontWeight::SEMIBOLD).child(title))
+                .child(div().flex_shrink_0().whitespace_nowrap().text_xs().text_color(muted).child(subtitle))
                 .when(self.screen == Screen::Timeline, |row| row.child(self.render_timeline_filter(cx)))
                 .when(self.screen == Screen::Memory, |row| row.child(self.render_memory_tabs(cx)))
                 .when(self.screen == Screen::Settings, |row| row.child(self.render_settings_scope(cx))),
