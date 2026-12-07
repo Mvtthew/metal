@@ -1,0 +1,10 @@
+{
+  "id": 12,
+  "method": "limits.set",
+  "params": {
+    "scope": "project",
+    "key": "maxConcurrentByAccount",
+    "account": "work",
+    "value": 2
+  }
+}

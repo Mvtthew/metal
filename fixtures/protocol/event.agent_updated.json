@@ -1,0 +1,25 @@
+{
+  "event": "agent.updated",
+  "agent": {
+    "id": "a2",
+    "parentId": "a1",
+    "role": "explorer",
+    "name": "Explorer #1",
+    "status": "running",
+    "account": "personal",
+    "model": "claude-haiku-5-5",
+    "effort": "low",
+    "cwd": "/work/project",
+    "depth": 1,
+    "task": "Map the auth module.",
+    "now": "Grep: fn login in src",
+    "sessionId": "0b1c",
+    "tools": [
+      "Read",
+      "Grep",
+      "Glob",
+      "Bash",
+      "report_result"
+    ]
+  }
+}

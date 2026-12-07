@@ -1,0 +1,125 @@
+<!--TOOLBAR-->
+<div class="seg" role="group" aria-label="View"><a class="on" href="Main.dc.html">Tree</a><a href="Graph.dc.html">Graph</a></div>
+<button class="btn">Pause run</button>
+<button class="btn">Stop run</button>
+<!--CONTENT-->
+<div style="flex: 1; display: flex; flex-wrap: wrap">
+<section aria-label="Agent tree" style="flex: 1 1 290px; min-width: 0; box-sizing: border-box; border-right: 1px solid var(--line); padding: 12px 6px; display: flex; flex-direction: column; gap: 1px">
+<div style="display: flex; align-items: baseline; gap: 8px; padding: 0 8px 6px"><span style="font-weight: 600">Agents</span><span class="mut sm">10 · 5 running · 1 queued</span></div>
+<sc-for list="{{ agents }}" as="a" hint-placeholder-count="10">
+<button class="row" onClick="{{ a.pick }}" style="padding-left: {{a.pad}}px; background: {{a.bg}}">
+<span style="display: flex; align-items: center; gap: 8px">
+<span class="dot" aria-hidden="true" style="box-sizing: border-box; border: 2px solid {{a.color}}; background: {{a.fill}}"></span>
+<span style="font-weight: 500">{{a.name}}</span>
+<sc-if value="{{ a.personal }}" hint-placeholder-val="{{ false }}"><span class="tag">Personal</span></sc-if>
+<span style="flex: 1"></span>
+<span class="sm" style="color: {{a.color}}">{{a.status}}</span>
+</span>
+<span class="mono mut" style="display: block; font-size: 11px; margin-left: 16px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">{{a.now}}</span>
+</button>
+</sc-for>
+</section>
+<section aria-label="Selected agent" style="flex: 2 1 400px; min-width: 0; display: flex; flex-direction: column">
+<div style="flex: 1; padding: 14px 16px; display: flex; flex-direction: column; gap: 12px">
+<div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px">
+<span style="font-size: 17px; font-weight: 600">{{sel.name}}</span>
+<span class="tag" style="color: {{sel.color}}">{{sel.status}}</span>
+<span style="flex: 1"></span>
+<button class="btn">Interrupt</button>
+<button class="btn">Pause</button>
+<button class="btn">Stop</button>
+</div>
+<div class="card" style="padding: 10px 12px; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px 14px">
+<div><div class="h">Role</div><div>{{sel.roleName}} <a class="sm" href="Roles.dc.html">Edit</a></div></div>
+<div><div class="h">Spawned by</div><div>{{sel.parent}}</div></div>
+<div><div class="h">Account</div><div>{{sel.accountName}}</div></div>
+<div><div class="h">Model</div><div>{{sel.model}} · {{sel.effort}} effort</div></div>
+<div><div class="h">Working folder</div><div class="mono" style="overflow-wrap: anywhere">{{sel.cwd}}</div></div>
+<div><div class="h">Depth</div><div>{{sel.depth}} of 4</div></div>
+</div>
+<div><div class="h" style="margin-bottom: 4px">Tools</div><div style="display: flex; flex-wrap: wrap; gap: 4px"><sc-for list="{{ sel.tools }}" as="t" hint-placeholder-count="6"><span class="tag mono" style="font-size: 11px">{{t}}</span></sc-for></div></div>
+<div><div class="h" style="margin-bottom: 4px">Task</div><div>{{sel.task}}</div></div>
+<div><div class="h" style="margin-bottom: 4px">Activity</div>
+<div class="card" style="padding: 2px 12px">
+<sc-for list="{{ sel.events }}" as="e" hint-placeholder-count="4">
+<div style="display: flex; gap: 10px; align-items: baseline; padding: 6px 0">
+<span class="mono mut" style="font-size: 11px; flex: 0 0 36px">{{e.time}}</span>
+<span class="sm" style="flex: 0 0 50px; color: {{e.color}}">{{e.tag}}</span>
+<span style="min-width: 0; overflow-wrap: anywhere">{{e.text}}</span>
+</div>
+</sc-for>
+</div>
+</div>
+<sc-if value="{{ sel.needsApproval }}" hint-placeholder-val="{{ true }}">
+<div style="background: var(--warnbg); border-radius: 10px; padding: 10px 12px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px">
+<span style="color: var(--warn); font-weight: 600">Waiting for your approval</span>
+<span class="mono">{{sel.approval}}</span>
+<span style="flex: 1"></span>
+<button class="btn pri" onClick="{{ approve }}">Allow once</button>
+<button class="btn" onClick="{{ approve }}">Always for role</button>
+<button class="btn">Deny</button>
+</div>
+</sc-if>
+</div>
+<div style="display: flex; gap: 6px; padding: 10px 16px; border-top: 1px solid var(--line)">
+<label style="flex: 1; display: flex"><span class="sr">Message to this agent</span><input class="inp" style="flex: 1; min-width: 0" placeholder="Message this agent directly" value="{{draft}}" onChange="{{ setDraft }}"></label>
+<button class="btn pri" onClick="{{ send }}">Send</button>
+</div>
+</section>
+</div>
+<!--SCRIPT-->
+agentData() {
+const rd = ['Read', 'Grep', 'Glob'];
+const m = ['ask_parent', 'ask_agent', 'memory_read', 'report_result'];
+return [
+{ id: 'master', name: 'Master', role: 'Master', depth: 0, parent: 'you', status: 'running', account: 'work', model: 'Opus', effort: 'high', cwd: '~/code/acme-api', now: 'waiting on Leader #1', task: 'Coordinate: add OAuth device flow login to the CLI.', tools: ['spawn_agent', 'ask_user', 'workflow_status', 'memory_read', 'task_list'] },
+{ id: 'lead', name: 'Leader #1', role: 'Leader', depth: 1, parent: 'Master', status: 'running', account: 'work', model: 'Opus', effort: 'high', cwd: '~/code/acme-api', now: 'workflow feature-build · step Build', task: 'Run workflow feature-build for the device flow feature.', tools: ['spawn_agent', 'workflow_create', 'workflow_update', 'task_create', 'ask_agent', 'ask_user'] },
+{ id: 'exp', name: 'Explorer #1', role: 'Explorer', depth: 2, parent: 'Leader #1', status: 'done', account: 'work', model: 'Haiku', effort: 'low', cwd: '~/code/acme-api', now: 'reported: auth module map, 14 files', task: 'Map the auth module and the CLI login command.', tools: rd.concat(m) },
+{ id: 'plan', name: 'Planner #1', role: 'Planner', depth: 2, parent: 'Leader #1', status: 'done', account: 'work', model: 'Opus', effort: 'xhigh', cwd: '~/code/acme-api', now: 'artifact plan-v2.md handed to Leader #1', task: 'Write the implementation plan from the Explorer report.', tools: rd.concat(['artifact_put', 'artifact_get']).concat(m) },
+{ id: 'dev1', name: 'Developer #1', role: 'Developer', depth: 2, parent: 'Leader #1', status: 'running', account: 'work', model: 'Opus', effort: 'high', cwd: '.metal/worktrees/dev-1', now: 'Edit src/auth/device.rs', task: 'Implement the device authorization request and polling.', tools: rd.concat(['Edit', 'Write', 'Bash(cargo *)']).concat(m),
+events: [['14:03', 'read', 'artifact plan-v2.md'], ['14:05', 'tool', 'Read src/auth/mod.rs'], ['14:09', 'ask', 'to Developer #2: which error type does the token store return?'], ['14:10', 'reply', 'from Developer #2: StoreError, see src/store/error.rs'], ['14:12', 'tool', 'Edit src/auth/device.rs']] },
+{ id: 'dev2', name: 'Developer #2', role: 'Developer', depth: 2, parent: 'Leader #1', status: 'needs approval', account: 'work', model: 'Opus', effort: 'high', cwd: '.metal/worktrees/dev-2', now: 'Bash: cargo add oauth2', task: 'Store and refresh tokens; wire the login command.', tools: rd.concat(['Edit', 'Write', 'Bash(cargo *)']).concat(m), approval: 'Bash: cargo add oauth2',
+events: [['14:03', 'read', 'artifact plan-v2.md'], ['14:06', 'tool', 'Edit src/store/token.rs'], ['14:10', 'reply', 'to Developer #1: StoreError, see src/store/error.rs'], ['14:11', 'memory', 'wrote shared note decisions/token-storage.md'], ['14:11', 'tool', 'Bash: cargo add oauth2 (not pre-approved for this role)']] },
+{ id: 'test', name: 'Tester #1', role: 'Tester', depth: 2, parent: 'Leader #1', status: 'queued', account: 'work', model: 'Sonnet', effort: 'medium', cwd: '~/code/acme-api', now: 'waits for a slot: Work 3 of 3 running', task: 'Run the test suite on both worktrees after Build.', tools: rd.concat(['Bash(cargo test *)']).concat(m) },
+{ id: 'rev', name: 'Reviewer #1', role: 'Reviewer', depth: 2, parent: 'Leader #1', status: 'not started', account: 'work', model: 'Opus', effort: 'xhigh', cwd: '~/code/acme-api', now: 'starts at step Review', task: 'Review both diffs against the plan.', tools: rd.concat(['Bash(git diff *)']).concat(m) },
+{ id: 'web', name: 'WebSearch #1', role: 'WebSearch', depth: 1, parent: 'Master', status: 'running', account: 'personal', model: 'Sonnet', effort: 'medium', cwd: 'none', now: 'WebFetch rfc-editor.org/rfc/rfc8628', task: 'Summarise RFC 8628 polling rules and error codes.', tools: ['WebSearch', 'WebFetch', 'artifact_put', 'report_result'] },
+{ id: 'chrome', name: 'WebChrome #1', role: 'WebChrome', depth: 1, parent: 'Master', status: 'held', account: 'work', model: 'Sonnet', effort: 'medium', cwd: 'none', now: 'MCP server chrome-devtools needs login', task: 'Check the provider consent screen in the browser.', tools: ['chrome-devtools: 12 tools', 'report_result'] }
+];
+}
+vals() {
+const s = this.state || {};
+const selId = s.sel || 'dev2';
+const ok = s.ok || {};
+const sent = s.sent || {};
+const blue = 'var(--link)', warn = 'var(--warn)', grey = 'var(--mut)';
+const colors = { running: blue, 'needs approval': warn, held: warn, queued: grey, 'not started': grey, done: grey };
+const tagColors = { ask: warn, reply: warn, you: blue };
+const agents = this.agentData().map((a) => {
+const status = ok[a.id] ? 'running' : a.status;
+const ev = (a.events || [['14:02', 'spawn', 'spawned by ' + a.parent], ['14:12', 'now', a.now]]).concat(sent[a.id] || []);
+return Object.assign({}, a, {
+status: status,
+color: colors[status],
+fill: status === 'running' || status === 'needs approval' ? colors[status] : 'transparent',
+personal: a.account === 'personal',
+accountName: a.account === 'personal' ? 'Personal (role override)' : 'Work (project default)',
+roleName: a.role,
+pad: 8 + a.depth * 18,
+bg: a.id === selId ? 'var(--sel)' : 'transparent',
+needsApproval: status === 'needs approval',
+events: ev.map((e) => ({ time: e[0], tag: e[1], text: e[2], color: tagColors[e[1]] || grey })),
+pick: () => this.setState({ sel: a.id, draft: '' })
+});
+});
+return {
+agents: agents,
+sel: agents.find((a) => a.id === selId),
+draft: s.draft || '',
+setDraft: (e) => this.setState({ draft: e.target.value }),
+approve: () => this.setState({ ok: Object.assign({}, ok, { [selId]: true }) }),
+send: () => {
+if (!s.draft) return;
+this.setState({ draft: '', sent: Object.assign({}, sent, { [selId]: (sent[selId] || []).concat([['now', 'you', s.draft]]) }) });
+}
+};
+}

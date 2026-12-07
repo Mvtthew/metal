@@ -1,0 +1,67 @@
+<!--TOOLBAR-->
+<div class="seg" role="group" aria-label="Show"><button class="on">Open {{count}}</button><button>Resolved 3</button></div>
+<!--CONTENT-->
+<div style="flex: 1; display: flex; flex-wrap: wrap; gap: 16px; padding: 16px; align-items: flex-start">
+<section aria-label="Needs you" style="flex: 2 1 420px; min-width: 0; display: flex; flex-direction: column; gap: 10px">
+<div class="mut">The asking agent waits. The others keep working.</div>
+<sc-for list="{{ items }}" as="it" hint-placeholder-count="4">
+<article class="card" style="padding: 12px 14px; display: flex; flex-direction: column; gap: 8px">
+<div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px">
+<span class="tag" style="background: var(--warnbg); color: var(--warn)">{{it.kind}}</span>
+<span style="font-weight: 600">{{it.agent}}</span>
+<span class="mut sm">{{it.path}}</span>
+<span style="flex: 1"></span>
+<span class="mono mut" style="font-size: 11px">{{it.time}}</span>
+</div>
+<div style="font-size: 14px; overflow-wrap: anywhere">{{it.what}}</div>
+<div class="mut">{{it.why}}</div>
+<sc-if value="{{ it.isQuestion }}" hint-placeholder-val="{{ false }}">
+<label style="display: flex"><span class="sr">Your answer</span><input class="inp" style="flex: 1; min-width: 0" placeholder="Type an answer, or pick one below"></label>
+</sc-if>
+<div style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px">
+<button class="btn pri" onClick="{{ it.done }}">{{it.a}}</button>
+<button class="btn" onClick="{{ it.done }}">{{it.b}}</button>
+<button class="btn" onClick="{{ it.done }}">{{it.c}}</button>
+<span style="flex: 1"></span>
+<a href="Main.dc.html">Open agent</a>
+</div>
+</article>
+</sc-for>
+<sc-if value="{{ empty }}" hint-placeholder-val="{{ false }}">
+<div class="card mut" style="padding: 28px; text-align: center">Nothing is waiting for you. Agents that were paused have resumed.</div>
+</sc-if>
+</section>
+<aside style="flex: 1 1 250px; min-width: 0; display: flex; flex-direction: column; gap: 10px">
+<section class="card" style="padding: 12px 14px; display: flex; flex-direction: column; gap: 6px">
+<span class="h">Between agents, nothing for you to do</span>
+<div><span class="mono mut">14:09</span> Developer #1 asked Developer #2 · answered in 40 s</div>
+<div><span class="mono mut">13:57</span> Planner #1 asked Leader #1 · answered in 2 min</div>
+<a href="Timeline.dc.html">Open timeline</a>
+</section>
+<section class="card" style="padding: 12px 14px; display: flex; flex-direction: column; gap: 6px">
+<span class="h">Resolved today</span>
+<div><span class="mono mut">14:02</span> Gate approved: plan for feature-build</div>
+<div><span class="mono mut">13:55</span> Always allowed for Explorer: <span class="mono">Bash(git log *)</span></div>
+<div><span class="mono mut">13:51</span> Denied for Planner #1: <span class="mono">Write docs/plan.md</span></div>
+</section>
+<section class="card" style="padding: 12px 14px; display: flex; flex-direction: column; gap: 6px">
+<span class="h">Why things land here</span>
+<div class="mut">A tool outside the role's pre-approved list, a question addressed to you, a spawn above the fan-out limit, a workflow gate, or an MCP server that needs a login.</div>
+<a href="Settings.dc.html">Change limits and notifications</a>
+</section>
+</aside>
+</div>
+<!--SCRIPT-->
+vals() {
+const gone = (this.state || {}).gone || {};
+const all = [
+{ id: 1, kind: 'Approval', agent: 'Developer #2', path: 'Master › Leader #1 › Developer #2', time: '14:11', what: 'Run: cargo add oauth2', why: 'The Developer role pre-approves cargo build and cargo test, not cargo add.', a: 'Allow once', b: 'Always for role', c: 'Deny' },
+{ id: 2, kind: 'Question', isQuestion: true, agent: 'Leader #1', path: 'Master › Leader #1', time: '14:12', what: 'Should the device code also be shown as a QR code, or text only?', why: 'Leader #1 continues its other steps while it waits.', a: 'Text only', b: 'Text and QR', c: 'Let Master decide' },
+{ id: 3, kind: 'Held spawn', agent: 'WebChrome #1', path: 'Master › WebChrome #1', time: '14:10', what: 'The MCP server chrome-devtools needs a login on the Work account', why: 'Checked before start, so the agent has not begun its task.', a: 'Connect now', b: 'Start without it', c: 'Cancel spawn' },
+{ id: 4, kind: 'Fan-out', agent: 'Leader #1', path: 'Master › Leader #1', time: '14:12', what: 'Wants to spawn 6 Developers at once. The limit without approval is 4.', why: 'Work is at 3 of 3 running, so approved agents join the queue.', a: 'Approve 6', b: 'Approve 4', c: 'Deny' }
+];
+const items = all.filter((x) => !gone[x.id]).map((x) => Object.assign({ isQuestion: false }, x, {
+done: () => this.setState({ gone: Object.assign({}, gone, { [x.id]: true }) })
+}));
+return { items: items, count: items.length, empty: items.length === 0 };
+}

@@ -1,0 +1,7 @@
+{
+  "id": 2,
+  "method": "project.open",
+  "params": {
+    "path": "/work/project"
+  }
+}

@@ -1,0 +1,194 @@
+// Drives the sidecar from the command line, without the app.
+//   bun scripts/drive.ts <project-dir> "<message to Master>" [--approve allow|deny|allow_always] [--say "<agent role>=<text>"] [--answer "<text>"]
+//     [--connect <server>[:<account>]]  send mcp.connect when an agent is first held for that server (account from the hold unless given),
+//                                       then fetch the returned sign-in address, following redirects: this plays the browser against a fake OAuth server
+//     [--secret <server>:<account>:<key>=<value>]  send mcp.secret.set right after the project is open
+//     [--mcp-only]                      do not message Master (use "-" as the message); exit once no server is being checked
+// Prints one line per event and exits when Master is idle again.
+import { resolve } from "node:path";
+
+const [projectArg, message, ...rest] = process.argv.slice(2);
+if (!projectArg || !message) {
+  console.error('usage: bun scripts/drive.ts <project-dir> "<message>" [--approve allow|deny|allow_always]');
+  process.exit(2);
+}
+const flag = (name: string) => {
+  const i = rest.indexOf(name);
+  return i >= 0 ? rest[i + 1] : undefined;
+};
+const approve = flag("--approve") ?? "allow";
+const answer = flag("--answer"); // answers every question addressed to the user
+const say = flag("--say"); // e.g. "explorer=Also count the lines."
+const connect = flag("--connect"); // e.g. "fake-oauth" or "fake-oauth:personal"
+const secret = flag("--secret"); // e.g. "pg:personal:DATABASE_URL=postgres://x"
+const mcpOnly = rest.includes("--mcp-only");
+
+const child = Bun.spawn(["bun", resolve(import.meta.dir, "..", "src", "main.ts")], {
+  stdin: "pipe",
+  stdout: "pipe",
+  stderr: "inherit",
+  env: process.env,
+});
+
+let nextId = 1;
+const waiting = new Map<number, (r: any) => void>();
+function call(method: string, params: object = {}): Promise<any> {
+  const id = nextId++;
+  child.stdin.write(JSON.stringify({ id, method, params }) + "\n");
+  return new Promise((res) => waiting.set(id, res));
+}
+
+const t0 = Date.now();
+const stamp = () => `${((Date.now() - t0) / 1000).toFixed(1).padStart(6)}s`;
+const names = new Map<string, string>();
+const counts = { agents: 0, approvals: 0, toolCalls: 0, questions: 0 };
+let masterId: string | null = null;
+let said = false;
+let connected = false;
+let lastMcp = "";
+let mcpChecking = false;
+let finish!: () => void;
+const finished = new Promise<void>((r) => (finish = r));
+
+function onEvent(e: any) {
+  switch (e.event) {
+    case "agent.created":
+      counts.agents += 1;
+      names.set(e.agent.id, e.agent.name);
+      console.log(`${stamp()} + ${e.agent.name} [${e.agent.role}, ${e.agent.account}, ${e.agent.model}] parent=${names.get(e.agent.parentId) ?? "-"} ${e.agent.status} - ${e.agent.now}`);
+      break;
+    case "agent.updated":
+      console.log(`${stamp()}   ${e.agent.name}: ${e.agent.status} - ${e.agent.now}`);
+      if (say && !said && e.agent.status === "running" && e.agent.role === say.split("=")[0]) {
+        said = true;
+        void call("agent.send", { agentId: e.agent.id, text: say.slice(say.indexOf("=") + 1) }).then((r) => console.log(`${stamp()}   (sent a message to ${e.agent.name}: ${r.ok ? "ok" : r.error})`));
+      }
+      if (e.agent.id === masterId && (e.agent.status === "idle" || e.agent.status === "error" || e.agent.status === "stopped")) finish();
+      break;
+    case "agent.event": {
+      const x = e.entry;
+      if (x.kind === "tool") counts.toolCalls += 1;
+      const who = names.get(x.agentId) ?? x.agentId;
+      console.log(`${stamp()}   ${who} ${x.kind}${x.from ? ` from ${x.from}` : ""}: ${String(x.text).replace(/\s+/g, " ").slice(0, 220)}`);
+      break;
+    }
+    case "approval.requested":
+      counts.approvals += 1;
+      console.log(`${stamp()} ? approval for ${e.approval.agentName}: ${e.approval.summary} (${e.approval.reason}) -> ${approve}`);
+      void call("approval.resolve", { approvalId: e.approval.id, decision: approve });
+      break;
+    case "approval.resolved":
+      console.log(`${stamp()}   approval ${e.approval.id}: ${e.approval.status}`);
+      break;
+    case "question.asked":
+      counts.questions += 1;
+      console.log(`${stamp()} ? question ${e.question.id} from ${e.question.agentName}: ${e.question.text}${answer !== undefined ? ` -> ${answer}` : " (no --answer given)"}`);
+      if (answer !== undefined) void call("question.answer", { questionId: e.question.id, text: answer });
+      break;
+    case "question.answered":
+      console.log(`${stamp()}   question ${e.question.id}: ${e.question.status}${e.question.answer ? ` "${e.question.answer}"` : ""}`);
+      break;
+    case "account.updated":
+      console.log(
+        `${stamp()} $ account ${e.account.name}: ok=${e.account.ok} plan=${e.account.plan} ${e.account.problem ?? ""} active=${e.account.active} queued=${e.account.queued}${e.account.paused ? ` PAUSED (${e.account.pauseReason})` : ""} usage=${e.account.usage.map((u: any) => `${u.kind} ${u.percent}%`).join(", ")}`,
+      );
+      break;
+    case "message.logged":
+      console.log(`${stamp()}   ${e.message.from} → ${e.message.to} [${e.message.kind}] ${e.message.text}`);
+      break;
+    case "mcp.updated": {
+      mcpChecking = e.servers.some((s: any) => s.connections.some((c: any) => c.state === "checking"));
+      const line = e.servers
+        .map((s: any) => `${s.name}[${s.connections.map((c: any) => `${c.account}=${c.state}${c.missingSecrets.length ? `(lacks ${c.missingSecrets.join(",")})` : ""}`).join(" ")}]`)
+        .join(" ");
+      if (line !== lastMcp) console.log(`${stamp()} # mcp ${line}`);
+      lastMcp = line;
+      break;
+    }
+    case "holds.updated":
+      console.log(`${stamp()} # holds ${e.holds.length ? e.holds.map((h: any) => `${h.id}:${h.agentName}->${h.server}@${h.account} "${h.reason}"`).join("; ") : "none"}`);
+      for (const h of e.holds) {
+        if (!connect || connected) continue;
+        const [server, account] = connect.split(":");
+        if (h.server !== server) continue;
+        connected = true;
+        void connectAndFollow(server!, account ?? h.account);
+      }
+      break;
+    case "log":
+      console.log(`${stamp()} ! ${e.level}: ${e.message}`);
+      break;
+  }
+}
+
+/** mcp.connect, then the browser's part: GET the sign-in address and follow the redirects to the local callback. */
+async function connectAndFollow(server: string, account: string) {
+  const r = await call("mcp.connect", { server, account });
+  if (!r.ok) {
+    console.log(`${stamp()} # connect ${server}@${account} failed: ${r.error}`);
+    return;
+  }
+  console.log(`${stamp()} # connect ${server}@${account}: got a sign-in address, fetching it`);
+  try {
+    const res = await fetch(r.result.authUrl, { redirect: "follow" });
+    console.log(`${stamp()} # sign-in page answered ${res.status}`);
+  } catch (e) {
+    console.log(`${stamp()} # fetching the sign-in address failed: ${(e as Error).message}`);
+  }
+}
+
+(async () => {
+  let buffer = "";
+  const decoder = new TextDecoder();
+  for await (const chunk of child.stdout) {
+    buffer += decoder.decode(chunk, { stream: true });
+    let nl: number;
+    while ((nl = buffer.indexOf("\n")) >= 0) {
+      const line = buffer.slice(0, nl);
+      buffer = buffer.slice(nl + 1);
+      if (!line.trim()) continue;
+      const msg = JSON.parse(line);
+      if ("event" in msg) onEvent(msg);
+      else waiting.get(msg.id)?.(msg);
+    }
+  }
+})();
+
+const opened = await call("project.open", { path: resolve(projectArg) });
+if (!opened.ok) {
+  console.error("project.open failed:", opened.error);
+  process.exit(1);
+}
+console.log(`${stamp()} project ${opened.result.project}, default account ${opened.result.defaultAccount}, roles ${opened.result.roles.map((r: any) => r.name).join(", ")}`);
+if (secret) {
+  const m = secret.match(/^([^:]+):([^:]+):([^=]+)=(.*)$/s);
+  if (!m) {
+    console.error("--secret needs <server>:<account>:<key>=<value>");
+    process.exit(2);
+  }
+  const r = await call("mcp.secret.set", { server: m[1], account: m[2], key: m[3], value: m[4] });
+  console.log(`${stamp()} # secret ${m[1]}@${m[2]} ${m[3]}: ${r.ok ? "stored" : r.error}`);
+}
+if (mcpOnly) {
+  // Wait until the opening check and anything the flags started have finished.
+  await Bun.sleep(1500);
+  while (mcpChecking) await Bun.sleep(300);
+  await Bun.sleep(1500);
+  while (mcpChecking) await Bun.sleep(300);
+  console.log(`${stamp()} done (mcp only)`);
+  child.stdin.end();
+  await child.exited;
+  process.exit(0);
+}
+const sent = await call("master.send", { text: message });
+if (!sent.ok) {
+  console.error("master.send failed:", sent.error);
+  child.kill();
+  process.exit(1);
+}
+masterId = sent.result.id;
+names.set(sent.result.id, sent.result.name);
+await finished;
+console.log(`${stamp()} done: ${JSON.stringify(counts)}`);
+child.stdin.end();
+await child.exited;

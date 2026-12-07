@@ -1,0 +1,8 @@
+{
+  "id": 9,
+  "method": "approval.resolve",
+  "params": {
+    "approvalId": "ap1",
+    "decision": "allow_always"
+  }
+}

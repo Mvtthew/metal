@@ -1,0 +1,8 @@
+{
+  "id": 20,
+  "method": "mcp.check",
+  "params": {
+    "server": null,
+    "account": null
+  }
+}

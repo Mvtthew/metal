@@ -1,0 +1,91 @@
+<!--TOOLBAR-->
+<button class="btn">Import from a profile</button>
+<button class="btn">Add server</button>
+<!--CONTENT-->
+<div style="flex: 1; display: flex; flex-wrap: wrap">
+<section aria-label="Registry" style="flex: 3 1 460px; min-width: 0; padding: 14px 16px; display: flex; flex-direction: column; gap: 16px">
+<div>
+<div style="display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; margin-bottom: 6px">
+<span style="font-weight: 600">MCP servers</span>
+<span class="mut sm">Checked per account, before any agent starts</span>
+</div>
+<div class="card" style="padding: 4px 6px; overflow-x: auto">
+<div style="min-width: 560px">
+<div class="h" style="display: grid; grid-template-columns: 1.6fr 0.8fr 1fr 1fr 1.5fr; gap: 10px; padding: 6px 8px"><span>Server</span><span>Sign-in</span><span>Personal</span><span>Work</span><span>Used by</span></div>
+<sc-for list="{{ servers }}" as="s" hint-placeholder-count="4">
+<button class="row" onClick="{{ s.pick }}" style="background: {{s.bg}}">
+<span style="display: grid; grid-template-columns: 1.6fr 0.8fr 1fr 1fr 1.5fr; gap: 10px; align-items: baseline">
+<span><span style="font-weight: 500">{{s.name}}</span> <span class="mut sm">{{s.tools}} tools</span></span>
+<span>{{s.auth}}</span>
+<span style="color: {{s.pColor}}">{{s.personal}}</span>
+<span style="color: {{s.wColor}}">{{s.work}}</span>
+<span class="mut">{{s.roles}}</span>
+</span>
+</button>
+</sc-for>
+</div>
+</div>
+</div>
+<div>
+<div style="display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; margin-bottom: 6px">
+<span style="font-weight: 600">Plugins and skills</span>
+<span class="mut sm">Loaded only for roles that list them</span>
+<span style="flex: 1"></span>
+<button class="btn">Add from folder</button>
+</div>
+<div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px">
+<div class="card" style="padding: 10px 12px"><div><span class="tag">Skill</span> <span style="font-weight: 500">rust-style</span></div><div class="mut">This project · used by Developer</div></div>
+<div class="card" style="padding: 10px 12px"><div><span class="tag">Skill</span> <span style="font-weight: 500">review-checklist</span></div><div class="mut">Global · not used by any role</div></div>
+<div class="card" style="padding: 10px 12px"><div><span class="tag">Plugin</span> <span style="font-weight: 500">release-tools</span></div><div class="mut">Global · 3 skills, 1 MCP server · not used</div></div>
+<div class="card" style="padding: 10px 12px; border-style: dashed"><div style="font-weight: 500">Available in your profiles</div><div class="mut">Personal: 7 plugins, 2 skills. Work: 2 plugins, 1 skill. None is loaded until you add it here.</div></div>
+</div>
+<div class="mut" style="margin-top: 8px">Each role's skills are packed into one folder for that role, so an agent sees exactly the skills on its role page and no built-in extras.</div>
+</div>
+</section>
+<aside aria-label="Server details" style="flex: 2 1 300px; min-width: 0; box-sizing: border-box; border-left: 1px solid var(--line); padding: 14px 16px; display: flex; flex-direction: column; gap: 12px">
+<div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px">
+<span style="font-size: 17px; font-weight: 600">{{sel.name}}</span>
+<span class="tag">{{sel.kind}}</span>
+<span style="flex: 1"></span>
+<button class="btn">Edit</button>
+</div>
+<div><div class="h">Address</div><div class="mono" style="overflow-wrap: anywhere">{{sel.addr}}</div></div>
+<div><div class="h">Sign-in</div><div>{{sel.authLong}}</div></div>
+<div class="card" style="padding: 10px 12px; display: flex; flex-direction: column; gap: 8px">
+<div class="h">Connection per account</div>
+<div style="display: flex; align-items: center; gap: 8px"><span style="flex: 0 0 64px">Personal</span><span style="color: {{sel.pColor}}">{{sel.personal}}</span></div>
+<div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px"><span style="flex: 0 0 64px">Work</span><span style="color: {{sel.wColor}}">{{sel.work}}</span><span style="flex: 1"></span>
+<sc-if value="{{ sel.canConnect }}" hint-placeholder-val="{{ false }}"><button class="btn pri" onClick="{{ connect }}">Connect</button></sc-if>
+</div>
+<div class="mut sm" style="overflow-wrap: anywhere">{{sel.detail}}</div>
+</div>
+<div><div class="h">If it is not connected when a role needs it</div><div>{{sel.policy}}</div></div>
+<div><div class="h" style="margin-bottom: 4px">Tools it adds</div><div style="display: flex; flex-wrap: wrap; gap: 4px"><sc-for list="{{ sel.toolList }}" as="t" hint-placeholder-count="5"><span class="tag mono" style="font-size: 11px">{{t}}</span></sc-for></div></div>
+<div style="display: flex; flex-wrap: wrap; gap: 6px">
+<button class="btn">Test connection</button>
+<button class="btn">Reconnect running agents</button>
+<button class="btn">Sign out</button>
+</div>
+<div class="mut sm">Tokens and secrets stay in the macOS Keychain. Role files only hold the server's name.</div>
+</aside>
+</div>
+<!--SCRIPT-->
+vals() {
+const s = this.state || {};
+const cur = s.server || 'chrome-devtools';
+const fixed = !!s.fixed;
+const col = { Connected: 'var(--text)', 'Needs login': 'var(--warn)', Failing: 'var(--warn)', 'Not set up': 'var(--mut)' };
+const data = [
+{ name: 'github', kind: 'HTTP', tools: 31, auth: 'Browser', authLong: 'Browser sign-in, once per account. Renewed automatically.', personal: 'Connected', work: 'Connected', roles: 'Developer, Reviewer', addr: 'https://mcp.example-git.dev/mcp', detail: 'Last checked 14:10. Both accounts answered in under 1 s.', policy: 'Required: the spawn is held and you get an inbox item.', toolList: ['create_pull_request', 'get_file', 'list_issues', 'add_comment', '27 more'] },
+{ name: 'chrome-devtools', kind: 'HTTP', tools: 12, auth: 'Browser', authLong: 'Browser sign-in, once per account.', personal: 'Connected', work: fixed ? 'Connected' : 'Needs login', roles: 'WebChrome', addr: 'https://browser.example-tools.dev/mcp', detail: fixed ? 'Connected just now. WebChrome #1 was released from hold.' : 'No sign-in stored for Work. WebChrome #1 is held because of this.', policy: 'Required: the spawn is held and you get an inbox item.', toolList: ['navigate', 'click', 'screenshot', 'read_console', '8 more'] },
+{ name: 'issue-tracker', kind: 'HTTP', tools: 18, auth: 'Token', authLong: 'A token you paste once. Stored in the Keychain and sent as a header.', personal: 'Not set up', work: 'Connected', roles: 'No role yet', addr: 'https://tracker.example.dev/mcp', detail: 'Work: token added 30 Nov.', policy: 'Optional: the agent starts without it and is told so.', toolList: ['search_issues', 'get_issue', 'create_issue', '15 more'] },
+{ name: 'postgres-dev', kind: 'Local command', tools: 0, auth: 'Secret', authLong: 'A local command. The database URL comes from the Keychain as an environment value.', personal: 'Failing', work: 'Failing', roles: 'No role yet', addr: 'npx pg-mcp --readonly', detail: 'Command not found (ENOENT). Checked 14:10.', policy: 'Optional: the agent starts without it and is told so.', toolList: ['None until it connects'] }
+];
+const servers = data.map((d) => Object.assign({}, d, {
+pColor: col[d.personal], wColor: col[d.work],
+bg: d.name === cur ? 'var(--sel)' : 'transparent',
+canConnect: d.work === 'Needs login',
+pick: () => this.setState({ server: d.name })
+}));
+return { servers: servers, sel: servers.find((x) => x.name === cur), connect: () => this.setState({ fixed: true }) };
+}

@@ -1,0 +1,8 @@
+{
+  "id": 25,
+  "method": "mcp.signout",
+  "params": {
+    "server": "github",
+    "account": "work"
+  }
+}

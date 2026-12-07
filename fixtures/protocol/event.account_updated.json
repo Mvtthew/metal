@@ -1,0 +1,28 @@
+{
+  "event": "account.updated",
+  "account": {
+    "name": "personal",
+    "configDir": "/Users/someone/.claude",
+    "plan": "max",
+    "ok": true,
+    "checked": true,
+    "problem": null,
+    "usage": [
+      {
+        "kind": "session",
+        "percent": 16,
+        "resetsAt": "2026-12-07T12:00:00.000Z"
+      },
+      {
+        "kind": "weekly_all",
+        "percent": 9,
+        "resetsAt": null
+      }
+    ],
+    "paused": true,
+    "pauseReason": "usage is at 87% of the session window (pause threshold 85%)",
+    "resumesAt": "2026-12-07T12:00:00.000Z",
+    "active": 2,
+    "queued": 1
+  }
+}

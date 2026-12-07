@@ -1,0 +1,795 @@
+//! Wire format between the app and the sidecar: one JSON object per line on the sidecar's stdio.
+//!
+//! This mirrors `sidecar/src/protocol.ts`, which is the source of truth. The files in
+//! `fixtures/protocol/` are parsed by both sides in tests, so a change on one side that the
+//! other does not follow fails there.
+
+use serde::{Deserialize, Serialize};
+
+pub const PROTOCOL_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentStatus {
+    /// Created and waiting for a free slot on its account; there is no session yet.
+    Queued,
+    /// Created and waiting for an MCP server its role requires; there is no session yet.
+    Held,
+    Starting,
+    Running,
+    Idle,
+    NeedsApproval,
+    Done,
+    Error,
+    Stopped,
+}
+
+impl AgentStatus {
+    /// True while the agent can still receive messages.
+    pub fn is_open(self) -> bool {
+        match self {
+            Self::Queued | Self::Held | Self::Starting | Self::Running | Self::Idle | Self::NeedsApproval => true,
+            Self::Done | Self::Error | Self::Stopped => false,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Held => "held",
+            Self::Starting => "starting",
+            Self::Running => "running",
+            Self::Idle => "idle",
+            Self::NeedsApproval => "needs approval",
+            Self::Done => "done",
+            Self::Error => "error",
+            Self::Stopped => "stopped",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentInfo {
+    pub id: String,
+    pub parent_id: Option<String>,
+    pub role: String,
+    pub name: String,
+    pub status: AgentStatus,
+    pub account: String,
+    pub model: String,
+    pub effort: Option<String>,
+    pub cwd: String,
+    pub depth: u32,
+    pub task: String,
+    /// One line saying what the agent is doing right now.
+    pub now: String,
+    pub session_id: Option<String>,
+    pub tools: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EventKind {
+    User,
+    Assistant,
+    Tool,
+    ToolResult,
+    System,
+    Result,
+    Error,
+}
+
+/// One line of an agent's transcript.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentEvent {
+    pub agent_id: String,
+    pub seq: u32,
+    pub time: String,
+    pub kind: EventKind,
+    pub text: String,
+    pub tool: Option<String>,
+    pub from: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalDecision {
+    Allow,
+    AllowAlways,
+    Deny,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalStatus {
+    Pending,
+    Allowed,
+    Denied,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Approval {
+    pub id: String,
+    pub agent_id: String,
+    pub agent_name: String,
+    pub tool: String,
+    pub summary: String,
+    pub reason: String,
+    pub time: String,
+    pub status: ApprovalStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuestionStatus {
+    Pending,
+    Answered,
+    Expired,
+}
+
+/// A question an agent asked the user.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Question {
+    pub id: String,
+    /// The agent that asks.
+    pub agent_id: String,
+    pub agent_name: String,
+    pub text: String,
+    pub time: String,
+    pub status: QuestionStatus,
+    /// The user's answer; `None` while pending and when the question expired.
+    pub answer: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageWindow {
+    pub kind: String,
+    pub percent: f64,
+    pub resets_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountState {
+    pub name: String,
+    pub config_dir: String,
+    pub plan: Option<String>,
+    pub ok: bool,
+    pub checked: bool,
+    pub problem: Option<String>,
+    pub usage: Vec<UsageWindow>,
+    /// New agents on this account wait in the queue while it is paused.
+    pub paused: bool,
+    pub pause_reason: Option<String>,
+    /// ISO 8601 time the pause is expected to end.
+    pub resumes_at: Option<String>,
+    /// Agents that hold a slot on this account.
+    pub active: u32,
+    pub queued: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoleSummary {
+    pub name: String,
+    pub title: String,
+    pub model: String,
+    pub effort: Option<String>,
+    pub account: String,
+    pub source: String,
+    pub can_spawn: Vec<String>,
+}
+
+/// The limits the sidecar enforces on spawning and running agents.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Limits {
+    pub max_depth: u32,
+    pub max_concurrent: u32,
+    pub max_concurrent_by_account: std::collections::BTreeMap<String, u32>,
+    pub fan_out_approval: u32,
+    /// Usage percent at which an account pauses; may be fractional.
+    pub pause_at_percent: f64,
+    /// Most `ask` messages between one pair of agents in a run.
+    pub asks_per_pair: u32,
+    /// Minutes an ask waits for a reply before the asker is told to go on without it.
+    pub ask_timeout_minutes: u32,
+}
+
+/// What one settings file sets: every key that is not set is absent.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PartialLimits {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_depth: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent_by_account: Option<std::collections::BTreeMap<String, u32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fan_out_approval: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_at_percent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asks_per_pair: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask_timeout_minutes: Option<u32>,
+}
+
+/// The limits each settings file sets, nothing merged. `Limits` is the merged result.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct LimitLayers {
+    pub global: PartialLimits,
+    pub project: PartialLimits,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageKind {
+    Spawn,
+    Result,
+    Ask,
+    Reply,
+    /// Anything sent to or from the user.
+    You,
+}
+
+/// One line of the run's message log: who wrote to whom.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Message {
+    pub seq: i64,
+    /// Local ISO 8601 time with offset.
+    pub time: String,
+    /// `None` is the user.
+    pub from_id: Option<String>,
+    pub from: String,
+    /// `None` is the user.
+    pub to_id: Option<String>,
+    pub to: String,
+    pub kind: MessageKind,
+    /// One line, at most 300 characters.
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LimitScope {
+    Global,
+    Project,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LimitKey {
+    MaxDepth,
+    MaxConcurrent,
+    MaxConcurrentByAccount,
+    FanOutApproval,
+    PauseAtPercent,
+    AsksPerPair,
+    AskTimeoutMinutes,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpConnState {
+    /// Not checked yet.
+    Unknown,
+    Checking,
+    Connected,
+    /// The browser sign-in is missing for this account.
+    NeedsLogin,
+    /// The sign-in was opened in the browser; waiting for it to finish.
+    Connecting,
+    /// A secret is missing from the Keychain.
+    NotSetUp,
+    /// The server did not answer, or the command did not start.
+    Failing,
+}
+
+/// One MCP server as seen from one account.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpConnection {
+    pub account: String,
+    pub state: McpConnState,
+    /// Error text or a short note.
+    pub detail: Option<String>,
+    /// Local ISO time of the last check; `None` before the first.
+    pub checked_at: Option<String>,
+    /// Keychain entries this account still lacks (names from `secret_keys`).
+    pub missing_secrets: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpSource {
+    Global,
+    Project,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpKind {
+    Http,
+    Sse,
+    Stdio,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpAuth {
+    /// Nothing needed.
+    None,
+    /// OAuth sign-in per account.
+    Browser,
+    /// A header value from the Keychain.
+    Token,
+    /// Environment values from the Keychain (local commands).
+    Secret,
+}
+
+/// A role that lists the server.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct McpUse {
+    pub role: String,
+    pub title: String,
+    /// An optional server does not hold the spawn.
+    pub optional: bool,
+}
+
+/// A server from the registry.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpServer {
+    pub name: String,
+    pub source: McpSource,
+    pub kind: McpKind,
+    /// The URL, or the command with its arguments.
+    pub address: String,
+    pub auth: McpAuth,
+    /// Names of the Keychain entries needed per account: the header name or environment names. Never values.
+    pub secret_keys: Vec<String>,
+    /// Tool names from the last connected check; empty until then.
+    pub tools: Vec<String>,
+    pub used_by: Vec<McpUse>,
+    /// One per account, in account order.
+    pub connections: Vec<McpConnection>,
+}
+
+/// An agent that cannot start because a server its role requires is not connected for its account.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Hold {
+    pub id: String,
+    pub agent_id: String,
+    pub agent_name: String,
+    pub server: String,
+    pub account: String,
+    /// One sentence for the inbox card.
+    pub reason: String,
+    pub time: String,
+}
+
+/// The result of `mcp.connect`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpConnectResult {
+    pub auth_url: String,
+}
+
+/// A secret value on its way to the Keychain. Serializes as a plain string, but its `Debug`
+/// output never shows it, so it cannot end up in a log by accident.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Secret(String);
+
+impl Secret {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Secret(..)")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Snapshot {
+    pub project: Option<String>,
+    pub default_account: Option<String>,
+    pub agents: Vec<AgentInfo>,
+    pub approvals: Vec<Approval>,
+    pub questions: Vec<Question>,
+    pub accounts: Vec<AccountState>,
+    pub roles: Vec<RoleSummary>,
+    pub limits: Limits,
+    pub limit_layers: LimitLayers,
+    pub messages: Vec<Message>,
+    pub mcp: Vec<McpServer>,
+    /// Open holds only; a released hold disappears.
+    pub holds: Vec<Hold>,
+}
+
+/// What the app asks the sidecar to do. Serialized as `{"method": ..., "params": {...}}`;
+/// [`Request`] adds the `id`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "method", content = "params")]
+pub enum Command {
+    #[serde(rename = "hello")]
+    Hello {},
+    #[serde(rename = "project.open")]
+    ProjectOpen { path: String },
+    #[serde(rename = "snapshot")]
+    Snapshot {},
+    #[serde(rename = "master.send")]
+    MasterSend { text: String },
+    #[serde(rename = "agent.send", rename_all = "camelCase")]
+    AgentSend { agent_id: String, text: String },
+    #[serde(rename = "agent.events", rename_all = "camelCase")]
+    AgentEvents { agent_id: String },
+    #[serde(rename = "agent.interrupt", rename_all = "camelCase")]
+    AgentInterrupt { agent_id: String },
+    #[serde(rename = "agent.stop", rename_all = "camelCase")]
+    AgentStop { agent_id: String },
+    #[serde(rename = "approval.resolve", rename_all = "camelCase")]
+    ApprovalResolve {
+        approval_id: String,
+        decision: ApprovalDecision,
+    },
+    #[serde(rename = "account.resume")]
+    AccountResume { account: String },
+    #[serde(rename = "question.answer", rename_all = "camelCase")]
+    QuestionAnswer { question_id: String, text: String },
+    /// Sets one limit in one settings file; `value: None` removes the key from that file.
+    /// `account` is set only for `MaxConcurrentByAccount`. The new values arrive as `limits.updated`.
+    #[serde(rename = "limits.set")]
+    LimitsSet {
+        scope: LimitScope,
+        key: LimitKey,
+        account: Option<String>,
+        value: Option<serde_json::Number>,
+    },
+    /// Re-reads the registry files and checks servers; `None` means all servers or all accounts.
+    /// Results arrive as `mcp.updated`.
+    #[serde(rename = "mcp.check")]
+    McpCheck { server: Option<String>, account: Option<String> },
+    /// Starts a browser sign-in. The answer is an [`McpConnectResult`].
+    #[serde(rename = "mcp.connect")]
+    McpConnect { server: String, account: String },
+    /// Stores one Keychain entry (`None` removes it), then checks the server again.
+    #[serde(rename = "mcp.secret.set")]
+    McpSecretSet { server: String, account: String, key: String, value: Option<Secret> },
+    /// Removes the browser sign-in or the Keychain entries of one account.
+    #[serde(rename = "mcp.signout")]
+    McpSignout { server: String, account: String },
+    /// Reconnects the server in every running agent that uses it.
+    #[serde(rename = "mcp.reconnect")]
+    McpReconnect { server: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Request {
+    pub id: u64,
+    #[serde(flatten)]
+    pub command: Command,
+}
+
+/// The sidecar's answer to one [`Request`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Response {
+    pub id: i64,
+    pub ok: bool,
+    #[serde(default)]
+    pub result: serde_json::Value,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogLevel {
+    Info,
+    Warn,
+    Error,
+}
+
+/// Something the sidecar reports without being asked.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "event")]
+pub enum Event {
+    #[serde(rename = "agent.created")]
+    AgentCreated { agent: AgentInfo },
+    #[serde(rename = "agent.updated")]
+    AgentUpdated { agent: AgentInfo },
+    #[serde(rename = "agent.event")]
+    AgentEvent { entry: AgentEvent },
+    #[serde(rename = "approval.requested")]
+    ApprovalRequested { approval: Approval },
+    #[serde(rename = "approval.resolved")]
+    ApprovalResolved { approval: Approval },
+    #[serde(rename = "question.asked")]
+    QuestionAsked { question: Question },
+    #[serde(rename = "question.answered")]
+    QuestionAnswered { question: Question },
+    #[serde(rename = "account.updated")]
+    AccountUpdated { account: AccountState },
+    #[serde(rename = "message.logged")]
+    MessageLogged { message: Message },
+    #[serde(rename = "limits.updated", rename_all = "camelCase")]
+    LimitsUpdated { limits: Limits, limit_layers: LimitLayers },
+    /// The whole registry with its current states.
+    #[serde(rename = "mcp.updated")]
+    McpUpdated { servers: Vec<McpServer> },
+    /// All open holds.
+    #[serde(rename = "holds.updated")]
+    HoldsUpdated { holds: Vec<Hold> },
+    #[serde(rename = "log")]
+    Log { level: LogLevel, message: String },
+}
+
+/// One line from the sidecar: an answer or an event.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Incoming {
+    Response(Response),
+    Event(Event),
+}
+
+/// Parses one line of sidecar output. A line with an `event` field is an event; anything else
+/// must be a response.
+pub fn parse_line(line: &str) -> Result<Incoming, serde_json::Error> {
+    let value: serde_json::Value = serde_json::from_str(line)?;
+    if value.get("event").is_some() {
+        serde_json::from_value(value).map(Incoming::Event)
+    } else {
+        serde_json::from_value(value).map(Incoming::Response)
+    }
+}
+
+/// Serializes a request as one protocol line, without the trailing newline.
+pub fn request_line(id: u64, command: Command) -> String {
+    serde_json::to_string(&Request { id, command }).expect("requests always serialize")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn fixtures() -> Vec<(String, String)> {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/protocol");
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(&dir).expect("fixtures/protocol exists") {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|e| e == "json") {
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                out.push((name, std::fs::read_to_string(&path).unwrap()));
+            }
+        }
+        out.sort();
+        assert!(!out.is_empty(), "no fixtures found in {}", dir.display());
+        out
+    }
+
+    #[test]
+    fn every_fixture_parses() {
+        for (name, text) in fixtures() {
+            if name.starts_with("request.") {
+                serde_json::from_str::<Request>(&text).unwrap_or_else(|e| panic!("{name}: {e}"));
+            } else {
+                let incoming = parse_line(&text).unwrap_or_else(|e| panic!("{name}: {e}"));
+                let is_event = matches!(incoming, Incoming::Event(_));
+                assert_eq!(is_event, name.starts_with("event."), "{name} parsed as the wrong kind");
+            }
+        }
+    }
+
+    #[test]
+    fn requests_round_trip_to_the_same_json() {
+        for (name, text) in fixtures() {
+            if !name.starts_with("request.") {
+                continue;
+            }
+            let expected: serde_json::Value = serde_json::from_str(&text).unwrap();
+            let request: Request = serde_json::from_value(expected.clone()).unwrap();
+            let actual: serde_json::Value =
+                serde_json::from_str(&request_line(request.id, request.command)).unwrap();
+            assert_eq!(actual, expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn snapshot_response_decodes() {
+        let (_, text) = fixtures()
+            .into_iter()
+            .find(|(n, _)| n == "response.snapshot.json")
+            .unwrap();
+        let Incoming::Response(response) = parse_line(&text).unwrap() else {
+            panic!("not a response");
+        };
+        assert!(response.ok);
+        let snapshot: Snapshot = serde_json::from_value(response.result).unwrap();
+        assert_eq!(snapshot.agents.len(), 3);
+        assert_eq!(snapshot.agents[1].status, AgentStatus::Running);
+        assert_eq!(snapshot.agents[2].status, AgentStatus::Queued);
+        assert!(snapshot.agents[2].status.is_open());
+        assert_eq!(snapshot.limits.max_concurrent_by_account.get("work"), Some(&2));
+        assert_eq!(snapshot.limits.pause_at_percent, 85.0);
+        assert_eq!((snapshot.limits.asks_per_pair, snapshot.limits.ask_timeout_minutes), (5, 10));
+        assert_eq!(snapshot.limit_layers.global.max_concurrent_by_account.as_ref().unwrap().get("work"), Some(&2));
+        assert_eq!(snapshot.limit_layers.global.max_depth, None);
+        assert_eq!(snapshot.limit_layers.project.pause_at_percent, Some(85.0));
+        assert_eq!(snapshot.messages.len(), 2);
+        assert_eq!(snapshot.messages[0].from_id, None);
+        assert_eq!(snapshot.messages[0].kind, MessageKind::You);
+        assert_eq!(snapshot.messages[1].to_id.as_deref(), Some("a2"));
+        assert_eq!(snapshot.messages[1].kind, MessageKind::Spawn);
+        assert!(!snapshot.accounts[0].paused);
+        assert_eq!((snapshot.accounts[0].active, snapshot.accounts[0].queued), (1, 1));
+        assert_eq!(snapshot.accounts[0].usage[0].percent, 16.0);
+        assert_eq!(snapshot.questions.len(), 1);
+        assert_eq!(snapshot.questions[0].status, QuestionStatus::Pending);
+        assert_eq!(snapshot.questions[0].answer, None);
+        assert_eq!(snapshot.mcp.len(), 3);
+        let github = &snapshot.mcp[0];
+        assert_eq!((github.kind, github.auth, github.source), (McpKind::Http, McpAuth::Browser, McpSource::Global));
+        assert_eq!(github.tools.len(), 3);
+        assert_eq!(github.used_by[0].title, "Developer");
+        assert!(!github.used_by[0].optional);
+        assert_eq!(github.connections[1].state, McpConnState::NeedsLogin);
+        assert_eq!(snapshot.mcp[1].connections[0].missing_secrets, ["Authorization"]);
+        assert_eq!(snapshot.mcp[2].kind, McpKind::Stdio);
+        assert_eq!(snapshot.mcp[2].connections[1].state, McpConnState::Checking);
+        assert_eq!(snapshot.holds.len(), 1);
+        assert_eq!((snapshot.holds[0].server.as_str(), snapshot.holds[0].account.as_str()), ("github", "work"));
+    }
+
+    fn by_name(wanted: &str) -> String {
+        fixtures().into_iter().find(|(n, _)| n == wanted).unwrap_or_else(|| panic!("missing fixture {wanted}")).1
+    }
+
+    #[test]
+    fn mcp_and_hold_events_decode() {
+        let Ok(Incoming::Event(Event::McpUpdated { servers })) = parse_line(&by_name("event.mcp_updated.json")) else {
+            panic!("not mcp.updated");
+        };
+        assert_eq!(servers.len(), 3);
+        assert_eq!(servers[0].connections[0].checked_at.as_deref(), Some("2026-12-07T14:10:00.000+01:00"));
+        assert_eq!(servers[0].connections[0].detail, None);
+        assert_eq!(servers[2].connections[0].detail.as_deref(), Some("Command not found (ENOENT)."));
+        assert!(servers[2].used_by[0].optional);
+        let Ok(Incoming::Event(Event::HoldsUpdated { holds })) = parse_line(&by_name("event.holds_updated.json")) else {
+            panic!("not holds.updated");
+        };
+        assert_eq!(holds[0].agent_name, "Developer #1");
+        let Ok(Incoming::Event(Event::HoldsUpdated { holds })) = parse_line(&by_name("event.holds_updated_empty.json")) else {
+            panic!("not holds.updated");
+        };
+        assert!(holds.is_empty());
+    }
+
+    #[test]
+    fn mcp_events_round_trip_to_the_same_json() {
+        for name in ["event.mcp_updated.json", "event.holds_updated.json", "event.holds_updated_empty.json"] {
+            let expected: serde_json::Value = serde_json::from_str(&by_name(name)).unwrap();
+            let event: Event = serde_json::from_value(expected.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&event).unwrap(), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn mcp_connect_response_carries_the_address() {
+        let Ok(Incoming::Response(response)) = parse_line(&by_name("response.mcp_connect.json")) else {
+            panic!("not a response");
+        };
+        let result: McpConnectResult = serde_json::from_value(response.result).unwrap();
+        assert!(result.auth_url.starts_with("https://mcp.example-git.dev/authorize?"));
+    }
+
+    #[test]
+    fn mcp_requests_carry_nulls_and_hide_secrets() {
+        let json = |c| serde_json::from_str::<serde_json::Value>(&request_line(1, c)).unwrap();
+        let all = json(Command::McpCheck { server: None, account: None });
+        assert_eq!(all["method"], "mcp.check");
+        assert!(all["params"]["server"].is_null() && all["params"]["account"].is_null());
+        let set = Command::McpSecretSet {
+            server: "issue-tracker".into(),
+            account: "personal".into(),
+            key: "Authorization".into(),
+            value: Some(Secret::new("hunter2")),
+        };
+        assert_eq!(json(set.clone())["params"]["value"], "hunter2");
+        assert!(!format!("{set:?}").contains("hunter2"));
+        let clear = json(Command::McpSecretSet { server: "s".into(), account: "a".into(), key: "k".into(), value: None });
+        assert!(clear["params"]["value"].is_null());
+    }
+
+    #[test]
+    fn held_is_an_open_status_with_its_own_label() {
+        let status: AgentStatus = serde_json::from_str("\"held\"").unwrap();
+        assert_eq!(status, AgentStatus::Held);
+        assert!(status.is_open());
+        assert_eq!(status.label(), "held");
+    }
+
+    #[test]
+    fn question_events_carry_the_question() {
+        let by_name = |wanted: &str| {
+            fixtures()
+                .into_iter()
+                .find(|(n, _)| n == wanted)
+                .unwrap_or_else(|| panic!("missing fixture {wanted}"))
+                .1
+        };
+        let Ok(Incoming::Event(Event::QuestionAsked { question })) =
+            parse_line(&by_name("event.question_asked.json"))
+        else {
+            panic!("not question.asked");
+        };
+        assert_eq!(question.status, QuestionStatus::Pending);
+        assert_eq!(question.agent_name, "Explorer #1");
+        let Ok(Incoming::Event(Event::QuestionAnswered { question })) =
+            parse_line(&by_name("event.question_answered.json"))
+        else {
+            panic!("not question.answered");
+        };
+        assert_eq!(question.status, QuestionStatus::Answered);
+        assert_eq!(question.answer.as_deref(), Some("README.md"));
+    }
+
+    #[test]
+    fn message_and_limits_events_decode() {
+        let by_name = |wanted: &str| {
+            fixtures().into_iter().find(|(n, _)| n == wanted).unwrap_or_else(|| panic!("missing fixture {wanted}")).1
+        };
+        let Ok(Incoming::Event(Event::MessageLogged { message })) = parse_line(&by_name("event.message_logged.json"))
+        else {
+            panic!("not message.logged");
+        };
+        assert_eq!((message.seq, message.kind), (1, MessageKind::Spawn));
+        assert_eq!(message.from_id.as_deref(), Some("a1"));
+        assert_eq!(message.to, "Explorer #1");
+        let Ok(Incoming::Event(Event::LimitsUpdated { limits, limit_layers })) =
+            parse_line(&by_name("event.limits_updated.json"))
+        else {
+            panic!("not limits.updated");
+        };
+        assert_eq!(limits.asks_per_pair, 5);
+        assert_eq!(limit_layers.project.pause_at_percent, Some(85.0));
+        assert_eq!(limit_layers.project.max_depth, None);
+    }
+
+    #[test]
+    fn limits_set_carries_null_account_and_value() {
+        let line = request_line(
+            3,
+            Command::LimitsSet {
+                scope: LimitScope::Global,
+                key: LimitKey::AskTimeoutMinutes,
+                account: None,
+                value: Some(serde_json::Number::from(15u64)),
+            },
+        );
+        let json: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(json["method"], "limits.set");
+        assert_eq!(json["params"]["key"], "askTimeoutMinutes");
+        assert_eq!(json["params"]["scope"], "global");
+        assert!(json["params"]["account"].is_null());
+        assert_eq!(json["params"]["value"], 15);
+    }
+
+    #[test]
+    fn partial_limits_leave_unset_keys_out() {
+        let json = serde_json::to_value(PartialLimits { max_depth: Some(3), ..Default::default() }).unwrap();
+        assert_eq!(json, serde_json::json!({ "maxDepth": 3 }));
+    }
+}

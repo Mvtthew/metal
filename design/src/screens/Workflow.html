@@ -1,0 +1,87 @@
+<!--TOOLBAR-->
+<button class="btn">Add step</button>
+<button class="btn">Pause run</button>
+<button class="btn">Stop run</button>
+<!--CONTENT-->
+<div style="flex: 1; display: flex; flex-wrap: wrap">
+<section aria-label="Workflows" style="flex: 1 1 200px; min-width: 0; box-sizing: border-box; padding: 12px 6px; border-right: 1px solid var(--line); display: flex; flex-direction: column; gap: 1px">
+<span class="h" style="padding: 0 8px 6px">Running</span>
+<button class="row" style="background: var(--sel)"><span style="display: block; font-weight: 500">feature-build</span><span class="mut sm">Run 12 · step 3 of 5 · started by you</span></button>
+<button class="row"><span style="display: block; font-weight: 500">device-flow-build</span><span class="mut sm">Sub-workflow · created by Leader #1</span></button>
+<span class="h" style="padding: 14px 8px 6px">Library</span>
+<button class="row"><span style="display: block">bugfix</span><span class="mut sm">Global · 4 steps</span></button>
+<button class="row"><span style="display: block">research-report</span><span class="mut sm">Global · 3 steps</span></button>
+<button class="row"><span style="display: block">release-check</span><span class="mut sm">This project · 6 steps</span></button>
+<button class="btn" style="margin: 10px 8px 0; align-self: flex-start">New workflow</button>
+</section>
+<section aria-label="Run" style="flex: 4 1 500px; min-width: 0; padding: 14px 16px; display: flex; flex-direction: column; gap: 14px">
+<div style="display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px">
+<span style="font-size: 17px; font-weight: 600">feature-build</span>
+<span style="color: var(--link)">Run 12 · running for 24 min</span>
+</div>
+<div style="display: flex; flex-wrap: wrap; align-items: stretch; gap: 8px">
+<sc-for list="{{ steps }}" as="st" hint-placeholder-count="7">
+<button class="card" onClick="{{ st.pick }}" style="font: inherit; color: inherit; text-align: left; cursor: pointer; flex: 1 1 120px; min-width: 0; padding: 9px 11px; background: {{st.bg}}; border: 1.5px {{st.line}} {{st.color}}">
+<span style="display: block; font-weight: 600">{{st.title}}</span>
+<span class="sm" style="display: block; color: {{st.textColor}}">{{st.state}}</span>
+<span class="mut sm" style="display: block">{{st.who}}</span>
+</button>
+</sc-for>
+</div>
+<div class="mut sm">Steps run left to right unless their "needs" say otherwise. Blue: running. Orange: a gate for you. Dashed: not started and still editable.</div>
+<div class="card" style="padding: 12px 14px; display: flex; flex-direction: column; gap: 12px">
+<div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px">
+<span style="font-size: 15px; font-weight: 600">{{sel.title}}</span>
+<span class="tag" style="color: {{sel.textColor}}">{{sel.state}}</span>
+<span style="flex: 1"></span>
+<span class="mut sm">{{sel.lock}}</span>
+</div>
+<div style="display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px">
+<div><div class="h">Role</div><div>{{sel.role}}</div></div>
+<div><div class="h">Needs</div><div>{{sel.needs}}</div></div>
+<div><div class="h">Repeat</div><div>{{sel.each}}</div></div>
+</div>
+<div><div class="h" style="margin-bottom: 4px">Prompt</div><div class="code">{{sel.prompt}}</div></div>
+<div><div class="h">Agents on this step</div><div>{{sel.agents}} <a href="Main.dc.html">Open in tree</a></div></div>
+<div style="display: flex; flex-wrap: wrap; gap: 6px">
+<button class="btn">Edit step</button>
+<button class="btn">Add approval gate before</button>
+<button class="btn">Change role</button>
+<button class="btn">Remove</button>
+</div>
+</div>
+<div><div class="h" style="margin-bottom: 4px">Changes to this run</div>
+<div><span class="mono mut">14:03</span> Leader #1 created sub-workflow device-flow-build with 2 parallel Build items</div>
+<div><span class="mono mut">14:02</span> You approved the gate "Approve plan"</div>
+<div><span class="mono mut">13:49</span> Master started run 12 from the library workflow feature-build</div>
+</div>
+</section>
+</div>
+<!--SCRIPT-->
+vals() {
+const cur = (this.state || {}).step || 'build';
+const look = {
+done: ['var(--line)', 'solid', 'var(--mut)'], running: ['var(--link)', 'solid', 'var(--link)'], gate: ['var(--warn)', 'dashed', 'var(--warn)'],
+approved: ['var(--line)', 'solid', 'var(--mut)'], waiting: ['var(--line)', 'dashed', 'var(--mut)']
+};
+const data = [
+{ id: 'explore', title: 'Explore', kind: 'done', state: 'Done · 4 min', who: 'Explorer #1', role: 'Explorer', needs: 'Nothing', each: 'Once', prompt: 'Map the code that the task touches and report as an artifact.', agents: 'Explorer #1, finished 13:54.' },
+{ id: 'plan', title: 'Plan', kind: 'done', state: 'Done · 6 min', who: 'Planner #1', role: 'Planner', needs: 'Explore', each: 'Once', prompt: 'Write an implementation plan from the Explorer report. Split it into independent items.', agents: 'Planner #1, finished 14:01.' },
+{ id: 'gate1', title: 'Approve plan', kind: 'approved', state: 'Gate · approved 14:02', who: 'You', role: 'None (gate)', needs: 'Plan', each: 'Once', prompt: 'Waits for your approval of the plan artifact.', agents: 'None. A gate starts no agent.' },
+{ id: 'build', title: 'Build', kind: 'running', state: 'Running · 2 agents', who: 'Developer #1, #2', role: 'Developer', needs: 'Approve plan', each: 'For each plan item (2)', prompt: 'Implement one plan item in your own worktree. Report the diff as an artifact.', agents: 'Developer #1 running, Developer #2 waiting for an approval.' },
+{ id: 'test', title: 'Test', kind: 'waiting', state: 'Queued', who: 'Tester #1', role: 'Tester', needs: 'Build', each: 'Once', prompt: 'Run the test suite on every Build worktree and report failures.', agents: 'Tester #1 is queued: the Work account is at 3 of 3 running.' },
+{ id: 'review', title: 'Review', kind: 'waiting', state: 'Not started', who: 'Reviewer #1', role: 'Reviewer', needs: 'Test', each: 'Once', prompt: 'Review each diff against the plan. Send findings to its Developer.', agents: 'Reviewer #1 will be spawned when Test finishes.' },
+{ id: 'gate2', title: 'Approve merge', kind: 'gate', state: 'Gate · not reached', who: 'You', role: 'None (gate)', needs: 'Review', each: 'Once', prompt: 'Waits for your approval before worktree branches are merged.', agents: 'None. A gate starts no agent.' }
+];
+const steps = data.map((d) => {
+const l = look[d.kind];
+const started = d.kind === 'done' || d.kind === 'running' || d.kind === 'approved';
+return Object.assign({}, d, {
+color: l[0], line: l[1], textColor: l[2],
+bg: d.id === cur ? 'var(--sel)' : 'var(--card)',
+lock: started ? 'Started: read-only. Stop the step to change it.' : 'Not started: you and the Leader can still edit it.',
+pick: () => this.setState({ step: d.id })
+});
+});
+return { steps: steps, sel: steps.find((x) => x.id === cur) };
+}

@@ -1,0 +1,70 @@
+<!--TOOLBAR-->
+<div class="seg" role="group" aria-label="Filter"><sc-for list="{{ filters }}" as="f" hint-placeholder-count="6"><button class="{{f.cls}}" onClick="{{ f.pick }}">{{f.label}} {{f.n}}</button></sc-for></div>
+<!--CONTENT-->
+<div style="flex: 1; display: flex; flex-wrap: wrap; gap: 16px; padding: 16px; align-items: flex-start">
+<section aria-label="Messages" class="card" style="flex: 3 1 440px; min-width: 0; padding: 4px 14px">
+<sc-for list="{{ rows }}" as="r" hint-placeholder-count="12">
+<div class="ln" style="display: flex; flex-wrap: wrap; gap: 2px 10px; align-items: baseline; padding: 7px 0">
+<span class="mono mut" style="font-size: 11px; flex: 0 0 36px">{{r.time}}</span>
+<span style="flex: 0 0 220px; font-weight: 500">{{r.from}} <span class="mut" aria-hidden="true">→</span><span class="sr">to</span> {{r.to}}</span>
+<span class="tag" style="flex: none; color: {{r.color}}">{{r.kind}}</span>
+<span style="flex: 1 1 220px; min-width: 0; overflow-wrap: anywhere">{{r.text}}</span>
+</div>
+</sc-for>
+<div class="mut sm" style="padding: 8px 0">{{shown}} of 16 messages in run 12</div>
+</section>
+<aside style="flex: 1 1 240px; min-width: 0; display: flex; flex-direction: column; gap: 10px">
+<section class="card" style="padding: 12px 14px; display: flex; flex-direction: column; gap: 6px">
+<span class="h">Who talks to whom</span>
+<sc-for list="{{ pairs }}" as="p" hint-placeholder-count="6">
+<div style="display: flex; align-items: center; gap: 8px">
+<span style="flex: 1; min-width: 0">{{p.pair}}</span>
+<span aria-hidden="true" style="height: 5px; width: {{p.w}}px; background: var(--link); border-radius: 3px"></span>
+<span class="mono mut" style="flex: 0 0 12px; text-align: right">{{p.n}}</span>
+</div>
+</sc-for>
+<a href="Graph.dc.html">See it on the graph</a>
+</section>
+<section class="card" style="padding: 12px 14px; display: flex; flex-direction: column; gap: 6px">
+<span class="h">Message kinds</span>
+<div class="mut">Spawns and results follow the tree. Asks and replies can cross it. "You" marks anything sent to or from you. Memory is a write to shared notes, tasks or artifacts.</div>
+</section>
+<section class="card" style="padding: 12px 14px; display: flex; flex-direction: column; gap: 6px">
+<span class="h">Loop guard</span>
+<div>Asks per agent pair: 2 of 8 at most</div>
+<div>Wait cycles refused: 0</div>
+<a href="Settings.dc.html">Change limits</a>
+</section>
+</aside>
+</div>
+<!--SCRIPT-->
+vals() {
+const f = (this.state || {}).f || 'all';
+const data = [
+['13:48', 'You', 'Master', 'you', 'Add OAuth device flow login to the CLI. Use the feature-build workflow.'],
+['13:49', 'Master', 'Leader #1', 'spawn', 'Run workflow feature-build for the device flow feature.'],
+['13:50', 'Leader #1', 'Explorer #1', 'spawn', 'Map the auth module and the CLI login command.'],
+['13:54', 'Explorer #1', 'Leader #1', 'result', 'Auth module map, 14 files. Artifact auth-map.md.'],
+['13:55', 'Leader #1', 'Planner #1', 'spawn', 'Write the implementation plan from auth-map.md.'],
+['13:57', 'Planner #1', 'Leader #1', 'ask', 'Is token refresh in scope, or login only?'],
+['13:59', 'Leader #1', 'Planner #1', 'reply', 'Refresh is in scope.'],
+['14:01', 'Planner #1', 'Leader #1', 'result', 'Plan ready. Artifact plan-v2.md.'],
+['14:02', 'Leader #1', 'You', 'you', 'Gate: approve plan-v2.md before Build. You approved.'],
+['14:02', 'Master', 'WebSearch #1', 'spawn', 'Summarise RFC 8628 polling rules and error codes.'],
+['14:03', 'Leader #1', 'Developer #1, #2', 'spawn', 'Build steps 1 and 2 of plan-v2.md in separate worktrees.'],
+['14:09', 'Developer #1', 'Developer #2', 'ask', 'Which error type does the token store return?'],
+['14:10', 'Developer #2', 'Developer #1', 'reply', 'StoreError, see src/store/error.rs.'],
+['14:11', 'Developer #2', 'Shared memory', 'memory', 'Wrote note decisions/token-storage.md.'],
+['14:11', 'Developer #2', 'You', 'you', 'Approval needed: Bash cargo add oauth2.'],
+['14:12', 'Leader #1', 'You', 'you', 'Question: show the device code as a QR code too?']
+];
+const group = { reply: 'ask' };
+const colors = { ask: 'var(--warn)', reply: 'var(--warn)', you: 'var(--link)' };
+const match = (d, k) => k === 'all' || (group[d[3]] || d[3]) === k;
+const filters = [['all', 'All'], ['spawn', 'Spawns'], ['result', 'Results'], ['ask', 'Asks'], ['you', 'With you'], ['memory', 'Memory']].map((x) => ({
+label: x[1], n: data.filter((d) => match(d, x[0])).length, cls: f === x[0] ? 'on' : '', pick: () => this.setState({ f: x[0] })
+}));
+const rows = data.filter((d) => match(d, f)).map((d) => ({ time: d[0], from: d[1], to: d[2], kind: d[3], text: d[4], color: colors[d[3]] || 'var(--text)' }));
+const pairs = [['Leader #1 and Planner #1', 4], ['Leader #1 and you', 2], ['Developer #1 and Developer #2', 2], ['Leader #1 and Explorer #1', 2], ['Master and Leader #1', 1], ['Master and WebSearch #1', 1]].map((p) => ({ pair: p[0], n: p[1], w: p[1] * 16 }));
+return { filters: filters, rows: rows, shown: rows.length, pairs: pairs };
+}

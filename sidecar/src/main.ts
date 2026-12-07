@@ -1,0 +1,88 @@
+// Sidecar entry point. Speaks the protocol in protocol.ts over stdio, one JSON object per line.
+// stdout carries only protocol lines; diagnostics go to stderr.
+import { Orchestrator } from "./orchestrator";
+import { PROTOCOL_VERSION, Request, type Event, type Response } from "./protocol";
+
+function write(obj: Response | Event) {
+  process.stdout.write(JSON.stringify(obj) + "\n");
+}
+
+const orchestrator = new Orchestrator(write, { modelOverride: process.env.METAL_MODEL_OVERRIDE || undefined });
+
+async function dispatch(req: Request): Promise<unknown> {
+  switch (req.method) {
+    case "hello":
+      return { protocol: PROTOCOL_VERSION, ...orchestrator.snapshot() };
+    case "project.open":
+      return orchestrator.openProject(req.params.path);
+    case "snapshot":
+      return orchestrator.snapshot();
+    case "master.send":
+      return orchestrator.sendToMaster(req.params.text);
+    case "agent.send":
+      return orchestrator.sendToAgent(req.params.agentId, req.params.text);
+    case "agent.events":
+      return orchestrator.eventsOf(req.params.agentId);
+    case "agent.interrupt":
+      return orchestrator.interrupt(req.params.agentId);
+    case "agent.stop":
+      return orchestrator.stop(req.params.agentId);
+    case "approval.resolve":
+      return orchestrator.resolveApproval(req.params.approvalId, req.params.decision);
+    case "question.answer":
+      return orchestrator.answerQuestion(req.params.questionId, req.params.text);
+    case "account.resume":
+      return orchestrator.resumeAccount(req.params.account);
+    case "limits.set":
+      return orchestrator.setLimit(req.params.scope, req.params.key, req.params.account, req.params.value);
+    case "mcp.check":
+      return orchestrator.mcpCheck(req.params.server, req.params.account);
+    case "mcp.connect":
+      return orchestrator.mcpConnect(req.params.server, req.params.account);
+    case "mcp.secret.set":
+      return orchestrator.mcpSecretSet(req.params.server, req.params.account, req.params.key, req.params.value);
+    case "mcp.signout":
+      return orchestrator.mcpSignOut(req.params.server, req.params.account);
+    case "mcp.reconnect":
+      return orchestrator.mcpReconnect(req.params.server);
+  }
+}
+
+async function handleLine(line: string) {
+  let id = -1;
+  try {
+    const raw = JSON.parse(line);
+    if (typeof raw?.id === "number") id = raw.id;
+    const parsed = Request.safeParse(raw);
+    if (!parsed.success) throw new Error(`bad request: ${parsed.error.issues.map((i) => `${i.path.join(".")} ${i.message}`).join("; ")}`);
+    const result = await dispatch(parsed.data);
+    write({ id, ok: true, result: result ?? null });
+  } catch (e) {
+    write({ id, ok: false, error: (e as Error).message ?? String(e) });
+  }
+}
+
+function shutdown() {
+  orchestrator.shutdown();
+  process.exit(0);
+}
+process.on("SIGTERM", shutdown);
+process.on("SIGINT", shutdown);
+process.on("unhandledRejection", (e) => {
+  console.error("unhandled rejection:", e);
+  write({ event: "log", level: "error", message: `internal error: ${(e as Error)?.message ?? e}` });
+});
+
+let buffer = "";
+const decoder = new TextDecoder();
+for await (const chunk of Bun.stdin.stream()) {
+  buffer += decoder.decode(chunk, { stream: true });
+  let nl: number;
+  while ((nl = buffer.indexOf("\n")) >= 0) {
+    const line = buffer.slice(0, nl).trim();
+    buffer = buffer.slice(nl + 1);
+    if (line) void handleLine(line); // requests run concurrently; a long one must not block the rest
+  }
+}
+// stdin closed: the app is gone.
+shutdown();

@@ -1,0 +1,8 @@
+{
+  "id": 21,
+  "method": "mcp.check",
+  "params": {
+    "server": "github",
+    "account": "work"
+  }
+}

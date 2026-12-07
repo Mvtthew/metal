@@ -1,0 +1,7 @@
+{
+  "id": 6,
+  "method": "agent.events",
+  "params": {
+    "agentId": "a2"
+  }
+}

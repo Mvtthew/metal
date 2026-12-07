@@ -1,0 +1,7 @@
+{
+  "id": 22,
+  "ok": true,
+  "result": {
+    "authUrl": "https://mcp.example-git.dev/authorize?client_id=abc&redirect_uri=http%3A%2F%2Flocalhost%3A53124%2Fcallback"
+  }
+}

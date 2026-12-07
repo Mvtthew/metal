@@ -1,0 +1,7 @@
+{
+  "id": 7,
+  "method": "agent.interrupt",
+  "params": {
+    "agentId": "a2"
+  }
+}

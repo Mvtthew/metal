@@ -1,0 +1,7 @@
+{
+  "id": 8,
+  "method": "agent.stop",
+  "params": {
+    "agentId": "a2"
+  }
+}

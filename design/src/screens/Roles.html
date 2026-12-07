@@ -1,0 +1,96 @@
+<!--TOOLBAR-->
+<button class="btn">New role</button>
+<button class="btn">Override in this project</button>
+<button class="btn pri">Save</button>
+<!--CONTENT-->
+<div style="flex: 1; display: flex; flex-wrap: wrap">
+<section aria-label="Roles" style="flex: 1 1 190px; min-width: 0; box-sizing: border-box; padding: 12px 6px; border-right: 1px solid var(--line); display: flex; flex-direction: column; gap: 1px">
+<span class="h" style="padding: 0 8px 6px">Roles · 9</span>
+<sc-for list="{{ roles }}" as="r" hint-placeholder-count="9">
+<button class="row" onClick="{{ r.pick }}" style="background: {{r.bg}}">
+<span style="display: block; font-weight: 500">{{r.title}}</span>
+<span class="mut sm">{{r.model}} · {{r.effort}} · {{r.source}}</span>
+</button>
+</sc-for>
+</section>
+<section aria-label="Role editor" style="flex: 5 1 520px; min-width: 0; padding: 14px 16px; display: flex; flex-direction: column; gap: 14px">
+<div style="display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px">
+<span style="font-size: 17px; font-weight: 600">{{sel.title}}</span>
+<span class="mono mut">{{sel.file}}</span>
+</div>
+<div style="display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px">
+<label><span class="h">Model</span><select class="inp" style="width: 100%"><option>{{sel.model}}</option></select></label>
+<label><span class="h">Effort</span><select class="inp" style="width: 100%"><option>{{sel.effort}}</option><option>low</option><option>medium</option><option>high</option><option>xhigh</option><option>max</option></select></label>
+<label><span class="h">Account</span><select class="inp" style="width: 100%"><option>{{sel.account}}</option><option>Personal</option><option>Work</option></select></label>
+<label><span class="h">Files</span><select class="inp" style="width: 100%"><option>{{sel.isolation}}</option></select></label>
+<label><span class="h">Settings loaded</span><select class="inp" style="width: 100%"><option>{{sel.sources}}</option></select></label>
+</div>
+<div><div class="h" style="margin-bottom: 4px">System prompt</div><div class="code">{{sel.prompt}}</div></div>
+<div class="card" style="padding: 12px 14px; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 16px">
+<div><div class="h" style="margin-bottom: 4px">Tools</div><div style="display: flex; flex-wrap: wrap; gap: 4px"><sc-for list="{{ sel.tools }}" as="t" hint-placeholder-count="5"><span class="tag mono" style="font-size: 11px">{{t}}</span></sc-for></div></div>
+<div><div class="h" style="margin-bottom: 4px">Pre-approved, never asks</div><div style="display: flex; flex-wrap: wrap; gap: 4px"><sc-for list="{{ sel.allowed }}" as="t" hint-placeholder-count="4"><span class="tag mono" style="font-size: 11px">{{t}}</span></sc-for></div></div>
+<div><div class="h" style="margin-bottom: 4px">Orchestration tools</div><div style="display: flex; flex-wrap: wrap; gap: 4px"><sc-for list="{{ sel.metal }}" as="t" hint-placeholder-count="5"><span class="tag mono" style="font-size: 11px">{{t}}</span></sc-for></div></div>
+<div><div class="h" style="margin-bottom: 4px">May spawn</div><div style="display: flex; flex-wrap: wrap; gap: 4px"><sc-for list="{{ sel.spawn }}" as="t" hint-placeholder-count="3"><span class="tag">{{t}}</span></sc-for></div></div>
+<div><div class="h" style="margin-bottom: 4px">MCP servers</div><div style="display: flex; flex-wrap: wrap; gap: 4px; align-items: center"><sc-for list="{{ sel.mcp }}" as="t" hint-placeholder-count="1"><span class="tag mono" style="font-size: 11px">{{t}}</span></sc-for><a class="sm" href="Registry.dc.html">Choose from registry</a></div></div>
+<div><div class="h" style="margin-bottom: 4px">Plugins and skills</div><div style="display: flex; flex-wrap: wrap; gap: 4px; align-items: center"><sc-for list="{{ sel.ext }}" as="t" hint-placeholder-count="1"><span class="tag mono" style="font-size: 11px">{{t}}</span></sc-for><a class="sm" href="Registry.dc.html">Choose from registry</a></div></div>
+</div>
+<div>
+<div style="display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; margin-bottom: 6px">
+<span class="h">Which role has which tool</span>
+<span class="mut sm">● pre-approved · ○ asks you first · blank: not available</span>
+</div>
+<div class="card" style="padding: 8px 14px; overflow-x: auto">
+<div style="min-width: 660px">
+<div style="display: grid; grid-template-columns: 160px repeat(9, minmax(0, 1fr)); gap: 2px; padding-bottom: 4px">
+<span></span>
+<sc-for list="{{ roles }}" as="r" hint-placeholder-count="9"><span class="sm" style="text-align: center; font-weight: {{r.headWeight}}; color: {{r.headColor}}">{{r.short}}</span></sc-for>
+</div>
+<sc-for list="{{ matrix }}" as="m" hint-placeholder-count="9">
+<div style="display: grid; grid-template-columns: 160px repeat(9, minmax(0, 1fr)); gap: 2px; padding: 4px 0; border-top: 1px solid var(--line)">
+<span>{{m.tool}}</span>
+<sc-for list="{{ m.cells }}" as="c" hint-placeholder-count="9"><span style="text-align: center; border-radius: 4px; color: {{c.color}}; background: {{c.bg}}">{{c.mark}}</span></sc-for>
+</div>
+</sc-for>
+</div>
+</div>
+</div>
+</section>
+</div>
+<!--SCRIPT-->
+vals() {
+const cur = (this.state || {}).role || 'developer';
+const rd = ['Read', 'Grep', 'Glob'];
+const base = ['ask_parent', 'ask_agent', 'memory_read', 'report_result'];
+const data = [
+['master', 'Master', 'Master', 'Opus', 'high', 'Project default', 'Shared checkout', 'None', 'You coordinate. You never edit files. Break the request into work for other roles and keep the user informed.', rd, rd, ['spawn_agent', 'ask_user', 'workflow_status', 'task_list', 'memory_read'], ['Leader', 'Explorer', 'Planner', 'WebSearch', 'WebChrome'], [], []],
+['leader', 'Leader', 'Leader', 'Opus', 'high', 'Project default', 'Shared checkout', 'Project', 'You own one piece of work end to end. Choose or create a workflow, spawn the roles it needs and merge their results.', rd.concat(['Bash']), rd.concat(['Bash(git *)']), ['spawn_agent', 'workflow_create', 'workflow_update', 'task_create', 'ask_agent', 'ask_user'], ['Explorer', 'Planner', 'Developer', 'Reviewer', 'Tester', 'WebSearch'], [], []],
+['explorer', 'Explorer', 'Explor.', 'Haiku', 'low', 'Project default', 'Shared checkout', 'None', 'You find and read code. You change nothing. Report where things are, with file paths, as an artifact.', rd.concat(['Bash']), rd.concat(['Bash(git log *)']), base.concat(['artifact_put']), ['Nothing'], [], []],
+['planner', 'Planner', 'Planner', 'Opus', 'xhigh', 'Project default', 'Shared checkout', 'Project', 'You write implementation plans split into independent items. You change no code.', rd, rd, base.concat(['artifact_put', 'artifact_get']), ['Nothing'], [], []],
+['developer', 'Developer', 'Dev.', 'Opus', 'high', 'Project default', 'Own worktree', 'Project', 'You implement one plan item in your own worktree. Keep the change small, run the build, and report the diff as an artifact.', rd.concat(['Edit', 'Write', 'Bash']), rd.concat(['Edit', 'Write', 'Bash(cargo build *)', 'Bash(cargo test *)']), base.concat(['memory_write', 'task_update', 'artifact_put']), ['Nothing'], ['github'], ['skill: rust-style']],
+['reviewer', 'Reviewer', 'Review.', 'Opus', 'xhigh', 'Project default', 'Shared checkout', 'Project', 'You review a diff against its plan. You cannot edit. Send findings to the Developer that wrote it.', rd.concat(['Bash']), rd.concat(['Bash(git diff *)']), base.concat(['artifact_get', 'memory_write']), ['Nothing'], ['github'], []],
+['tester', 'Tester', 'Tester', 'Sonnet', 'medium', 'Project default', 'Shared checkout', 'Project', 'You run builds and tests and report only failures, with the failing output.', rd.concat(['Bash']), rd.concat(['Bash(cargo test *)']), base.concat(['task_update']), ['Nothing'], [], []],
+['webchrome', 'WebChrome', 'Chrome', 'Sonnet', 'medium', 'Project default', 'No files', 'None', 'You check pages in the browser and report what you see. You do not sign in to anything new.', [], [], ['report_result', 'ask_parent', 'artifact_put'], ['Nothing'], ['chrome-devtools'], []],
+['websearch', 'WebSearch', 'Search', 'Sonnet', 'medium', 'Personal', 'No files', 'None', 'You search and read public web pages and report findings with sources.', ['WebSearch', 'WebFetch'], ['WebSearch', 'WebFetch'], ['report_result', 'ask_parent', 'artifact_put'], ['Nothing'], [], []]
+].map((d) => ({ id: d[0], title: d[1], short: d[2], model: d[3], effort: d[4], account: d[5], isolation: d[6], sources: d[7], prompt: d[8], tools: d[9].length ? d[9] : ['None built in'], allowed: d[10].length ? d[10] : ['None'], metal: d[11], spawn: d[12], mcp: d[13].length ? d[13] : ['None'], ext: d[14].length ? d[14] : ['None'], rawTools: d[9], rawAllowed: d[10], rawMcp: d[13] }));
+const roles = data.map((r) => Object.assign({}, r, {
+source: r.id === 'developer' ? 'project' : 'global',
+file: (r.id === 'developer' ? '.metal/roles/' : '~/.config/metal/roles/') + r.id + '.md',
+bg: r.id === cur ? 'var(--sel)' : 'transparent',
+headColor: r.id === cur ? 'var(--link)' : 'var(--mut)',
+headWeight: r.id === cur ? 600 : 400,
+pick: () => this.setState({ role: r.id })
+}));
+const rows = [['Read, Grep, Glob', 'Read'], ['Edit, Write', 'Edit'], ['Bash', 'Bash'], ['WebSearch, WebFetch', 'WebSearch'], ['github (MCP)', 'mcp:github'], ['chrome-devtools (MCP)', 'mcp:chrome-devtools'], ['spawn_agent', 'm:spawn_agent'], ['ask_user', 'm:ask_user'], ['memory_write', 'm:memory_write']];
+const matrix = rows.map((row) => ({
+tool: row[0],
+cells: roles.map((r) => {
+const k = row[1];
+let mark = '';
+if (k.indexOf('mcp:') === 0) mark = r.rawMcp.indexOf(k.slice(4)) >= 0 ? '●' : '';
+else if (k.indexOf('m:') === 0) mark = r.metal.indexOf(k.slice(2)) >= 0 ? '●' : '';
+else if (r.rawTools.indexOf(k) >= 0) mark = r.rawAllowed.indexOf(k) >= 0 ? '●' : '○';
+return { mark: mark, color: mark === '○' ? 'var(--warn)' : 'var(--text)', bg: r.id === cur ? 'var(--sel)' : 'transparent' };
+})
+}));
+return { roles: roles, sel: roles.find((r) => r.id === cur), matrix: matrix };
+}

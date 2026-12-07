@@ -1,0 +1,94 @@
+<!--TOOLBAR-->
+<div class="seg" role="group" aria-label="Kind"><sc-for list="{{ tabs }}" as="t" hint-placeholder-count="4"><button class="{{t.cls}}" onClick="{{ t.pick }}">{{t.label}} {{t.n}}</button></sc-for></div>
+<!--CONTENT-->
+<sc-if value="{{ isNotes }}" hint-placeholder-val="{{ true }}">
+<div style="flex: 1; display: flex; flex-wrap: wrap">
+<section aria-label="Notes" style="flex: 1 1 250px; min-width: 0; box-sizing: border-box; padding: 12px 6px; border-right: 1px solid var(--line); display: flex; flex-direction: column; gap: 1px">
+<span class="h" style="padding: 0 8px 6px">{{listTitle}}</span>
+<sc-for list="{{ notes }}" as="n" hint-placeholder-count="4">
+<button class="row" onClick="{{ n.pick }}" style="background: {{n.bg}}">
+<span class="mono" style="display: block">{{n.path}}</span>
+<span class="mut sm">{{n.meta}}</span>
+</button>
+</sc-for>
+</section>
+<section aria-label="Note" style="flex: 2 1 380px; min-width: 0; padding: 14px 16px; display: flex; flex-direction: column; gap: 12px">
+<div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px">
+<span class="mono" style="font-size: 14px; font-weight: 600">{{note.path}}</span>
+<span style="flex: 1"></span>
+<button class="btn">Edit</button>
+<button class="btn">History</button>
+</div>
+<div class="code mono" style="white-space: pre-line">{{note.body}}</div>
+<div class="card" style="padding: 10px 12px; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px">
+<div><div class="h">Written by</div><div>{{note.writers}}</div></div>
+<div><div class="h">Read by</div><div>{{note.readers}}</div></div>
+</div>
+</section>
+</div>
+</sc-if>
+<sc-if value="{{ isTasks }}" hint-placeholder-val="{{ false }}">
+<div style="flex: 1; padding: 16px; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; align-content: start">
+<sc-for list="{{ columns }}" as="c" hint-placeholder-count="4">
+<div style="display: flex; flex-direction: column; gap: 8px; min-width: 0">
+<span class="h">{{c.title}} · {{c.n}}</span>
+<sc-for list="{{ c.cards }}" as="k" hint-placeholder-count="2">
+<div class="card" style="padding: 9px 11px">
+<div>{{k.title}}</div>
+<div class="mut sm">{{k.owner}}</div>
+</div>
+</sc-for>
+</div>
+</sc-for>
+</div>
+</sc-if>
+<sc-if value="{{ isArtifacts }}" hint-placeholder-val="{{ false }}">
+<div style="flex: 1; padding: 16px">
+<div class="card" style="padding: 4px 14px; overflow-x: auto">
+<div style="min-width: 600px">
+<div class="h ln" style="display: grid; grid-template-columns: 2fr 1fr 1.4fr 2fr 0.8fr; gap: 10px; padding: 8px 0"><span>Artifact</span><span>Kind</span><span>Made by</span><span>Read by</span><span>When</span></div>
+<sc-for list="{{ artifacts }}" as="a" hint-placeholder-count="5">
+<div class="ln" style="display: grid; grid-template-columns: 2fr 1fr 1.4fr 2fr 0.8fr; gap: 10px; padding: 8px 0"><span class="mono">{{a.name}}</span><span>{{a.kind}}</span><span>{{a.by}}</span><span class="mut">{{a.readers}}</span><span class="mono mut">{{a.time}}</span></div>
+</sc-for>
+<div class="mut" style="padding: 10px 0">Agents pass artifacts by name. The content is not pasted into messages, so a reader's context only grows when it opens one.</div>
+</div>
+</div>
+</div>
+</sc-if>
+<!--SCRIPT-->
+vals() {
+const s = this.state || {};
+const tab = s.tab || 'shared';
+const shared = [
+{ path: 'decisions/token-storage.md', meta: 'Developer #2 · 14:11 · read by 2', body: '# Token storage\n\nTokens go in the OS keychain through the existing store module.\nThe refresh token is never written to the config file.\nStore errors surface as StoreError.', writers: 'Developer #2 (14:11)', readers: 'Developer #1 (14:12), Leader #1 (14:12)' },
+{ path: 'codebase/auth-overview.md', meta: 'Explorer #1 · 13:54 · read by 4', body: '# Auth module\n\nEntry point: src/auth/mod.rs\nCLI command: src/cli/login.rs\nNo device flow yet; only the browser redirect flow exists.', writers: 'Explorer #1 (13:54)', readers: 'Planner #1, Developer #1, Developer #2, Leader #1' },
+{ path: 'conventions/errors.md', meta: 'You · 2 Dec · read by 3', body: '# Errors\n\nUse thiserror enums per module.\nNo unwrap outside tests.', writers: 'You (2 Dec)', readers: 'Planner #1, Developer #1, Developer #2' },
+{ path: 'glossary.md', meta: 'Master · 28 Nov · read by 1', body: '# Glossary\n\ndevice code: the short code the user types on a second device.', writers: 'Master (28 Nov)', readers: 'Planner #1' }
+];
+const role = [
+{ path: 'developer/build-commands.md', meta: 'Developer role · 4 runs', body: '# Build commands that work here\n\ncargo build --workspace\ncargo test -p acme-auth\nThe integration tests need the mock server on port 8089.', writers: 'Developer agents in runs 7, 9, 11, 12', readers: 'Every Developer at start' },
+{ path: 'explorer/where-things-live.md', meta: 'Explorer role · 6 runs', body: '# Where things live\n\nCLI commands: src/cli\nHTTP client: crates/acme-http\nGenerated code: do not read target/ or gen/.', writers: 'Explorer agents in runs 3 to 12', readers: 'Every Explorer at start' },
+{ path: 'reviewer/recurring-findings.md', meta: 'Reviewer role · 3 runs', body: '# Recurring findings\n\nMissing timeout on HTTP calls.\nSecrets printed in debug logs.', writers: 'Reviewer agents in runs 8, 10, 11', readers: 'Every Reviewer at start' }
+];
+const list = tab === 'role' ? role : shared;
+const idx = Math.min(s.note || 0, list.length - 1);
+const notes = list.map((n, i) => Object.assign({}, n, { bg: i === idx ? 'var(--sel)' : 'transparent', pick: () => this.setState({ note: i }) }));
+const tabs = [['shared', 'Shared notes', 4], ['role', 'Role memory', 3], ['tasks', 'Tasks', 7], ['artifacts', 'Artifacts', 5]].map((t) => ({
+label: t[1], n: t[2], cls: tab === t[0] ? 'on' : '', pick: () => this.setState({ tab: t[0], note: 0 })
+}));
+const col = (title, cards) => ({ title: title, n: cards.length, cards: cards.map((c) => ({ title: c[0], owner: c[1] })) });
+const columns = [
+col('To do', [['Review both diffs against the plan', 'Reviewer #1 · step Review'], ['Update the CLI help text', 'Unassigned']]),
+col('Doing', [['Device authorization request and polling', 'Developer #1'], ['Token storage and refresh', 'Developer #2 · waits for approval']]),
+col('Blocked', [['Run tests on both worktrees', 'Tester #1 · queued, Work at 3 of 3']]),
+col('Done', [['Map the auth module', 'Explorer #1'], ['Write plan-v2.md', 'Planner #1']])
+];
+const artifacts = [
+{ name: 'plan-v2.md', kind: 'Plan', by: 'Planner #1', readers: 'Leader #1, Developer #1, Developer #2, you', time: '14:01' },
+{ name: 'auth-map.md', kind: 'Report', by: 'Explorer #1', readers: 'Leader #1, Planner #1', time: '13:54' },
+{ name: 'plan-v1.md', kind: 'Plan', by: 'Planner #1', readers: 'Leader #1', time: '13:58' },
+{ name: 'rfc8628-notes.md', kind: 'Report', by: 'WebSearch #1', readers: 'Nobody yet', time: 'in progress' },
+{ name: 'dev-1.diff', kind: 'Diff', by: 'Developer #1', readers: 'Nobody yet', time: 'in progress' }
+];
+return { tabs: tabs, notes: notes, note: list[idx], listTitle: tab === 'role' ? 'Private to each role, kept across runs' : 'Shared by all agents in this project', isNotes: tab === 'shared' || tab === 'role', isTasks: tab === 'tasks', isArtifacts: tab === 'artifacts', columns: columns, artifacts: artifacts };
+}

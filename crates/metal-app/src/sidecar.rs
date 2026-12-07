@@ -1,0 +1,88 @@
+//! Starts the sidecar process and moves protocol lines between it and the UI thread.
+
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
+
+use metal_protocol as proto;
+
+pub struct Sidecar {
+    // Kept so the process is not reaped early; it exits by itself when its stdin closes.
+    _child: Child,
+    tx: mpsc::Sender<String>,
+    next_id: u64,
+}
+
+impl Sidecar {
+    /// Returns the handle and the stream of lines the sidecar prints.
+    pub fn start() -> Result<(Self, async_channel::Receiver<String>), String> {
+        let bun = find_bun().ok_or("could not find the `bun` executable (set METAL_BUN to its path)")?;
+        let script = sidecar_script();
+        if !script.exists() {
+            return Err(format!("sidecar not found at {}", script.display()));
+        }
+        let mut child = Command::new(&bun)
+            .arg(&script)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .map_err(|e| format!("could not start {}: {e}", bun.display()))?;
+        let stdout = child.stdout.take().expect("stdout is piped");
+        let mut stdin = child.stdin.take().expect("stdin is piped");
+
+        let (line_tx, line_rx) = async_channel::unbounded::<String>();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if line_tx.send_blocking(line).is_err() {
+                    break;
+                }
+            }
+        });
+
+        // Writes happen on their own thread so a UI handler never blocks on the pipe.
+        // Dropping the sender ends this thread, which closes stdin and lets the sidecar exit.
+        let (tx, rx) = mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            for line in rx {
+                if writeln!(stdin, "{line}").and_then(|_| stdin.flush()).is_err() {
+                    break;
+                }
+            }
+        });
+
+        Ok((Self { _child: child, tx, next_id: 1 }, line_rx))
+    }
+
+    pub fn send(&mut self, command: proto::Command) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        let _ = self.tx.send(proto::request_line(id, command));
+        id
+    }
+}
+
+fn sidecar_script() -> PathBuf {
+    match std::env::var_os("METAL_SIDECAR") {
+        Some(path) => PathBuf::from(path),
+        // Development layout: the sidecar lives next to the crates in the repository.
+        None => Path::new(env!("CARGO_MANIFEST_DIR")).join("../../sidecar/src/main.ts"),
+    }
+}
+
+fn find_bun() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("METAL_BUN") {
+        return Some(PathBuf::from(path));
+    }
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    // An app started from Finder has a minimal PATH, so also look where bun is usually installed.
+    if let Some(home) = std::env::var_os("HOME") {
+        dirs.push(Path::new(&home).join(".bun/bin"));
+    }
+    dirs.push("/opt/homebrew/bin".into());
+    dirs.push("/usr/local/bin".into());
+    dirs.into_iter().map(|d| d.join("bun")).find(|p| p.is_file())
+}

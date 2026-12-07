@@ -1,0 +1,985 @@
+import { localTime, type Hold, type LimitKey, type LimitLayers, type Limits, type Message, type MessageKind } from "./protocol";
+// Owns one project's run: accounts, roles, the agent tree and the approvals inbox.
+import { query } from "@anthropic-ai/claude-agent-sdk";
+import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { AgentSession, InputQueue, type AgentHost, type AskTarget, type IncomingQuestion } from "./agent";
+import { buildEnv, loadAccounts, type Account } from "./env";
+import {
+  DEFAULT_LIMITS,
+  PauseTracker,
+  applyLimit,
+  capFor,
+  countActive,
+  fanOutReason,
+  globalLimitsFile,
+  loadLimitLayers,
+  loadLimits,
+  mergeLimits,
+  needsFanOutApproval,
+  pickStartable,
+  projectLimitsFile,
+  readLimitsFile,
+  waitNote,
+  writeLimitsLayer,
+  type PauseChange,
+} from "./guard";
+import { McpManager, SdkMcpSessions, type McpSessions, type McpTiming } from "./mcp-manager";
+import { missingRequired, type Missing } from "./mcp";
+import { KeychainSecretStore, MemorySecretStore, type SecretStore } from "./secrets";
+import { clip, ruleForAlways, summarizeCall } from "./permissions";
+import type { AccountState, AgentEvent, AgentInfo, Approval, ApprovalDecision, Event, Question, RoleSummary, Snapshot, UsageWindow } from "./protocol";
+import { Router, RouterError, USER, type Outcome, type Party, type Resolution, type RoutedQuestion } from "./router";
+import { loadRoles, type Role } from "./roles";
+import { Store } from "./store";
+
+/** An agent created but waiting for a slot; its session is opened by `start`. */
+interface QueuedStart {
+  agent: AgentSession;
+  account: string;
+  task: string;
+  from: string;
+}
+
+/** An agent created but held back by a required MCP server that is not connected for its account. */
+interface HeldStart {
+  agent: AgentSession;
+  account: string;
+  first: FirstMessage;
+  parent: AgentSession | null;
+}
+
+interface FirstMessage {
+  text: string;
+  from: string;
+}
+
+const RESUME_MESSAGE = "The usage limit has reset. Continue your task.";
+const MAX_TIMER_MS = 2 ** 31 - 1;
+
+const PROBE_MODEL = "claude-haiku-5-5";
+const PROBE_MAX_AGE_MS = 10 * 60_000;
+
+interface PendingApproval {
+  approval: Approval;
+  agent: AgentSession;
+  tool: string;
+  input: Record<string, unknown>;
+  resolve: (d: "allow" | "deny") => void;
+  /** "fan_out": the spawn_agent check in spawnChild; "allow_always" then means the whole role. */
+  kind: "tool" | "fan_out";
+}
+
+export class Orchestrator implements AgentHost {
+  private accounts = new Map<string, Account>();
+  private accountState = new Map<string, AccountState>();
+  private probed = new Map<string, { at: number; pending: Promise<void> }>();
+  private roles = new Map<string, Role>();
+  private runtimeRules = new Map<string, string[]>();
+  private agents = new Map<string, AgentSession>();
+  private approvals = new Map<string, PendingApproval>();
+  private resolvedApprovals: Approval[] = [];
+  private counters = new Map<string, number>();
+  private nextAgent = 1;
+  private nextApproval = 1;
+  private project: string | null = null;
+  private defaultAccount: string | null = null;
+  private store: Store | null = null;
+  private master: AgentSession | null = null;
+  private router: Router;
+  /** Mutable: read at every decision, never cached, so it can be edited while the sidecar runs. */
+  limits: Limits = { ...DEFAULT_LIMITS, maxConcurrentByAccount: {} };
+  /** What each settings file sets; `limits` is the merge of them over the defaults. */
+  private limitLayers: LimitLayers = { global: {}, project: {} };
+  private messages: Message[] = [];
+  private pauses = new PauseTracker();
+  private pauseTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private queue: QueuedStart[] = [];
+  private refreshing = false;
+  private refreshAgain = false;
+  /** Non-persistent agents parked by a usage limit, resumed when the account is. */
+  private suspended = new Set<AgentSession>();
+  /** Roles whose spawns need no fan-out approval for the rest of this run. */
+  private fanOutAlways = new Set<string>();
+  /** Spawns past the guard but not yet created, per spawner, so parallel calls are counted. */
+  private reservedSpawns = new Map<AgentSession, number>();
+  readonly mcp: McpManager;
+  /** Open holds, oldest first; a released hold is removed. */
+  private holds: Hold[] = [];
+  private heldStarts: HeldStart[] = [];
+  private nextHold = 1;
+  private masterStarting: Promise<AgentSession> | null = null;
+  private initialCheck: ReturnType<typeof setTimeout> | null = null;
+
+  constructor(
+    private emit: (event: Event) => void,
+    private opts: {
+      modelOverride?: string;
+      questionTimeoutMs?: number;
+      /** Replaces the billing probe of an account (tests). It must set `state.ok`. */
+      probe?: (account: Account, state: AccountState) => Promise<void>;
+      mcp?: { secrets?: SecretStore; sessions?: McpSessions; timing?: Partial<McpTiming> };
+    } = {},
+  ) {
+    this.router = new Router({
+      timeoutMs: opts.questionTimeoutMs,
+      limits: () => this.limits,
+      onResolved: (q, how, outcome) => this.questionResolved(q, how, outcome),
+    });
+    this.mcp = new McpManager({
+      accounts: () => [...this.accounts.values()],
+      roles: () => this.roles.values(),
+      project: () => this.project,
+      secrets: opts.mcp?.secrets ?? (process.platform === "darwin" ? new KeychainSecretStore() : new MemorySecretStore()),
+      sessions: opts.mcp?.sessions ?? new SdkMcpSessions(),
+      timing: opts.mcp?.timing,
+      onChange: () => this.mcpChanged(),
+      onSignedIn: (server, account) => this.reconnectAgents(server, account),
+      log: (level, message) => this.emit({ event: "log", level, message }),
+    });
+    for (const a of loadAccounts()) {
+      this.accounts.set(a.name, a);
+      this.accountState.set(a.name, {
+        name: a.name,
+        configDir: a.configDir,
+        plan: null,
+        ok: false,
+        checked: false,
+        problem: null,
+        usage: [],
+        paused: false,
+        pauseReason: null,
+        resumesAt: null,
+        active: 0,
+        queued: 0,
+      });
+    }
+  }
+
+  // ---- commands ------------------------------------------------------------
+
+  openProject(path: string): Snapshot {
+    const dir = resolve(path);
+    if (!existsSync(dir) || !statSync(dir).isDirectory()) throw new Error(`not a folder: ${dir}`);
+    if (this.project && this.project !== dir) throw new Error("this sidecar already has a project open");
+    if (this.accounts.size === 0) throw new Error("no Claude account found: expected ~/.claude or ~/.config/metal/accounts.toml");
+    this.roles = loadRoles(dir);
+    if (!this.roles.has("master")) throw new Error("no role named \"master\" is defined");
+    this.limits = loadLimits(dir);
+    this.limitLayers = loadLimitLayers(dir);
+    this.project = dir;
+    this.defaultAccount = this.readDefaultAccount(dir);
+    this.store ??= new Store(dir);
+    this.limitsChanged();
+    try {
+      this.mcp.reload();
+    } catch (e) {
+      this.emit({ event: "log", level: "error", message: `MCP registry not loaded: ${(e as Error).message}` });
+    }
+    const snapshot = this.snapshot();
+    // Every server is checked for every account, but the snapshot does not wait for it.
+    if (this.initialCheck) clearTimeout(this.initialCheck);
+    this.initialCheck = setTimeout(() => {
+      this.initialCheck = null;
+      this.mcp.check(null, null).catch((e) => this.emit({ event: "log", level: "error", message: `MCP check failed: ${(e as Error).message}` }));
+    }, 0);
+    return snapshot;
+  }
+
+  snapshot(): Snapshot {
+    return {
+      project: this.project,
+      defaultAccount: this.defaultAccount,
+      agents: [...this.agents.values()].map((a) => ({ ...a.info })),
+      approvals: [...[...this.approvals.values()].map((p) => p.approval), ...this.resolvedApprovals],
+      questions: this.router.all().filter((q) => q.targetId === USER.id).map(toWireQuestion),
+      accounts: [...this.accountState.values()].map((a) => ({ ...a })),
+      roles: [...this.roles.values()].map(
+        (r): RoleSummary => ({ name: r.name, title: r.title, model: r.model, effort: r.effort, account: r.account, source: r.source, canSpawn: r.canSpawn }),
+      ),
+      limits: { ...this.limits, maxConcurrentByAccount: { ...this.limits.maxConcurrentByAccount } },
+      limitLayers: structuredClone(this.limitLayers),
+      messages: this.messages.map((m) => ({ ...m })),
+      mcp: this.mcp.list(),
+      holds: this.holds.map((h) => ({ ...h })),
+    };
+  }
+
+  async sendToMaster(text: string): Promise<AgentInfo> {
+    if (!this.project) throw new Error("open a project first");
+    if (this.master?.isOpen) {
+      this.master.send(text, "you");
+      this.logMessage(null, this.master, "you", text);
+      return this.master.info;
+    }
+    if (this.masterStarting) {
+      // A first message is already starting Master (its pre-flight can take a while): this one follows it.
+      await this.masterStarting.catch(() => {});
+      return this.sendToMaster(text);
+    }
+    const role = this.role("master");
+    this.masterStarting = this.createAgent(role, null, "Talk to the user and coordinate the work.", true, undefined, { text, from: "you" });
+    let agent: AgentSession;
+    try {
+      agent = await this.masterStarting;
+    } finally {
+      this.masterStarting = null;
+    }
+    this.master = agent;
+    this.logMessage(null, agent, "you", text);
+    if (agent.info.status !== "held") agent.start(text, "you");
+    return agent.info;
+  }
+
+  sendToAgent(agentId: string, text: string) {
+    const agent = this.agent(agentId);
+    agent.send(text, "you");
+    this.logMessage(null, agent, "you", text);
+  }
+
+  eventsOf(agentId: string): AgentEvent[] {
+    return this.agent(agentId).events;
+  }
+
+  async interrupt(agentId: string) {
+    await this.agent(agentId).interrupt();
+  }
+
+  stop(agentId: string) {
+    const agent = this.agent(agentId);
+    // Stopping an agent stops everything it started.
+    for (const child of this.agents.values()) if (child.parent === agent && child.isOpen) this.stop(child.info.id);
+    for (const p of [...this.approvals.values()]) if (p.agent === agent) this.finishApproval(p, "deny");
+    agent.stop();
+  }
+
+  resolveApproval(approvalId: string, decision: ApprovalDecision) {
+    const p = this.approvals.get(approvalId);
+    if (!p) throw new Error(`no pending approval ${approvalId}`);
+    if (decision === "allow_always" && p.kind === "fan_out") {
+      this.fanOutAlways.add(p.agent.role.name);
+    } else if (decision === "allow_always") {
+      const rule = ruleForAlways(p.tool, p.input);
+      if (rule) {
+        const list = this.runtimeRules.get(p.agent.role.name) ?? [];
+        if (!list.includes(rule)) list.push(rule);
+        this.runtimeRules.set(p.agent.role.name, list);
+      }
+    }
+    this.finishApproval(p, decision === "deny" ? "deny" : "allow", decision === "allow_always");
+  }
+
+  /** The user answers a question an agent asked them. */
+  answerQuestion(questionId: string, text: string) {
+    const q = this.router.get(questionId);
+    if (!q || q.targetId !== USER.id) throw new Error(`no question ${questionId} for the user`);
+    try {
+      this.router.reply(USER.id, questionId, text);
+    } catch (e) {
+      if (e instanceof RouterError) throw new Error(e.message);
+      throw e;
+    }
+    this.logMessage(null, { id: q.askerId, name: q.askerName }, "you", text);
+  }
+
+  /** The user lifts a pause by hand. */
+  resumeAccount(name: string) {
+    if (!this.accountState.has(name)) throw new Error(`unknown account "${name}"`);
+    this.pauses.resume(name, true);
+    this.pauseChanged(name, "resumed");
+  }
+
+  /** The user sets or clears one limit in a settings file. Writes the file, reloads and tells the app. */
+  setLimit(scope: "global" | "project", key: LimitKey, account: string | null, value: number | null) {
+    if (scope === "project" && !this.project) throw new Error("open a project first to set a project limit");
+    const file = scope === "global" ? globalLimitsFile() : projectLimitsFile(this.project!);
+    const layer = applyLimit(readLimitsFile(file), key, account, value);
+    writeLimitsLayer(file, layer);
+    this.limitLayers = loadLimitLayers(this.project);
+    this.limits = this.project ? loadLimits(this.project) : mergeLimits(DEFAULT_LIMITS, this.limitLayers.global);
+    this.limitsChanged();
+    const { limits, limitLayers } = this.snapshot();
+    this.emit({ event: "limits.updated", limits, limitLayers });
+  }
+
+  /** Call after editing `limits`: pauses and the queue are re-evaluated against the new values. */
+  limitsChanged() {
+    for (const name of this.accountState.keys()) this.checkThreshold(name);
+    this.refresh();
+  }
+
+  shutdown() {
+    for (const t of this.pauseTimers.values()) clearTimeout(t);
+    this.pauseTimers.clear();
+    if (this.initialCheck) clearTimeout(this.initialCheck);
+    this.mcp.shutdown();
+    this.router.dispose();
+    for (const agent of this.agents.values()) if (agent.isOpen) agent.stop("the app is closing");
+    this.store?.close();
+  }
+
+  // ---- AgentHost -----------------------------------------------------------
+
+  agentChanged(agent: AgentInfo) {
+    this.store?.saveAgent(agent);
+    this.emit({ event: "agent.updated", agent: { ...agent } });
+    this.refresh();
+  }
+
+  agentEvent(entry: AgentEvent) {
+    this.store?.saveEvent(entry);
+    this.emit({ event: "agent.event", entry });
+  }
+
+  requestApproval(agent: AgentSession, tool: string, input: Record<string, unknown>, reason?: string): Promise<"allow" | "deny"> {
+    return this.openApproval(agent, tool, input, summarizeCall(tool, input), reason ?? `Not pre-approved for the ${agent.role.title} role.`, "tool");
+  }
+
+  private openApproval(
+    agent: AgentSession,
+    tool: string,
+    input: Record<string, unknown>,
+    summary: string,
+    reason: string,
+    kind: PendingApproval["kind"],
+  ): Promise<"allow" | "deny"> {
+    return new Promise((res) => {
+      const approval: Approval = {
+        id: `ap${this.nextApproval++}`,
+        agentId: agent.info.id,
+        agentName: agent.info.name,
+        tool,
+        summary,
+        reason,
+        time: localTime(),
+        status: "pending",
+      };
+      this.approvals.set(approval.id, { approval, agent, tool, input, resolve: res, kind });
+      this.store?.saveApproval(approval);
+      this.emit({ event: "approval.requested", approval });
+      this.logMessage(agent, null, "you", `Approval needed: ${summary}`);
+    });
+  }
+
+  rulesFor(role: Role): readonly string[] {
+    const extra = this.runtimeRules.get(role.name);
+    return extra ? [...role.allowedTools, ...extra] : role.allowedTools;
+  }
+
+  async spawnChild(parent: AgentSession, roleName: string, task: string): Promise<AgentSession> {
+    const name = roleName.trim().toLowerCase();
+    if (!parent.role.canSpawn.includes(name)) {
+      throw new Error(`the ${parent.role.title} role may not start "${roleName}". Allowed: ${parent.role.canSpawn.join(", ") || "none"}.`);
+    }
+    if (parent.info.depth + 1 > this.limits.maxDepth) {
+      throw new Error(`spawn depth limit of ${this.limits.maxDepth} reached`);
+    }
+    if (!task.trim()) throw new Error("the task is empty");
+    const role = this.role(name);
+    const open = this.openChildren(parent) + (this.reservedSpawns.get(parent) ?? 0);
+    this.reservedSpawns.set(parent, (this.reservedSpawns.get(parent) ?? 0) + 1);
+    let child: AgentSession;
+    try {
+      if (needsFanOutApproval(open, this.limits, parent.role.name, this.fanOutAlways)) {
+        const input = { role: role.name, task };
+        const decision = await parent.awaitingApproval(`Start ${role.title}: ${clip(task, 120)}`, () =>
+          this.openApproval(parent, "spawn_agent", input, `Start ${role.title}: ${clip(task, 120)}`, fanOutReason(parent.info.name, open, this.limits), "fan_out"),
+        );
+        if (decision === "deny") {
+          throw new Error("the user declined to start another agent. Continue your task with the agents you already have.");
+        }
+      }
+      child = await this.createAgent(role, parent, task, false, (account) => this.gate(account.name, parent), { text: task, from: parent.info.name });
+    } finally {
+      const left = (this.reservedSpawns.get(parent) ?? 1) - 1;
+      if (left > 0) this.reservedSpawns.set(parent, left);
+      else this.reservedSpawns.delete(parent);
+    }
+    this.logMessage(parent, child, "spawn", task);
+    if (child.info.status === "held") {
+      // Waits for its holds to be released, see releaseHolds.
+    } else if (child.info.status === "queued") {
+      this.queue.push({ agent: child, account: child.account.name, task, from: parent.info.name });
+      this.refresh();
+    } else {
+      child.start(task, parent.info.name);
+    }
+    return child;
+  }
+
+  slotsChanged() {
+    this.refresh();
+  }
+
+  suspendOnLimit(agent: AgentSession): boolean {
+    if (this.pauses.get(agent.account.name)?.kind !== "rejected") return false;
+    this.suspended.add(agent);
+    return true;
+  }
+
+  childByName(parent: AgentSession, name: string): AgentSession | undefined {
+    const wanted = name.trim().toLowerCase();
+    return [...this.agents.values()].find((a) => a.parent === parent && a.info.name.toLowerCase() === wanted);
+  }
+
+  askQuestion(asker: AgentSession, target: AskTarget, text: string): { waitingFor: string; answer: Promise<string> } {
+    let session: AgentSession | null = null;
+    if (target.kind === "parent") {
+      if (asker.parent) session = asker.parent;
+    } else if (target.kind === "agent") {
+      const wanted = target.name.trim().toLowerCase();
+      session = [...this.agents.values()].find((a) => a.isOpen && a.info.name.toLowerCase() === wanted) ?? null;
+      if (!session) {
+        const open = [...this.agents.values()].filter((a) => a.isOpen && a !== asker).map((a) => a.info.name);
+        throw new Error(`there is no open agent named "${target.name}". Open agents: ${open.join(", ") || "none"}.`);
+      }
+    }
+    if (session && !session.isOpen) throw new Error(`${session.info.name} has finished`);
+    if (session && !(session.role.metalTools as string[]).includes("reply")) {
+      throw new Error(`${session.info.name} cannot receive questions (its role has no reply tool).`);
+    }
+    const party = session ? { id: session.info.id, name: session.info.name } : USER;
+    const { question, outcome } = this.router.ask({ id: asker.info.id, name: asker.info.name }, party, text);
+    if (session) this.logMessage(asker, session, "ask", text);
+    else this.logMessage(asker, null, "you", `Question: ${text}`);
+    if (session) {
+      session.deliverQuestion(question);
+    } else {
+      const wire = toWireQuestion(question);
+      this.store?.saveQuestion(wire);
+      this.emit({ event: "question.asked", question: wire });
+    }
+    return {
+      waitingFor: session ? session.info.name : "you",
+      answer: outcome.then((o) => {
+        if (o.ok) return o.answer;
+        throw new Error(o.reason);
+      }),
+    };
+  }
+
+  replyQuestion(agent: AgentSession, questionId: string, answer: string): string {
+    const q = this.router.reply(agent.info.id, questionId, answer);
+    this.logMessage(agent, { id: q.askerId, name: q.askerName }, "reply", answer);
+    return `Answer sent to ${q.askerName}.`;
+  }
+
+  pendingQuestionsFor(agent: AgentSession): IncomingQuestion[] {
+    return this.router.pendingFor(agent.info.id);
+  }
+
+  agentClosed(agent: AgentSession, result: string) {
+    if (agent.parent) this.logMessage(agent, agent.parent, "result", result);
+    this.router.agentClosed(agent.info.id);
+    this.suspended.delete(agent);
+    this.queue = this.queue.filter((q) => q.agent !== agent);
+    this.heldStarts = this.heldStarts.filter((h) => h.agent !== agent);
+    this.dropHolds((h) => h.agentId === agent.info.id);
+    this.refresh();
+  }
+
+  childrenOf(agent: AgentSession): AgentInfo[] {
+    return [...this.agents.values()].filter((a) => a.parent === agent).map((a) => a.info);
+  }
+
+  rateLimit(account: Account, info: unknown) {
+    const state = this.accountState.get(account.name);
+    if (!state) return;
+    if ((info as any)?.status === "rejected") {
+      this.pauseChanged(account.name, this.pauses.rejected(account.name, info as { resetsAt?: number; rateLimitType?: string }));
+    }
+    const windows = (info as any)?.unifiedWindows;
+    if (!windows || typeof windows !== "object") return;
+    const kinds: Record<string, string> = { five_hour: "session", seven_day: "weekly_all" };
+    let changed = false;
+    for (const [key, w] of Object.entries(windows as Record<string, any>)) {
+      const kind = kinds[key];
+      if (!kind || typeof w?.utilization !== "number") continue;
+      const percent = Math.round(w.utilization * 100);
+      const resetsAt = typeof w.resetsAt === "number" ? localTime(new Date(w.resetsAt * 1000)) : null;
+      const existing = state.usage.find((u) => u.kind === kind);
+      if (existing && existing.percent === percent) continue;
+      if (existing) Object.assign(existing, { percent, resetsAt: resetsAt ?? existing.resetsAt });
+      else state.usage.push({ kind, percent, resetsAt });
+      changed = true;
+    }
+    if (changed) {
+      this.emit({ event: "account.updated", account: { ...state } });
+      this.checkThreshold(account.name);
+    }
+  }
+
+  // ---- guardrails ----------------------------------------------------------
+
+  private slotView() {
+    return [...this.agents.values()].map((a) => ({ account: a.account.name, open: a.isOpen, status: a.info.status, blocked: a.waitingOnChild }));
+  }
+
+  /** Agents holding a slot on an account. `except` is a spawner about to block on its new child. */
+  private activeOn(account: string, except?: AgentSession): number {
+    return countActive(
+      [...this.agents.values()].map((a) => ({ account: a.account.name, open: a.isOpen, status: a.info.status, blocked: a === except || a.waitingOnChild })),
+      account,
+    );
+  }
+
+  private openChildren(parent: AgentSession): number {
+    let n = 0;
+    for (const a of this.agents.values()) if (a.parent === parent && a.isOpen) n += 1;
+    return n;
+  }
+
+  /** Null when a new agent may start now, otherwise the `now` line it waits with. */
+  private gate(account: string, spawner: AgentSession): string | null {
+    const pause = this.pauses.get(account);
+    const active = this.activeOn(account, spawner);
+    const cap = capFor(this.limits, account);
+    const queuedAhead = this.queue.some((q) => q.account === account);
+    if (pause || queuedAhead || active >= cap) return waitNote(account, active, cap, pause);
+    return null;
+  }
+
+  /**
+   * Starts queued agents that may start, FIFO per account, and keeps the queued agents' `now`
+   * lines and the accounts' active/queued counts current. Called whenever something could free a
+   * slot or lift a pause. Starting an agent changes its status, which calls back in here, so a
+   * nested call only asks for another round.
+   */
+  private refresh() {
+    if (this.refreshing) {
+      this.refreshAgain = true;
+      return;
+    }
+    this.refreshing = true;
+    try {
+      do {
+        this.refreshAgain = false;
+        this.queue = this.queue.filter((q) => q.agent.isOpen);
+        const ready = pickStartable(this.queue, {
+          limits: this.limits,
+          active: (account) => this.activeOn(account),
+          paused: (account) => this.pauses.isPaused(account),
+        });
+        for (const entry of ready) {
+          this.queue = this.queue.filter((q) => q !== entry);
+          try {
+            entry.agent.start(entry.task, entry.from);
+          } catch (e) {
+            this.emit({ event: "log", level: "error", message: `could not start ${entry.agent.info.name}: ${(e as Error).message}` });
+            entry.agent.stop(`could not start: ${(e as Error).message}`);
+          }
+        }
+        for (const entry of this.queue) {
+          const pause = this.pauses.get(entry.account);
+          entry.agent.setQueuedNow(waitNote(entry.account, this.activeOn(entry.account), capFor(this.limits, entry.account), pause));
+        }
+        this.syncCounts();
+      } while (this.refreshAgain);
+    } finally {
+      this.refreshing = false;
+    }
+  }
+
+  private syncCounts() {
+    const view = this.slotView();
+    for (const state of this.accountState.values()) {
+      const active = countActive(view, state.name);
+      const queued = this.queue.filter((q) => q.account === state.name).length;
+      if (state.active === active && state.queued === queued) continue;
+      state.active = active;
+      state.queued = queued;
+      this.emit({ event: "account.updated", account: { ...state } });
+    }
+  }
+
+  /** Pauses (or resumes) an account whose usage windows say so. */
+  private checkThreshold(name: string) {
+    const state = this.accountState.get(name);
+    if (!state) return;
+    this.pauseChanged(name, this.pauses.usage(name, state.usage, this.limits.pauseAtPercent));
+  }
+
+  /** Applies a pause or resume to the account state, the timer, the log and the queue. */
+  private pauseChanged(name: string, change: PauseChange) {
+    if (!change) return;
+    const state = this.accountState.get(name)!;
+    const pause = this.pauses.get(name);
+    state.paused = pause !== null;
+    state.pauseReason = pause?.reason ?? null;
+    state.resumesAt = pause?.resumesAtMs != null ? localTime(new Date(pause.resumesAtMs)) : null;
+    this.emit({ event: "account.updated", account: { ...state } });
+    const timer = this.pauseTimers.get(name);
+    if (timer) clearTimeout(timer);
+    this.pauseTimers.delete(name);
+    if (pause) {
+      // Level info: the app shows a pause in the status bar from the account state, and it shows
+      // warnings as a notice that stays, which would outlive the pause.
+      this.emit({ event: "log", level: "info", message: `account ${name} is paused: ${pause.reason}` });
+      if (pause.resumesAtMs !== null) this.scheduleResume(name, pause.resumesAtMs);
+    } else {
+      this.emit({ event: "log", level: "info", message: `account ${name} resumed` });
+      this.wakeSuspended(name);
+    }
+    this.refresh();
+  }
+
+  private scheduleResume(name: string, atMs: number) {
+    const timer = setTimeout(() => {
+      this.pauseTimers.delete(name);
+      const pause = this.pauses.get(name);
+      if (!pause) return;
+      if (pause.resumesAtMs !== null && pause.resumesAtMs > Date.now() + 1000) {
+        this.scheduleResume(name, pause.resumesAtMs); // the timer was clamped; wait again
+        return;
+      }
+      this.pauses.resume(name, false);
+      // The window has reset: forget its old numbers and check the account again before the next spawn.
+      const state = this.accountState.get(name)!;
+      state.usage = state.usage.filter((u) => !u.resetsAt || Date.parse(u.resetsAt) > Date.now());
+      this.probed.delete(name);
+      this.pauseChanged(name, "resumed");
+      // Another window (the weekly one, say) may still be over the threshold.
+      this.checkThreshold(name);
+    }, Math.min(Math.max(atMs - Date.now(), 0), MAX_TIMER_MS));
+    timer.unref?.();
+    this.pauseTimers.set(name, timer);
+  }
+
+  /** Agents parked by a usage limit continue first, then the queue drains (see refresh). */
+  private wakeSuspended(account: string) {
+    for (const agent of [...this.suspended]) {
+      if (agent.account.name !== account) continue;
+      this.suspended.delete(agent);
+      // An agent the user has messaged meanwhile is already working again.
+      if (agent.isOpen && agent.info.status === "idle") agent.send(RESUME_MESSAGE, "metal");
+    }
+  }
+
+  // ---- internals -----------------------------------------------------------
+
+  private async createAgent(
+    role: Role,
+    parent: AgentSession | null,
+    task: string,
+    persistent: boolean,
+    gate: ((account: Account) => string | null) | undefined,
+    first: FirstMessage,
+  ): Promise<AgentSession> {
+    const account = this.accountFor(role);
+    await this.ensureAccount(account);
+    const n = (this.counters.get(role.name) ?? 0) + 1;
+    this.counters.set(role.name, n);
+    const name = persistent ? role.title : `${role.title} #${n}`;
+    // MCP pre-flight: after the fan-out check, before the pause and the slot cap.
+    const missing = await this.preflight(role, account, name);
+    const resolved = missing.length ? null : await this.mcp.resolveForRole(role, account.name).catch(() => null);
+    const heldNow = missing.length ? holdNow(missing, account.name) : undefined;
+    const queuedNow = heldNow === undefined ? (gate?.(account) ?? undefined) : undefined;
+    const agent = new AgentSession(this, {
+      id: `a${this.nextAgent++}`,
+      name,
+      role,
+      account,
+      cwd: this.project!,
+      depth: parent ? parent.info.depth + 1 : 0,
+      parent,
+      task,
+      persistent,
+      model: this.opts.modelOverride ?? role.model,
+      queuedNow,
+      heldNow,
+    });
+    if (resolved) agent.setMcp(resolved.servers, this.optionalOnly(role, resolved.unavailable));
+    this.agents.set(agent.info.id, agent);
+    this.store?.saveAgent(agent.info);
+    this.emit({ event: "agent.created", agent: { ...agent.info } });
+    if (missing.length) {
+      const time = localTime();
+      for (const m of missing) {
+        this.holds.push({ id: `h${this.nextHold++}`, agentId: agent.info.id, agentName: name, server: m.server, account: account.name, reason: m.reason, time });
+      }
+      this.heldStarts.push({ agent, account: account.name, first, parent });
+      this.emitHolds();
+    }
+    return agent;
+  }
+
+  // ---- MCP -----------------------------------------------------------------
+
+  private optionalOnly(role: Role, names: string[]): string[] {
+    return names.filter((n) => role.mcpServers.find((m) => m.name === n)?.optional);
+  }
+
+  /** The required servers of the role that are not connected for the account, after refreshing stale states. */
+  private async preflight(role: Role, account: Account, agentName: string): Promise<Missing[]> {
+    if (!role.mcpServers.length) return [];
+    const plan = this.mcp.plan(role.mcpServers, account.name);
+    if (plan.toCheck.length) {
+      try {
+        await this.mcp.check(account.name, plan.toCheck);
+      } catch (e) {
+        this.emit({ event: "log", level: "error", message: `MCP check before starting ${agentName} failed: ${(e as Error).message}` });
+      }
+    }
+    return missingRequired(agentName, account.name, role.mcpServers, this.mcp.registered(), (n) => this.mcp.view(n, account.name));
+  }
+
+  private emitHolds() {
+    this.emit({ event: "holds.updated", holds: this.holds.map((h) => ({ ...h })) });
+  }
+
+  private dropHolds(match: (h: Hold) => boolean) {
+    const kept = this.holds.filter((h) => !match(h));
+    if (kept.length === this.holds.length) return;
+    this.holds = kept;
+    this.emitHolds();
+  }
+
+  /** Called after every change of a server state. */
+  private mcpChanged() {
+    this.emit({ event: "mcp.updated", servers: this.mcp.list() });
+    this.releaseHolds();
+  }
+
+  /**
+   * Removes the holds whose server is connected for their account. An agent left with no hold goes
+   * through the pause and concurrency gate like a new one, without restarting the run.
+   */
+  private releaseHolds() {
+    if (!this.holds.length) return;
+    const released = this.holds.filter((h) => this.mcp.view(h.server, h.account)?.state === "connected");
+    if (!released.length) return;
+    this.dropHolds((h) => released.includes(h));
+    for (const entry of [...this.heldStarts]) {
+      const id = entry.agent.info.id;
+      const left = this.holds.filter((h) => h.agentId === id);
+      if (left.length) {
+        entry.agent.setHeldNow(holdNow(left.map((h) => ({ server: h.server, reason: h.reason })), entry.account));
+        continue;
+      }
+      this.heldStarts = this.heldStarts.filter((h) => h !== entry);
+      void this.proceed(entry).catch((e) => {
+        this.emit({ event: "log", level: "error", message: `could not start ${entry.agent.info.name}: ${(e as Error).message}` });
+        entry.agent.stop(`could not start: ${(e as Error).message}`);
+      });
+    }
+  }
+
+  /** A held agent whose holds are all released: queued or started. */
+  private async proceed(entry: HeldStart) {
+    const { agent, first, parent } = entry;
+    if (!agent.isOpen) return;
+    const r = await this.mcp.resolveForRole(agent.role, entry.account).catch(() => ({ servers: {}, unavailable: agent.role.mcpServers.map((m) => m.name) }));
+    if (!agent.isOpen) return;
+    agent.setMcp(r.servers, this.optionalOnly(agent.role, r.unavailable));
+    const wait = parent ? this.gate(entry.account, parent) : null;
+    if (wait === null) {
+      agent.start(first.text, first.from);
+      return;
+    }
+    agent.moveToQueue(wait);
+    this.queue.push({ agent, account: entry.account, task: first.text, from: first.from });
+    this.refresh();
+  }
+
+  /** After a sign-in: running sessions of that account retry the server. */
+  private reconnectAgents(server: string, account: string | null) {
+    for (const a of this.agents.values()) {
+      if (!a.isOpen || !a.hasMcp(server) || (account !== null && a.account.name !== account)) continue;
+      a.reconnectMcp(server).catch((e) => this.emit({ event: "log", level: "warn", message: `could not reconnect ${server} in ${a.info.name}: ${(e as Error).message}` }));
+    }
+  }
+
+  mcpCheck(server: string | null, account: string | null): null {
+    this.mcp.reload();
+    this.mcp.validate(server, account);
+    this.mcp.check(account, server === null ? null : [server]).catch((e) => this.emit({ event: "log", level: "error", message: `MCP check failed: ${(e as Error).message}` }));
+    return null;
+  }
+
+  mcpConnect(server: string, account: string) {
+    return this.mcp.connect(server, account);
+  }
+
+  async mcpSecretSet(server: string, account: string, key: string, value: string | null): Promise<null> {
+    await this.mcp.setSecret(server, account, key, value);
+    return null;
+  }
+
+  async mcpSignOut(server: string, account: string): Promise<null> {
+    await this.mcp.signOut(server, account);
+    return null;
+  }
+
+  /** Reconnects the server in every running agent that has it. */
+  async mcpReconnect(server: string): Promise<null> {
+    this.mcp.validate(server, null);
+    const results = await Promise.allSettled([...this.agents.values()].filter((a) => a.isOpen && a.hasMcp(server)).map((a) => a.reconnectMcp(server)));
+    const failed = results.find((r) => r.status === "rejected") as PromiseRejectedResult | undefined;
+    if (failed) throw new Error(`could not reconnect ${server} in every session: ${(failed.reason as Error).message}`);
+    return null;
+  }
+
+  /** A question left the pending state. Only the user's questions are visible to the app. */
+  private questionResolved(q: RoutedQuestion, how: Resolution, outcome: Outcome) {
+    if (how === "timeout" && q.targetId !== USER.id && !outcome.ok) {
+      this.logMessage({ id: q.targetId, name: q.targetName }, { id: q.askerId, name: q.askerName }, "reply", outcome.reason);
+    }
+    if (q.targetId !== USER.id) return;
+    const wire = toWireQuestion(q);
+    this.store?.saveQuestion(wire);
+    this.emit({ event: "question.answered", question: wire });
+  }
+
+  private finishApproval(p: PendingApproval, decision: "allow" | "deny", always = false) {
+    this.approvals.delete(p.approval.id);
+    p.approval.status = decision === "allow" ? "allowed" : "denied";
+    this.resolvedApprovals.push(p.approval);
+    this.store?.saveApproval(p.approval);
+    this.emit({ event: "approval.resolved", approval: p.approval });
+    const verdict = decision === "deny" ? "Denied" : always ? "Allowed always for role" : "Allowed";
+    this.logMessage(null, p.agent, "you", `${verdict}: ${p.approval.summary}`);
+    p.resolve(decision);
+  }
+
+  /** Adds a message to the run's log. A null party is the user. */
+  private logMessage(from: Party | AgentSession | null, to: Party | AgentSession | null, kind: MessageKind, text: string) {
+    const party = (p: Party | AgentSession | null) => (p === null ? { id: null, name: "You" } : p instanceof AgentSession ? { id: p.info.id, name: p.info.name } : p);
+    const a = party(from);
+    const b = party(to);
+    const message: Message = { seq: this.messages.length, time: localTime(), fromId: a.id, from: a.name, toId: b.id, to: b.name, kind, text: clip(text, 300) };
+    this.messages.push(message);
+    this.store?.saveMessage(message);
+    this.emit({ event: "message.logged", message });
+  }
+
+  private role(name: string): Role {
+    const role = this.roles.get(name);
+    if (!role) throw new Error(`unknown role "${name}"`);
+    return role;
+  }
+
+  private agent(id: string): AgentSession {
+    const agent = this.agents.get(id);
+    if (!agent) throw new Error(`unknown agent ${id}`);
+    return agent;
+  }
+
+  private accountFor(role: Role): Account {
+    const name = role.account === "inherit" ? this.defaultAccount : role.account;
+    const account = name ? this.accounts.get(name) : undefined;
+    if (!account) throw new Error(`account "${name}" is not configured`);
+    return account;
+  }
+
+  /** .metal/project.toml: `account = "work"`. Without it, the first configured account. */
+  private readDefaultAccount(dir: string): string {
+    const file = join(dir, ".metal", "project.toml");
+    if (existsSync(file)) {
+      const parsed = Bun.TOML.parse(readFileSync(file, "utf8")) as { account?: string };
+      if (parsed.account) {
+        if (!this.accounts.has(parsed.account)) throw new Error(`.metal/project.toml names an unknown account "${parsed.account}"`);
+        return parsed.account;
+      }
+    }
+    return [...this.accounts.keys()][0]!;
+  }
+
+  /**
+   * Billing check before any agent uses an account: a throwaway session sends /usage, which costs
+   * no model turn and yields the session's API key source and the account's usage.
+   */
+  private async ensureAccount(account: Account): Promise<void> {
+    const seen = this.probed.get(account.name);
+    if (seen && Date.now() - seen.at < PROBE_MAX_AGE_MS) {
+      await seen.pending;
+    } else {
+      const pending = this.opts.probe ? this.opts.probe(account, this.accountState.get(account.name)!) : this.probe(account);
+      this.probed.set(account.name, { at: Date.now(), pending });
+      await pending;
+    }
+    const state = this.accountState.get(account.name)!;
+    if (!state.ok) {
+      this.probed.delete(account.name); // check again on the next attempt
+      throw new Error(`account "${account.name}" is blocked: ${state.problem ?? "it could not be checked"}`);
+    }
+  }
+
+  private async probe(account: Account): Promise<void> {
+    const state = this.accountState.get(account.name)!;
+    const cwd = join(tmpdir(), "metal-probe");
+    mkdirSync(cwd, { recursive: true });
+    const input = new InputQueue();
+    let keySource: string | null = null;
+    try {
+      const q = query({
+        prompt: input,
+        options: {
+          model: PROBE_MODEL,
+          cwd,
+          env: buildEnv(account.configDir),
+          settingSources: [],
+          strictMcpConfig: true,
+          tools: [],
+          maxTurns: 1,
+        },
+      });
+      try {
+        const info: any = await q.accountInfo();
+        if (typeof info?.subscriptionType === "string") state.plan = info.subscriptionType;
+      } catch {
+        // the plan name is only for display
+      }
+      input.push("/usage");
+      for await (const m of q as AsyncIterable<any>) {
+        if (m.type === "system" && m.subtype === "init") keySource = m.apiKeySource ?? null;
+        if (m.type === "assistant" && m.usage_report) {
+          const report = m.usage_report;
+          state.plan = report.subscription_type ?? state.plan;
+          const limits: any[] = report.rate_limits?.limits ?? [];
+          state.usage = limits
+            .filter((l) => typeof l?.percent === "number")
+            .map((l): UsageWindow => ({ kind: String(l.kind), percent: l.percent, resetsAt: toIso(l.resets_at) }));
+          this.checkThreshold(account.name);
+        }
+        if (m.type === "result") break;
+      }
+      input.close();
+      q.close();
+      state.checked = true;
+      state.ok = keySource === "none";
+      state.problem = state.ok
+        ? null
+        : keySource === null
+          ? "the session did not report how it is authenticated"
+          : `the session uses API key source "${keySource}", not a subscription login`;
+    } catch (e) {
+      input.close();
+      state.checked = true;
+      state.ok = false;
+      state.problem = (e as Error).message;
+    }
+    this.emit({ event: "account.updated", account: { ...state } });
+  }
+}
+
+/** The `now` line of a held agent. */
+function holdNow(missing: readonly { server: string }[], account: string): string {
+  const names = missing.map((m) => m.server);
+  return `waits for MCP server${names.length > 1 ? "s" : ""} ${names.join(", ")} (${account} account)`;
+}
+
+function toWireQuestion(q: RoutedQuestion): Question {
+  return { id: q.id, agentId: q.askerId, agentName: q.askerName, text: q.text, time: q.time, status: q.status, answer: q.answer };
+}
+
+/** A reset time as local ISO time with the UTC offset, like every time sent to the app. */
+function toIso(v: unknown): string | null {
+  if (typeof v === "number") return localTime(new Date(v < 1e12 ? v * 1000 : v));
+  if (typeof v === "string" && v) {
+    const at = Date.parse(v);
+    return Number.isNaN(at) ? v : localTime(new Date(at));
+  }
+  return null;
+}

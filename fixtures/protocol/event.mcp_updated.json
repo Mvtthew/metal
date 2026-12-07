@@ -1,0 +1,105 @@
+{
+  "event": "mcp.updated",
+  "servers": [
+    {
+      "name": "github",
+      "source": "global",
+      "kind": "http",
+      "address": "https://mcp.example-git.dev/mcp",
+      "auth": "browser",
+      "secretKeys": [],
+      "tools": [
+        "create_pull_request",
+        "get_file",
+        "list_issues"
+      ],
+      "usedBy": [
+        {
+          "role": "developer",
+          "title": "Developer",
+          "optional": false
+        }
+      ],
+      "connections": [
+        {
+          "account": "personal",
+          "state": "connected",
+          "detail": null,
+          "checkedAt": "2026-12-07T14:10:00.000+01:00",
+          "missingSecrets": []
+        },
+        {
+          "account": "work",
+          "state": "needs_login",
+          "detail": "No sign-in stored for this account.",
+          "checkedAt": "2026-12-07T14:10:00.000+01:00",
+          "missingSecrets": []
+        }
+      ]
+    },
+    {
+      "name": "issue-tracker",
+      "source": "project",
+      "kind": "http",
+      "address": "https://tracker.example.dev/mcp",
+      "auth": "token",
+      "secretKeys": [
+        "Authorization"
+      ],
+      "tools": [],
+      "usedBy": [],
+      "connections": [
+        {
+          "account": "personal",
+          "state": "not_set_up",
+          "detail": null,
+          "checkedAt": null,
+          "missingSecrets": [
+            "Authorization"
+          ]
+        },
+        {
+          "account": "work",
+          "state": "unknown",
+          "detail": null,
+          "checkedAt": null,
+          "missingSecrets": []
+        }
+      ]
+    },
+    {
+      "name": "postgres-dev",
+      "source": "global",
+      "kind": "stdio",
+      "address": "npx pg-mcp --readonly",
+      "auth": "secret",
+      "secretKeys": [
+        "DATABASE_URL"
+      ],
+      "tools": [],
+      "usedBy": [
+        {
+          "role": "explorer",
+          "title": "Explorer",
+          "optional": true
+        }
+      ],
+      "connections": [
+        {
+          "account": "personal",
+          "state": "failing",
+          "detail": "Command not found (ENOENT).",
+          "checkedAt": "2026-12-07T14:10:00.000+01:00",
+          "missingSecrets": []
+        },
+        {
+          "account": "work",
+          "state": "checking",
+          "detail": null,
+          "checkedAt": null,
+          "missingSecrets": []
+        }
+      ]
+    }
+  ]
+}

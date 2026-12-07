@@ -1,0 +1,14 @@
+{
+  "event": "holds.updated",
+  "holds": [
+    {
+      "id": "h1",
+      "agentId": "a3",
+      "agentName": "Developer #1",
+      "server": "github",
+      "account": "work",
+      "reason": "Developer #1 needs github, which has no sign-in for the work account.",
+      "time": "2026-12-07T14:11:00.000+01:00"
+    }
+  ]
+}

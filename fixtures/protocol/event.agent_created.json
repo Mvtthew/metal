@@ -1,0 +1,22 @@
+{
+  "event": "agent.created",
+  "agent": {
+    "id": "a1",
+    "parentId": null,
+    "role": "master",
+    "name": "Master",
+    "status": "starting",
+    "account": "personal",
+    "model": "claude-haiku-5-5",
+    "effort": null,
+    "cwd": "/work/project",
+    "depth": 0,
+    "task": "Talk to the user and coordinate the work.",
+    "now": "starting",
+    "sessionId": null,
+    "tools": [
+      "Read",
+      "spawn_agent"
+    ]
+  }
+}

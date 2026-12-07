@@ -1,0 +1,694 @@
+import { localTime } from "./protocol";
+// One agent = one Agent SDK session with streaming input.
+import { createSdkMcpServer, query, tool, type McpServerConfig, type Options, type PermissionResult, type Query, type SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
+import { z } from "zod";
+import { buildEnv, type Account } from "./env";
+import { clip, isPreApproved, summarizeCall } from "./permissions";
+import type { AgentEvent, AgentInfo, AgentStatus, EventKind } from "./protocol";
+import type { Role } from "./roles";
+import { unavailableNote } from "./mcp";
+
+/** Push-style async iterable used as the session's prompt. */
+export class InputQueue implements AsyncIterable<SDKUserMessage> {
+  private items: SDKUserMessage[] = [];
+  private waiters: ((r: IteratorResult<SDKUserMessage>) => void)[] = [];
+  private closed = false;
+
+  push(text: string) {
+    if (this.closed) throw new Error("the agent's input is closed");
+    const msg = { type: "user", message: { role: "user", content: text }, parent_tool_use_id: null } as SDKUserMessage;
+    const w = this.waiters.shift();
+    if (w) w({ value: msg, done: false });
+    else this.items.push(msg);
+  }
+
+  close() {
+    this.closed = true;
+    for (const w of this.waiters.splice(0)) w({ value: undefined as never, done: true });
+  }
+
+  [Symbol.asyncIterator](): AsyncIterator<SDKUserMessage> {
+    return {
+      next: () => {
+        const item = this.items.shift();
+        if (item) return Promise.resolve({ value: item, done: false });
+        if (this.closed) return Promise.resolve({ value: undefined as never, done: true });
+        return new Promise((resolve) => this.waiters.push(resolve));
+      },
+    };
+  }
+}
+
+/** What an agent needs from the orchestrator. */
+export interface AgentHost {
+  agentChanged(agent: AgentInfo): void;
+  agentEvent(entry: AgentEvent): void;
+  /** Resolves when the user decides. */
+  requestApproval(agent: AgentSession, toolName: string, input: Record<string, unknown>, reason?: string): Promise<"allow" | "deny">;
+  rulesFor(role: Role): readonly string[];
+  /** Starts a child and returns it; the caller waits for `child.finished`. */
+  spawnChild(parent: AgentSession, roleName: string, task: string): Promise<AgentSession>;
+  childrenOf(agent: AgentSession): AgentInfo[];
+  /** One of the agents `parent` started, by display name. */
+  childByName(parent: AgentSession, name: string): AgentSession | undefined;
+  /** Registers a question and delivers it. Throws with a message for the asker when it is refused. */
+  askQuestion(asker: AgentSession, target: AskTarget, text: string): { waitingFor: string; answer: Promise<string> };
+  /** Answers a question addressed to `agent`. Returns a line for the tool result. */
+  replyQuestion(agent: AgentSession, questionId: string, answer: string): string;
+  /** Questions addressed to `agent` that nobody has answered yet. */
+  pendingQuestionsFor(agent: AgentSession): IncomingQuestion[];
+  /** Called once when the agent has finished, failed or been stopped; `result` is what its spawner gets. */
+  agentClosed(agent: AgentSession, result: string): void;
+  rateLimit(account: Account, info: unknown): void;
+  /** `agent` blocked on or woke up from a child, so the number of agents holding a slot changed. */
+  slotsChanged(): void;
+  /**
+   * A turn of a non-persistent agent ended in failure. True when the account is paused by a usage
+   * limit: the agent then stays open and idle, and the host sends it a message when the limit resets.
+   */
+  suspendOnLimit(agent: AgentSession): boolean;
+}
+
+export type AskTarget = { kind: "user" } | { kind: "parent" } | { kind: "agent"; name: string };
+
+export interface IncomingQuestion {
+  id: string;
+  askerId: string;
+  askerName: string;
+  text: string;
+}
+
+export interface AgentSpec {
+  id: string;
+  name: string;
+  role: Role;
+  account: Account;
+  cwd: string;
+  depth: number;
+  parent: AgentSession | null;
+  task: string;
+  /** Set for an agent that cannot start yet: its `now` line. The session is opened by `start`. */
+  queuedNow?: string;
+  /** Set for an agent that waits for an MCP server its role requires (status `held`). */
+  heldNow?: string;
+  /** A Master stays open between turns. Other agents finish after their task. */
+  persistent: boolean;
+  model: string;
+}
+
+export class BillingGuardError extends Error {}
+
+const METAL_PREFIX = "mcp__metal__";
+
+export class AgentSession {
+  readonly info: AgentInfo;
+  readonly events: AgentEvent[] = [];
+  readonly role: Role;
+  readonly account: Account;
+  readonly parent: AgentSession | null;
+  /** Resolves with the text handed back to the spawner. Never rejects. */
+  readonly finished: Promise<string>;
+
+  private input = new InputQueue();
+  private q: Query | null = null;
+  // Messages pushed since the last turn ended, and model replies seen since the last push.
+  // The CLI may fold a message that arrives mid-turn into the running turn (one result for two
+  // messages) or answer it in a turn of its own (two results), so results cannot be counted
+  // against messages. See endOfTurn.
+  private pushesSinceResult = 0;
+  private repliesSincePush = 0;
+  private graceTimer: ReturnType<typeof setTimeout> | null = null;
+  private reported: string | null = null;
+  private lastText = "";
+  private settled = false;
+  private started = false;
+  /** Input that arrived before the session was opened (a queued agent), delivered by `start`. */
+  private held: string[] = [];
+  private interrupted = false;
+  /** Summaries of the calls waiting for the user, oldest first. */
+  private waitingApprovals: string[] = [];
+  /** Calls blocked until a child has finished: spawn_agent and wait_agent. */
+  private blockedOnChild: { child: AgentSession; wake: (text: string) => void }[] = [];
+  private resolveFinished!: (text: string) => void;
+  /** Registry servers that were connected when the agent was cleared to start, with their secrets filled in. */
+  private mcpConfigs: Record<string, McpServerConfig> = {};
+  /** Optional servers that are left out; the first message says so. */
+  private mcpUnavailable: string[] = [];
+  private readonly persistent: boolean;
+
+  constructor(
+    private host: AgentHost,
+    spec: AgentSpec,
+  ) {
+    this.role = spec.role;
+    this.account = spec.account;
+    this.parent = spec.parent;
+    this.persistent = spec.persistent;
+    this.finished = new Promise((r) => (this.resolveFinished = r));
+    this.info = {
+      id: spec.id,
+      parentId: spec.parent?.info.id ?? null,
+      role: spec.role.name,
+      name: spec.name,
+      status: spec.heldNow !== undefined ? "held" : spec.queuedNow !== undefined ? "queued" : "starting",
+      account: spec.account.name,
+      model: spec.model,
+      effort: spec.role.effort,
+      cwd: spec.cwd,
+      depth: spec.depth,
+      task: spec.task,
+      now: spec.heldNow ?? spec.queuedNow ?? "starting",
+      sessionId: null,
+      tools: [...spec.role.tools, ...spec.role.metalTools],
+    };
+  }
+
+  get isOpen(): boolean {
+    return !this.settled;
+  }
+
+  /** True while a call is blocked waiting for a child (spawn_agent, wait_agent). */
+  get waitingOnChild(): boolean {
+    return this.blockedOnChild.length > 0;
+  }
+
+  /** Keeps the `now` line of a queued agent current. */
+  setQueuedNow(now: string) {
+    if (this.settled || this.info.status !== "queued" || this.info.now === now) return;
+    this.info.now = now;
+    this.host.agentChanged(this.info);
+  }
+
+  /** Keeps the `now` line of a held agent current. */
+  setHeldNow(now: string) {
+    if (this.settled || this.info.status !== "held" || this.info.now === now) return;
+    this.info.now = now;
+    this.host.agentChanged(this.info);
+  }
+
+  /** A held agent whose servers are connected now waits for a slot like any queued one. */
+  moveToQueue(now: string) {
+    if (this.settled || this.info.status !== "held") return;
+    this.setStatus("queued", now);
+  }
+
+  /** The registry servers this session gets next to the `metal` server (see McpManager.resolveForRole). */
+  setMcp(servers: Record<string, McpServerConfig>, unavailable: string[]) {
+    this.mcpConfigs = servers;
+    this.mcpUnavailable = unavailable;
+  }
+
+  /** Reconnects one registry server in the running session, for example after a sign-in. */
+  async reconnectMcp(server: string): Promise<boolean> {
+    if (this.settled || !this.q || !(server in this.mcpConfigs)) return false;
+    await this.q.reconnectMcpServer(server);
+    return true;
+  }
+
+  hasMcp(server: string): boolean {
+    return server in this.mcpConfigs;
+  }
+
+  /** The first message, with one line for each optional MCP server that is left out of this session. */
+  firstMessage(text: string): string {
+    const notes = this.mcpUnavailable.map(unavailableNote);
+    return notes.length ? `${text}\n\n${notes.join("\n")}` : text;
+  }
+
+  start(firstMessage: string | null, from: string) {
+    this.started = true;
+    const options = this.buildOptions();
+    this.q = query({ prompt: this.input, options });
+    void this.pump(this.q);
+    if (firstMessage !== null) this.send(this.firstMessage(firstMessage), from);
+    for (const text of this.held.splice(0)) this.deliver(text);
+  }
+
+  /** Delivers a message into the running session. */
+  send(text: string, from: string) {
+    this.push(text, from, from === "you" || this.info.parentId === null ? text : `[Message from ${from}]\n${text}`);
+  }
+
+  /**
+   * Delivers a question from another agent. A call blocked on a child (spawn_agent, wait_agent)
+   * cannot see new input until it returns, so it returns early with the question instead and
+   * the input is left alone. Any other agent gets the question as a tagged message.
+   */
+  deliverQuestion(q: IncomingQuestion) {
+    if (this.settled) throw new Error(`${this.info.name} has finished`);
+    const slot = this.blockedOnChild.find((b) => b.child.info.id === q.askerId) ?? this.blockedOnChild[0];
+    if (slot) {
+      this.blockedOnChild.splice(this.blockedOnChild.indexOf(slot), 1);
+      this.record("user", `Question ${q.id}: ${q.text}`, { from: q.askerName });
+      slot.wake(this.earlyReturnText(slot.child, q));
+      return;
+    }
+    this.push(`Question ${q.id}: ${q.text}`, q.askerName, `[Question ${q.id} from ${q.askerName}]\n${q.text}\nAnswer with the reply tool, id "${q.id}".`);
+  }
+
+  private push(recordText: string, from: string, inputText: string) {
+    if (this.settled) throw new Error(`${this.info.name} has finished`);
+    this.record("user", recordText, { from });
+    if (!this.started) {
+      this.held.push(inputText); // queued: recorded now, delivered when a slot frees; status stays queued
+      return;
+    }
+    this.deliver(inputText);
+  }
+
+  private deliver(inputText: string) {
+    this.pushesSinceResult += 1;
+    this.repliesSincePush = 0;
+    this.clearGrace();
+    this.interrupted = false;
+    this.input.push(inputText);
+    // A message does not unblock a call that waits for the user's approval.
+    if (this.waitingApprovals.length === 0) this.setStatus("running", "thinking");
+  }
+
+  async interrupt() {
+    if (this.settled || !this.q) return;
+    this.interrupted = true;
+    await this.q.interrupt();
+  }
+
+  stop(reason = "stopped by the user") {
+    if (this.settled) return;
+    this.record("system", reason);
+    this.settle("stopped", reason, reason);
+  }
+
+  // ---- session set-up ------------------------------------------------------
+
+  private buildOptions(): Options {
+    const role = this.role;
+    const metalNames = role.metalTools.map((t) => METAL_PREFIX + t);
+    const options: Options = {
+      model: this.info.model,
+      cwd: this.info.cwd,
+      env: buildEnv(this.account.configDir),
+      settingSources: role.settingSources,
+      strictMcpConfig: true,
+      tools: role.tools,
+      // Only the orchestration tools are allowed by the SDK itself. Every other call passes
+      // through the hook and canUseTool below, so the role's rules are applied in one place.
+      allowedTools: metalNames,
+      // Agents are spawned through spawn_agent only, never through the built-in subagent tool.
+      disallowedTools: ["Task", "Agent"],
+      permissionMode: "default",
+      systemPrompt:
+        role.promptMode === "replace" ? this.prompt() : { type: "preset", preset: "claude_code", append: this.prompt() },
+      mcpServers: { ...this.mcpConfigs, ...(metalNames.length ? { metal: this.metalServer() } : {}) },
+      hooks: {
+        PreToolUse: [
+          {
+            hooks: [
+              async (hookInput: any) => {
+                const name = String(hookInput.tool_name ?? "");
+                const input = (hookInput.tool_input ?? {}) as Record<string, unknown>;
+                if (name.startsWith(METAL_PREFIX)) return {};
+                if (isPreApproved(this.host.rulesFor(role), name, input, this.info.cwd)) {
+                  return { hookSpecificOutput: { hookEventName: "PreToolUse" as const, permissionDecision: "allow" as const } };
+                }
+                return {
+                  hookSpecificOutput: {
+                    hookEventName: "PreToolUse" as const,
+                    permissionDecision: "ask" as const,
+                    permissionDecisionReason: `not pre-approved for role ${role.name}`,
+                  },
+                };
+              },
+            ],
+          },
+        ],
+      },
+      canUseTool: async (toolName, toolInput): Promise<PermissionResult> => {
+        const input = toolInput as Record<string, unknown>;
+        if (toolName.startsWith(METAL_PREFIX) || isPreApproved(this.host.rulesFor(role), toolName, input, this.info.cwd)) {
+          return { behavior: "allow", updatedInput: input };
+        }
+        const decision = await this.awaitingApproval(summarizeCall(toolName, input), () => this.host.requestApproval(this, toolName, input));
+        return decision === "allow"
+          ? { behavior: "allow", updatedInput: input }
+          : { behavior: "deny", message: "The user denied this call. Do not retry it; continue without it or report that it was denied." };
+      },
+    };
+    if (role.effort) options.effort = role.effort;
+    return options;
+  }
+
+  /**
+   * Shows `needs_approval` with `summary` while `ask` waits for the user, then restores the status.
+   * Used for tool approvals and for the fan-out approval of spawn_agent.
+   */
+  async awaitingApproval<T>(summary: string, ask: () => Promise<T>): Promise<T> {
+    const before = this.info.now;
+    this.waitingApprovals.push(summary);
+    this.setStatus("needs_approval", summary);
+    try {
+      return await ask();
+    } finally {
+      this.waitingApprovals.splice(this.waitingApprovals.indexOf(summary), 1);
+      if (!this.settled) {
+        const next = this.waitingApprovals.at(-1);
+        if (next === undefined) this.setStatus("running", before);
+        else this.setStatus("needs_approval", next);
+      }
+    }
+  }
+
+  private prompt(): string {
+    const has = (t: string) => (this.role.metalTools as string[]).includes(t);
+    const lines = [
+      this.role.prompt,
+      "",
+      "## Your place in this run",
+      `You are ${this.info.name}, an agent with the role "${this.role.title}" in the Metal orchestrator.`,
+      this.parent ? `You were started by ${this.parent.info.name}.` : "You were started by the user and talk to them directly.",
+      this.role.canSpawn.length
+        ? `You can start agents with these roles through the spawn_agent tool: ${this.role.canSpawn.join(", ")}. A spawned agent starts with no context, so give it a complete task. The tool returns when that agent has finished, with its result.${has("wait_agent") ? " It returns early, saying the agent has not finished, when that agent or another one asks you a question; answer it with reply, then call wait_agent with the agent's name to get its result." : ""}`
+        : "You cannot start other agents.",
+      this.parent
+        ? "When your task is complete, call report_result once with everything your spawner needs. They see only that text."
+        : "",
+      has("ask_user") || has("ask_parent") || has("ask_agent")
+        ? `Ask a question (${["ask_user", "ask_parent", "ask_agent"].filter(has).join(", ")}) only when you are blocked on a decision or a missing fact that you cannot find out yourself, never for progress updates. The tool waits for the answer, so ask once and be specific.`
+        : "",
+      has("reply")
+        ? 'Questions from other agents reach you as "[Question qN from <name>]". Answer each with the reply tool, using its id, as soon as you can; the asker is waiting.'
+        : "",
+      "A tool call that your role does not pre-approve waits for the user's decision. If one is denied, do not retry it.",
+    ];
+    return lines.filter((l) => l !== "").join("\n");
+  }
+
+  private metalServer() {
+    // The CLI runs calls to a tool one after another unless the tool is marked read-only. A call
+    // that waits for a child must not hold up the next one, or agents could never run side by side.
+    const PARALLEL = { annotations: { readOnlyHint: true } };
+    const has = (t: string) => (this.role.metalTools as string[]).includes(t);
+    const text = (s: string) => ({ content: [{ type: "text" as const, text: s }] });
+    const tools = [];
+    if (has("spawn_agent")) {
+      tools.push(
+        tool(
+          "spawn_agent",
+          `Start another agent and wait for its result. If the agent asks you a question before it has finished, this returns early with the question; answer it with reply and call wait_agent. Roles you may start: ${this.role.canSpawn.join(", ") || "none"}. The agent has no context beyond the task you write. To run several agents side by side, call this tool several times in one message.`,
+          { role: z.string().describe("Role name"), task: z.string().describe("Complete, self-contained task description") },
+          async (args) => {
+            try {
+              const child = await this.host.spawnChild(this, args.role, args.task);
+              return text(await this.awaitChild(child));
+            } catch (e) {
+              return { ...text(`spawn_agent failed: ${(e as Error).message}`), isError: true };
+            }
+          },
+          PARALLEL,
+        ),
+      );
+    }
+    if (has("agent_status")) {
+      tools.push(
+        tool("agent_status", "List the agents you started, with their status and what each is doing.", {}, async () => {
+          const rows = this.host.childrenOf(this).map((a) => `${a.name} (${a.role}): ${a.status} - ${a.now}`);
+          return text(rows.length ? rows.join("\n") : "You have not started any agents.");
+        }),
+      );
+    }
+    if (has("wait_agent")) {
+      tools.push(
+        tool(
+          "wait_agent",
+          "Wait for the result of an agent you started, by its name (for example \"Explorer #1\"). Returns at once if it has finished. Returns early when it, or another agent, asks you a question.",
+          { agent: z.string().describe('Display name, for example "Explorer #1"') },
+          async (args) => {
+            const child = this.host.childByName(this, args.agent);
+            if (!child) {
+              const names = this.host.childrenOf(this).map((a) => a.name);
+              return { ...text(`wait_agent failed: you did not start an agent named "${args.agent}". Your agents: ${names.join(", ") || "none"}.`), isError: true };
+            }
+            return text(await this.awaitChild(child));
+          },
+          PARALLEL,
+        ),
+      );
+    }
+    if (has("ask_user")) {
+      tools.push(
+        tool("ask_user", "Ask the user a question and wait for the answer. Use it only when blocked on a decision or a fact only the user has.", { question: z.string() }, (args) =>
+          this.ask({ kind: "user" }, args.question),
+        ),
+      );
+    }
+    if (has("ask_parent")) {
+      tools.push(
+        tool(
+          "ask_parent",
+          "Ask the agent that started you a question and wait for the answer. Use it only when blocked on a decision or a fact your task does not give you. Without a parent, this asks the user.",
+          { question: z.string() },
+          (args) => this.ask({ kind: "parent" }, args.question),
+        ),
+      );
+    }
+    if (has("ask_agent")) {
+      tools.push(
+        tool(
+          "ask_agent",
+          'Ask another open agent a question, by display name (for example "Explorer #1"), and wait for the answer. Use it only when blocked on something that agent knows.',
+          { agent: z.string().describe("Display name of the agent"), question: z.string() },
+          (args) => this.ask({ kind: "agent", name: args.agent }, args.question),
+        ),
+      );
+    }
+    if (has("reply")) {
+      tools.push(
+        tool(
+          "reply",
+          "Answer a question you received (it arrives as [Question qN from ...]). The asker is waiting for it.",
+          { id: z.string().describe('Question id, for example "q3"'), answer: z.string() },
+          async (args) => {
+            try {
+              return text(this.host.replyQuestion(this, args.id.trim(), args.answer));
+            } catch (e) {
+              return { ...text(`reply failed: ${(e as Error).message}`), isError: true };
+            }
+          },
+        ),
+      );
+    }
+    if (has("report_result")) {
+      tools.push(
+        tool(
+          "report_result",
+          "Hand your final result to the agent that started you. Call it once, when the task is complete.",
+          { result: z.string().describe("Everything the spawner needs to know") },
+          async (args) => {
+            this.reported = args.result;
+            return text("Result recorded. End your turn now.");
+          },
+        ),
+      );
+    }
+    return createSdkMcpServer({ name: "metal", version: "0.1.0", tools });
+  }
+
+  // ---- questions and waiting -----------------------------------------------
+
+  private async ask(target: AskTarget, question: string) {
+    const fail = (message: string) => ({ content: [{ type: "text" as const, text: message }], isError: true });
+    let asked: { waitingFor: string; answer: Promise<string> };
+    try {
+      asked = this.host.askQuestion(this, target, question);
+    } catch (e) {
+      return fail(`Question not sent: ${(e as Error).message}`);
+    }
+    const before = this.info.now;
+    const waiting = `waiting for an answer from ${asked.waitingFor}`;
+    this.setNow(waiting);
+    try {
+      return { content: [{ type: "text" as const, text: await asked.answer }] };
+    } catch (e) {
+      return fail((e as Error).message);
+    } finally {
+      if (this.info.now === waiting) this.setNow(before);
+    }
+  }
+
+  /** Waits for a child's result. Returns early, with the question, when someone asks this agent something. */
+  private async awaitChild(child: AgentSession): Promise<string> {
+    const open = this.host.pendingQuestionsFor(this).find((q) => q.askerId === child.info.id);
+    if (open) return this.earlyReturnText(child, open);
+    let slot!: { child: AgentSession; wake: (text: string) => void };
+    const early = new Promise<{ early: string }>((resolve) => {
+      slot = { child, wake: (t) => resolve({ early: t }) };
+    });
+    this.blockedOnChild.push(slot);
+    this.host.slotsChanged();
+    try {
+      const r = await Promise.race([child.finished.then((done) => ({ done })), early]);
+      return "done" in r ? r.done : r.early;
+    } finally {
+      const i = this.blockedOnChild.indexOf(slot);
+      if (i >= 0) this.blockedOnChild.splice(i, 1);
+      this.host.slotsChanged();
+    }
+  }
+
+  private earlyReturnText(child: AgentSession, q: IncomingQuestion): string {
+    const who = q.askerId === child.info.id ? "It asks" : `Meanwhile ${q.askerName} asks`;
+    return `${child.info.name} has not finished. ${who} (question ${q.id}): ${q.text}\nAnswer with reply (id "${q.id}"), then call wait_agent("${child.info.name}") to get its result.`;
+  }
+
+  // ---- message loop --------------------------------------------------------
+
+  private async pump(q: Query) {
+    try {
+      for await (const m of q) {
+        if (this.settled) break;
+        this.handle(m as any);
+      }
+      if (!this.settled) this.settle("done", this.reported ?? this.lastText, "finished");
+    } catch (e) {
+      const message = (e as Error).message ?? String(e);
+      if (!this.settled) {
+        this.record("error", message);
+        this.settle("error", `${this.info.name} failed: ${message}`, clip(message, 120));
+      }
+    }
+  }
+
+  private handle(m: any) {
+    switch (m.type) {
+      case "system":
+        if (m.subtype === "init") {
+          // Billing guard: a session that is not on the subscription login is closed at once.
+          if (m.apiKeySource !== "none") {
+            throw new BillingGuardError(
+              `billing guard: this session reports API key source "${m.apiKeySource}" instead of a subscription login. The agent was stopped.`,
+            );
+          }
+          if (this.info.sessionId !== m.session_id) {
+            this.info.sessionId = m.session_id ?? null;
+            this.host.agentChanged(this.info);
+          }
+        }
+        return;
+      case "rate_limit_event":
+        this.host.rateLimit(this.account, m.rate_limit_info);
+        return;
+      case "assistant": {
+        if (m.parent_tool_use_id) return;
+        this.repliesSincePush += 1;
+        this.clearGrace();
+        for (const block of m.message?.content ?? []) {
+          if (block.type === "text" && block.text?.trim()) {
+            this.lastText = block.text;
+            this.record("assistant", block.text);
+            this.setNow("writing");
+          } else if (block.type === "tool_use") {
+            const line = summarizeCall(block.name, block.input ?? {});
+            this.record("tool", line, { tool: block.name });
+            this.setNow(line);
+          }
+        }
+        return;
+      }
+      case "user": {
+        const content = m.message?.content;
+        if (!Array.isArray(content)) return;
+        for (const block of content) {
+          if (block.type !== "tool_result") continue;
+          const body = Array.isArray(block.content)
+            ? block.content.map((c: any) => (c.type === "text" ? c.text : `<${c.type}>`)).join("\n")
+            : String(block.content ?? "");
+          this.record(block.is_error ? "error" : "tool_result", clip(body, 400));
+        }
+        return;
+      }
+      case "result": {
+        if (m.subtype !== "success" && !this.interrupted) {
+          this.record("error", `turn ended: ${m.subtype}`);
+        } else {
+          this.record("result", this.interrupted ? "interrupted" : "turn finished");
+        }
+        // A message that arrived during this turn's last model call was not seen by it and gets
+        // a turn of its own. Fewer than two replies since the push means that may be the case.
+        const maybeUnanswered = this.pushesSinceResult >= 2 && this.repliesSincePush < 2 && !this.interrupted;
+        const failed = m.subtype !== "success";
+        if (maybeUnanswered) {
+          this.pushesSinceResult = 1;
+          // If no further turn starts, the message was answered after all.
+          this.graceTimer = setTimeout(() => this.endOfTurn(failed, m.subtype), 20_000);
+          return;
+        }
+        this.endOfTurn(failed, m.subtype);
+        return;
+      }
+    }
+  }
+
+  // ---- bookkeeping ---------------------------------------------------------
+
+  private clearGrace() {
+    if (this.graceTimer) clearTimeout(this.graceTimer);
+    this.graceTimer = null;
+  }
+
+  private endOfTurn(failed: boolean, subtype: string) {
+    this.clearGrace();
+    this.pushesSinceResult = 0;
+    if (this.settled) return;
+    if (this.persistent || this.interrupted) {
+      this.setStatus("idle", this.interrupted ? "interrupted, waiting for a message" : "waiting for a message");
+      return;
+    }
+    if (failed && this.host.suspendOnLimit(this)) {
+      this.setStatus("idle", "paused: usage limit");
+      return;
+    }
+    this.settle(failed ? "error" : "done", this.reported ?? this.lastText ?? "", failed ? `ended: ${subtype}` : "finished");
+  }
+
+  private settle(status: AgentStatus, result: string, now: string) {
+    if (this.settled) return;
+    this.clearGrace();
+    this.settled = true;
+    this.input.close();
+    try {
+      this.q?.close();
+    } catch {
+      // already closed
+    }
+    this.setStatus(status, now);
+    const text = result || `${this.info.name} finished without a result.`;
+    this.host.agentClosed(this, text);
+    this.resolveFinished(text);
+  }
+
+  private setStatus(status: AgentStatus, now: string) {
+    if (this.info.status === status && this.info.now === now) return;
+    this.info.status = status;
+    this.info.now = now;
+    this.host.agentChanged(this.info);
+  }
+
+  private setNow(now: string) {
+    if (this.info.status !== "running" || this.info.now === now) return;
+    this.info.now = now;
+    this.host.agentChanged(this.info);
+  }
+
+  private record(kind: EventKind, text: string, extra: { tool?: string; from?: string } = {}) {
+    const entry: AgentEvent = {
+      agentId: this.info.id,
+      seq: this.events.length + 1,
+      time: localTime(),
+      kind,
+      text,
+      tool: extra.tool ?? null,
+      from: extra.from ?? null,
+    };
+    this.events.push(entry);
+    this.host.agentEvent(entry);
+  }
+}

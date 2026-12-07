@@ -1,0 +1,24 @@
+{
+  "event": "limits.updated",
+  "limits": {
+    "maxDepth": 4,
+    "maxConcurrent": 3,
+    "maxConcurrentByAccount": {
+      "work": 2
+    },
+    "fanOutApproval": 4,
+    "pauseAtPercent": 85,
+    "asksPerPair": 5,
+    "askTimeoutMinutes": 10
+  },
+  "limitLayers": {
+    "global": {
+      "maxConcurrentByAccount": {
+        "work": 2
+      }
+    },
+    "project": {
+      "pauseAtPercent": 85
+    }
+  }
+}

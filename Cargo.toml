@@ -1,0 +1,15 @@
+[workspace]
+resolver = "3"
+members = ["crates/metal-app", "crates/metal-protocol"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Exact pins. gpui-kit 0.12.0 brings in gpui-component 0.12.0 and the matching
+# GPUI snapshot (gpui-pre 0.3.15, zed@a36d485); bump them together.
+[workspace.dependencies]
+gpui-kit = "=0.12.0"
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.157"

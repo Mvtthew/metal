@@ -1,0 +1,7 @@
+{
+  "id": 4,
+  "method": "master.send",
+  "params": {
+    "text": "Summarise this codebase."
+  }
+}

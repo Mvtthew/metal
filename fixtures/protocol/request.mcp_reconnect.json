@@ -1,0 +1,7 @@
+{
+  "id": 26,
+  "method": "mcp.reconnect",
+  "params": {
+    "server": "github"
+  }
+}

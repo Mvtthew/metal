@@ -1,0 +1,8 @@
+{
+  "id": 5,
+  "method": "agent.send",
+  "params": {
+    "agentId": "a2",
+    "text": "Also count the tests."
+  }
+}
