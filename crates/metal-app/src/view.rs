@@ -120,6 +120,12 @@ pub struct AppView {
     sidecar: Option<Sidecar>,
     project: String,
     default_account: Option<String>,
+    /// Asks the router refused because of a wait cycle, since the sidecar started.
+    wait_cycles_refused: u64,
+    /// Request id of the `project.account.set` the Settings screen waits for.
+    account_pending: Option<u64>,
+    /// The last error of the default-account row.
+    settings_error: Option<String>,
     agents: Vec<proto::AgentInfo>,
     events: HashMap<String, Vec<proto::AgentEvent>>,
     approvals: Vec<proto::Approval>,
@@ -249,6 +255,9 @@ impl AppView {
             sidecar,
             project,
             default_account: None,
+            wait_cycles_refused: 0,
+            account_pending: None,
+            settings_error: None,
             agents: Vec::new(),
             events: HashMap::new(),
             approvals: Vec::new(),
@@ -312,6 +321,12 @@ impl AppView {
                     cx.notify();
                     return;
                 }
+                if u64::try_from(response.id).ok().is_some_and(|id| self.account_pending == Some(id)) {
+                    self.account_pending = None;
+                    self.settings_error = (!response.ok).then(|| response.error.unwrap_or_else(|| "The request failed.".into()));
+                    cx.notify();
+                    return;
+                }
                 let memory_call = self.take_memory_call(response.id);
                 let workflow_call = if memory_call.is_some() { None } else { self.take_workflow_call(response.id) };
                 let roles_call = if memory_call.is_some() || workflow_call.is_some() { None } else { self.take_roles_call(response.id) };
@@ -354,6 +369,7 @@ impl AppView {
             self.settings_scope = settings::Scope::Global;
         }
         self.default_account = snapshot.default_account;
+        self.wait_cycles_refused = snapshot.wait_cycles_refused;
         self.agents = snapshot.agents;
         self.approvals = snapshot.approvals;
         self.questions = snapshot.questions;
@@ -506,6 +522,12 @@ impl AppView {
             proto::Event::MemoryUpdated { notes } => self.set_notes(notes),
             proto::Event::ArtifactsUpdated { artifacts } => self.set_artifacts(artifacts),
             proto::Event::TaskUpdated { task } => self.upsert_task(task),
+            proto::Event::TasksRemoved { ids } => self.remove_tasks(&ids),
+            proto::Event::ProjectUpdated { default_account } => {
+                self.default_account = default_account;
+                self.settings_error = None;
+            }
+            proto::Event::RouterUpdated { wait_cycles_refused } => self.wait_cycles_refused = wait_cycles_refused,
             proto::Event::WorktreesUpdated { worktrees } => self.set_worktrees(worktrees),
             proto::Event::WorkflowsUpdated { workflows } => self.workflows.set_workflows(workflows),
             proto::Event::WorkflowUpdated { run } => self.workflows.upsert_run(run),
@@ -1575,8 +1597,11 @@ impl Render for AppView {
                 let size = window.viewport_size();
                 self.render_workflows(f32::from(size.width), f32::from(size.height), cx)
             },
-            Screen::Registry => self.render_registry(cx),
-            Screen::Roles => self.render_roles(cx),
+            Screen::Registry => self.render_registry(f32::from(window.viewport_size().width), cx),
+            Screen::Roles => {
+                let size = window.viewport_size();
+                self.render_roles(f32::from(size.width), f32::from(size.height), cx)
+            }
             Screen::Settings => self.render_settings(cx),
         };
         v_flex()

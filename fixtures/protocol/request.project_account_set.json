@@ -1,0 +1,7 @@
+{
+  "id": 75,
+  "method": "project.account.set",
+  "params": {
+    "account": "work"
+  }
+}

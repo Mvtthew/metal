@@ -23,6 +23,7 @@ import {
   readLimitsFile,
   waitNote,
   writeLimitsLayer,
+  writeProjectAccount,
   type PauseChange,
 } from "./guard";
 import { DEFAULT_NOTIFICATIONS, applyNotification, globalNotificationsFile, readNotificationsFile, writeNotificationsFile } from "./notifications";
@@ -38,6 +39,7 @@ import {
   artifactsRoot,
   buildArtifacts,
   clipForApp,
+  deleteArtifactFile,
   formatArtifacts,
   guessKind,
   pageText,
@@ -208,6 +210,7 @@ export class Orchestrator implements AgentHost {
       timeoutMs: opts.questionTimeoutMs,
       limits: () => this.limits,
       onResolved: (q, how, outcome) => this.questionResolved(q, how, outcome),
+      onCycleRefused: (n) => this.emit({ event: "router.updated", waitCyclesRefused: n }),
     });
     this.runs = new WorkflowRuns({
       emit: (event) => this.emit(event),
@@ -416,6 +419,7 @@ export class Orchestrator implements AgentHost {
       worktrees: this.worktreeList.map((w) => ({ ...w })),
       workflows: structuredClone(this.workflows),
       workflowRuns: this.runs.recent(),
+      waitCyclesRefused: this.router.waitCyclesRefused,
     };
   }
 
@@ -718,6 +722,20 @@ export class Orchestrator implements AgentHost {
     this.limitsChanged();
     const { limits, limitLayers } = this.snapshot();
     this.emit({ event: "limits.updated", limits, limitLayers });
+  }
+
+  /**
+   * The user picks the account for agents started from now on. Rewrites `.metal/project.toml` (the rest of the
+   * file is kept), then checks the account's usage in the background. Agents already open keep their account.
+   */
+  projectAccountSet(account: string): Record<string, never> {
+    const project = this.requireProject();
+    if (!this.accounts.has(account)) throw new Error(`"${account}" is not a configured account. Configured: ${[...this.accounts.keys()].join(", ")}`);
+    writeProjectAccount(join(project, ".metal", "project.toml"), account);
+    this.defaultAccount = account;
+    this.emit({ event: "project.updated", defaultAccount: account });
+    this.checkProjectAccount();
+    return {};
   }
 
   /** The user switches one Mac notification. Writes the global settings file and tells the app. */
@@ -1550,6 +1568,15 @@ export class Orchestrator implements AgentHost {
     return result;
   }
 
+  /** The user deletes an artifact: the file (and folders it leaves empty), its index rows, then the list goes out. */
+  artifactDeleteRequest(name: string): Record<string, never> {
+    deleteArtifactFile(this.requireProject(), name);
+    this.store?.deleteArtifact(name);
+    this.logMessage(null, { id: null, name: "Artifacts" }, "artifact", `You removed artifact ${name}`);
+    this.emitArtifacts();
+    return {};
+  }
+
   /** One line for the first message when artifacts exist and the role can list them. */
   private addArtifactsToStart(agent: AgentSession) {
     if (!this.project || !(agent.role.metalTools as string[]).includes("artifact_list")) return;
@@ -2069,6 +2096,62 @@ export class Orchestrator implements AgentHost {
     );
     this.saveTask(task);
     return `Task #${task.id} is ${task.status}${task.owner ? `, owner ${task.owner}` : ""}.`;
+  }
+
+  /** The user adds a task. */
+  taskCreateRequest(title: string, detail: string): { id: number } {
+    if (!this.board) throw new Error("open a project first");
+    const task = this.board.create({ title, detail, createdBy: YOU.name });
+    this.saveTask(task);
+    this.logTask(`Added task #${task.id}: ${task.title}`);
+    return { id: task.id };
+  }
+
+  /** The user changes a task, whoever owns it. A null field stays as it is; the owner is never changed. */
+  taskUpdateRequest(id: number, patch: { title: string | null; detail: string | null; status: TaskStatus | null; note: string | null }): Record<string, never> {
+    if (!this.board) throw new Error("open a project first");
+    const task = this.board.update(
+      id,
+      {
+        title: patch.title ?? undefined,
+        detail: patch.detail ?? undefined,
+        status: patch.status ?? undefined,
+        note: patch.note ?? undefined,
+        keepOwner: true,
+      },
+      YOU,
+    );
+    this.saveTask(task);
+    this.logTask(`Changed task #${task.id}: ${task.title}`);
+    return {};
+  }
+
+  /** The user removes a task. */
+  taskDeleteRequest(id: number): Record<string, never> {
+    if (!this.board) throw new Error("open a project first");
+    const task = this.board.get(id);
+    if (!task) throw new Error(`there is no task ${id}`);
+    this.board.delete(id);
+    this.store?.deleteTask(id);
+    this.emit({ event: "tasks.removed", ids: [id] });
+    this.logTask(`Removed task #${id}: ${task.title}`);
+    return {};
+  }
+
+  /** The user removes every task that is done. */
+  tasksClearDoneRequest(): { removed: number } {
+    if (!this.board) throw new Error("open a project first");
+    const ids = this.board.clearDone();
+    for (const id of ids) this.store?.deleteTask(id);
+    if (ids.length) {
+      this.emit({ event: "tasks.removed", ids });
+      this.logTask(`Removed ${ids.length} done task${ids.length === 1 ? "" : "s"}`);
+    }
+    return { removed: ids.length };
+  }
+
+  private logTask(text: string) {
+    this.logMessage(null, { id: null, name: "Tasks" }, "memory", text);
   }
 
   taskList(_agent: AgentSession, status: TaskStatus | undefined): string {

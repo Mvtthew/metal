@@ -280,6 +280,7 @@ impl AppView {
                     .child(
                         self.render_aside_card("Loop guard", cx)
                             .child(div().text_sm().child(format!("Asks per agent pair: {asks} of {} at most", self.limits.asks_per_pair)))
+                            .child(div().text_sm().child(wait_cycles_text(self.wait_cycles_refused)))
                             .child(
                                 div()
                                     .text_sm()
@@ -303,10 +304,15 @@ impl AppView {
     }
 }
 
+/// The Loop guard line for asks refused because they would have closed a wait cycle.
+pub fn wait_cycles_text(refused: u64) -> String {
+    format!("Wait cycles refused: {refused}")
+}
+
 #[cfg(test)]
 mod tests {
     // Not `super::*`: that would bring GPUI's `test` macro in and shadow the built-in attribute.
-    use super::{Filter, MAX_BAR, bar_width, counts, is_at_bottom, max_asks_per_pair, pair_counts};
+    use super::{Filter, MAX_BAR, wait_cycles_text, bar_width, counts, is_at_bottom, max_asks_per_pair, pair_counts};
     use metal_protocol::{Message, MessageKind};
 
     fn msg(seq: i64, from: Option<&str>, to: Option<&str>, kind: MessageKind) -> Message {
@@ -401,6 +407,12 @@ mod tests {
         assert_eq!(max_asks_per_pair(&sample()), 2);
         assert_eq!(max_asks_per_pair(&[msg(0, None, Some("a1"), MessageKind::Ask), msg(1, Some("a1"), None, MessageKind::Ask)]), 0);
         assert_eq!(max_asks_per_pair(&[]), 0);
+    }
+
+    #[test]
+    fn the_loop_guard_counts_refused_wait_cycles() {
+        assert_eq!(wait_cycles_text(0), "Wait cycles refused: 0");
+        assert_eq!(wait_cycles_text(12), "Wait cycles refused: 12");
     }
 
     #[test]

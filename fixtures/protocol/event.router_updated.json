@@ -1,0 +1,4 @@
+{
+  "event": "router.updated",
+  "waitCyclesRefused": 2
+}

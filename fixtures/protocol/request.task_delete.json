@@ -1,0 +1,7 @@
+{
+  "id": 72,
+  "method": "task.delete",
+  "params": {
+    "id": 3
+  }
+}

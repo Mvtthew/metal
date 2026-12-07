@@ -677,6 +677,7 @@
           }
         ]
       }
-    ]
+    ],
+    "waitCyclesRefused": 0
   }
 }

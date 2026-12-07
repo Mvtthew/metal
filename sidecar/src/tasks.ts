@@ -24,6 +24,8 @@ export interface TaskPatch {
   note?: string | null;
   title?: string;
   detail?: string | null;
+  /** The owner is left alone, also when the task moves to `doing` without one (a change by the user). */
+  keepOwner?: boolean;
 }
 
 function limit(label: string, text: string, max: number): string {
@@ -108,7 +110,7 @@ export class TaskBoard {
     }
     if (patch.status !== undefined) {
       t.status = patch.status;
-      if (patch.status === "doing" && t.owner === null) {
+      if (patch.status === "doing" && t.owner === null && !patch.keepOwner) {
         t.ownerId = caller.id;
         t.owner = caller.name;
         ownerRun = caller.id ? this.runId : null;
@@ -118,6 +120,18 @@ export class TaskBoard {
     const stored: StoredTask = { task: t, ownerRun };
     this.items.set(id, stored);
     return this.wire(stored);
+  }
+
+  /** Removes a task. An unknown id is an error. */
+  delete(id: number): void {
+    if (!this.items.delete(id)) throw new Error(`there is no task ${id}`);
+  }
+
+  /** Removes every task with status `done`; returns their ids, ascending. */
+  clearDone(): number[] {
+    const ids = [...this.items.values()].filter((s) => s.task.status === "done").map((s) => s.task.id).sort((a, b) => a - b);
+    for (const id of ids) this.items.delete(id);
+    return ids;
   }
 
   private wire(s: StoredTask): Task {

@@ -1,0 +1,11 @@
+{
+  "id": 71,
+  "method": "task.update",
+  "params": {
+    "id": 3,
+    "title": null,
+    "detail": null,
+    "status": "doing",
+    "note": null
+  }
+}

@@ -1,0 +1,5 @@
+{
+  "id": 73,
+  "method": "tasks.clear_done",
+  "params": {}
+}

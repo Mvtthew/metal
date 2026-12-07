@@ -1,0 +1,7 @@
+{
+  "id": 74,
+  "method": "artifact.delete",
+  "params": {
+    "name": "plans/feature-build.md"
+  }
+}

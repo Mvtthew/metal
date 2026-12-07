@@ -1,0 +1,9 @@
+{
+  "event": "tasks.removed",
+  "ids": [
+    2,
+    5,
+    6,
+    7
+  ]
+}

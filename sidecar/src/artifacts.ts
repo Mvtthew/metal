@@ -1,7 +1,7 @@
 // Artifacts: files that agents hand to each other by name, so long content is not pasted into
 // messages. Plain files under <project>/.metal/artifacts (meant for git). This module is pure file
 // work; who wrote and who read each one is kept in the store and joined in by `buildArtifacts`.
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { localTime, type Artifact, type ArtifactKind } from "./protocol";
 import { latestPerName } from "./memory";
@@ -143,6 +143,28 @@ export function writeArtifact(project: string, name: string, content: string): W
   writeFileSync(file, content);
   const st = statSync(file);
   return { size: st.size, mtimeMs: st.mtimeMs, createdMs: Math.floor(created) };
+}
+
+/** Deletes the file of an artifact, then the folders it leaves empty inside the artifacts folder (never the folder itself). */
+export function deleteArtifactFile(project: string, name: string): void {
+  const file = resolveArtifact(project, name);
+  let st;
+  try {
+    st = lstatSync(file);
+  } catch {
+    throw new Error(`there is no artifact "${name}"`);
+  }
+  if (!st.isFile()) throw new Error(`there is no artifact "${name}"`);
+  unlinkSync(file);
+  const root = resolve(artifactsRoot(project));
+  for (let dir = dirname(file); dir !== root && isInside(root, dir); dir = dirname(dir)) {
+    try {
+      if (readdirSync(dir).length) break;
+      rmdirSync(dir);
+    } catch {
+      break;
+    }
+  }
 }
 
 /** A page of `text` for `artifact_get`. When more remains, the last line says how much and which offset comes next. */

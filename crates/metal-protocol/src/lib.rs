@@ -739,6 +739,18 @@ pub enum TaskStatus {
     Done,
 }
 
+/// The answer to `task.create`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TaskCreated {
+    pub id: u64,
+}
+
+/// The answer to `tasks.clear_done`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TasksCleared {
+    pub removed: u64,
+}
+
 /// A card on the task board.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1157,6 +1169,10 @@ pub struct Snapshot {
     /// Role files that could not be loaded.
     #[serde(default)]
     pub role_errors: Vec<RoleError>,
+    /// Asks the router refused because of a wait cycle, since the sidecar started. Absent from an
+    /// older sidecar, which counts as 0.
+    #[serde(default)]
+    pub wait_cycles_refused: u64,
 }
 
 /// What the app asks the sidecar to do. Serialized as `{"method": ..., "params": {...}}`;
@@ -1257,6 +1273,32 @@ pub enum Command {
     /// Reads one artifact; the answer is an [`ArtifactBody`].
     #[serde(rename = "artifact.read")]
     ArtifactRead { name: String },
+    /// Deletes one artifact file and its index entry. The answer is `{}`; the new list arrives as
+    /// `artifacts.updated`.
+    #[serde(rename = "artifact.delete")]
+    ArtifactDelete { name: String },
+    /// Adds a task as "You". The answer is a [`TaskCreated`]; the card arrives as `task.updated`.
+    #[serde(rename = "task.create")]
+    TaskCreate { title: String, detail: String },
+    /// Changes a task whoever owns it; `None` leaves a field as it is. The answer is `{}`.
+    #[serde(rename = "task.update")]
+    TaskUpdate {
+        id: u64,
+        title: Option<String>,
+        detail: Option<String>,
+        status: Option<TaskStatus>,
+        note: Option<String>,
+    },
+    /// Removes one task. The answer is `{}`; `tasks.removed` follows.
+    #[serde(rename = "task.delete")]
+    TaskDelete { id: u64 },
+    /// Removes every task that is done. The answer is a [`TasksCleared`].
+    #[serde(rename = "tasks.clear_done")]
+    TasksClearDone {},
+    /// Sets `account` in `.metal/project.toml`: the default account of agents created from now on.
+    /// The answer is `{}`; the new value arrives as `project.updated`.
+    #[serde(rename = "project.account.set")]
+    ProjectAccountSet { account: String },
     /// Asks the sidecar to look at the worktrees again; `worktrees.updated` follows if something
     /// changed. The answer is null.
     #[serde(rename = "worktrees.refresh")]
@@ -1384,6 +1426,15 @@ pub enum Event {
     /// Inserts the task, or replaces the one with the same id.
     #[serde(rename = "task.updated")]
     TaskUpdated { task: Task },
+    /// These tasks no longer exist.
+    #[serde(rename = "tasks.removed")]
+    TasksRemoved { ids: Vec<u64> },
+    /// The default account of the project changed.
+    #[serde(rename = "project.updated", rename_all = "camelCase")]
+    ProjectUpdated { default_account: Option<String> },
+    /// The loop guard's counter of asks refused because of a wait cycle.
+    #[serde(rename = "router.updated", rename_all = "camelCase")]
+    RouterUpdated { wait_cycles_refused: u64 },
     /// The whole list of worktrees.
     #[serde(rename = "worktrees.updated")]
     WorktreesUpdated { worktrees: Vec<Worktree> },
@@ -1737,6 +1788,43 @@ mod tests {
             serde_json::from_value(r.result).unwrap()
         };
         assert_eq!(snapshot.artifacts.len(), 2);
+    }
+
+    #[test]
+    fn round_b_requests_answers_and_events_decode() {
+        let Request { command, .. } = serde_json::from_str(&by_name("request.task_update.json")).unwrap();
+        assert_eq!(
+            command,
+            Command::TaskUpdate { id: 3, title: None, detail: None, status: Some(TaskStatus::Doing), note: None }
+        );
+        let Request { command, .. } = serde_json::from_str(&by_name("request.task_create.json")).unwrap();
+        assert!(matches!(command, Command::TaskCreate { ref title, .. } if title == "Write the release notes"));
+        let Request { command, .. } = serde_json::from_str(&by_name("request.task_delete.json")).unwrap();
+        assert_eq!(command, Command::TaskDelete { id: 3 });
+        let Request { command, .. } = serde_json::from_str(&by_name("request.tasks_clear_done.json")).unwrap();
+        assert_eq!(command, Command::TasksClearDone {});
+        let Request { command, .. } = serde_json::from_str(&by_name("request.artifact_delete.json")).unwrap();
+        assert_eq!(command, Command::ArtifactDelete { name: "plans/feature-build.md".to_string() });
+        let Request { command, .. } = serde_json::from_str(&by_name("request.project_account_set.json")).unwrap();
+        assert_eq!(command, Command::ProjectAccountSet { account: "work".to_string() });
+        let Ok(Incoming::Response(r)) = parse_line(&by_name("response.task_create.json")) else { panic!() };
+        assert_eq!(serde_json::from_value::<TaskCreated>(r.result).unwrap(), TaskCreated { id: 8 });
+        let Ok(Incoming::Response(r)) = parse_line(&by_name("response.tasks_clear_done.json")) else { panic!() };
+        assert_eq!(serde_json::from_value::<TasksCleared>(r.result).unwrap(), TasksCleared { removed: 4 });
+        for name in ["event.tasks_removed.json", "event.project_updated.json", "event.router_updated.json"] {
+            let expected: serde_json::Value = serde_json::from_str(&by_name(name)).unwrap();
+            let event: Event = serde_json::from_value(expected.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&event).unwrap(), expected, "{name}");
+        }
+        assert_eq!(
+            parse_line(&by_name("event.tasks_removed.json")).unwrap(),
+            Incoming::Event(Event::TasksRemoved { ids: vec![2, 5, 6, 7] })
+        );
+        let Ok(Incoming::Response(r)) = parse_line(&by_name("response.snapshot.json")) else { panic!() };
+        let mut result = r.result;
+        assert_eq!(serde_json::from_value::<Snapshot>(result.clone()).unwrap().wait_cycles_refused, 0);
+        assert!(result.as_object_mut().unwrap().remove("waitCyclesRefused").is_some());
+        assert_eq!(serde_json::from_value::<Snapshot>(result).unwrap().wait_cycles_refused, 0);
     }
 
     #[test]

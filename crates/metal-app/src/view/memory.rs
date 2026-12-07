@@ -5,6 +5,9 @@ use std::collections::HashMap;
 
 use super::*;
 use gpui_kit::component::input::{Textarea, TextareaState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+
+use super::roles::{text_input_sub, textarea_sub};
 use proto::{Access, Artifact, ArtifactKind, Note, NoteScope, NoteVersion, Task, TaskStatus, Worktree, WorktreeState};
 
 /// Most cards the Done column lists; the rest is counted.
@@ -218,6 +221,7 @@ pub fn artifact_body_max_height(window_height: f32) -> f32 {
 /// One column of the task board.
 #[derive(Debug)]
 pub struct Column<'a> {
+    pub status: TaskStatus,
     pub title: &'static str,
     /// Every task of the status, also those not shown.
     pub total: usize,
@@ -235,7 +239,7 @@ pub fn task_columns(tasks: &[Task]) -> [Column<'_>; 4] {
             let total = cards.len();
             let older = if status == TaskStatus::Done { total.saturating_sub(MAX_DONE) } else { 0 };
             cards.truncate(total - older);
-            Column { title, total, cards, older }
+            Column { status, title, total, cards, older }
         },
     )
 }
@@ -445,6 +449,203 @@ pub fn history_list_max_height(window_height: f32) -> f32 {
     ((window_height - WINDOW_CHROME) * 0.25).max(MIN_VERSION_HEIGHT * 1.5)
 }
 
+// ---- history: the line diff ------------------------------------------------------
+
+/// One line of a diff between two versions of a note.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum DiffLine {
+    Same(String),
+    Added(String),
+    Removed(String),
+}
+
+/// Most lines either text may have for the diff; longer notes are shown whole.
+pub const MAX_DIFF_LINES: usize = 2000;
+
+/// A run of unchanged lines longer than this collapses.
+const COLLAPSE_OVER: usize = 6;
+/// Unchanged lines kept next to a change when a run collapses.
+const CONTEXT_LINES: usize = 3;
+
+/// The lines of `new` compared with the lines of `old`: what stays, what is added and what is
+/// removed, in reading order (a removed line comes before the added line that replaces it). It is
+/// the longest common subsequence of the lines. `None` when either text has more than
+/// [`MAX_DIFF_LINES`] lines.
+pub fn line_diff(old: &str, new: &str) -> Option<Vec<DiffLine>> {
+    let old: Vec<&str> = old.lines().collect();
+    let new: Vec<&str> = new.lines().collect();
+    if old.len() > MAX_DIFF_LINES || new.len() > MAX_DIFF_LINES {
+        return None;
+    }
+    // The ends the two texts share need no table.
+    let prefix = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+    let suffix = old[prefix..].iter().rev().zip(new[prefix..].iter().rev()).take_while(|(a, b)| a == b).count();
+    let (a, b) = (&old[prefix..old.len() - suffix], &new[prefix..new.len() - suffix]);
+    let (n, m) = (a.len(), b.len());
+    // `table[i][j]`: the length of the common subsequence of `a[i..]` and `b[j..]`.
+    let width = m + 1;
+    let mut table = vec![0u16; (n + 1) * width];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            table[i * width + j] = if a[i] == b[j] {
+                table[(i + 1) * width + j + 1] + 1
+            } else {
+                table[(i + 1) * width + j].max(table[i * width + j + 1])
+            };
+        }
+    }
+    let mut out: Vec<DiffLine> = old[..prefix].iter().map(|l| DiffLine::Same((*l).to_string())).collect();
+    let (mut i, mut j) = (0, 0);
+    while i < n || j < m {
+        if i < n && j < m && a[i] == b[j] {
+            out.push(DiffLine::Same(a[i].to_string()));
+            i += 1;
+            j += 1;
+        } else if j == m || (i < n && table[(i + 1) * width + j] >= table[i * width + j + 1]) {
+            out.push(DiffLine::Removed(a[i].to_string()));
+            i += 1;
+        } else {
+            out.push(DiffLine::Added(b[j].to_string()));
+            j += 1;
+        }
+    }
+    out.extend(old[old.len() - suffix..].iter().map(|l| DiffLine::Same((*l).to_string())));
+    Some(out)
+}
+
+/// Every line of a text as added: the first version of a note.
+pub fn all_added(text: &str) -> Vec<DiffLine> {
+    text.lines().map(|l| DiffLine::Added(l.to_string())).collect()
+}
+
+/// One row of the diff as shown.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum DiffRow<'a> {
+    Line(&'a DiffLine),
+    /// "\u{2026} N unchanged lines".
+    Skipped(usize),
+}
+
+/// The diff with its long runs of unchanged lines folded. A run of more than six unchanged lines
+/// keeps three lines on each side that touches a change and becomes one [`DiffRow::Skipped`]; at
+/// the start or the end of the text only the side next to the change keeps lines.
+pub fn collapse_diff(lines: &[DiffLine]) -> Vec<DiffRow<'_>> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < lines.len() {
+        if !matches!(lines[at], DiffLine::Same(_)) {
+            out.push(DiffRow::Line(&lines[at]));
+            at += 1;
+            continue;
+        }
+        let end = lines[at..].iter().position(|l| !matches!(l, DiffLine::Same(_))).map_or(lines.len(), |p| at + p);
+        let run = &lines[at..end];
+        if run.len() <= COLLAPSE_OVER {
+            out.extend(run.iter().map(DiffRow::Line));
+        } else {
+            let (before, after) = (if at == 0 { 0 } else { CONTEXT_LINES }, if end == lines.len() { 0 } else { CONTEXT_LINES });
+            out.extend(run[..before].iter().map(DiffRow::Line));
+            out.push(DiffRow::Skipped(run.len() - before - after));
+            out.extend(run[run.len() - after..].iter().map(DiffRow::Line));
+        }
+        at = end;
+    }
+    out
+}
+
+/// "\u{2026} 12 unchanged lines".
+pub fn skipped_text(n: usize) -> String {
+    format!("\u{2026} {n} unchanged {}", if n == 1 { "line" } else { "lines" })
+}
+
+/// What the body of a picked version shows.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum HistoryView {
+    /// The picked version against the one before it.
+    #[default]
+    Changes,
+    Whole,
+}
+
+impl HistoryView {
+    pub const ALL: [HistoryView; 2] = [HistoryView::Changes, HistoryView::Whole];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Changes => "Changes",
+            Self::Whole => "Whole text",
+        }
+    }
+}
+
+/// What "Changes" shows for the version at `ix` of a newest-first list.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Changes {
+    /// The oldest version: all of it is new.
+    First(Vec<DiffLine>),
+    Diff(Vec<DiffLine>),
+    /// A text too long to compare.
+    TooLong,
+}
+
+pub fn changes_for(versions: &[NoteVersion], ix: usize) -> Changes {
+    match versions.get(ix + 1) {
+        None if versions.get(ix).is_some_and(|v| v.body.lines().count() <= MAX_DIFF_LINES) => {
+            Changes::First(all_added(&versions[ix].body))
+        }
+        None => Changes::TooLong,
+        Some(before) => line_diff(&before.body, &versions[ix].body).map_or(Changes::TooLong, Changes::Diff),
+    }
+}
+
+pub const FIRST_VERSION: &str = "First version";
+pub const TOO_LONG_TO_COMPARE: &str = "This note is too long to compare. The whole text is shown.";
+
+// ---- tasks: pure logic -------------------------------------------------------------
+
+/// Whether the title of the task form allows Add and Save.
+pub fn task_form_ready(title: &str) -> bool {
+    !title.trim().is_empty()
+}
+
+/// The fields `task.update` sends for an edit: the new title and details where they differ from
+/// the task (the title trimmed; no details count as empty details), else `None`.
+pub fn task_edit_fields(task: &Task, title: &str, detail: &str) -> (Option<String>, Option<String>) {
+    let title = title.trim();
+    let detail = detail.trim();
+    (
+        (title != task.title).then(|| title.to_string()),
+        (detail != task.detail.as_deref().unwrap_or("").trim()).then(|| detail.to_string()),
+    )
+}
+
+pub fn remove_task_prompt() -> &'static str {
+    "Remove this task?"
+}
+
+pub fn clear_done_prompt(n: usize) -> String {
+    format!("Remove {n} done {}?", if n == 1 { "task" } else { "tasks" })
+}
+
+/// The statuses a card can move to: all but its own.
+pub fn other_statuses(status: TaskStatus) -> Vec<TaskStatus> {
+    [TaskStatus::Todo, TaskStatus::Doing, TaskStatus::Blocked, TaskStatus::Done].into_iter().filter(|s| *s != status).collect()
+}
+
+pub fn status_label(status: TaskStatus) -> &'static str {
+    match status {
+        TaskStatus::Todo => "To do",
+        TaskStatus::Doing => "Doing",
+        TaskStatus::Blocked => "Blocked",
+        TaskStatus::Done => "Done",
+    }
+}
+
+/// The question above Remove and Cancel in the artifact detail.
+pub fn remove_artifact_prompt(name: &str) -> String {
+    format!("Remove {name}? The file is deleted from .metal/artifacts.")
+}
+
 // ---- state and requests ---------------------------------------------------------
 
 /// A request to the sidecar whose answer the screen waits for.
@@ -456,6 +657,11 @@ pub enum Call {
     ReadArtifact { name: String, updated_at: String },
     Merge { branch: String },
     Remove { branch: String },
+    TaskCreate,
+    TaskUpdate { id: u64, form: bool },
+    TaskDelete,
+    TasksClearDone,
+    ArtifactDelete { name: String },
 }
 
 /// The text of the selected note, as far as it is known.
@@ -497,7 +703,27 @@ struct History {
     versions: Option<Vec<NoteVersion>>,
     /// The version the user picked, as time and name; the newest shows when none or gone.
     chosen: Option<(String, String)>,
+    /// What the body shows: the changes against the version before, or the whole text.
+    view: HistoryView,
     error: Option<String>,
+}
+
+/// The form that adds a task or edits one.
+struct TaskForm {
+    /// The task being edited; `None` adds a new one.
+    editing: Option<u64>,
+    title: Entity<InputState>,
+    detail: Entity<TextareaState>,
+    /// The request is on its way.
+    saving: bool,
+    _subs: Vec<Subscription>,
+}
+
+/// A question on the task board that waits for a yes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TaskConfirm {
+    Remove(u64),
+    ClearDone,
 }
 
 struct Editor {
@@ -533,6 +759,14 @@ pub struct State {
     pending: HashMap<u64, Call>,
     /// The branch whose removal waits for a yes.
     confirm: Option<String>,
+    /// The form above the board (add) or in a card (edit).
+    task_form: Option<TaskForm>,
+    task_confirm: Option<TaskConfirm>,
+    /// The last error of an action on the board; cleared by the next action.
+    task_error: Option<String>,
+    /// The artifact whose removal waits for a yes.
+    artifact_confirm: Option<String>,
+    artifact_error: Option<String>,
     /// The last error of an action, by branch; cleared by the next list of worktrees.
     errors: HashMap<String, String>,
 }
@@ -554,6 +788,11 @@ impl Default for State {
             leave: None,
             pending: HashMap::new(),
             confirm: None,
+            task_form: None,
+            task_confirm: None,
+            task_error: None,
+            artifact_confirm: None,
+            artifact_error: None,
             errors: HashMap::new(),
         }
     }
@@ -578,9 +817,40 @@ fn access_panel(written: &'static str, no_writers: &'static str, writers: &[Acce
         .child(v_flex().flex_1().min_w(px(160.)).child(heading("Read by")).child(div().text_sm().child(access_text(readers, now, "Nobody yet"))))
 }
 
+/// The rows of a diff: a gutter with + or \u{2212} and the line, added lines in the success colour and
+/// removed ones in the danger colour, each on a faint tint of its own. Long runs of unchanged lines are folded.
+fn diff_block(lines: &[DiffLine], success: Hsla, danger: Hsla, muted: Hsla) -> AnyElement {
+    let row = |gutter: &'static str, text: &str, color: Option<Hsla>| {
+        h_flex()
+            .w_full()
+            .items_start()
+            .gap_2()
+            .px_1()
+            .when_some(color, |r, c| r.bg(c.opacity(0.12)).text_color(c))
+            .child(div().flex_none().w(px(10.)).child(gutter))
+            // An empty line keeps its height.
+            .child(div().flex_1().min_w_0().child(if text.is_empty() { " ".to_string() } else { text.to_string() }))
+    };
+    let rows: Vec<AnyElement> = collapse_diff(lines)
+        .into_iter()
+        .map(|r| match r {
+            DiffRow::Line(DiffLine::Same(text)) => row(" ", text, None).into_any_element(),
+            DiffRow::Line(DiffLine::Added(text)) => row("+", text, Some(success)).into_any_element(),
+            DiffRow::Line(DiffLine::Removed(text)) => row("\u{2212}", text, Some(danger)).into_any_element(),
+            DiffRow::Skipped(n) => div().px_1().text_color(muted).child(skipped_text(n)).into_any_element(),
+        })
+        .collect();
+    v_flex().w_full().children(rows).into_any_element()
+}
+
 impl AppView {
     pub(super) fn apply_memory_snapshot(&mut self, notes: Vec<Note>, tasks: Vec<Task>, artifacts: Vec<Artifact>, worktrees: Vec<Worktree>) {
         self.memory.tasks = tasks;
+        if let Some(TaskConfirm::Remove(id)) = self.memory.task_confirm {
+            if !self.memory.tasks.iter().any(|t| t.id == id) {
+                self.memory.task_confirm = None;
+            }
+        }
         // A new sidecar knows nothing of the requests of the old one: ask for the body again.
         self.memory.artifact_body = None;
         self.set_artifacts(artifacts);
@@ -598,6 +868,9 @@ impl AppView {
         self.memory.artifact_selected = kept_selection(self.memory.artifact_selected.as_deref(), &self.memory.artifacts);
         if self.memory.artifact_selected.is_none() {
             self.memory.artifact_body = None;
+        }
+        if self.memory.artifact_confirm.as_deref() != self.memory.artifact_selected.as_deref() {
+            self.memory.artifact_confirm = None;
         }
         self.sync_artifact_body();
     }
@@ -637,6 +910,7 @@ impl AppView {
             return;
         }
         self.memory.artifact_selected = Some(name);
+        (self.memory.artifact_confirm, self.memory.artifact_error) = (None, None);
         // Another artifact, or the same one after a failure: start over.
         self.memory.artifact_body = None;
         self.sync_artifact_body();
@@ -648,6 +922,145 @@ impl AppView {
             Some(existing) => *existing = task,
             None => self.memory.tasks.push(task),
         }
+    }
+
+    /// `tasks.removed`: the tasks are gone; a form or a question about one of them closes.
+    pub(super) fn remove_tasks(&mut self, ids: &[u64]) {
+        self.memory.tasks.retain(|t| !ids.contains(&t.id));
+        if self.memory.task_form.as_ref().and_then(|f| f.editing).is_some_and(|id| ids.contains(&id)) {
+            self.memory.task_form = None;
+        }
+        if matches!(self.memory.task_confirm, Some(TaskConfirm::Remove(id)) if ids.contains(&id)) {
+            self.memory.task_confirm = None;
+        }
+    }
+
+    /// The first thing every action on the board does.
+    fn begin_task_action(&mut self) {
+        self.memory.task_error = None;
+    }
+
+    fn task_call(&mut self, command: Command, call: Call) -> bool {
+        match self.request(command) {
+            Some(id) => {
+                self.memory.pending.insert(id, call);
+                true
+            }
+            None => {
+                self.memory.task_error = Some("The sidecar is not running.".into());
+                false
+            }
+        }
+    }
+
+    fn open_task_form(&mut self, editing: Option<u64>, window: &mut Window, cx: &mut Context<Self>) {
+        self.begin_task_action();
+        self.memory.task_confirm = None;
+        let task = editing.and_then(|id| self.memory.tasks.iter().find(|t| t.id == id));
+        if editing.is_some() && task.is_none() {
+            return;
+        }
+        let (title_text, detail_text) = task.map(|t| (t.title.clone(), t.detail.clone().unwrap_or_default())).unwrap_or_default();
+        let title = cx.new(|cx| InputState::new(window, cx).placeholder("What needs doing"));
+        let detail = cx.new(|cx| TextareaState::new(window, cx).placeholder("Details, if the title is not enough"));
+        title.update(cx, |input, cx| input.set_value(title_text, window, cx));
+        detail.update(cx, |input, cx| input.set_value(detail_text, window, cx));
+        let subs = vec![text_input_sub(&title, cx), textarea_sub(&detail, cx)];
+        self.memory.task_form = Some(TaskForm { editing, title, detail, saving: false, _subs: subs });
+        cx.notify();
+    }
+
+    fn close_task_form(&mut self, cx: &mut Context<Self>) {
+        self.begin_task_action();
+        self.memory.task_form = None;
+        cx.notify();
+    }
+
+    /// Add or Save: sends the form. An edit that changed nothing just closes.
+    fn save_task_form(&mut self, cx: &mut Context<Self>) {
+        let Some(form) = self.memory.task_form.as_ref().filter(|f| !f.saving) else { return };
+        let (title, detail) = (form.title.read(cx).value().to_string(), form.detail.read(cx).value().to_string());
+        if !task_form_ready(&title) {
+            return;
+        }
+        let editing = form.editing;
+        self.begin_task_action();
+        let (command, call) = match editing {
+            None => (Command::TaskCreate { title: title.trim().to_string(), detail: detail.trim().to_string() }, Call::TaskCreate),
+            Some(id) => {
+                let Some(task) = self.memory.tasks.iter().find(|t| t.id == id) else { return };
+                let (title, detail) = task_edit_fields(task, &title, &detail);
+                if title.is_none() && detail.is_none() {
+                    self.memory.task_form = None;
+                    cx.notify();
+                    return;
+                }
+                (Command::TaskUpdate { id, title, detail, status: None, note: None }, Call::TaskUpdate { id, form: true })
+            }
+        };
+        if self.task_call(command, call) {
+            if let Some(form) = self.memory.task_form.as_mut() {
+                form.saving = true;
+            }
+        }
+        cx.notify();
+    }
+
+    fn set_task_status(&mut self, id: u64, status: TaskStatus, cx: &mut Context<Self>) {
+        self.begin_task_action();
+        let command = Command::TaskUpdate { id, title: None, detail: None, status: Some(status), note: None };
+        self.task_call(command, Call::TaskUpdate { id, form: false });
+        cx.notify();
+    }
+
+    fn ask_remove_task(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.begin_task_action();
+        self.memory.task_confirm = Some(TaskConfirm::Remove(id));
+        cx.notify();
+    }
+
+    fn ask_clear_done(&mut self, cx: &mut Context<Self>) {
+        self.begin_task_action();
+        self.memory.task_confirm = Some(TaskConfirm::ClearDone);
+        cx.notify();
+    }
+
+    fn cancel_task_confirm(&mut self, cx: &mut Context<Self>) {
+        self.begin_task_action();
+        self.memory.task_confirm = None;
+        cx.notify();
+    }
+
+    fn confirm_task_question(&mut self, confirm: TaskConfirm, cx: &mut Context<Self>) {
+        self.begin_task_action();
+        self.memory.task_confirm = None;
+        match confirm {
+            TaskConfirm::Remove(id) => self.task_call(Command::TaskDelete { id }, Call::TaskDelete),
+            TaskConfirm::ClearDone => self.task_call(Command::TasksClearDone {}, Call::TasksClearDone),
+        };
+        cx.notify();
+    }
+
+    fn ask_remove_artifact(&mut self, name: String, cx: &mut Context<Self>) {
+        self.memory.artifact_error = None;
+        self.memory.artifact_confirm = Some(name);
+        cx.notify();
+    }
+
+    fn cancel_remove_artifact(&mut self, cx: &mut Context<Self>) {
+        self.memory.artifact_confirm = None;
+        cx.notify();
+    }
+
+    fn remove_artifact(&mut self, name: String, cx: &mut Context<Self>) {
+        self.memory.artifact_error = None;
+        self.memory.artifact_confirm = None;
+        if let Some(id) = self.request(Command::ArtifactDelete { name: name.clone() }) {
+            self.memory.pending.insert(id, Call::ArtifactDelete { name });
+        } else {
+            self.memory.artifact_error = Some("The sidecar is not running.".into());
+        }
+        cx.notify();
     }
 
     pub(super) fn set_worktrees(&mut self, worktrees: Vec<Worktree>) {
@@ -704,9 +1117,9 @@ impl AppView {
 
     /// Asks for the versions of a note and keeps the old list on screen until the answer comes.
     fn ask_history(&mut self, key: NoteKey, updated_at: String) {
-        let (versions, chosen) = match self.memory.history.take().filter(|h| h.key == key) {
-            Some(h) => (h.versions, h.chosen),
-            None => (None, None),
+        let (versions, chosen, view) = match self.memory.history.take().filter(|h| h.key == key) {
+            Some(h) => (h.versions, h.chosen, h.view),
+            None => (None, None, HistoryView::default()),
         };
         let command = Command::MemoryHistory { scope: key.scope, role: key.role.clone(), path: key.path.clone() };
         let error = match self.request(command) {
@@ -716,7 +1129,7 @@ impl AppView {
             }
             None => Some("The sidecar is not running.".to_string()),
         };
-        self.memory.history = Some(History { key, updated_at, versions, chosen, error });
+        self.memory.history = Some(History { key, updated_at, versions, chosen, view, error });
     }
 
     /// The History button: replaces the note's detail with its versions.
@@ -733,6 +1146,13 @@ impl AppView {
     fn close_history(&mut self, cx: &mut Context<Self>) {
         self.memory.history = None;
         cx.notify();
+    }
+
+    fn set_history_view(&mut self, view: HistoryView, cx: &mut Context<Self>) {
+        if let Some(history) = self.memory.history.as_mut() {
+            history.view = view;
+            cx.notify();
+        }
     }
 
     fn select_version(&mut self, time: String, name: String, cx: &mut Context<Self>) {
@@ -1027,6 +1447,42 @@ impl AppView {
                     self.memory.errors.insert(branch, error);
                 }
             }
+            Call::TaskCreate => match error {
+                Some(error) => {
+                    self.memory.task_error = Some(error);
+                    if let Some(form) = self.memory.task_form.as_mut().filter(|f| f.editing.is_none()) {
+                        form.saving = false;
+                    }
+                }
+                None => {
+                    if self.memory.task_form.as_ref().is_some_and(|f| f.editing.is_none()) {
+                        self.memory.task_form = None;
+                    }
+                }
+            },
+            Call::TaskUpdate { id, form } => match error {
+                Some(error) => {
+                    self.memory.task_error = Some(error);
+                    if let Some(f) = self.memory.task_form.as_mut().filter(|f| f.editing == Some(id)) {
+                        f.saving = false;
+                    }
+                }
+                None => {
+                    if form && self.memory.task_form.as_ref().is_some_and(|f| f.editing == Some(id)) {
+                        self.memory.task_form = None;
+                    }
+                }
+            },
+            Call::TaskDelete | Call::TasksClearDone => {
+                if let Some(error) = error {
+                    self.memory.task_error = Some(error);
+                }
+            }
+            Call::ArtifactDelete { name } => {
+                if let Some(error) = error {
+                    self.memory.artifact_error = Some(format!("Could not remove {name}: {error}"));
+                }
+            }
         }
     }
 
@@ -1180,7 +1636,25 @@ impl AppView {
                 let picked_is_current = newest_current && picked.is_some_and(|p| std::ptr::eq(p, &versions[0]));
                 let can_restore = !picked_is_current && self.memory.body.as_ref().is_some_and(|b| b.key == note_key(note) && b.text.is_some());
                 let heading = picked.map(|v| format!("{} \u{b7} {}", v.name, time_label(&v.time, now))).unwrap_or_default();
-                let text = picked.map(|v| v.body.clone()).unwrap_or_default();
+                let picked_ix = picked.and_then(|p| versions.iter().position(|v| std::ptr::eq(v, p)));
+                let (success, danger) = (cx.theme().success, cx.theme().danger);
+                // The body: the whole text, or the lines that changed against the version before.
+                let (body, note) = match (history.view, picked_ix) {
+                    (HistoryView::Changes, Some(ix)) => match changes_for(versions, ix) {
+                        Changes::First(lines) => (diff_block(&lines, success, danger, muted), Some(FIRST_VERSION)),
+                        Changes::Diff(lines) => (diff_block(&lines, success, danger, muted), None),
+                        Changes::TooLong => (div().child(picked.map(|v| v.body.clone()).unwrap_or_default()).into_any_element(), Some(TOO_LONG_TO_COMPARE)),
+                    },
+                    _ => (div().child(picked.map(|v| v.body.clone()).unwrap_or_default()).into_any_element(), None),
+                };
+                let view_items: Vec<AnyElement> = HistoryView::ALL
+                    .iter()
+                    .map(|&view| {
+                        seg_item(("history-view", view as usize), view.label().into(), history.view == view, false, cx)
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_history_view(view, cx)))
+                            .into_any_element()
+                    })
+                    .collect();
                 v_flex()
                     .gap_3()
                     .child(list)
@@ -1191,6 +1665,7 @@ impl AppView {
                             .items_center()
                             .child(div().min_w_0().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(muted).child(heading))
                             .child(div().flex_1())
+                            .child(seg_group(view_items, cx))
                             .when(!picked_is_current, |row| {
                                 row.child(
                                     Button::new("history-restore")
@@ -1212,8 +1687,9 @@ impl AppView {
                             .bg(fill)
                             .text_sm()
                             .font_family(mono)
-                            .child(text),
+                            .child(body),
                     )
+                    .when_some(note, |col, note| col.child(div().text_xs().text_color(muted).child(note)))
                     .into_any_element()
             }
         };
@@ -1442,8 +1918,10 @@ impl AppView {
 
     fn render_artifact_detail(&self, artifact: &Artifact, now: i64, window_height: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let (border, muted, danger, fill) = (theme.border, theme.muted_foreground, theme.danger, theme.secondary);
+        let (border, muted, danger, fill, warning) = (theme.border, theme.muted_foreground, theme.danger, theme.secondary, theme.warning);
         let mono = theme.mono_font_family.clone();
+        let confirming = self.memory.artifact_confirm.as_deref() == Some(artifact.name.as_str());
+        let (remove_name, yes_name) = (artifact.name.clone(), artifact.name.clone());
         let body = self.memory.artifact_body.as_ref().filter(|b| b.name == artifact.name);
         let shell = |content: AnyElement| {
             div()
@@ -1481,54 +1959,239 @@ impl AppView {
                     .gap_2()
                     .items_center()
                     .child(div().min_w_0().font_family(mono).font_weight(FontWeight::SEMIBOLD).child(artifact.name.clone()))
-                    
                     .when_some(artifact_tag(artifact.kind), |row, tag| row.child(kind_tag(tag, fill, muted)))
-                    .child(div().text_xs().text_color(muted).child(artifact_size(artifact.size))),
+                    .child(div().text_xs().text_color(muted).child(artifact_size(artifact.size)))
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("artifact-remove")
+                            .small()
+                            .label("Remove")
+                            .disabled(confirming)
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.ask_remove_artifact(remove_name.clone(), cx))),
+                    ),
             )
+            .when(confirming, |col| {
+                col.child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .items_center()
+                        .child(div().min_w_0().text_sm().text_color(warning).child(remove_artifact_prompt(&artifact.name)))
+                        .child(
+                            h_flex()
+                                .flex_none()
+                                .gap_1()
+                                .child(
+                                    Button::new("artifact-remove-yes")
+                                        .xsmall()
+                                        .danger()
+                                        .label("Remove")
+                                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.remove_artifact(yes_name.clone(), cx))),
+                                )
+                                .child(
+                                    Button::new("artifact-remove-no")
+                                        .xsmall()
+                                        .label("Cancel")
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel_remove_artifact(cx))),
+                                ),
+                        ),
+                )
+            })
+            .when_some(self.memory.artifact_error.clone(), |col, error| col.child(div().text_xs().text_color(danger).child(error)))
             .child(text_block)
             .when(truncated, |col| col.child(div().text_xs().text_color(muted).child(ARTIFACT_TRUNCATED)))
             .child(access_panel("Made by", "Added outside Metal", &artifact.writers, &artifact.readers, now, border, muted))
     }
 
-    fn render_tasks(&self, window_width: f32, cx: &mut Context<Self>) -> AnyElement {
+    /// The form of a new task or of an edit: title, details, and the two buttons.
+    fn render_task_form(&self, form: &TaskForm, cx: &mut Context<Self>) -> Div {
+        let muted = cx.theme().muted_foreground;
+        let ready = task_form_ready(form.title.read(cx).value().as_ref());
+        let primary = if form.editing.is_some() { "Save" } else { "Add" };
+        v_flex()
+            .w_full()
+            .min_w_0()
+            .gap_2()
+            .child(roles::field("Title", muted, Input::new(&form.title)))
+            .child(roles::field("Details", muted, Textarea::new(&form.detail).h(px(72.))))
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(
+                        Button::new("task-form-save")
+                            .primary()
+                            .xsmall()
+                            .label(primary)
+                            .disabled(!ready || form.saving)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save_task_form(cx))),
+                    )
+                    .child(
+                        Button::new("task-form-cancel")
+                            .xsmall()
+                            .label("Cancel")
+                            .disabled(form.saving)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close_task_form(cx))),
+                    ),
+            )
+    }
+
+    /// A confirm line: the question, then Remove and Cancel.
+    fn render_task_confirm(&self, id: &'static str, text: String, confirm: TaskConfirm, cx: &mut Context<Self>) -> Div {
+        let warning = cx.theme().warning;
+        h_flex()
+            .w_full()
+            .min_w_0()
+            .flex_wrap()
+            .gap_2()
+            .items_center()
+            .child(div().min_w_0().text_sm().text_color(warning).child(text))
+            .child(
+                h_flex()
+                    .flex_none()
+                    .gap_1()
+                    .child(
+                        Button::new((id, 0usize))
+                            .xsmall()
+                            .danger()
+                            .label("Remove")
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.confirm_task_question(confirm, cx))),
+                    )
+                    .child(
+                        Button::new((id, 1usize))
+                            .xsmall()
+                            .label("Cancel")
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel_task_confirm(cx))),
+                    ),
+            )
+    }
+
+    fn render_task_card(&self, task: &Task, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let (border, muted) = (theme.border, theme.muted_foreground);
+        // `min_w_0` on every level lets the text wrap inside the card instead of widening it.
+        let card = v_flex().id(("task-card", task.id as usize)).w_full().min_w_0().overflow_hidden().px_3().py_2().gap_1().rounded_lg().border_1().border_color(border);
+        if let Some(form) = self.memory.task_form.as_ref().filter(|f| f.editing == Some(task.id)) {
+            return card.child(self.render_task_form(form, cx)).into_any_element();
+        }
+        let id = task.id;
+        let ix = id as usize;
+        let view = cx.entity();
+        let status = task.status;
+        // One small menu moves the card; its label is the status the card has now.
+        let status_menu = Button::new(("task-status", ix))
+            .xsmall()
+            .label(format!("{} \u{25be}", status_label(status)))
+            .dropdown_menu(move |mut menu, _, _| {
+                for status in other_statuses(status) {
+                    let view = view.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(format!("Move to {}", status_label(status)))
+                            .on_click(move |_, _, cx| view.update(cx, |this, cx| this.set_task_status(id, status, cx))),
+                    );
+                }
+                menu
+            });
+        let confirming = self.memory.task_confirm == Some(TaskConfirm::Remove(id));
+        card.child(div().w_full().min_w_0().text_sm().child(task.title.clone()))
+            .child(div().w_full().min_w_0().text_xs().text_color(muted).child(owner_line(task)))
+            .when_some(task.detail.clone().filter(|d| !d.trim().is_empty()), |card, detail| {
+                card.child(div().w_full().min_w_0().text_xs().text_color(muted).line_clamp(3).text_ellipsis().child(detail))
+            })
+            .when_some(task.note.clone(), |card, note| {
+                card.child(div().w_full().min_w_0().text_xs().text_color(muted).line_clamp(2).text_ellipsis().child(note))
+            })
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .flex_wrap()
+                    .gap_1()
+                    .child(status_menu)
+                    .child(
+                        Button::new(("task-edit", ix))
+                            .xsmall()
+                            .label("Edit")
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.open_task_form(Some(id), window, cx))),
+                    )
+                    .child(
+                        Button::new(("task-remove", ix))
+                            .xsmall()
+                            .label("Remove")
+                            .disabled(confirming)
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.ask_remove_task(id, cx))),
+                    ),
+            )
+            .when(confirming, |card| card.child(self.render_task_confirm("task-remove-confirm", remove_task_prompt().into(), TaskConfirm::Remove(id), cx)))
+            .into_any_element()
+    }
+
+    fn render_tasks(&self, window_width: f32, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let danger = theme.danger;
+        let adding = self.memory.task_form.as_ref().is_some_and(|f| f.editing.is_none());
+        let header = v_flex()
+            .w_full()
+            .gap_2()
+            .child(
+                h_flex().gap_2().items_center().child(
+                    Button::new("task-add")
+                        .small()
+                        .label("Add task")
+                        .disabled(adding)
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_task_form(None, window, cx))),
+                ),
+            )
+            .when_some(self.memory.task_error.clone(), |col, error| col.child(div().text_xs().text_color(danger).child(error)))
+            .when_some(self.memory.task_form.as_ref().filter(|f| f.editing.is_none()), |col, form| {
+                col.child(div().max_w(px(480.)).child(self.render_task_form(form, cx)))
+            });
         if self.memory.tasks.is_empty() {
-            return div().text_color(muted).child("No tasks yet. Master and Leader put tasks on this board.").into_any_element();
+            return v_flex()
+                .w_full()
+                .gap_3()
+                .child(header)
+                .child(div().text_color(muted).child("No tasks yet. Master and Leader put tasks on this board, and you can add your own."))
+                .into_any_element();
         }
         let columns: Vec<AnyElement> = task_columns(&self.memory.tasks)
             .into_iter()
             .map(|column| {
-                let cards: Vec<AnyElement> = column
-                    .cards
-                    .iter()
-                    .map(|task| {
-                        // `min_w_0` on every level lets the text wrap inside the card instead of
-                        // widening it.
-                        v_flex()
-                            .id(("task-card", task.id as usize))
-                            .w_full()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .px_3()
-                            .py_2()
-                            .gap_0p5()
-                            .rounded_lg()
-                            .border_1()
-                            .border_color(border)
-                            .child(div().w_full().min_w_0().text_sm().child(task.title.clone()))
-                            .child(div().w_full().min_w_0().text_xs().text_color(muted).child(owner_line(task)))
-                            .when_some(task.note.clone(), |card, note| {
-                                card.child(div().w_full().min_w_0().text_xs().text_color(muted).line_clamp(2).text_ellipsis().child(note))
-                            })
-                            .into_any_element()
-                    })
-                    .collect();
+                let cards: Vec<AnyElement> = column.cards.iter().map(|task| self.render_task_card(task, cx)).collect();
+                let clearing = self.memory.task_confirm == Some(TaskConfirm::ClearDone);
+                let can_clear = column.status == TaskStatus::Done && column.total > 0;
                 v_flex()
                     .flex_1()
                     .min_w_0()
                     .gap_2()
-                    .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(muted).child(format!("{} \u{b7} {}", column.title, column.total)))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(muted)
+                                    .child(format!("{} \u{b7} {}", column.title, column.total)),
+                            )
+                            .when(can_clear, |row| {
+                                row.child(
+                                    Button::new("tasks-clear-done")
+                                        .xsmall()
+                                        .label("Clear done")
+                                        .disabled(clearing)
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.ask_clear_done(cx))),
+                                )
+                            }),
+                    )
+                    .when(can_clear && clearing, |col| {
+                        col.child(self.render_task_confirm("tasks-clear-confirm", clear_done_prompt(column.total), TaskConfirm::ClearDone, cx))
+                    })
                     .children(cards)
                     .when(column.older > 0, |col| col.child(div().text_xs().text_color(muted).child(format!("{} older", column.older))))
                     .into_any_element()
@@ -1542,7 +2205,7 @@ impl AppView {
             let row: Vec<AnyElement> = columns.by_ref().take(per_row).collect();
             rows.push(h_flex().w_full().items_start().gap(px(BOARD_GAP)).children(row).into_any_element());
         }
-        v_flex().w_full().gap_4().children(rows).into_any_element()
+        v_flex().w_full().gap_4().child(header).children(rows).into_any_element()
     }
 
     fn render_worktrees(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1648,6 +2311,8 @@ mod tests {
     use super::{
         history_list_max_height, kept_version, newest_is_current, selected_version, version_meta, Decision, Leave, Tab, changed_notice, conflict_heading, decide_leave, discard_prompt, is_unsaved, landing, version_block_max_height, access_text, can_merge, can_remove, changes_text, display_path, empty_notes_text, last_writer, list_title, note_key, note_meta,
         ARTIFACTS_HINT, artifact_body_max_height, artifact_meta, artifact_size, artifact_tag, artifacts_sorted, is_markdown, kept_selection, needs_read,
+        Changes, DiffLine, DiffRow, MAX_DIFF_LINES, changes_for, clear_done_prompt, collapse_diff, line_diff, other_statuses, remove_artifact_prompt, remove_task_prompt,
+        skipped_text, status_label, task_edit_fields, task_form_ready, all_added,
         notes_in_tab, owner_line, board_columns_per_row, worktree_detail, removal_warning, selected_note, tab_counts, task_columns, time_label, worktree_footer, worktree_state_label,
     };
     use crate::resume_time::parse_iso;
@@ -2120,4 +2785,141 @@ mod tests {
         assert_eq!(decide_leave(&Leave::Tab(Tab::Artifacts), Tab::Shared, Some(&a), false), Decision::Now);
         assert_eq!(landing(&Leave::Tab(Tab::Artifacts), Tab::Shared, Some(a.clone())), (Tab::Artifacts, Some(a)));
     }
+
+    fn lines_of(prefix: &str, n: usize) -> String {
+        (1..=n).map(|i| format!("{prefix}{i}\n")).collect()
+    }
+
+    fn same(text: &str) -> DiffLine {
+        DiffLine::Same(text.into())
+    }
+
+    #[test]
+    fn the_diff_marks_added_removed_and_kept_lines() {
+        assert_eq!(line_diff("a\nb\nc\n", "a\nb\nc\n").unwrap(), [same("a"), same("b"), same("c")]);
+        assert_eq!(
+            line_diff("a\nb\nc", "a\nx\nc").unwrap(),
+            [same("a"), DiffLine::Removed("b".into()), DiffLine::Added("x".into()), same("c")]
+        );
+        assert_eq!(line_diff("a\nc", "a\nb\nc").unwrap(), [same("a"), DiffLine::Added("b".into()), same("c")]);
+        assert_eq!(line_diff("a\nb\nc", "a\nc").unwrap(), [same("a"), DiffLine::Removed("b".into()), same("c")]);
+        // Lines that moved are removed in one place and added in the other.
+        assert_eq!(
+            line_diff("a\nb\nc", "b\nc\na").unwrap(),
+            [DiffLine::Removed("a".into()), same("b"), same("c"), DiffLine::Added("a".into())]
+        );
+    }
+
+    #[test]
+    fn the_diff_handles_empty_texts() {
+        assert_eq!(line_diff("", "").unwrap(), []);
+        assert_eq!(line_diff("", "a\nb").unwrap(), [DiffLine::Added("a".into()), DiffLine::Added("b".into())]);
+        assert_eq!(line_diff("a", "").unwrap(), [DiffLine::Removed("a".into())]);
+        // A blank line is a line.
+        assert_eq!(line_diff("a\n\nb", "a\nb").unwrap(), [same("a"), DiffLine::Removed(String::new()), same("b")]);
+        assert_eq!(all_added("x\ny"), [DiffLine::Added("x".into()), DiffLine::Added("y".into())]);
+    }
+
+    #[test]
+    fn the_diff_keeps_every_line_of_both_texts() {
+        let old = "one\ntwo\nthree\nfour\nfive\nsix";
+        let new = "one\n2\nthree\nfive\nsix\nseven";
+        let diff = line_diff(old, new).unwrap();
+        let rebuilt = |keep: fn(&DiffLine) -> Option<&str>| diff.iter().filter_map(keep).collect::<Vec<_>>().join("\n");
+        assert_eq!(rebuilt(|l| match l { DiffLine::Same(t) | DiffLine::Removed(t) => Some(t), _ => None }), old);
+        assert_eq!(rebuilt(|l| match l { DiffLine::Same(t) | DiffLine::Added(t) => Some(t), _ => None }), new);
+    }
+
+    #[test]
+    fn a_text_of_more_than_2000_lines_is_not_compared() {
+        let long = lines_of("l", MAX_DIFF_LINES + 1);
+        assert_eq!(line_diff(&long, "x"), None);
+        assert_eq!(line_diff("x", &long), None);
+        let at_limit = lines_of("l", MAX_DIFF_LINES);
+        assert_eq!(line_diff(&at_limit, &at_limit).unwrap().len(), MAX_DIFF_LINES);
+    }
+
+    #[test]
+    fn long_runs_of_unchanged_lines_fold_to_three_lines_of_context() {
+        let mut diff: Vec<DiffLine> = vec![DiffLine::Added("top".into())];
+        diff.extend((1..=10).map(|i| same(&format!("s{i}"))));
+        diff.push(DiffLine::Removed("gone".into()));
+        let rows = collapse_diff(&diff);
+        // 10 unchanged lines between two changes: 3 + a row for 4 + 3.
+        assert_eq!(rows.len(), 1 + 3 + 1 + 3 + 1);
+        assert_eq!(rows[4], DiffRow::Skipped(4));
+        assert_eq!(rows[3], DiffRow::Line(&diff[3]));
+        assert_eq!(rows[5], DiffRow::Line(&diff[8]));
+        assert_eq!(skipped_text(4), "\u{2026} 4 unchanged lines");
+        assert_eq!(skipped_text(1), "\u{2026} 1 unchanged line");
+    }
+
+    #[test]
+    fn six_unchanged_lines_stay_and_the_text_edges_keep_context_on_one_side_only() {
+        let mut diff: Vec<DiffLine> = vec![DiffLine::Added("a".into())];
+        diff.extend((1..=6).map(|i| same(&format!("s{i}"))));
+        diff.push(DiffLine::Added("b".into()));
+        assert!(collapse_diff(&diff).iter().all(|r| matches!(r, DiffRow::Line(_))));
+        // A run of 8 at the start: only the 3 next to the change stay.
+        let mut start: Vec<DiffLine> = (1..=8).map(|i| same(&format!("s{i}"))).collect();
+        start.push(DiffLine::Added("a".into()));
+        let rows = collapse_diff(&start);
+        assert_eq!((rows.len(), &rows[0]), (5, &DiffRow::Skipped(5)));
+        // The same at the end.
+        let mut end: Vec<DiffLine> = vec![DiffLine::Removed("a".into())];
+        end.extend((1..=8).map(|i| same(&format!("s{i}"))));
+        let rows = collapse_diff(&end);
+        assert_eq!((rows.len(), &rows[4]), (5, &DiffRow::Skipped(5)));
+        // A whole text without a change folds at the end only, there is nothing to touch.
+        assert!(collapse_diff(&[]).is_empty());
+    }
+
+    fn body_version(body: &str) -> NoteVersion {
+        version("2026-12-07T14:11:00.000+01:00", "A", body.len() as u64, body)
+    }
+
+    #[test]
+    fn changes_compare_a_version_with_the_next_one_in_the_list() {
+        let versions = [body_version("a\nb2"), body_version("a\nb"), body_version("a")];
+        assert_eq!(
+            changes_for(&versions, 0),
+            Changes::Diff(vec![same("a"), DiffLine::Removed("b".into()), DiffLine::Added("b2".into())])
+        );
+        assert_eq!(changes_for(&versions, 1), Changes::Diff(vec![same("a"), DiffLine::Added("b".into())]));
+        // The oldest version is all new.
+        assert_eq!(changes_for(&versions, 2), Changes::First(vec![DiffLine::Added("a".into())]));
+        assert_eq!(changes_for(&[body_version(&lines_of("l", 2001)), body_version("x")], 0), Changes::TooLong);
+        assert_eq!(changes_for(&[body_version(&lines_of("l", 2001))], 0), Changes::TooLong);
+    }
+
+    #[test]
+    fn the_task_form_needs_a_title_and_an_edit_sends_only_what_changed() {
+        assert!(!task_form_ready(""));
+        assert!(!task_form_ready("  \n"));
+        assert!(task_form_ready(" a "));
+        let mut t = task(1, TaskStatus::Todo, "");
+        t.title = "Write notes".into();
+        t.detail = Some("Cover storage.".into());
+        assert_eq!(task_edit_fields(&t, " Write notes ", "Cover storage."), (None, None));
+        assert_eq!(task_edit_fields(&t, "Write more notes", "Cover storage."), (Some("Write more notes".into()), None));
+        assert_eq!(task_edit_fields(&t, "Write notes", ""), (None, Some(String::new())));
+        t.detail = None;
+        assert_eq!(task_edit_fields(&t, "Write notes", " "), (None, None));
+        assert_eq!(task_edit_fields(&t, "Write notes", "New"), (None, Some("New".into())));
+    }
+
+    #[test]
+    fn the_board_offers_the_other_statuses_and_asks_in_the_words_of_the_design() {
+        assert_eq!(other_statuses(TaskStatus::Doing), [TaskStatus::Todo, TaskStatus::Blocked, TaskStatus::Done]);
+        assert_eq!(other_statuses(TaskStatus::Done).len(), 3);
+        assert_eq!([TaskStatus::Todo, TaskStatus::Doing, TaskStatus::Blocked, TaskStatus::Done].map(status_label), ["To do", "Doing", "Blocked", "Done"]);
+        assert_eq!(remove_task_prompt(), "Remove this task?");
+        assert_eq!(clear_done_prompt(4), "Remove 4 done tasks?");
+        assert_eq!(clear_done_prompt(1), "Remove 1 done task?");
+        assert_eq!(remove_artifact_prompt("plans/a.md"), "Remove plans/a.md? The file is deleted from .metal/artifacts.");
+        let tasks = [task(1, TaskStatus::Done, "2026-12-07T10:00:00.000+01:00")];
+        let columns = task_columns(&tasks);
+        assert_eq!((columns[3].status, columns[3].total), (TaskStatus::Done, 1));
+    }
+
 }

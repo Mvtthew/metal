@@ -647,7 +647,7 @@ impl AppView {
             .into_any_element()
     }
 
-    pub(super) fn render_registry(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_registry(&self, window_width: f32, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let (border, muted) = (theme.border, theme.muted_foreground);
         let selected = selected_server(&self.mcp, self.mcp_selected.as_deref());
@@ -688,6 +688,24 @@ impl AppView {
                     self.render_server_table(&self.mcp, selected.map(|s| s.name.as_str()), cx)
                 }),
         };
+        if registry_is_stacked(window_width) {
+            // The table takes the full width and the detail goes below it; the screen scrolls as one.
+            return div()
+                .id("registry-stacked")
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .overflow_y_scroll()
+                .child(
+                    v_flex()
+                        .w_full()
+                        .child(div().w_full().min_w_0().p_4().child(main))
+                        .when_some(selected.filter(|_| !panel_open), |col, server| {
+                            col.child(div().w_full().min_w_0().p_4().border_t_1().border_color(border).child(self.render_server_detail(server, cx)))
+                        }),
+                )
+                .into_any_element();
+        }
         h_flex()
             .flex_1()
             .min_w_0()
@@ -698,7 +716,7 @@ impl AppView {
                 row.child(
                     div()
                         .id("registry-detail")
-                        .w(px(320.))
+                        .w(px(DETAIL_WIDTH))
                         .flex_none()
                         .h_full()
                         .overflow_y_scroll()
@@ -712,11 +730,23 @@ impl AppView {
     }
 }
 
+/// Width of the detail pane beside the table.
+const DETAIL_WIDTH: f32 = 320.;
+/// The server table is not worth less than this; narrower, the detail goes below it.
+const MIN_TABLE_WIDTH: f32 = 480.;
+// 480 keeps the approved side-by-side layout at the default 1360 px window.
+
+/// Whether the detail pane stacks below the table, in a window of this width: what is left of the
+/// window beside Master's chat, the source list and the detail pane would be less than the table needs.
+pub fn registry_is_stacked(window_width: f32) -> bool {
+    window_width - memory::SIDE_PANES - DETAIL_WIDTH < MIN_TABLE_WIDTH
+}
+
 #[cfg(test)]
 mod tests {
     // Not `super::*`: that would bring GPUI's `test` macro in and shadow the built-in attribute.
     use super::{
-        Action, Tone, account_actions, account_columns, auth_label, auth_sentence, checked_text, clip_tools, hold_can_connect, kind_label,
+        Action, Tone, registry_is_stacked, account_actions, account_columns, auth_label, auth_sentence, checked_text, clip_tools, hold_can_connect, kind_label,
         source_label,
         column_width, hold_is_open, policy_text, resolved_hold_line, safe_auth_url, selected_server, state_label, state_tone, tool_count_text, used_by_text, waiting_count,
     };
@@ -740,6 +770,16 @@ mod tests {
             layers: vec![McpSource::Global],
             path: "/home/me/.config/metal/registry/mcp.toml".into(),
         }
+    }
+
+    #[test]
+    fn the_detail_stacks_when_the_table_would_get_less_than_560() {
+        // window - sidebar and Master (520) - detail (320) < 560 below 1400.
+        assert!(registry_is_stacked(1000.));
+        assert!(registry_is_stacked(1319.));
+        assert!(!registry_is_stacked(1320.));
+        assert!(!registry_is_stacked(1360.));
+        assert!(!registry_is_stacked(1600.));
     }
 
     #[test]

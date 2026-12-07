@@ -280,6 +280,10 @@ export class Store {
     this.db.query("INSERT OR REPLACE INTO tasks (id, owner_run, data) VALUES (?, ?, ?)").run(stored.task.id, stored.ownerRun, JSON.stringify(stored.task));
   }
 
+  deleteTask(id: number) {
+    this.db.query("DELETE FROM tasks WHERE id = ?").run(id);
+  }
+
   loadTasks(): StoredTask[] {
     const rows = this.db.query("SELECT owner_run, data FROM tasks ORDER BY id").all() as { owner_run: string | null; data: string }[];
     return rows.map((r) => {

@@ -197,6 +197,48 @@ export function writeLimitsLayer(file: string, layer: PartialLimits) {
   writeFileSync(file, after);
 }
 
+const ACCOUNT_LINE = /^\s*account\s*=/;
+
+/**
+ * Sets the top-level `account = "<name>"` line of a project file: an existing one is replaced, else the
+ * line goes in before the first table header (or at the end when there is none). Every other line is kept.
+ */
+export function setAccountToml(text: string, account: string): string {
+  const line = `account = ${JSON.stringify(account)}`;
+  const lines = text.split("\n");
+  const header = lines.findIndex((l) => ANY_HEADER.test(l));
+  const top = header < 0 ? lines.length : header;
+  for (let i = 0; i < top; i++) {
+    if (ACCOUNT_LINE.test(lines[i]!)) {
+      lines[i] = line;
+      return lines.join("\n");
+    }
+  }
+  if (header >= 0) return [...lines.slice(0, header), line, "", ...lines.slice(header)].join("\n");
+  if (!text.trim()) return `${line}\n`;
+  return `${text.endsWith("\n") ? text : `${text}\n`}${line}\n`;
+}
+
+/**
+ * Writes the project's default account into a project file, keeping its other content. Creates the file and
+ * its folder. The result is parsed again first: the account must read back and `[limits]` must be unchanged.
+ */
+export function writeProjectAccount(file: string, account: string) {
+  const before = existsSync(file) ? readFileSync(file, "utf8") : "";
+  const after = setAccountToml(before, account);
+  if (after === before) return;
+  try {
+    const was = Bun.TOML.parse(before) as { account?: unknown; limits?: unknown };
+    const now = Bun.TOML.parse(after) as { account?: unknown; limits?: unknown };
+    if (now.account !== account) throw new Error("the account line did not read back");
+    if (JSON.stringify(now.limits ?? null) !== JSON.stringify(was.limits ?? null)) throw new Error("[limits] would change");
+  } catch (e) {
+    throw new Error(`could not rewrite ${file}: ${(e as Error).message}`);
+  }
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, after);
+}
+
 // ---- concurrency slots ------------------------------------------------------
 
 export interface SlotAgent {

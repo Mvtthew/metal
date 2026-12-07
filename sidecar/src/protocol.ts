@@ -621,6 +621,8 @@ export const Snapshot = z.object({
   workflows: z.array(Workflow),
   /** The 20 newest runs of the project, newest first. */
   workflowRuns: z.array(WorkflowRun),
+  /** Asks the router refused because they would wait in a cycle, since this sidecar started. */
+  waitCyclesRefused: z.number().int(),
 });
 export type Snapshot = z.infer<typeof Snapshot>;
 
@@ -702,6 +704,18 @@ export const Request = z.discriminatedUnion("method", [
   req("memory.history", z.object({ scope: NoteScope, role: z.string().nullable(), path: z.string() })),
   /** The user opens an artifact. Result: `{ body, truncated }`; the body is cut at 200 000 characters. Counts as a read by "You" and so sends `artifacts.updated`. */
   req("artifact.read", z.object({ name: z.string() })),
+  /** The user adds a task (created by "You", no owner). `detail` may be "". Result: `{ id }`; `task.updated` follows. */
+  req("task.create", z.object({ title: z.string(), detail: z.string() })),
+  /** The user changes a task, whoever owns it; the owner stays. Each field may be null: leave it as it is. A "" detail or note clears it. Result: `{}`; `task.updated` follows. */
+  req("task.update", z.object({ id: z.number().int(), title: z.string().nullable(), detail: z.string().nullable(), status: TaskStatus.nullable(), note: z.string().nullable() })),
+  /** The user removes a task. An unknown id is an error. Result: `{}`; `tasks.removed` follows. */
+  req("task.delete", z.object({ id: z.number().int() })),
+  /** The user removes every task with status `done`. Result: `{ removed }`; `tasks.removed` follows when it is more than 0. */
+  req("tasks.clear_done", z.object({})),
+  /** The user deletes an artifact file. Empty folders left in the artifacts folder go too. Result: `{}`; `artifacts.updated` follows. */
+  req("artifact.delete", z.object({ name: z.string() })),
+  /** The user picks the account for agents started from now on (writes `.metal/project.toml`). An unknown account is an error. Result: `{}`; `project.updated` follows. */
+  req("project.account.set", z.object({ account: z.string() })),
   /** Recomputes the worktree states now and sends `worktrees.updated` when they changed. Result: null. */
   req("worktrees.refresh", z.object({})),
   /** Merges the branch into the project folder (`git merge --no-ff`). Refused while the worktree is active or dirty. Result: null. */
@@ -785,6 +799,12 @@ export const Event = z.discriminatedUnion("event", [
   z.object({ event: z.literal("artifacts.updated"), artifacts: z.array(Artifact) }),
   /** One task, after it was created or changed. */
   z.object({ event: z.literal("task.updated"), task: Task }),
+  /** Tasks the user removed. */
+  z.object({ event: z.literal("tasks.removed"), ids: z.array(z.number().int()) }),
+  /** The project's default account changed. */
+  z.object({ event: z.literal("project.updated"), defaultAccount: z.string().nullable() }),
+  /** The router's count of asks refused because of a wait cycle changed. */
+  z.object({ event: z.literal("router.updated"), waitCyclesRefused: z.number().int() }),
   /** The whole worktree list. */
   z.object({ event: z.literal("worktrees.updated"), worktrees: z.array(Worktree) }),
   /** The effective roles and the role files that could not be loaded, after every reload. */

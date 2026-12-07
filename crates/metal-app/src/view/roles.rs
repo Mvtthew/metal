@@ -490,6 +490,24 @@ pub fn matrix(roles: &[RoleSummary]) -> Vec<MatrixRow> {
 
 const MATRIX_ROLE_WIDTH: f32 = 96.;
 const MATRIX_ROW_HEIGHT: f32 = 26.;
+/// Least width of one tool column of the matrix; narrower, the matrix scrolls sideways.
+const MATRIX_COLUMN_WIDTH: f32 = 72.;
+
+/// The least width of the matrix with this many tool columns: the role column and the tool columns.
+pub fn matrix_min_width(columns: usize) -> f32 {
+    MATRIX_ROLE_WIDTH + MATRIX_COLUMN_WIDTH * columns as f32
+}
+
+/// Width of the role list on the left.
+const LIST_WIDTH: f32 = 230.;
+/// The editor is not worth less than this beside the list; narrower, the list goes above it.
+const MIN_EDITOR_WIDTH: f32 = 520.;
+
+/// Whether the role list stacks above the editor, in a window of this width: the pane left of
+/// Master's chat and right of the source list would give the editor less than [`MIN_EDITOR_WIDTH`].
+pub fn roles_is_stacked(window_width: f32) -> bool {
+    window_width - memory::SIDE_PANES - LIST_WIDTH < MIN_EDITOR_WIDTH
+}
 
 /// The heading of a matrix column: the tool group in one short word.
 pub fn short_header(label: &str) -> String {
@@ -1126,7 +1144,7 @@ impl AppView {
             )
     }
 
-    pub(super) fn render_roles(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_roles(&self, window_width: f32, window_height: f32, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let (danger, warning, border) = (theme.danger, theme.warning, theme.border);
         let creating = self.roles.new_scope.is_some();
@@ -1201,11 +1219,29 @@ impl AppView {
                         .when_some(conflict_row, |col, row| col.child(div().w_full().child(row))),
                 )
             })
-            .child(h_flex().flex_1().min_h_0().items_start().child(self.render_roles_list(cx)).child(self.render_roles_main(cx)))
+            .child(if roles_is_stacked(window_width) {
+                // The list is a short scrolling card above the editor, which takes the full width.
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(self.render_roles_list(Some(workflows::stacked_list_max_height(window_height)), cx))
+                    .child(self.render_roles_main(cx))
+                    .into_any_element()
+            } else {
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .items_start()
+                    .child(self.render_roles_list(None, cx))
+                    .child(self.render_roles_main(cx))
+                    .into_any_element()
+            })
             .into_any_element()
     }
 
-    fn render_roles_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The list of roles; `stacked_max_height` is set when it sits above the editor.
+    fn render_roles_list(&self, stacked_max_height: Option<f32>, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let (border, muted, danger, active, hover) = (theme.border, theme.muted_foreground, theme.danger, theme.list_active, theme.list_hover);
         let mono = theme.mono_font_family.clone();
@@ -1253,14 +1289,15 @@ impl AppView {
         let has_errors = !errors.is_empty();
         v_flex()
             .id("roles-list")
-            .w(px(230.))
             .flex_none()
-            .h_full()
             .overflow_y_scroll()
             .p_2()
             .gap_0p5()
-            .border_r_1()
             .border_color(border)
+            .map(|list| match stacked_max_height {
+                Some(max) => list.w_full().max_h(px(max)).border_b_1(),
+                None => list.w(px(LIST_WIDTH)).h_full().border_r_1(),
+            })
             .child(div().px_2().pb_1().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(muted).child(list_heading(self.roles.roles.len())))
             .children(rows)
             .when(has_errors, |col| {
@@ -1385,6 +1422,7 @@ impl AppView {
             .id("roles-main")
             .flex_1()
             .min_w_0()
+            .min_h_0()
             .h_full()
             .overflow_y_scroll()
             .child(
@@ -1567,8 +1605,21 @@ impl AppView {
         let shown = self.roles.shown_name().filter(|_| self.roles.new_scope.is_none());
         // One row per role, one column per tool group; the columns share the width.
         let columns = matrix(roles);
-        let head = h_flex().h(px(MATRIX_ROW_HEIGHT)).items_center().child(div().w(px(MATRIX_ROLE_WIDTH)).flex_none()).children(columns.iter().map(|column| {
-            div().flex_1().min_w_0().px_0p5().text_xs().text_color(muted).text_center().truncate().child(short_header(&column.label))
+        let min_width = matrix_min_width(columns.len());
+        // A header is cut with an ellipsis when it does not fit; the tooltip has the whole name.
+        let head = h_flex().h(px(MATRIX_ROW_HEIGHT)).items_center().child(div().w(px(MATRIX_ROLE_WIDTH)).flex_none()).children(columns.iter().enumerate().map(|(ix, column)| {
+            let full = SharedString::from(column.label.clone());
+            div()
+                .id(("matrix-head", ix))
+                .flex_1()
+                .min_w(px(MATRIX_COLUMN_WIDTH))
+                .px_0p5()
+                .text_xs()
+                .text_color(muted)
+                .text_center()
+                .truncate()
+                .child(short_header(&column.label))
+                .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
         }));
         let body = roles.iter().enumerate().map(|(ix, role)| {
             let on = shown.as_deref() == Some(role.name.as_str());
@@ -1592,14 +1643,18 @@ impl AppView {
                 )
                 .children(columns.iter().map(|column| {
                     let cell = column.cells[ix];
-                    div().flex_1().min_w_0().text_center().when(cell == Cell::Asks, |d| d.text_color(warning)).child(cell.mark())
+                    div().flex_1().min_w(px(MATRIX_COLUMN_WIDTH)).text_center().when(cell == Cell::Asks, |d| d.text_color(warning)).child(cell.mark())
                 }))
         });
         v_flex()
             .gap_1()
             .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(muted).child("Which role has which tool"))
             .child(div().w_full().text_xs().text_color(muted).child(MATRIX_LEGEND))
-            .child(v_flex().w_full().rounded_lg().border_1().border_color(border).px_3().py_2().child(head).children(body))
+            .child(
+                div().id("roles-matrix").w_full().overflow_x_scroll().child(
+                    v_flex().w_full().min_w(px(min_width)).rounded_lg().border_1().border_color(border).px_3().py_2().child(head).children(body),
+                ),
+            )
     }
 }
 
@@ -1627,7 +1682,7 @@ mod tests {
     // Not `super::*`: that would bring GPUI's `test` macro in and shadow the built-in attribute.
     use super::super::Screen;
     use super::{
-        Cell, Decision, Fields, Leave, list_model, short_header, MATRIX_LEGEND, NameProblem, RoleInput, RoleMcpServer, RoleOptions, RoleScope, RoleSummary, account_choices, build_input,
+        Cell, Decision, Fields, Leave, matrix_min_width, roles_is_stacked, list_model, short_header, MATRIX_LEGEND, NameProblem, RoleInput, RoleMcpServer, RoleOptions, RoleScope, RoleSummary, account_choices, build_input,
         builtin_note, can_save, chips_with_extras, decide_leave, default_model, discard_prompt, effort_choices, effort_from_value, effort_value, files_choices,
         input_from, is_dirty, lines, lines_text, list_heading, matrix, mcp_chips, model_choices, name_problem, new_input, new_path, remove_scope, remove_text,
         role_meta, roles_subtitle, save_target, source_label, sources_choices, sources_from_value, sources_value, toggled, toggled_mcp,
@@ -1651,6 +1706,21 @@ mod tests {
 
     fn strings(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn the_list_stacks_when_the_editor_would_get_less_than_520() {
+        // window - sidebar and Master (520) - list (230) < 520 below 1270.
+        assert!(roles_is_stacked(1000.));
+        assert!(roles_is_stacked(1269.));
+        assert!(!roles_is_stacked(1270.));
+        assert!(!roles_is_stacked(1360.));
+    }
+
+    #[test]
+    fn the_matrix_keeps_a_width_per_column() {
+        assert_eq!(matrix_min_width(0), 96.);
+        assert_eq!(matrix_min_width(10), 96. + 720.);
     }
 
     #[test]

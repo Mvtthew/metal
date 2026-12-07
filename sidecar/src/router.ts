@@ -47,6 +47,8 @@ export interface RouterOptions {
   idPrefix?: () => string;
   /** Called when a question leaves the pending state, whatever the reason. */
   onResolved?: (q: RoutedQuestion, how: Resolution, outcome: Outcome) => void;
+  /** Called with the new total each time an ask is refused because it would wait in a cycle. */
+  onCycleRefused?: (total: number) => void;
 }
 
 export const DEFAULT_TIMEOUT_MS = 10 * 60_000;
@@ -67,10 +69,16 @@ export class Router {
   private timers = new Map<string, ReturnType<typeof setTimeout>>();
   private perPair = new Map<string, number>();
   private next = 1;
+  private cyclesRefused = 0;
   private readonly now: () => string;
 
   constructor(private opts: RouterOptions = {}) {
     this.now = opts.now ?? (() => localTime());
+  }
+
+  /** Asks refused because of a wait cycle (not the budget), since this router was made. */
+  get waitCyclesRefused(): number {
+    return this.cyclesRefused;
   }
 
   private get timeoutMs(): number {
@@ -99,6 +107,8 @@ export class Router {
     }
     const path = this.waitPath(target.id, asker.id);
     if (path) {
+      this.cyclesRefused++;
+      this.opts.onCycleRefused?.(this.cyclesRefused);
       const direct = this.pendingFor(asker.id).find((q) => q.askerId === target.id);
       throw new RouterError(
         `${path.slice(0, -1).join(" waits for ")} waits for an answer from you, so asking ${target.name} would deadlock.` +

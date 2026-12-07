@@ -74,6 +74,18 @@ async function dispatch(req: Request): Promise<unknown> {
       return orchestrator.memoryWriteRequest(req.params.scope, req.params.role, req.params.path, req.params.body, req.params.baseUpdatedAt);
     case "artifact.read":
       return orchestrator.artifactReadRequest(req.params.name);
+    case "task.create":
+      return orchestrator.taskCreateRequest(req.params.title, req.params.detail);
+    case "task.update":
+      return orchestrator.taskUpdateRequest(req.params.id, req.params);
+    case "task.delete":
+      return orchestrator.taskDeleteRequest(req.params.id);
+    case "tasks.clear_done":
+      return orchestrator.tasksClearDoneRequest();
+    case "artifact.delete":
+      return orchestrator.artifactDeleteRequest(req.params.name);
+    case "project.account.set":
+      return orchestrator.projectAccountSet(req.params.account);
     case "worktrees.refresh":
       return orchestrator.worktreesRefresh();
     case "worktree.merge":

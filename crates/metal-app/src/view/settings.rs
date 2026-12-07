@@ -4,6 +4,7 @@
 use serde_json::Number;
 
 use super::*;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::switch::Switch;
 use proto::{AccountState, LimitKey, LimitLayers, LimitScope, Limits, NotificationKey, PartialLimits};
 
@@ -243,6 +244,18 @@ pub fn account_note(account: &AccountState, is_default: bool, project: &str) -> 
     note
 }
 
+/// The accounts the default-account menu offers: the configured ones, plus the current default when
+/// it is not among them.
+pub fn default_account_choices(accounts: &[AccountState], current: Option<&str>) -> Vec<String> {
+    let mut names: Vec<String> = accounts.iter().map(|a| a.name.clone()).collect();
+    if let Some(current) = current.filter(|c| !names.iter().any(|n| n == c)) {
+        names.push(current.to_string());
+    }
+    names
+}
+
+pub const DEFAULT_ACCOUNT_NOTE: &str = "Used for agents started from now on. Agents already open keep their account.";
+
 /// The switches of the Mac notifications card, with the design's labels.
 pub const NOTIFICATION_SWITCHES: [(NotificationKey, &str); 5] = [
     (NotificationKey::Question, "An agent asks me a question"),
@@ -255,6 +268,15 @@ pub const NOTIFICATION_SWITCHES: [(NotificationKey, &str); 5] = [
 const NO_BUNDLE_NOTE: &str = "Notifications need the app bundle. Build it with scripts/bundle.sh and start Metal with: open target/Metal.app --args <project folder>";
 
 impl AppView {
+    /// Picks the default account of the project; `project.updated` shows it.
+    fn set_default_account(&mut self, account: String, cx: &mut Context<Self>) {
+        self.settings_error = None;
+        if self.default_account.as_deref() != Some(account.as_str()) {
+            self.account_pending = self.request(Command::ProjectAccountSet { account });
+        }
+        cx.notify();
+    }
+
     /// The card of the five Mac notification switches. A switch changes when `notifications.updated` arrives.
     fn render_notifications(&self, muted: Hsla, border: Hsla, cx: &mut Context<Self>) -> impl IntoElement {
         let switches: Vec<AnyElement> = NOTIFICATION_SWITCHES
@@ -490,6 +512,26 @@ impl AppView {
         let limit_rows: Vec<AnyElement> =
             limit_rows.iter().enumerate().map(|(ix, row)| self.render_limit_row(row, ix + 1 == count, ix, cx)).collect();
         let default_account = self.default_account.clone().unwrap_or_else(|| "none".into());
+        let choices = default_account_choices(&self.accounts, self.default_account.as_deref());
+        let current = self.default_account.clone();
+        let view = cx.entity();
+        let danger = cx.theme().danger;
+        let settings_error = self.settings_error.clone();
+        let account_menu = Button::new("default-account")
+            .small()
+            .label(format!("{default_account} \u{25be}"))
+            .dropdown_menu(move |mut menu, _, _| {
+                for name in choices.clone() {
+                    let view = view.clone();
+                    let picked = name.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(name.clone())
+                            .checked(current.as_deref() == Some(name.as_str()))
+                            .on_click(move |_, _, cx| view.update(cx, |this, cx| this.set_default_account(picked.clone(), cx))),
+                    );
+                }
+                menu
+            });
 
         // Both columns get a definite width (`min_w_0`, `max_w_full`) so a long line wraps or
         // truncates inside its card instead of widening the column.
@@ -525,13 +567,20 @@ impl AppView {
                             .border_1()
                             .border_color(border)
                             .child(
-                                h_flex()
-                                    .gap_3()
+                                v_flex()
                                     .py_2()
+                                    .gap_1()
                                     .border_b_1()
                                     .border_color(border)
-                                    .child(div().flex_1().min_w_0().child(format!("Default account for {project}")))
-                                    .child(div().flex_none().max_w(px(160.)).truncate().font_weight(FontWeight::MEDIUM).child(default_account)),
+                                    .child(
+                                        h_flex()
+                                            .gap_3()
+                                            .items_center()
+                                            .child(div().flex_1().min_w_0().child(format!("Default account for {project}")))
+                                            .child(div().flex_none().child(account_menu)),
+                                    )
+                                    .when_some(settings_error, |col, error| col.child(div().text_xs().text_color(danger).child(error)))
+                                    .child(div().text_xs().text_color(muted).child(DEFAULT_ACCOUNT_NOTE)),
                             )
                             .child(
                                 h_flex()
@@ -569,7 +618,7 @@ impl AppView {
 mod tests {
     // Not `super::*`: that would bring GPUI's `test` macro in and shadow the built-in attribute.
     use super::{
-        NOTIFICATION_SWITCHES, OverrideNote, Row, Scope, account_note, at_max, at_min, format_value, next_value, override_note, plan_text, reset_text, rows,
+        NOTIFICATION_SWITCHES, DEFAULT_ACCOUNT_NOTE, OverrideNote, default_account_choices, Row, Scope, account_note, at_max, at_min, format_value, next_value, override_note, plan_text, reset_text, rows,
         shorten_home, usage_label, value_for,
     };
     use metal_protocol::{AccountState, LimitKey, LimitLayers, Limits, PartialLimits};
@@ -606,6 +655,16 @@ mod tests {
 
     fn find(rows: &[Row], key: LimitKey, account: Option<&str>) -> Row {
         rows.iter().find(|r| r.key == key && r.account.as_deref() == account).cloned().unwrap()
+    }
+
+    #[test]
+    fn the_default_account_menu_lists_the_accounts_and_keeps_an_unknown_current() {
+        let accounts = [account("work"), account("personal")];
+        assert_eq!(default_account_choices(&accounts, Some("work")), ["work", "personal"]);
+        assert_eq!(default_account_choices(&accounts, None), ["work", "personal"]);
+        assert_eq!(default_account_choices(&accounts, Some("old")), ["work", "personal", "old"]);
+        assert!(default_account_choices(&[], None).is_empty());
+        assert!(DEFAULT_ACCOUNT_NOTE.contains("keep their account"));
     }
 
     #[test]
