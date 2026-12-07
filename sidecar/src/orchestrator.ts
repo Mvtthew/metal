@@ -1189,6 +1189,35 @@ export class Orchestrator implements AgentHost {
 
   // ---- internals -----------------------------------------------------------
 
+  /**
+   * The number of a new agent of `role`: one more than the highest number that role already has among the agents of the
+   * run it joins, finished and interrupted ones included. The run is the one the root of its tree was created in: a new
+   * agent of a resumed tree joins the tree's old run (its own id still carries the current run), a new Master the current run.
+   * `counters` also holds what was handed out but is not in `agents` yet (an agent waiting for its pre-flight).
+   */
+  private nextNumber(role: string, parent: AgentSession | null): number {
+    const runOf = (info: AgentInfo): string => {
+      let cur = info;
+      for (let i = 0; cur.parentId && i < 100; i++) {
+        const up = this.agents.get(cur.parentId);
+        if (!up) break;
+        cur = up.info;
+      }
+      return cur.run ?? "";
+    };
+    const joined = parent ? runOf(parent.info) : (this.store?.runId ?? "");
+    let highest = 0;
+    for (const a of this.agents.values()) {
+      if (a.info.role !== role || runOf(a.info) !== joined) continue;
+      const m = /#(\d+)$/.exec(a.info.name);
+      if (m) highest = Math.max(highest, Number(m[1]));
+    }
+    const key = `${joined}\u0000${role}`;
+    const n = Math.max(highest, this.counters.get(key) ?? 0) + 1;
+    this.counters.set(key, n);
+    return n;
+  }
+
   private async createAgent(
     role: Role,
     parent: AgentSession | null,
@@ -1202,8 +1231,7 @@ export class Orchestrator implements AgentHost {
   ): Promise<AgentSession> {
     const account = this.accountFor(role);
     await this.ensureAccount(account);
-    const n = (this.counters.get(role.name) ?? 0) + 1;
-    this.counters.set(role.name, n);
+    const n = this.nextNumber(role.name, parent);
     const name = persistent ? role.title : `${role.title} #${n}`;
     // MCP pre-flight: after the fan-out check, before the pause and the slot cap.
     const missing = dormant ? [] : await this.preflight(role, account, name);

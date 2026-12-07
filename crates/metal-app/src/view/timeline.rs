@@ -74,31 +74,51 @@ fn pair_key<'a>(a: Endpoint<'a>, b: Endpoint<'a>) -> (Endpoint<'a>, Endpoint<'a>
     if a <= b { (a, b) } else { (b, a) }
 }
 
+/// One unordered pair of endpoints and how many messages went between them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PairCount {
+    /// The two endpoint ids; `None` is the user. The smaller one comes first, so a pair with the user has it first.
+    pub ends: (Option<String>, Option<String>),
+    /// "A and B" with the user as "you", last.
+    pub label: String,
+    pub count: usize,
+}
+
 /// Unordered pairs with the number of messages between them, most first (ties keep the order of
-/// first appearance), at most [`MAX_PAIRS`]. The label reads "A and B" with the user as "you", last.
-pub fn pair_counts(messages: &[Message]) -> Vec<(String, usize)> {
+/// first appearance), at most `limit`.
+pub fn pairs_with_ids(messages: &[Message], limit: usize) -> Vec<PairCount> {
     let mut index: HashMap<(Endpoint, Endpoint), usize> = HashMap::new();
-    let mut pairs: Vec<(String, usize)> = Vec::new();
+    let mut pairs: Vec<PairCount> = Vec::new();
     for m in messages {
         let (from, to) = (m.from_id.as_deref(), m.to_id.as_deref());
         // A note or an artifact is written to the project, not to the user, although it has no receiving agent.
         if from == to || matches!(m.kind, MessageKind::Memory | MessageKind::Artifact) {
             continue;
         }
-        let ix = *index.entry(pair_key(from, to)).or_insert_with(|| {
+        let key = pair_key(from, to);
+        let ix = *index.entry(key).or_insert_with(|| {
             let (first, second) = match (from, to) {
                 (None, _) => (&m.to, "you"),
                 (_, None) => (&m.from, "you"),
                 _ => (&m.from, m.to.as_str()),
             };
-            pairs.push((format!("{first} and {second}"), 0));
+            pairs.push(PairCount {
+                ends: (key.0.map(str::to_string), key.1.map(str::to_string)),
+                label: format!("{first} and {second}"),
+                count: 0,
+            });
             pairs.len() - 1
         });
-        pairs[ix].1 += 1;
+        pairs[ix].count += 1;
     }
-    pairs.sort_by(|a, b| b.1.cmp(&a.1)); // stable: ties keep first appearance
-    pairs.truncate(MAX_PAIRS);
+    pairs.sort_by(|a, b| b.count.cmp(&a.count)); // stable: ties keep first appearance
+    pairs.truncate(limit);
     pairs
+}
+
+/// The pairs of the "Who talks to whom" card: at most [`MAX_PAIRS`], with a label and a count.
+pub fn pair_counts(messages: &[Message]) -> Vec<(String, usize)> {
+    pairs_with_ids(messages, MAX_PAIRS).into_iter().map(|p| (p.label, p.count)).collect()
 }
 
 /// The largest number of `ask` messages between one pair of agents, either direction, the user excluded.
@@ -272,7 +292,16 @@ impl AppView {
                     .child(
                         self.render_aside_card("Who talks to whom", cx)
                             .children(pair_rows)
-                            .when(most == 0, |c| c.child(div().text_sm().text_color(muted).child("No pairs yet."))),
+                            .when(most == 0, |c| c.child(div().text_sm().text_color(muted).child("No pairs yet.")))
+                            .child(
+                                div()
+                                    .id("see-graph")
+                                    .cursor_pointer()
+                                    .text_sm()
+                                    .text_color(link)
+                                    .child("See it on the graph")
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_screen(Screen::Graph, cx))),
+                            ),
                     )
                     .child(self.render_aside_card("Message kinds", cx).child(div().text_sm().text_color(muted).child(
                         "Spawns and results follow the tree. Asks and replies can cross it. \"You\" marks anything sent to or from you.",
@@ -381,6 +410,16 @@ mod tests {
                 ("Agent a1 and Agent a2".to_string(), 2),
             ]
         );
+    }
+
+    #[test]
+    fn pairs_carry_the_ids_and_the_cap_is_a_parameter() {
+        let all = super::pairs_with_ids(&sample(), usize::MAX);
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0].ends, (Some("a2".to_string()), Some("a3".to_string())));
+        assert_eq!(all[1].ends, (None, Some("a1".to_string())));
+        assert_eq!(all[1].count, 2);
+        assert_eq!(super::pairs_with_ids(&sample(), 1).len(), 1);
     }
 
     #[test]

@@ -493,9 +493,9 @@ const MATRIX_ROW_HEIGHT: f32 = 26.;
 /// Least width of one tool column of the matrix; narrower, the matrix scrolls sideways.
 const MATRIX_COLUMN_WIDTH: f32 = 72.;
 
-/// The least width of the matrix with this many tool columns: the role column and the tool columns.
+/// The least width of the scrolling part of the matrix with this many tool columns; the role column is fixed beside it.
 pub fn matrix_min_width(columns: usize) -> f32 {
-    MATRIX_ROLE_WIDTH + MATRIX_COLUMN_WIDTH * columns as f32
+    MATRIX_COLUMN_WIDTH * columns as f32
 }
 
 /// Width of the role list on the left.
@@ -1606,8 +1606,10 @@ impl AppView {
         // One row per role, one column per tool group; the columns share the width.
         let columns = matrix(roles);
         let min_width = matrix_min_width(columns.len());
+        // The role column stays put; only the tool columns scroll sideways. Both halves use the same row height,
+        // so header and rows line up.
         // A header is cut with an ellipsis when it does not fit; the tooltip has the whole name.
-        let head = h_flex().h(px(MATRIX_ROW_HEIGHT)).items_center().child(div().w(px(MATRIX_ROLE_WIDTH)).flex_none()).children(columns.iter().enumerate().map(|(ix, column)| {
+        let head = h_flex().h(px(MATRIX_ROW_HEIGHT)).items_center().children(columns.iter().enumerate().map(|(ix, column)| {
             let full = SharedString::from(column.label.clone());
             div()
                 .id(("matrix-head", ix))
@@ -1621,39 +1623,57 @@ impl AppView {
                 .child(short_header(&column.label))
                 .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
         }));
-        let body = roles.iter().enumerate().map(|(ix, role)| {
+        let row = |ix: usize| {
+            let on = shown.as_deref() == Some(roles[ix].name.as_str());
+            h_flex().h(px(MATRIX_ROW_HEIGHT)).items_center().border_t_1().border_color(border).rounded_sm().when(on, |row| row.bg(selected_bg))
+        };
+        let names = roles.iter().enumerate().map(|(ix, role)| {
             let on = shown.as_deref() == Some(role.name.as_str());
-            h_flex()
-                .h(px(MATRIX_ROW_HEIGHT))
-                .items_center()
-                .border_t_1()
-                .border_color(border)
-                .rounded_sm()
-                .when(on, |row| row.bg(selected_bg))
-                .child(
-                    div()
-                        .w(px(MATRIX_ROLE_WIDTH))
-                        .flex_none()
-                        .min_w_0()
-                        .pr_1()
-                        .text_sm()
-                        .truncate()
-                        .when(on, |d| d.font_weight(FontWeight::SEMIBOLD))
-                        .child(role.title.clone()),
-                )
-                .children(columns.iter().map(|column| {
-                    let cell = column.cells[ix];
-                    div().flex_1().min_w(px(MATRIX_COLUMN_WIDTH)).text_center().when(cell == Cell::Asks, |d| d.text_color(warning)).child(cell.mark())
-                }))
+            row(ix).child(
+                div()
+                    .w(px(MATRIX_ROLE_WIDTH))
+                    .flex_none()
+                    .min_w_0()
+                    .pr_1()
+                    .text_sm()
+                    .truncate()
+                    .when(on, |d| d.font_weight(FontWeight::SEMIBOLD))
+                    .child(role.title.clone()),
+            )
+        });
+        let body = roles.iter().enumerate().map(|(ix, _)| {
+            row(ix).children(columns.iter().map(|column| {
+                let cell = column.cells[ix];
+                div().flex_1().min_w(px(MATRIX_COLUMN_WIDTH)).text_center().when(cell == Cell::Asks, |d| d.text_color(warning)).child(cell.mark())
+            }))
         });
         v_flex()
             .gap_1()
             .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(muted).child("Which role has which tool"))
             .child(div().w_full().text_xs().text_color(muted).child(MATRIX_LEGEND))
             .child(
-                div().id("roles-matrix").w_full().overflow_x_scroll().child(
-                    v_flex().w_full().min_w(px(min_width)).rounded_lg().border_1().border_color(border).px_3().py_2().child(head).children(body),
-                ),
+                h_flex()
+                    .w_full()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(border)
+                    .py_2()
+                    .child(
+                        v_flex()
+                            .flex_none()
+                            .w(px(MATRIX_ROLE_WIDTH))
+                            .pl_3()
+                            .child(div().h(px(MATRIX_ROW_HEIGHT)))
+                            .children(names),
+                    )
+                    .child(
+                        div()
+                            .id("roles-matrix")
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_x_scroll()
+                            .child(v_flex().w_full().min_w(px(min_width)).pr_3().child(head).children(body)),
+                    ),
             )
     }
 }
@@ -1719,8 +1739,8 @@ mod tests {
 
     #[test]
     fn the_matrix_keeps_a_width_per_column() {
-        assert_eq!(matrix_min_width(0), 96.);
-        assert_eq!(matrix_min_width(10), 96. + 720.);
+        assert_eq!(matrix_min_width(0), 0.);
+        assert_eq!(matrix_min_width(10), 720.);
     }
 
     #[test]

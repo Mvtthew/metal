@@ -12,6 +12,9 @@
 //                                       then optional (a message after the flags is sent to Master as usual only without --resume). Exits when the agent is idle or closed
 //     [--resume-run <runId>]            continue that interrupted workflow run (workflow.resume with no step; a child run continues its top-most
 //                                       interrupted ancestor), answer its gates per --gate and exit when the run has ended. The message is optional
+//     [--resume-account <seconds>]      that many seconds after the first account is reported paused, send account.resume for it (once) and log a line
+//     [--pause "<role>=<seconds>"]      that many seconds after the first agent of that role is seen running, send agent.pause for it and log a line
+//     [--unpause <seconds>]             that many seconds after that pause was sent, send agent.resume for the same agent and log a line (needs --pause)
 // At start the driver prints the agents of earlier runs: one line per interrupted agent and a count of the rest, then one line per interrupted workflow run.
 // Also prints note, task, worktree and workflow changes (lines starting with #). A child run (a workflow step that runs
 // another workflow) is printed indented, two spaces per level, under the step that started it.
@@ -48,6 +51,32 @@ if (rest.includes("--resume-run") && !resumeRunId) {
   console.error("--resume-run needs a run id");
   process.exit(2);
 }
+const seconds = (name: string): number | undefined => {
+  const v = flag(name);
+  if (!rest.includes(name)) return undefined;
+  const n = Number(v);
+  if (v === undefined || v === "" || !Number.isFinite(n) || n < 0) {
+    console.error(`${name} needs a number of seconds`);
+    process.exit(2);
+  }
+  return n;
+};
+const resumeAccountAfter = seconds("--resume-account"); // seconds after the first paused account
+const unpauseAfter = seconds("--unpause"); // seconds after the pause was sent
+const pauseSpec = flag("--pause"); // e.g. "explorer=5"
+const pauseMatch = pauseSpec === undefined ? null : /^([^=]+)=(\d+(?:\.\d+)?)$/.exec(pauseSpec);
+if (rest.includes("--pause") && !pauseMatch) {
+  console.error('--pause needs "<role>=<seconds>"');
+  process.exit(2);
+}
+if (unpauseAfter !== undefined && !pauseMatch) {
+  console.error("--unpause needs --pause");
+  process.exit(2);
+}
+const pauseRole = pauseMatch?.[1];
+const pauseAfter = pauseMatch ? Number(pauseMatch[2]) : undefined;
+let accountResumeSent = false;
+let pauseScheduled = false;
 const workflowName = flag("--workflow");
 const gateAnswer = flag("--gate") ?? "approve";
 if (gateAnswer !== "approve" && gateAnswer !== "reject") {
@@ -92,14 +121,31 @@ const depths = new Map<string, number>(); // levels of child runs above each run
 let finish!: () => void;
 const finished = new Promise<void>((r) => (finish = r));
 
+/** --pause: once, when the first agent of the role is running; --unpause then resumes the same agent. */
+function schedulePause(agent: any) {
+  if (pauseRole === undefined || pauseScheduled || agent.role !== pauseRole || agent.status !== "running") return;
+  pauseScheduled = true;
+  setTimeout(() => {
+    void call("agent.pause", { agentId: agent.id }).then((r) => {
+      console.log(`${stamp()}   (paused ${agent.name}: ${r.ok ? "ok" : r.error})`);
+      if (unpauseAfter === undefined) return;
+      setTimeout(() => {
+        void call("agent.resume", { agentId: agent.id }).then((r2) => console.log(`${stamp()}   (resumed ${agent.name}: ${r2.ok ? "ok" : r2.error})`));
+      }, unpauseAfter * 1000);
+    });
+  }, pauseAfter! * 1000);
+}
+
 function onEvent(e: any) {
   switch (e.event) {
     case "agent.created":
       counts.agents += 1;
       names.set(e.agent.id, e.agent.name);
       console.log(`${stamp()} + ${e.agent.name} [${e.agent.role}, ${e.agent.account}, ${e.agent.model}] parent=${names.get(e.agent.parentId) ?? "-"} ${e.agent.status} - ${e.agent.now}`);
+      schedulePause(e.agent);
       break;
     case "agent.updated":
+      schedulePause(e.agent);
       console.log(`${stamp()}   ${e.agent.name}: ${e.agent.status} - ${e.agent.now}${e.agent.branch && e.agent.cwd !== lastCwd.get(e.agent.id) ? ` [branch ${e.agent.branch} in ${e.agent.cwd}]` : ""}`);
       lastCwd.set(e.agent.id, e.agent.cwd);
       if (say && !said && e.agent.status === "running" && e.agent.role === say.split("=")[0]) {
@@ -136,6 +182,13 @@ function onEvent(e: any) {
       console.log(
         `${stamp()} $ account ${e.account.name}: ok=${e.account.ok} plan=${e.account.plan} ${e.account.problem ?? ""} active=${e.account.active} queued=${e.account.queued}${e.account.paused ? ` PAUSED (${e.account.pauseReason})` : ""} usage=${e.account.usage.map((u: any) => `${u.kind} ${u.percent}%`).join(", ")}`,
       );
+      if (resumeAccountAfter !== undefined && !accountResumeSent && e.account.paused) {
+        accountResumeSent = true;
+        const name = e.account.name;
+        setTimeout(() => {
+          void call("account.resume", { account: name }).then((r) => console.log(`${stamp()}   (account.resume ${name}: ${r.ok ? "ok" : r.error})`));
+        }, resumeAccountAfter * 1000);
+      }
       break;
     case "message.logged":
       console.log(`${stamp()}   ${e.message.from} → ${e.message.to} [${e.message.kind}] ${e.message.text}`);

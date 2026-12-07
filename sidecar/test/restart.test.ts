@@ -344,3 +344,32 @@ test("the fixture of an interrupted agent parses, and the old shapes still do", 
   expect(AgentInfo.parse(read("event.agent_updated.json").agent).run).toBeUndefined();
   expect(Request.parse(read("request.agent_resume.json")).method).toBe("agent.resume");
 });
+
+test("a new agent's number continues after the highest of its role in the run it joins, over two restarts; ids never repeat", async () => {
+  await runThatQuits(); // Master a1.1, Checker #1 (a1.2), Checker #2 (a1.3)
+  const o = makeOrchestrator();
+  o.openProject(project);
+  const names = (x: Orchestrator) => [...sessions(x).values()].map((a) => `${a.info.id} ${a.info.name}`);
+  expect(names(o)).toEqual(["a1.1 Master", "a1.2 Checker #1", "a1.3 Checker #2"]);
+  const master = sessions(o).get("a1.1")!;
+  // A finished agent counts too.
+  o.stop("a1.2"); // and a1.3 with it
+  expect(sessions(o).get("a1.2")!.info.status).toBe("stopped");
+  const fresh = await child(o, master, "checker", "another");
+  expect(fresh.info).toMatchObject({ id: "a2.1", name: "Checker #3", run: "run-2" }); // the new run's id, the old run's numbering
+  // Another role has its own count.
+  expect((await child(o, master, "dev", "work")).info.name).toBe("Dev #1");
+  o.shutdown();
+  all.pop();
+
+  const o3 = makeOrchestrator();
+  o3.openProject(project);
+  const master3 = sessions(o3).get("a1.1")!;
+  const again = await child(o3, master3, "checker", "and again");
+  expect(again.info).toMatchObject({ id: "a3.1", name: "Checker #4", run: "run-3" });
+  expect((await child(o3, sessions(o3).get("a2.1")!, "checker", "deeper")).info.name).toBe("Checker #5"); // same tree, a child of the run-2 agent
+  const ids = [...sessions(o3).keys()];
+  expect(new Set(ids).size).toBe(ids.length);
+  const stored = rows().map((r) => `${r.run_id}/${r.data.id}`);
+  expect(new Set(stored).size).toBe(stored.length);
+});

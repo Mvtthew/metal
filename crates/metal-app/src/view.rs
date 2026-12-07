@@ -21,6 +21,7 @@ use crate::notify;
 use crate::resume_time;
 use crate::sidecar::Sidecar;
 
+mod graph;
 mod memory;
 mod registry;
 mod registry_edit;
@@ -107,6 +108,7 @@ fn seg_group(items: Vec<AnyElement>, cx: &App) -> Div {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Screen {
     Agents,
+    Graph,
     Inbox,
     Timeline,
     Memory,
@@ -144,6 +146,8 @@ pub struct AppView {
     has_project: bool,
     timeline_filter: timeline::Filter,
     timeline_scroll: ScrollHandle,
+    /// Which agents of the run the Graph screen draws.
+    graph_scope: graph::Scope,
     /// Notes, tasks, artifacts and worktrees, and what the Memory screen shows of them.
     memory: memory::State,
     /// The workflow library and the runs, and what the Workflows screen shows of them.
@@ -284,6 +288,7 @@ impl AppView {
             secret_subs: HashMap::new(),
             settings_scope: settings::Scope::Global,
             screen: Screen::Agents,
+            graph_scope: graph::Scope::Open,
             selected: None,
             notice,
             master_input,
@@ -672,6 +677,7 @@ impl AppView {
         let muted = cx.theme().muted_foreground;
         let (title, subtitle) = match self.screen {
             Screen::Agents => ("Agents", agents_subtitle(&self.agents)),
+            Screen::Graph => ("Agent graph", "Who spawned whom, and who is talking".to_string()),
             Screen::Inbox => ("Inbox", "Approvals, questions, held spawns and gates".to_string()),
             Screen::Registry => ("Registry", "MCP servers, checked per account".to_string()),
             Screen::Timeline => ("Timeline", "Who wrote to whom in this run".to_string()),
@@ -694,6 +700,7 @@ impl AppView {
                 .when_some(self.default_account.clone(), |row, account| row.child(Tag::secondary().small().child(account)))
                 .child(div().flex_shrink_0().whitespace_nowrap().font_weight(FontWeight::SEMIBOLD).child(title))
                 .child(div().flex_shrink_0().whitespace_nowrap().text_xs().text_color(muted).child(subtitle))
+                .when(self.screen == Screen::Graph, |row| row.child(self.render_graph_scope(cx)))
                 .when(self.screen == Screen::Timeline, |row| row.child(self.render_timeline_filter(cx)))
                 .when(self.screen == Screen::Memory, |row| row.child(self.render_memory_tabs(cx)))
                 .when(self.screen == Screen::Roles, |row| row.child(self.render_roles_actions(cx)))
@@ -777,6 +784,7 @@ impl AppView {
             .border_color(border)
             .child(div().px_2().pt_1().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(muted).child("Run"))
             .child(self.render_nav_item("nav-agents", "Agents", Screen::Agents, 0, cx))
+            .child(self.render_nav_item("nav-graph", "Graph", Screen::Graph, 0, cx))
             .child(self.render_nav_item("nav-inbox", "Inbox", Screen::Inbox, pending, cx))
             .child(self.render_nav_item("nav-timeline", "Timeline", Screen::Timeline, 0, cx))
             .child(div().px_2().pt_2().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(muted).child("Knowledge"))
@@ -1587,6 +1595,7 @@ impl Render for AppView {
         let foreground = cx.theme().foreground;
         let center = match self.screen {
             Screen::Agents => h_flex().flex_1().min_w_0().min_h_0().h_full().child(self.render_tree(cx)).child(self.render_detail(cx)).into_any_element(),
+            Screen::Graph => self.render_graph(cx),
             Screen::Inbox => self.render_inbox(cx),
             Screen::Timeline => self.render_timeline(cx),
             Screen::Memory => {

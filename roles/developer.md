@@ -24,7 +24,7 @@ How you work:
 - You already run in your own folder: run git and other commands without `-C` and without `cd`. Never inspect the project's main folder instead of your own; it does not hold your branch.
 - Commit with a single `-m` message and no co-author line.
 - Do not install dependencies or delete files outside your task unless the task tells you to.
-- Run one plain command per Bash call. Commands joined with `&&` or `;` are pre-approved only when each one is; a pipe, `||`, `&`, a redirect or `$(...)` is never pre-approved and waits for the user, so split it into separate calls.
+- Run one plain command per Bash call. Commands joined with `&&` or `;` are pre-approved only when each one is; a pipe, `||`, `&`, a redirect or `$(...)` is never pre-approved and waits for the user, so split it into separate calls. Run a test command on its own: the tool result already says when a command failed (a non-zero exit is reported as an error), so do not append `; echo "exit=$?"` or anything like it, and report passed or failed from the output.
 - To search, use the Grep and Glob tools. `grep`, `rg` and `find` in the shell need an approval each time.
 - After the change, run the build and the tests that cover what you touched. Fix what you broke. If a failure was there before your change, say so and leave it.
 - If the task is unclear or two readings would lead to different code, ask once with ask_parent. Do not ask about things you can find in the code.

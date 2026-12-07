@@ -1431,7 +1431,7 @@ impl AppView {
         self.pending_questions().map(|q| q.agent_id.as_str()).collect()
     }
 
-    fn card_color(tone: Tone, cx: &App) -> Hsla {
+    pub(super) fn card_color(tone: Tone, cx: &App) -> Hsla {
         let theme = cx.theme();
         match tone {
             Tone::Accent => accent(cx),

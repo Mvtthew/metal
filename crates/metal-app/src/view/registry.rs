@@ -203,13 +203,32 @@ pub fn resolved_hold_line(hold: &Hold) -> String {
 }
 
 /// Width in pixels a table column needs for its longest text, at about 7.5 px a character.
+/// Pixels per character of table text; 7.5 cut "Connected" to "Connec..." in the window.
+const CHAR_WIDTH: f32 = 8.5;
+/// Added to every column: "Connected" fits on one line at 100 px and not at 78.
+const CELL_SLACK: f32 = 24.;
+
 pub fn column_width<'a>(texts: impl IntoIterator<Item = &'a str>) -> f32 {
     let longest = texts.into_iter().map(|t| t.chars().count()).max().unwrap_or(0);
-    (longest as f32 * 7.5).ceil() + 2.
+    (longest as f32 * CHAR_WIDTH).ceil() + CELL_SLACK
 }
 
 /// The widest "Used by" column gets before long role lists are cut.
 const MAX_USED_BY_WIDTH: f32 = 150.;
+/// The widest an account's state column gets in the stacked table; a longer state wraps to a second line.
+const MAX_STATE_WIDTH_STACKED: f32 = 124.;
+
+/// Width of an account's state column: as wide as the longest state word or account name; in the stacked
+/// table the word gets room for its letters first, up to [`MAX_STATE_WIDTH_STACKED`].
+pub fn state_column_width<'a>(texts: impl IntoIterator<Item = &'a str>, stacked: bool) -> f32 {
+    let width = column_width(texts);
+    if stacked { width.min(MAX_STATE_WIDTH_STACKED) } else { width }
+}
+
+/// Width of the "Used by" column.
+pub fn used_by_width<'a>(texts: impl IntoIterator<Item = &'a str>) -> f32 {
+    column_width(texts).min(MAX_USED_BY_WIDTH)
+}
 
 /// Everything that waits for the user: pending approvals, pending questions and open holds.
 pub fn waiting_count(approvals: usize, questions: usize, holds: usize) -> usize {
@@ -351,7 +370,7 @@ impl AppView {
         }
     }
 
-    fn render_server_table(&self, servers: &[McpServer], selected: Option<&str>, cx: &mut Context<Self>) -> AnyElement {
+    fn render_server_table(&self, servers: &[McpServer], selected: Option<&str>, stacked: bool, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let (border, muted, active, hover) = (theme.border, theme.muted_foreground, theme.list_active, theme.list_hover);
         let columns = account_columns(servers);
@@ -361,11 +380,11 @@ impl AppView {
             .iter()
             .map(|account| {
                 let labels = servers.iter().filter_map(|s| connection_for(s, account)).map(|c| state_label(c.state));
-                column_width(labels.chain([account.as_str()]))
+                state_column_width(labels.chain([account.as_str()]), stacked)
             })
             .collect();
         let used_text: Vec<String> = servers.iter().map(|s| used_by_text(&s.used_by)).collect();
-        let used_width = column_width(used_text.iter().map(String::as_str).chain(["Used by"])).min(MAX_USED_BY_WIDTH);
+        let used_width = used_by_width(used_text.iter().map(String::as_str).chain(["Used by"]));
         let head = |label: String| div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(muted).child(label);
         let header = h_flex()
             .gap_2()
@@ -374,7 +393,8 @@ impl AppView {
             .child(head("Server".into()).flex_1().min_w_0())
             .child(head("Sign-in".into()).w(px(auth_width)).flex_none())
             .children(columns.iter().zip(&account_widths).map(|(c, w)| head(c.clone()).w(px(*w)).flex_none().truncate()))
-            .child(head("Used by".into()).w(px(used_width)).flex_none());
+            // Stacked, the table is narrow and the detail below names the roles, so the column is left out.
+            .when(!stacked, |h| h.child(head("Used by".into()).w(px(used_width)).flex_none()));
         let rows: Vec<AnyElement> = servers
             .iter()
             .enumerate()
@@ -400,13 +420,14 @@ impl AppView {
                     )
                     .child(div().w(px(auth_width)).flex_none().child(auth_label(server.auth)))
                     .children(columns.iter().zip(&account_widths).map(|(account, width)| {
-                        let cell = div().w(px(*width)).flex_none().truncate();
+                        // Stacked, a state word that does not fit wraps; it is never cut.
+                        let cell = div().w(px(*width)).flex_none().when(!stacked, |d| d.truncate());
                         match connection_for(server, account) {
                             Some(c) => cell.text_color(Self::tone_color(state_tone(c.state), cx)).child(state_label(c.state)),
                             None => cell.text_color(muted).child("\u{2014}"),
                         }
                     }))
-                    .child(div().w(px(used_width)).flex_none().truncate().text_color(muted).child(used_text[ix].clone()))
+                    .when(!stacked, |row| row.child(div().w(px(used_width)).flex_none().truncate().text_color(muted).child(used_text[ix].clone())))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.mcp_selected = Some(name.clone());
                         cx.notify();
@@ -685,7 +706,7 @@ impl AppView {
                 .child(if self.mcp.is_empty() {
                     self.render_empty_registry(cx)
                 } else {
-                    self.render_server_table(&self.mcp, selected.map(|s| s.name.as_str()), cx)
+                    self.render_server_table(&self.mcp, selected.map(|s| s.name.as_str()), table_is_narrow(window_width), cx)
                 }),
         };
         if registry_is_stacked(window_width) {
@@ -733,11 +754,15 @@ impl AppView {
 /// Width of the detail pane beside the table.
 const DETAIL_WIDTH: f32 = 320.;
 /// The server table is not worth less than this; narrower, the detail goes below it.
-const MIN_TABLE_WIDTH: f32 = 480.;
-// 480 keeps the approved side-by-side layout at the default 1360 px window.
+const MIN_TABLE_WIDTH: f32 = 560.;
 
 /// Whether the detail pane stacks below the table, in a window of this width: what is left of the
 /// window beside Master's chat, the source list and the detail pane would be less than the table needs.
+/// Whether the table, already on its own row, is still too narrow for the "Used by" column.
+pub fn table_is_narrow(window_width: f32) -> bool {
+    window_width - memory::SIDE_PANES < MIN_TABLE_WIDTH
+}
+
 pub fn registry_is_stacked(window_width: f32) -> bool {
     window_width - memory::SIDE_PANES - DETAIL_WIDTH < MIN_TABLE_WIDTH
 }
@@ -746,9 +771,9 @@ pub fn registry_is_stacked(window_width: f32) -> bool {
 mod tests {
     // Not `super::*`: that would bring GPUI's `test` macro in and shadow the built-in attribute.
     use super::{
-        Action, Tone, registry_is_stacked, account_actions, account_columns, auth_label, auth_sentence, checked_text, clip_tools, hold_can_connect, kind_label,
+        Action, Tone, registry_is_stacked, table_is_narrow, account_actions, account_columns, auth_label, auth_sentence, checked_text, clip_tools, hold_can_connect, kind_label,
         source_label,
-        column_width, hold_is_open, policy_text, resolved_hold_line, safe_auth_url, selected_server, state_label, state_tone, tool_count_text, used_by_text, waiting_count,
+        column_width, state_column_width, used_by_width, hold_is_open, policy_text, resolved_hold_line, safe_auth_url, selected_server, state_label, state_tone, tool_count_text, used_by_text, waiting_count,
     };
     use metal_protocol::{Hold, HoldStatus, McpAuth, McpConnState, McpConnection, McpKind, McpServer, McpSource, McpUse};
 
@@ -776,10 +801,12 @@ mod tests {
     fn the_detail_stacks_when_the_table_would_get_less_than_560() {
         // window - sidebar and Master (520) - detail (320) < 560 below 1400.
         assert!(registry_is_stacked(1000.));
-        assert!(registry_is_stacked(1319.));
-        assert!(!registry_is_stacked(1320.));
-        assert!(!registry_is_stacked(1360.));
-        assert!(!registry_is_stacked(1600.));
+        // The default 1360 px window stacks too: beside the detail the table would get 520 px, and the
+        // server name was cut to "chr..." there once the state columns were wide enough for their words.
+        assert!(registry_is_stacked(1360.));
+        assert!(!registry_is_stacked(1400.));
+        assert!(table_is_narrow(1000.));
+        assert!(!table_is_narrow(1360.));
     }
 
     #[test]
@@ -981,7 +1008,20 @@ mod tests {
     fn columns_are_as_wide_as_their_longest_text() {
         assert_eq!(column_width(["Needs login", "Connected"]), column_width(["Needs login"]));
         assert!(column_width(["Waiting for sign-in\u{2026}"]) > column_width(["Needs login"]));
-        assert_eq!(column_width([]), 2.);
+        assert_eq!(column_width([]), 24.);
+    }
+
+    #[test]
+    fn state_words_get_room_and_long_ones_wrap_in_the_stacked_table() {
+        // "Connected" was cut at 69 px and broke inside the word at 78; it fits at 100.
+        assert!(column_width(["Connected"]) >= 100.);
+        assert_eq!(state_column_width(["Connected"], true), column_width(["Connected"]));
+        assert_eq!(state_column_width(["Connected"], false), column_width(["Connected"]));
+        // Stacked, a long state stops growing and wraps between its words.
+        assert_eq!(state_column_width(["Waiting for sign-in\u{2026}"], true), 124.);
+        assert!(state_column_width(["Waiting for sign-in\u{2026}"], false) > 124.);
+        assert_eq!(used_by_width(["Developer, WebChecker, Reviewer, Tester"]), 150.);
+        assert_eq!(used_by_width(["Dev"]), column_width(["Dev"]));
     }
 
     #[test]
