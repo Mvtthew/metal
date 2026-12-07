@@ -1,0 +1,11 @@
+{
+  "id": 22,
+  "ok": true,
+  "result": {
+    "versions": [
+      { "time": "2026-12-07T14:11:00.000+01:00", "agentId": "a5", "name": "Developer #2", "size": 98, "body": "# Token storage\n\nTokens live in the Keychain, never in files.\nRefresh tokens rotate on every use.\n" },
+      { "time": "2026-12-07T09:40:00.000+01:00", "agentId": null, "name": "Someone outside Metal", "size": 62, "body": "# Token storage\n\nTokens live in the Keychain, never in files.\n" },
+      { "time": "2026-12-06T10:02:00.000+01:00", "agentId": null, "name": "You", "size": 35, "body": "# Token storage\n\nUndecided so far.\n" }
+    ]
+  }
+}

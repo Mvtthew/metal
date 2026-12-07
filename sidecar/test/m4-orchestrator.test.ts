@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AgentSession } from "../src/agent";
@@ -582,6 +582,116 @@ test("a note made, changed and deleted by hand is sent; the app's own writes cau
   await Bun.sleep(400);
   expect(memoryEvents()).toBe(start + 5);
   expect(last("memory.updated").notes.map((n) => n.path)).toEqual(["own.md", "own2.md"]);
+});
+
+// ---- note history ----------------------------------------------------------
+
+const history = (path: string, scope: "shared" | "role" = "shared", role: string | null = null) => o.memoryHistoryRequest(scope, role, path).versions;
+const rescan = () => (o as unknown as { notesChangedOnDisk(): void }).notesChangedOnDisk();
+
+test("history: a version per write with its author, newest first, no duplicate for an unchanged body", () => {
+  o.openProject(project);
+  const dev = agent("a4", "Dev #2", "dev", "Dev");
+  o.memoryWriteRequest("shared", null, "n.md", "# N\none\n", null);
+  o.memoryWrite(dev, "shared", "n.md", "# N\ntwo\n");
+  o.memoryWrite(dev, "shared", "n.md", "# N\ntwo\n"); // same body: nothing new
+  o.memoryWriteRequest("shared", null, "n.md", "# N\ntwo\n", null); // same body by the user: nothing new
+  o.memoryWriteRequest("shared", null, "n.md", "# N\nthree é\n", null);
+  const v = history("n.md");
+  expect(v.map((x) => [x.agentId, x.name, x.body])).toEqual([
+    [null, "You", "# N\nthree é\n"],
+    ["a4", "Dev #2", "# N\ntwo\n"],
+    [null, "You", "# N\none\n"],
+  ]);
+  expect(v[0]!.size).toBe(Buffer.byteLength("# N\nthree é\n"));
+  expect(v[0]!.size).toBe(o.snapshot().notes[0]!.size);
+  expect(v[0]!.time).toBe(o.snapshot().notes[0]!.updatedAt);
+  // A conflict writes nothing and so stores nothing.
+  const r = o.memoryWriteRequest("shared", null, "n.md", "x", "2000-01-01T00:00:00.000+00:00");
+  expect(r.conflict).not.toBeNull();
+  expect(history("n.md")).toHaveLength(3);
+});
+
+test("history: role memory is separate, an unknown note is empty, a bad path or role is an error, asking is not a read", () => {
+  o.openProject(project);
+  const dev = agent("a4", "Dev #2", "dev", "Dev");
+  o.memoryWrite(dev, "role", "n.md", "# Role\n");
+  o.memoryWriteRequest("shared", null, "n.md", "# Shared\n", null);
+  expect(history("n.md", "role", "dev").map((x) => x.body)).toEqual(["# Role\n"]);
+  expect(history("n.md").map((x) => x.body)).toEqual(["# Shared\n"]);
+  expect(history("nothing.md")).toEqual([]);
+  expect(() => o.memoryHistoryRequest("shared", null, "../x.md")).toThrow();
+  expect(() => o.memoryHistoryRequest("role", "nonesuch", "n.md")).toThrow(/no role "nonesuch"/);
+  expect(o.snapshot().notes.every((n) => n.readers.length === 0)).toBe(true);
+});
+
+test("history: an edit by hand is a version from someone outside Metal, timed by the file", () => {
+  o.openProject(project);
+  o.memoryWriteRequest("shared", null, "n.md", "# N\nmine\n", null);
+  const file = join(project, ".metal/memory/shared/n.md");
+  writeFileSync(file, "# N\nby hand\n");
+  utimesSync(file, new Date("2026-01-02T03:04:05.000Z"), new Date("2026-01-02T03:04:05.000Z"));
+  rescan();
+  rescan(); // nothing more on a second look
+  const v = history("n.md");
+  expect(v.map((x) => [x.agentId, x.name, x.body])).toEqual([
+    [null, "Someone outside Metal", "# N\nby hand\n"],
+    [null, "You", "# N\nmine\n"],
+  ]);
+  expect(Date.parse(v[0]!.time)).toBe(Date.parse("2026-01-02T03:04:05.000Z"));
+});
+
+test("history: the sidecar's own writes are not followed by an outside version when the watcher rescans", async () => {
+  o.openProject(project);
+  o.memoryWriteRequest("shared", null, "u.md", "# U\n", null);
+  o.memoryWrite(agent("a4", "Dev #1", "dev", "Dev"), "shared", "a.md", "# A\n");
+  o.memoryWrite(agent("a4", "Dev #1", "dev", "Dev"), "role", "r.md", "# R\n");
+  await Bun.sleep(400); // the real watcher fires
+  rescan();
+  expect(history("u.md").map((x) => x.name)).toEqual(["You"]);
+  expect(history("a.md").map((x) => x.name)).toEqual(["Dev #1"]);
+  expect(history("r.md", "role", "dev").map((x) => x.name)).toEqual(["Dev #1"]);
+});
+
+test("history: the watcher records a file changed by hand while the app runs", async () => {
+  o.openProject(project);
+  mkdirSync(join(project, ".metal/memory/shared"), { recursive: true });
+  writeFileSync(join(project, ".metal/memory/shared/hand.md"), "# Hand\n");
+  await Bun.sleep(400);
+  expect(history("hand.md").map((x) => [x.name, x.body])).toEqual([["Someone outside Metal", "# Hand\n"]]);
+});
+
+test("history: a note that exists when the project opens gets a baseline, once; versions survive its deletion", () => {
+  mkdirSync(join(project, ".metal/memory/shared"), { recursive: true });
+  writeFileSync(join(project, ".metal/memory/shared/old.md"), "# Old\n");
+  o.openProject(project);
+  expect(history("old.md").map((x) => [x.agentId, x.name, x.body])).toEqual([[null, "Someone outside Metal", "# Old\n"]]);
+  o.shutdown();
+  o = makeOrchestrator();
+  o.openProject(project); // opened again: still one baseline
+  expect(history("old.md")).toHaveLength(1);
+  o.memoryWriteRequest("shared", null, "old.md", "# Old\nnew\n", null);
+  rmSync(join(project, ".metal/memory/shared/old.md"));
+  rescan();
+  expect(history("old.md")).toHaveLength(2);
+  // Recreated at the same path: the history continues. An agent of an earlier run has no id.
+  o.memoryWrite(agent("a4", "Dev #1", "dev", "Dev"), "shared", "old.md", "# Old\nagain\n");
+  expect(history("old.md").map((x) => x.name)).toEqual(["Dev #1", "You", "Someone outside Metal"]);
+  o.shutdown();
+  o = makeOrchestrator();
+  o.openProject(project);
+  expect(history("old.md").map((x) => x.agentId)).toEqual([null, null, null]);
+});
+
+test("history: at most 50 versions are kept, the oldest dropped", () => {
+  o.openProject(project);
+  for (let i = 1; i <= 55; i++) o.memoryWriteRequest("shared", null, "n.md", `# N\nversion ${i}\n`, null);
+  o.memoryWriteRequest("shared", null, "other.md", "# Other\n", null);
+  const v = history("n.md");
+  expect(v).toHaveLength(50);
+  expect(v[0]!.body).toBe("# N\nversion 55\n");
+  expect(v.at(-1)!.body).toBe("# N\nversion 6\n");
+  expect(history("other.md")).toHaveLength(1);
 });
 
 test("the notes watcher stops when the project closes", async () => {

@@ -5,7 +5,7 @@
 // a note is kept in the store and joined in by `buildNotes`.
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
-import { localTime, type Access, type Note, type NoteScope } from "./protocol";
+import { localTime, type Access, type Note, type NoteScope, type NoteVersion } from "./protocol";
 
 export const MAX_PATH_CHARS = 200;
 export const MAX_NOTE_CHARS = 100_000;
@@ -309,6 +309,48 @@ export function buildNotes(files: NoteFile[], rows: AccessRow[], currentRun: str
       readers: latestPerName(mine.filter((r) => r.kind === "read"), currentRun),
     };
   });
+}
+
+// ---- versions ----------------------------------------------------------------
+
+/** At most this many versions are kept of one note; the oldest are dropped. */
+export const MAX_NOTE_VERSIONS = 50;
+
+export interface NoteVersionRow {
+  scope: NoteScope;
+  role: string | null;
+  path: string;
+  at: number;
+  /** The run that stored it; an agent id means something only within its run. */
+  runId: string;
+  agentId: string | null;
+  agent: string;
+  body: string;
+}
+
+/** The wire form of a stored version. `size` is the byte length, like `Note.size`. */
+export function toVersion(r: NoteVersionRow, currentRun: string): NoteVersion {
+  return { time: localTime(new Date(r.at)), agentId: r.runId === currentRun ? r.agentId : null, name: r.agent, size: Buffer.byteLength(r.body), body: r.body };
+}
+
+/**
+ * Reads every note on disk and records a version, attributed to `OUTSIDE_WRITER` and timed by the
+ * file's mtime, for each whose body differs from its latest stored version (or has none yet).
+ * The store ignores a body equal to the latest, so a note the sidecar wrote itself is not recorded twice.
+ * Returns how many versions were added.
+ */
+export function recordOutsideVersions(project: string, add: (row: Omit<NoteVersionRow, "runId">) => boolean): number {
+  let added = 0;
+  for (const f of scanNotes(project)) {
+    let body: string;
+    try {
+      body = readFileSync(resolveNote(project, f.scope, f.role, f.path), "utf8");
+    } catch {
+      continue;
+    }
+    if (add({ scope: f.scope, role: f.role, path: f.path, at: Math.floor(f.mtimeMs), agentId: null, agent: OUTSIDE_WRITER, body })) added += 1;
+  }
+  return added;
 }
 
 // ---- role memory in the first message --------------------------------------

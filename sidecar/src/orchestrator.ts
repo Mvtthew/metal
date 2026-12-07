@@ -1,4 +1,4 @@
-import { localTime, type Artifact, type ArtifactKind, type Hold, type LimitKey, type LimitLayers, type Limits, type Message, type MessageKind, type Note, type NoteScope, type Task, type TaskStatus, type Worktree } from "./protocol";
+import { localTime, type NoteVersion, type Artifact, type ArtifactKind, type Hold, type LimitKey, type LimitLayers, type Limits, type Message, type MessageKind, type Note, type NoteScope, type Task, type TaskStatus, type Worktree } from "./protocol";
 // Owns one project's run: accounts, roles, the agent tree and the approvals inbox.
 import { query } from "@anthropic-ai/claude-agent-sdk";
 import { existsSync, mkdirSync, readFileSync, statSync, watch, type FSWatcher } from "node:fs";
@@ -44,7 +44,7 @@ import {
   scanArtifacts,
   writeArtifact,
 } from "./artifacts";
-import { buildNotes, formatSearch, memoryRoot, noteConflict, readNote, resolveNote, scanNotes, scanScope, searchNotes, startMemory, validateRoleName, writeNote, type AccessRow, type NoteConflict } from "./memory";
+import { MAX_NOTE_VERSIONS, buildNotes, formatSearch, memoryRoot, recordOutsideVersions, toVersion, noteConflict, readNote, resolveNote, scanNotes, scanScope, searchNotes, startMemory, validateRoleName, writeNote, type AccessRow, type NoteConflict, type NoteVersionRow } from "./memory";
 import { TaskBoard, formatTasks, type Person } from "./tasks";
 import { WorktreeManager, hasCommit } from "./worktree";
 
@@ -221,6 +221,7 @@ export class Orchestrator implements AgentHost {
     } catch (e) {
       this.emit({ event: "log", level: "error", message: `MCP registry not loaded: ${(e as Error).message}` });
     }
+    this.recordOutsideChanges();
     const snapshot = this.snapshot();
     this.notesJson = JSON.stringify(snapshot.notes);
     this.emit({ event: "memory.updated", notes: snapshot.notes });
@@ -841,6 +842,7 @@ export class Orchestrator implements AgentHost {
     if (this.closed || !this.project) return;
     let notes: Note[];
     try {
+      this.recordOutsideChanges();
       notes = this.notes();
     } catch (e) {
       this.emit({ event: "log", level: "warn", message: `notes not listed: ${(e as Error).message}` });
@@ -850,6 +852,24 @@ export class Orchestrator implements AgentHost {
     if (json === this.notesJson) return;
     this.notesJson = json;
     this.emit({ event: "memory.updated", notes });
+  }
+
+  /**
+   * Notes whose content on disk is not their latest stored version were changed outside Metal (or
+   * have no version yet): store that content, timed by the file. The sidecar's own writes store their
+   * version at once (see `recordVersion`), so a rescan after them finds nothing new.
+   */
+  private recordOutsideChanges() {
+    if (!this.store || !this.project) return;
+    try {
+      recordOutsideVersions(this.project, (row) => this.store!.addNoteVersion(row, MAX_NOTE_VERSIONS));
+    } catch (e) {
+      this.emit({ event: "log", level: "warn", message: `note versions not recorded: ${(e as Error).message}` });
+    }
+  }
+
+  private recordVersion(scope: NoteScope, role: string | null, path: string, who: Person, body: string, at: number) {
+    this.store?.addNoteVersion({ scope, role, path, at, agentId: who.id, agent: who.name, body }, MAX_NOTE_VERSIONS);
   }
 
   /** `at` is the file's time for a write, so a later change by hand can be told from it exactly. */
@@ -876,7 +896,9 @@ export class Orchestrator implements AgentHost {
   memoryWrite(agent: AgentSession, scope: NoteScope, path: string, content: string): string {
     const role = scope === "role" ? agent.role.name : null;
     const mtime = writeNote(this.requireProject(), scope, role, path, content);
-    this.recordAccess(scope, role, path, "write", { id: agent.info.id, name: agent.info.name }, Math.floor(mtime));
+    const who = { id: agent.info.id, name: agent.info.name };
+    this.recordAccess(scope, role, path, "write", who, Math.floor(mtime));
+    this.recordVersion(scope, role, path, who, content, Math.floor(mtime));
     this.logMessage(agent, { id: null, name: this.scopeLabel(scope, role) }, "memory", path);
     this.emitNotes();
     return `Saved ${path} (${content.length} characters).`;
@@ -902,6 +924,15 @@ export class Orchestrator implements AgentHost {
     return { body: readNote(this.requireProject(), scope, this.requestRole(scope, role), path) };
   }
 
+  /** The versions of a note, newest first. Not recorded as a read. A note without versions has an empty list. */
+  memoryHistoryRequest(scope: NoteScope, role: string | null, path: string): { versions: NoteVersion[] } {
+    const project = this.requireProject();
+    const folder = this.requestRole(scope, role);
+    resolveNote(project, scope, folder, path); // validates the path
+    const run = this.store?.runId ?? "";
+    return { versions: (this.store?.noteVersions(scope, folder, path) ?? []).map((r) => toVersion(r, run)) };
+  }
+
   /**
    * The user saves a note. With a `baseUpdatedAt`, the file on disk must still have that version;
    * otherwise nothing is written and the answer carries what is there now.
@@ -917,6 +948,7 @@ export class Orchestrator implements AgentHost {
     }
     const mtime = writeNote(project, scope, folder, path, body);
     this.recordAccess(scope, folder, path, "write", YOU, Math.floor(mtime));
+    this.recordVersion(scope, folder, path, YOU, body, Math.floor(mtime));
     this.logMessage(null, { id: null, name: this.scopeLabel(scope, folder) }, "memory", path);
     this.emitNotes();
     return { conflict: null };

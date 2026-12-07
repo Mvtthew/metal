@@ -4,7 +4,7 @@ import { Database } from "bun:sqlite";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ArtifactAccessRow, ArtifactRow } from "./artifacts";
-import type { AccessRow } from "./memory";
+import type { AccessRow, NoteVersionRow } from "./memory";
 import type { AgentEvent, AgentInfo, Approval, Message, Question } from "./protocol";
 import type { StoredTask } from "./tasks";
 
@@ -39,6 +39,8 @@ export class Store {
       -- The ones below belong to the project, not to one run.
       CREATE TABLE IF NOT EXISTS note_access (scope TEXT NOT NULL, role TEXT NOT NULL, path TEXT NOT NULL, kind TEXT NOT NULL, run_id TEXT NOT NULL, agent_id TEXT, agent TEXT NOT NULL, at INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS note_access_note ON note_access (scope, role, path);
+      CREATE TABLE IF NOT EXISTS note_versions (scope TEXT NOT NULL, role TEXT NOT NULL, path TEXT NOT NULL, at INTEGER NOT NULL, run_id TEXT NOT NULL, agent_id TEXT, agent TEXT NOT NULL, body TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS note_versions_note ON note_versions (scope, role, path);
       CREATE TABLE IF NOT EXISTS artifacts (name TEXT PRIMARY KEY, kind TEXT NOT NULL, created_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS artifact_access (name TEXT NOT NULL, kind TEXT NOT NULL, run_id TEXT NOT NULL, agent_id TEXT, agent TEXT NOT NULL, at INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS artifact_access_name ON artifact_access (name);
@@ -82,6 +84,29 @@ export class Store {
   allAccess(): AccessRow[] {
     const rows = this.db.query("SELECT scope, role, path, kind, run_id, agent_id, agent, at FROM note_access").all() as any[];
     return rows.map((r) => ({ scope: r.scope, role: r.role === "" ? null : r.role, path: r.path, kind: r.kind, runId: r.run_id, agentId: r.agent_id, agent: r.agent, at: r.at }));
+  }
+
+  /**
+   * Stores a version of a note unless its body equals the latest stored one (then returns false).
+   * Keeps at most `keep` per note; the oldest go first.
+   */
+  addNoteVersion(row: Omit<NoteVersionRow, "runId">, keep: number): boolean {
+    const role = row.role ?? "";
+    const latest = this.db.query("SELECT body FROM note_versions WHERE scope = ? AND role = ? AND path = ? ORDER BY rowid DESC LIMIT 1").get(row.scope, role, row.path) as { body: string } | null;
+    if (latest && latest.body === row.body) return false;
+    this.db
+      .query("INSERT INTO note_versions (scope, role, path, at, run_id, agent_id, agent, body) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(row.scope, role, row.path, row.at, this.runId, row.agentId, row.agent, row.body);
+    this.db
+      .query("DELETE FROM note_versions WHERE scope = ? AND role = ? AND path = ? AND rowid NOT IN (SELECT rowid FROM note_versions WHERE scope = ? AND role = ? AND path = ? ORDER BY rowid DESC LIMIT ?)")
+      .run(row.scope, role, row.path, row.scope, role, row.path, keep);
+    return true;
+  }
+
+  /** The stored versions of one note, newest first. */
+  noteVersions(scope: string, role: string | null, path: string): NoteVersionRow[] {
+    const rows = this.db.query("SELECT at, run_id, agent_id, agent, body FROM note_versions WHERE scope = ? AND role = ? AND path = ? ORDER BY rowid DESC").all(scope, role ?? "", path) as any[];
+    return rows.map((r) => ({ scope: scope as NoteVersionRow["scope"], role, path, at: r.at, runId: r.run_id, agentId: r.agent_id, agent: r.agent, body: r.body }));
   }
 
   /** Creates the index row of an artifact, or changes its kind (the creation time of an existing row stays). */

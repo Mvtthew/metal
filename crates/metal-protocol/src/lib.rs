@@ -530,6 +530,26 @@ pub struct MemoryBody {
     pub body: String,
 }
 
+/// One earlier version of a note, as `memory.history` lists it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NoteVersion {
+    /// Local ISO 8601 time with offset.
+    pub time: String,
+    /// `None` is the user or someone outside Metal.
+    pub agent_id: Option<String>,
+    /// An agent name, "You" or "Someone outside Metal".
+    pub name: String,
+    pub size: u64,
+    pub body: String,
+}
+
+/// The answer to `memory.history`: the versions of one note, newest first, at most 50.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NoteHistory {
+    pub versions: Vec<NoteVersion>,
+}
+
 /// The answer to `artifact.read`: `truncated` is true when only the first part of the file is in `body`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ArtifactBody {
@@ -641,6 +661,9 @@ pub enum Command {
     /// started from; `None` writes regardless.
     #[serde(rename = "memory.write", rename_all = "camelCase")]
     MemoryWrite { scope: NoteScope, role: Option<String>, path: String, body: String, base_updated_at: Option<String> },
+    /// Lists the earlier versions of one note, newest first; the answer is a [`NoteHistory`].
+    #[serde(rename = "memory.history")]
+    MemoryHistory { scope: NoteScope, role: Option<String>, path: String },
     /// Reads one artifact; the answer is an [`ArtifactBody`].
     #[serde(rename = "artifact.read")]
     ArtifactRead { name: String },
@@ -1061,6 +1084,24 @@ mod tests {
         assert!(result.as_object_mut().unwrap().remove("artifacts").is_some());
         let snapshot: Snapshot = serde_json::from_value(result).unwrap();
         assert!(snapshot.artifacts.is_empty());
+    }
+
+    #[test]
+    fn memory_history_request_and_answer_decode() {
+        let Request { command, .. } = serde_json::from_str(&by_name("request.memory_history.json")).unwrap();
+        assert_eq!(
+            command,
+            Command::MemoryHistory { scope: NoteScope::Shared, role: None, path: "decisions/token-storage.md".to_string() }
+        );
+        let Ok(Incoming::Response(response)) = parse_line(&by_name("response.memory_history.json")) else {
+            panic!("not a response");
+        };
+        let history: NoteHistory = serde_json::from_value(response.result.clone()).unwrap();
+        assert_eq!(history.versions.len(), 3);
+        assert_eq!((history.versions[0].agent_id.as_deref(), history.versions[0].name.as_str()), (Some("a5"), "Developer #2"));
+        assert_eq!((history.versions[1].agent_id.as_deref(), history.versions[1].size), (None, 62));
+        assert!(history.versions[2].body.contains("Undecided"));
+        assert_eq!(serde_json::to_value(&history).unwrap(), response.result);
     }
 
     #[test]

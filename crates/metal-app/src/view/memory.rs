@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use super::*;
 use gpui_kit::component::input::{Textarea, TextareaState};
-use proto::{Access, Artifact, ArtifactKind, Note, NoteScope, Task, TaskStatus, Worktree, WorktreeState};
+use proto::{Access, Artifact, ArtifactKind, Note, NoteScope, NoteVersion, Task, TaskStatus, Worktree, WorktreeState};
 
 /// Most cards the Done column lists; the rest is counted.
 const MAX_DONE: usize = 20;
@@ -411,6 +411,40 @@ pub fn version_block_max_height(window_height: f32) -> f32 {
     ((window_height - WINDOW_CHROME) * 0.4).max(MIN_VERSION_HEIGHT)
 }
 
+/// Which version the history shows: the chosen one, as time and name, while it is in the list;
+/// else the newest.
+pub fn selected_version<'a>(versions: &'a [NoteVersion], chosen: Option<&(String, String)>) -> Option<&'a NoteVersion> {
+    chosen
+        .and_then(|(time, name)| versions.iter().find(|v| v.time == *time && v.name == *name))
+        .or_else(|| versions.first())
+}
+
+/// The selection to keep when the list is read again: the same version while it is still there,
+/// else none (the newest shows).
+pub fn kept_version(chosen: Option<(String, String)>, versions: &[NoteVersion]) -> Option<(String, String)> {
+    chosen.filter(|(time, name)| versions.iter().any(|v| v.time == *time && v.name == *name))
+}
+
+/// Whether the newest version is the note as it is now. With the present body at hand the two
+/// texts are compared; without it, the newest version counts when it is not older than the
+/// note's `updatedAt`.
+pub fn newest_is_current(newest: &NoteVersion, present_body: Option<&str>, updated_at: &str) -> bool {
+    match present_body {
+        Some(body) => newest.body == body,
+        None => epoch(&newest.time) >= epoch(updated_at),
+    }
+}
+
+/// The second line of a version row: "<time> \u{b7} <size>".
+pub fn version_meta(version: &NoteVersion, now: i64) -> String {
+    format!("{} \u{b7} {}", time_label(&version.time, now), artifact_size(version.size))
+}
+
+/// Most height the list of versions may take before it scrolls: 25% of the pane.
+pub fn history_list_max_height(window_height: f32) -> f32 {
+    ((window_height - WINDOW_CHROME) * 0.25).max(MIN_VERSION_HEIGHT * 1.5)
+}
+
 // ---- state and requests ---------------------------------------------------------
 
 /// A request to the sidecar whose answer the screen waits for.
@@ -418,6 +452,7 @@ pub fn version_block_max_height(window_height: f32) -> f32 {
 pub enum Call {
     Read { key: NoteKey, updated_at: String },
     Write { key: NoteKey, body: String },
+    History { key: NoteKey, updated_at: String },
     ReadArtifact { name: String, updated_at: String },
     Merge { branch: String },
     Remove { branch: String },
@@ -453,6 +488,18 @@ struct Conflict {
     writer: String,
 }
 
+/// The history of the note on screen, as far as it is known.
+struct History {
+    key: NoteKey,
+    /// The `updatedAt` of the note the list was asked for.
+    updated_at: String,
+    /// `None` while the first answer is on its way.
+    versions: Option<Vec<NoteVersion>>,
+    /// The version the user picked, as time and name; the newest shows when none or gone.
+    chosen: Option<(String, String)>,
+    error: Option<String>,
+}
+
 struct Editor {
     key: NoteKey,
     input: Entity<TextareaState>,
@@ -479,6 +526,8 @@ pub struct State {
     selected: Option<NoteKey>,
     body: Option<Body>,
     editor: Option<Editor>,
+    /// Set while the note's history replaces its detail.
+    history: Option<History>,
     /// A leave that waits for the answer to "Discard your changes?".
     leave: Option<Leave>,
     pending: HashMap<u64, Call>,
@@ -501,6 +550,7 @@ impl Default for State {
             selected: None,
             body: None,
             editor: None,
+            history: None,
             leave: None,
             pending: HashMap::new(),
             confirm: None,
@@ -615,6 +665,7 @@ impl AppView {
     /// Makes the text on screen belong to the note on screen: asks for it when the note changed or
     /// was written again, and drops an editor that belongs to another note.
     pub(super) fn sync_memory_body(&mut self) {
+        self.sync_history();
         let Some((key, updated_at)) = self.shown_note() else { return };
         if self.memory.editor.as_ref().is_some_and(|e| e.key != key) {
             self.close_editor();
@@ -636,6 +687,74 @@ impl AppView {
             None => Some("The sidecar is not running.".to_string()),
         };
         self.memory.body = Some(Body { key, updated_at, loaded_at, text, error });
+    }
+
+    /// Keeps the history on screen in step with the note: it goes when its note is no longer shown,
+    /// and the list is asked for again when the note was written again.
+    fn sync_history(&mut self) {
+        let Some(history) = self.memory.history.as_ref() else { return };
+        let Some((key, updated_at)) = self.shown_note().filter(|(key, _)| *key == history.key) else {
+            self.memory.history = None;
+            return;
+        };
+        if history.updated_at != updated_at {
+            self.ask_history(key, updated_at);
+        }
+    }
+
+    /// Asks for the versions of a note and keeps the old list on screen until the answer comes.
+    fn ask_history(&mut self, key: NoteKey, updated_at: String) {
+        let (versions, chosen) = match self.memory.history.take().filter(|h| h.key == key) {
+            Some(h) => (h.versions, h.chosen),
+            None => (None, None),
+        };
+        let command = Command::MemoryHistory { scope: key.scope, role: key.role.clone(), path: key.path.clone() };
+        let error = match self.request(command) {
+            Some(id) => {
+                self.memory.pending.insert(id, Call::History { key: key.clone(), updated_at: updated_at.clone() });
+                None
+            }
+            None => Some("The sidecar is not running.".to_string()),
+        };
+        self.memory.history = Some(History { key, updated_at, versions, chosen, error });
+    }
+
+    /// The History button: replaces the note's detail with its versions.
+    fn open_history(&mut self, cx: &mut Context<Self>) {
+        if self.memory.editor.is_some() {
+            return;
+        }
+        if let Some((key, updated_at)) = self.shown_note() {
+            self.ask_history(key, updated_at);
+            cx.notify();
+        }
+    }
+
+    fn close_history(&mut self, cx: &mut Context<Self>) {
+        self.memory.history = None;
+        cx.notify();
+    }
+
+    fn select_version(&mut self, time: String, name: String, cx: &mut Context<Self>) {
+        if let Some(history) = self.memory.history.as_mut() {
+            history.chosen = Some((time, name));
+            cx.notify();
+        }
+    }
+
+    /// The text of the note as it is now, when it is at hand and belongs to the shown version.
+    fn present_body(&self, note: &Note) -> Option<&str> {
+        let body = self.memory.body.as_ref().filter(|b| b.key == note_key(note))?;
+        let current = body.loaded_at.as_deref().is_none_or(|at| at == note.updated_at);
+        body.text.as_deref().filter(|_| current)
+    }
+
+    /// "Restore in editor": opens the editor with the text of the picked version. Nothing is written.
+    fn restore_version(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(history) = self.memory.history.as_ref() else { return };
+        let Some(versions) = history.versions.as_deref() else { return };
+        let Some(text) = selected_version(versions, history.chosen.as_ref()).map(|v| v.body.clone()) else { return };
+        self.open_editor(Some(text), window, cx);
     }
 
     fn close_editor(&mut self) {
@@ -670,6 +789,7 @@ impl AppView {
         let (tab, selected) = landing(&leave, self.memory.tab, self.memory.selected.take());
         let to_worktrees = tab == Tab::Worktrees && self.memory.tab != Tab::Worktrees;
         self.close_editor();
+        self.memory.history = None;
         self.memory.tab = tab;
         self.memory.selected = selected;
         self.sync_memory_body();
@@ -694,6 +814,7 @@ impl AppView {
     /// Asks the sidecar to look at the worktrees; the answer is null and a change arrives as
     /// `worktrees.updated`.
     pub(super) fn memory_opened(&mut self) {
+        self.memory.history = None;
         if self.memory.tab == Tab::Worktrees {
             self.refresh_worktrees();
         }
@@ -714,12 +835,20 @@ impl AppView {
     }
 
     fn start_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_editor(None, window, cx);
+    }
+
+    /// Opens the editor on the shown note. It starts from the text of the note; `initial` is what
+    /// the editor holds at first (a restored version), so it counts as unsaved when it differs.
+    fn open_editor(&mut self, initial: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(body) = self.memory.body.as_ref() else { return };
         let (Some(text), true) = (body.text.clone(), self.memory.editor.is_none()) else { return };
         let key = body.key.clone();
         let base_updated_at = body.loaded_at.clone().unwrap_or_else(|| body.updated_at.clone());
         let input = cx.new(|cx| TextareaState::new(window, cx));
-        input.update(cx, |state, cx| state.set_value(text.clone(), window, cx));
+        let shown = initial.unwrap_or_else(|| text.clone());
+        input.update(cx, |state, cx| state.set_value(shown, window, cx));
+        self.memory.history = None;
         self.memory.leave = None;
         self.memory.editor = Some(Editor { key, input, base_body: text, base_updated_at, saving: false, error: None, conflict: None });
         cx.notify();
@@ -861,6 +990,19 @@ impl AppView {
                     },
                 }
             }
+            Call::History { key, updated_at } => {
+                let Some(history) = self.memory.history.as_mut().filter(|h| h.key == key && h.updated_at == updated_at) else { return };
+                match error {
+                    Some(error) => history.error = Some(error),
+                    None => match serde_json::from_value::<proto::NoteHistory>(response.result) {
+                        Ok(result) => {
+                            history.chosen = kept_version(history.chosen.take(), &result.versions);
+                            (history.versions, history.error) = (Some(result.versions), None);
+                        }
+                        Err(_) => history.error = Some("The sidecar answered without the history of the note.".into()),
+                    },
+                }
+            }
             Call::Write { key, body } => {
                 let Some(editor) = self.memory.editor.as_mut().filter(|e| e.key == key) else { return };
                 if let Some(error) = error {
@@ -963,7 +1105,120 @@ impl AppView {
                 .child(div().text_color(muted).child(empty_notes_text(tab)))
                 .into_any_element();
         };
-        h_flex().flex_wrap().items_start().gap_4().child(list_card).child(self.render_note_detail(note, now, window_height, cx)).into_any_element()
+        let detail = match self.memory.history.as_ref().filter(|h| h.key == note_key(note)) {
+            Some(history) => self.render_history(note, history, now, window_height, cx).into_any_element(),
+            None => self.render_note_detail(note, now, window_height, cx).into_any_element(),
+        };
+        h_flex().flex_wrap().items_start().gap_4().child(list_card).child(detail).into_any_element()
+    }
+
+    /// The history of a note in place of its detail: the versions in a short scrolling list, the
+    /// text of the picked one below.
+    fn render_history(&self, note: &Note, history: &History, now: i64, window_height: f32, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (border, muted, danger, fill, active, hover) =
+            (theme.border, theme.muted_foreground, theme.danger, theme.secondary, theme.list_active, theme.list_hover);
+        let mono = theme.mono_font_family.clone();
+        let title = h_flex()
+            .flex_wrap()
+            .gap_2()
+            .items_center()
+            .child(div().min_w_0().font_family(mono.clone()).font_weight(FontWeight::SEMIBOLD).child(display_path(note)))
+            .child(div().text_color(muted).child("History"))
+            .child(div().flex_1())
+            .child(
+                Button::new("history-back")
+                    .small()
+                    .label("Back to note")
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close_history(cx))),
+            );
+
+        let content = match (history.versions.as_deref(), history.error.as_ref()) {
+            (_, Some(error)) => div().text_sm().text_color(danger).child(error.clone()).into_any_element(),
+            (None, None) => div().text_sm().text_color(muted).child("Loading\u{2026}").into_any_element(),
+            (Some([]), None) => div().text_sm().text_color(muted).child("No history recorded for this note yet.").into_any_element(),
+            (Some(versions), None) => {
+                let picked = selected_version(versions, history.chosen.as_ref());
+                let newest_current =
+                    versions.first().is_some_and(|v| newest_is_current(v, self.present_body(note), &note.updated_at));
+                let rows: Vec<AnyElement> = versions
+                    .iter()
+                    .enumerate()
+                    .map(|(ix, version)| {
+                        let is_selected = picked.is_some_and(|p| std::ptr::eq(p, version));
+                        let (time, name) = (version.time.clone(), version.name.clone());
+                        v_flex()
+                            .id(("history-row", ix))
+                            .px_2()
+                            .py_1p5()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .when(is_selected, |d| d.bg(active))
+                            .hover(move |s| s.bg(hover))
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(div().flex_1().min_w_0().truncate().text_sm().child(version.name.clone()))
+                                    .when(ix == 0 && newest_current, |row| row.child(kind_tag("Current", fill, muted))),
+                            )
+                            .child(div().truncate().text_xs().text_color(muted).child(version_meta(version, now)))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.select_version(time.clone(), name.clone(), cx)))
+                            .into_any_element()
+                    })
+                    .collect();
+                let list = div()
+                    .id("history-list")
+                    .w_full()
+                    .max_h(px(history_list_max_height(window_height)))
+                    .overflow_y_scroll()
+                    .p_1()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(border)
+                    .child(v_flex().children(rows));
+                let picked_is_current = newest_current && picked.is_some_and(|p| std::ptr::eq(p, &versions[0]));
+                let can_restore = !picked_is_current && self.memory.body.as_ref().is_some_and(|b| b.key == note_key(note) && b.text.is_some());
+                let heading = picked.map(|v| format!("{} \u{b7} {}", v.name, time_label(&v.time, now))).unwrap_or_default();
+                let text = picked.map(|v| v.body.clone()).unwrap_or_default();
+                v_flex()
+                    .gap_3()
+                    .child(list)
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .items_center()
+                            .child(div().min_w_0().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(muted).child(heading))
+                            .child(div().flex_1())
+                            .when(!picked_is_current, |row| {
+                                row.child(
+                                    Button::new("history-restore")
+                                        .small()
+                                        .label("Restore in editor")
+                                        .disabled(!can_restore)
+                                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.restore_version(window, cx))),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("history-body")
+                            .w_full()
+                            .max_h(px(artifact_body_max_height(window_height)))
+                            .overflow_y_scroll()
+                            .p_3()
+                            .rounded_lg()
+                            .bg(fill)
+                            .text_sm()
+                            .font_family(mono)
+                            .child(text),
+                    )
+                    .into_any_element()
+            }
+        };
+
+        v_flex().flex_1().min_w(px(260.)).gap_3().child(title).child(content)
     }
 
     fn render_note_detail(&self, note: &Note, now: i64, window_height: f32, cx: &mut Context<Self>) -> impl IntoElement {
@@ -996,13 +1251,21 @@ impl AppView {
                         .disabled(editor.saving)
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel_edit(cx))),
                 ),
-            None => h_flex().gap_2().child(
-                Button::new("note-edit")
-                    .small()
-                    .label("Edit")
-                    .disabled(!loaded)
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.start_edit(window, cx))),
-            ),
+            None => h_flex()
+                .gap_2()
+                .child(
+                    Button::new("note-edit")
+                        .small()
+                        .label("Edit")
+                        .disabled(!loaded)
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.start_edit(window, cx))),
+                )
+                .child(
+                    Button::new("note-history")
+                        .small()
+                        .label("History")
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_history(cx))),
+                ),
         };
 
         // "Discard your changes to <path>?" above the editor.
@@ -1383,12 +1646,12 @@ impl AppView {
 mod tests {
     // Not `super::*`: that would bring GPUI's `test` macro in and shadow the built-in attribute.
     use super::{
-        Decision, Leave, Tab, changed_notice, conflict_heading, decide_leave, discard_prompt, is_unsaved, landing, version_block_max_height, access_text, can_merge, can_remove, changes_text, display_path, empty_notes_text, last_writer, list_title, note_key, note_meta,
+        history_list_max_height, kept_version, newest_is_current, selected_version, version_meta, Decision, Leave, Tab, changed_notice, conflict_heading, decide_leave, discard_prompt, is_unsaved, landing, version_block_max_height, access_text, can_merge, can_remove, changes_text, display_path, empty_notes_text, last_writer, list_title, note_key, note_meta,
         ARTIFACTS_HINT, artifact_body_max_height, artifact_meta, artifact_size, artifact_tag, artifacts_sorted, is_markdown, kept_selection, needs_read,
         notes_in_tab, owner_line, board_columns_per_row, worktree_detail, removal_warning, selected_note, tab_counts, task_columns, time_label, worktree_footer, worktree_state_label,
     };
     use crate::resume_time::parse_iso;
-    use metal_protocol::{Access, Artifact, ArtifactKind, Note, NoteScope, Task, TaskStatus, Worktree, WorktreeState};
+    use metal_protocol::{Access, Artifact, ArtifactKind, Note, NoteScope, NoteVersion, Task, TaskStatus, Worktree, WorktreeState};
 
     /// 2026-12-07T15:00:00+01:00
     fn now() -> i64 {
@@ -1686,6 +1949,73 @@ mod tests {
     fn a_version_block_takes_at_most_forty_percent_of_the_pane() {
         assert_eq!(version_block_max_height(920.), 320.);
         assert_eq!(version_block_max_height(100.), 80.);
+    }
+
+    fn version(time: &str, name: &str, size: u64, body: &str) -> NoteVersion {
+        NoteVersion { time: time.into(), agent_id: None, name: name.into(), size, body: body.into() }
+    }
+
+    fn versions() -> Vec<NoteVersion> {
+        vec![
+            version("2026-12-07T14:11:00.000+01:00", "Developer #2", 182, "new"),
+            version("2026-12-07T09:40:00.000+01:00", "Someone outside Metal", 61, "mid"),
+            version("2026-12-06T10:02:00.000+01:00", "You", 37, "old"),
+        ]
+    }
+
+    fn pick(time: &str, name: &str) -> Option<(String, String)> {
+        Some((time.to_string(), name.to_string()))
+    }
+
+    #[test]
+    fn the_newest_version_is_current_when_its_body_equals_the_note() {
+        let list = versions();
+        assert!(newest_is_current(&list[0], Some("new"), "2026-12-07T14:11:00.000+01:00"));
+        assert!(!newest_is_current(&list[0], Some("edited since"), "2026-12-07T14:11:00.000+01:00"));
+    }
+
+    #[test]
+    fn without_the_body_the_newest_is_current_unless_older_than_the_note() {
+        let list = versions();
+        assert!(newest_is_current(&list[0], None, "2026-12-07T14:11:00.000+01:00"));
+        assert!(newest_is_current(&list[0], None, "2026-12-07T13:00:00.000+01:00"));
+        assert!(!newest_is_current(&list[0], None, "2026-12-07T14:12:00.000+01:00"));
+    }
+
+    #[test]
+    fn the_newest_version_shows_until_another_is_picked_and_while_it_is_there() {
+        let list = versions();
+        assert_eq!(selected_version(&list, None).unwrap().name, "Developer #2");
+        let chosen = pick("2026-12-06T10:02:00.000+01:00", "You");
+        assert_eq!(selected_version(&list, chosen.as_ref()).unwrap().body, "old");
+        let gone = pick("2026-12-01T10:02:00.000+01:00", "You");
+        assert_eq!(selected_version(&list, gone.as_ref()).unwrap().body, "new");
+        assert!(selected_version(&[], None).is_none());
+    }
+
+    #[test]
+    fn a_new_list_keeps_the_pick_by_time_and_name() {
+        let mut list = versions();
+        let chosen = pick("2026-12-07T09:40:00.000+01:00", "Someone outside Metal");
+        list.insert(0, version("2026-12-07T15:00:00.000+01:00", "You", 190, "newer"));
+        assert_eq!(kept_version(chosen.clone(), &list), chosen);
+        // Same time, other name: not the same version.
+        assert_eq!(kept_version(pick("2026-12-07T09:40:00.000+01:00", "You"), &list), None);
+        list.remove(2);
+        assert_eq!(kept_version(chosen, &list), None);
+        assert_eq!(kept_version(None, &list), None);
+    }
+
+    #[test]
+    fn a_version_row_names_the_time_and_the_size() {
+        let v = version("2026-12-01T09:40:00.000+01:00", "You", 5325, "");
+        assert_eq!(version_meta(&v, now()), "1 Dec \u{b7} 5.2 KB");
+    }
+
+    #[test]
+    fn the_version_list_takes_a_quarter_of_the_pane_and_at_least_120() {
+        assert_eq!(history_list_max_height(920.), 200.);
+        assert_eq!(history_list_max_height(300.), 120.);
     }
 
     fn artifact(name: &str, kind: ArtifactKind, updated: &str) -> Artifact {

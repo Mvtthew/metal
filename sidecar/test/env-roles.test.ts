@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { buildEnv, isBillingVariable, loadAccounts } from "../src/env";
-import { Event, Request, Response, Snapshot } from "../src/protocol";
+import { Event, NoteVersion, Request, Response, Snapshot } from "../src/protocol";
 import { builtinRolesDir, loadRoles, parseRole } from "../src/roles";
 
 describe("buildEnv", () => {
@@ -126,7 +126,10 @@ test("every protocol fixture parses", () => {
     const parsed = schema.safeParse(value);
     if (!parsed.success) throw new Error(`${f}: ${parsed.error.message}`);
   }
-  for (const f of ["event.artifacts_updated.json", "event.message_logged_artifact.json", "request.artifact_read.json", "response.artifact_read.json"]) expect(files, f).toContain(f);
+  for (const f of ["event.artifacts_updated.json", "event.message_logged_artifact.json", "request.artifact_read.json", "response.artifact_read.json", "request.memory_history.json", "response.memory_history.json"]) expect(files, f).toContain(f);
+  const history = JSON.parse(readFileSync(join(dir, "response.memory_history.json"), "utf8"));
+  const versions = NoteVersion.array().parse(history.result.versions);
+  expect(versions.length).toBeGreaterThan(0);
   const snapshot = JSON.parse(readFileSync(join(dir, "response.snapshot.json"), "utf8"));
   expect(Snapshot.parse(snapshot.result).artifacts.length).toBeGreaterThan(0);
 });

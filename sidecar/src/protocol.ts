@@ -256,6 +256,19 @@ export const Note = z.object({
 });
 export type Note = z.infer<typeof Note>;
 
+/** One stored version of a note. */
+export const NoteVersion = z.object({
+  time: z.string(),
+  /** Set only when the agent belongs to the current run. */
+  agentId: z.string().nullable(),
+  /** Agent name, "You", or "Someone outside Metal". */
+  name: z.string(),
+  /** Byte length of `body`, like `Note.size`. */
+  size: z.number().int(),
+  body: z.string(),
+});
+export type NoteVersion = z.infer<typeof NoteVersion>;
+
 export const ArtifactKind = z.enum(["plan", "report", "diff", "other"]);
 export type ArtifactKind = z.infer<typeof ArtifactKind>;
 
@@ -381,6 +394,8 @@ export const Request = z.discriminatedUnion("method", [
    * (nothing is written). A note deleted meanwhile is recreated.
    */
   req("memory.write", z.object({ scope: NoteScope, role: z.string().nullable(), path: z.string(), body: z.string(), baseUpdatedAt: z.string().nullable() })),
+  /** The versions of a note, newest first (at most 50). Result: `{ versions: NoteVersion[] }`; empty for a note with none. Does not count as a read. */
+  req("memory.history", z.object({ scope: NoteScope, role: z.string().nullable(), path: z.string() })),
   /** The user opens an artifact. Result: `{ body, truncated }`; the body is cut at 200 000 characters. Counts as a read by "You" and so sends `artifacts.updated`. */
   req("artifact.read", z.object({ name: z.string() })),
   /** Recomputes the worktree states now and sends `worktrees.updated` when they changed. Result: null. */
