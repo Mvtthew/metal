@@ -27,7 +27,7 @@ The repository holds:
 
 ## Next session: start here
 
-Eleventh session, 2026-12-07: the small fixes from the gap lists are built and committed (see "Small fixes" at the end of "M6 progress"). Open from it: the user's bundle checks (item 1 below; the bundle was rebuilt before the fixes, run `scripts/bundle.sh` again to get them) and one window check of the app fixes.
+Eleventh session, 2026-12-07: the small fixes from the gap lists are built and committed (see "Small fixes" at the end of "M6 progress"). The user ran the bundle checks the same day and all passed (welcome window, the "Metal" menu, the permission prompt, a notification with click and dismissal, two projects with "<project>: " titles and the click reaching the right window), so item 1 below is closed. Seen in the user's screenshots: the bundle has no icon of its own (macOS shows the generic one in notifications) and the welcome window has no title. The bundle was built before the fixes; run `scripts/bundle.sh` again to get them.
 
 State at the end of the tenth session on 2026-12-07: all six parts of M6 are built and committed: restart and resume of agents (part 1) and of workflow runs (part 2), the role catalogue and editor (part 3), the workflow editor (part 4), Mac notifications (part 5), multiple project windows (part 6); see "M6 progress". Parts 1 to 4 and 6 were checked in the window with `cargo run`; what needs the app bundle was never seen: a real notification, its click, the welcome window. M6 was the last milestone of the plan. Typing "continue" means: ask the user what comes next, offering (a) the bundle checks below done together with the user, (b) the "Known gaps" list, (c) the "Not exercised" lists in "M6 progress".
 
@@ -312,7 +312,8 @@ Checks: `cargo build -p metal-app`, `cargo test -p metal-app -p metal-protocol`,
   - A run edit that names a skipped, failed, stopped or done step gives the right reason ("was skipped, so it reports no items." and so on). The driver logs `gate approved: step "<id>" (sent)`.
   - App: "Built-in", "Global" or "Project" tag in the Registry detail; larger chevron on the tree's groups; top padding and `min_h_0` for the Activity list; `markdown()` in `view.rs` used for every markdown view, with 20 px above a code block (also for blocks without a language label, which had 14); artifacts listed by name; no "Pause step" while the run itself is paused; the Agents empty state takes the full width so it wraps.
   - Seen through the driver (scratch project, cheapest model): `git status; git log --oneline -3` ran with no approval, `git log --oneline | head -1` raised one.
-  - Not seen in the window yet: every app fix above. The causes of the cut Activity row and the cut empty state were not proven, so those two need the look most.
+  - Seen in the window (dark, scratch project, no model turn; 1360 wide, 1000 for the empty state and 600 high for Activity): the "Built-in" tag (on the line under the name, beside the kind tag); a gap under "Activity" and no overlap when scrolled; the empty state on two lines; `a-plan.md` before `b-notes.md` after the second changed; no "Pause step" on a paused run and "Resume step" for a step paused on its own (a gate-first workflow run needs no model session); the code block's first line about 20 pt under the block's top (worked out from the label's place, the block has no visible border), label clear of the code.
+  - The group chevron was first a larger text glyph, which stayed tiny in the window; it is now the kit's `Icon` (`ChevronRight` / `ChevronDown`, small), seen flipping on click with title and count on one line.
   - Left alone: the SDK warning about `canUseTool` and the `mcp__metal__*` tools.
 
 ## Decisions from the survey

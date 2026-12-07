@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, TitleBar,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, TitleBar,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
@@ -816,7 +816,7 @@ impl AppView {
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(muted)
-                    .child(div().w(px(14.)).text_sm().child(if open { "▾" } else { "▸" }))
+                    .child(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }).small().flex_none())
                     .child(div().flex_1().child(title))
                     .child(runs.to_string())
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
