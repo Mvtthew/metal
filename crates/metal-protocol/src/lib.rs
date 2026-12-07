@@ -504,6 +504,23 @@ pub struct MemoryBody {
     pub body: String,
 }
 
+/// The note as it is now, when it changed after the version a `memory.write` started from.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryConflict {
+    pub body: String,
+    pub updated_at: String,
+    /// Who wrote it: "Developer #2", or "Someone outside Metal".
+    pub writer: String,
+}
+
+/// The answer to `memory.write`: `conflict` is `None` when the note was saved; otherwise nothing
+/// was written.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MemoryWriteResult {
+    pub conflict: Option<MemoryConflict>,
+}
+
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Snapshot {
@@ -583,9 +600,15 @@ pub enum Command {
     /// Reads one note; the answer is a [`MemoryBody`].
     #[serde(rename = "memory.read")]
     MemoryRead { scope: NoteScope, role: Option<String>, path: String },
-    /// Saves the user's edit of one note. The new list arrives as `memory.updated`.
-    #[serde(rename = "memory.write")]
-    MemoryWrite { scope: NoteScope, role: Option<String>, path: String, body: String },
+    /// Saves the user's edit of one note. The answer is a [`MemoryWriteResult`]; the new list
+    /// arrives as `memory.updated`. `base_updated_at` is the `updatedAt` of the version the edit
+    /// started from; `None` writes regardless.
+    #[serde(rename = "memory.write", rename_all = "camelCase")]
+    MemoryWrite { scope: NoteScope, role: Option<String>, path: String, body: String, base_updated_at: Option<String> },
+    /// Asks the sidecar to look at the worktrees again; `worktrees.updated` follows if something
+    /// changed. The answer is null.
+    #[serde(rename = "worktrees.refresh")]
+    WorktreesRefresh {},
     /// Merges the branch into its base. The answer is null or an error text.
     #[serde(rename = "worktree.merge")]
     WorktreeMerge { branch: String },
@@ -954,6 +977,35 @@ mod tests {
         };
         assert_eq!((snapshot.notes.len(), snapshot.tasks.len(), snapshot.worktrees.len()), (2, 1, 2));
         assert_eq!(snapshot.agents[0].branch, None);
+    }
+
+    #[test]
+    fn memory_write_answers_decode_with_and_without_a_conflict() {
+        let Ok(Incoming::Response(saved)) = parse_line(&by_name("response.memory_write.json")) else { panic!("not a response") };
+        let result: MemoryWriteResult = serde_json::from_value(saved.result).unwrap();
+        assert_eq!(result.conflict, None);
+        let Ok(Incoming::Response(clash)) = parse_line(&by_name("response.memory_write_conflict.json")) else { panic!("not a response") };
+        let conflict = serde_json::from_value::<MemoryWriteResult>(clash.result).unwrap().conflict.unwrap();
+        assert_eq!((conflict.writer.as_str(), conflict.updated_at.as_str()), ("Developer #2", "2026-12-07T14:12:30.000+01:00"));
+        assert!(conflict.body.contains("thiserror"));
+    }
+
+    #[test]
+    fn memory_write_requests_carry_the_base_and_refresh_is_empty() {
+        let Request { command: Command::MemoryWrite { base_updated_at, .. }, .. } =
+            serde_json::from_str(&by_name("request.memory_write.json")).unwrap()
+        else {
+            panic!("not memory.write");
+        };
+        assert_eq!(base_updated_at.as_deref(), Some("2026-12-07T14:11:00.000+01:00"));
+        let Request { command: Command::MemoryWrite { base_updated_at, .. }, .. } =
+            serde_json::from_str(&by_name("request.memory_write_new.json")).unwrap()
+        else {
+            panic!("not memory.write");
+        };
+        assert_eq!(base_updated_at, None);
+        let Request { command, .. } = serde_json::from_str(&by_name("request.worktrees_refresh.json")).unwrap();
+        assert_eq!(command, Command::WorktreesRefresh {});
     }
 
     #[test]

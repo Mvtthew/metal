@@ -1,7 +1,8 @@
 // Decides whether a tool call is pre-approved by a role's rules. Everything else goes to the inbox.
 // Rules look like Claude Code's: "Read", "Bash(cargo test *)", "mcp__github__*".
 // The matcher is deliberately conservative: when in doubt it says "not pre-approved".
-import { isAbsolute, resolve, sep } from "node:path";
+import { existsSync, realpathSync } from "node:fs";
+import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 
 const FILE_TOOLS: Record<string, string[]> = {
   Read: ["file_path"],
@@ -12,8 +13,138 @@ const FILE_TOOLS: Record<string, string[]> = {
   Glob: ["path"],
 };
 
-/** Anything that can chain, redirect or substitute in a shell command. */
-const SHELL_OPERATORS = /[;&|<>`\n\r]|\$\(|\$\{/;
+/** Outside quotes: anything that can chain, redirect or substitute in a shell command. */
+const OPERATOR_CHARS = new Set([";", "&", "|", "<", ">", "`", "\n", "\r"]);
+
+/**
+ * True when the command has no shell operator that is live. Single quotes make everything literal;
+ * inside double quotes `<`, `>`, `|`, `&`, `;` are literal but `$(`, `${` and backticks still
+ * substitute, so they fail. Outside quotes every operator fails. An unterminated quote fails.
+ */
+export function hasNoLiveOperator(command: string): boolean {
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < command.length; i++) {
+    const c = command[i]!;
+    const next = command[i + 1];
+    if (quote === "'") {
+      if (c === "'") quote = null;
+    } else if (quote === '"') {
+      if (c === '"') quote = null;
+      else if (c === "\\") i++; // an escaped character is literal (\" \$ \` \\)
+      else if (c === "`" || (c === "$" && (next === "(" || next === "{"))) return false;
+    } else if (c === "'" || c === '"') {
+      quote = c;
+    } else if (c === "\\" && (next === "'" || next === '"')) {
+      return false; // an escaped quote outside quotes: too easy to misread, so not pre-approved
+    } else if (OPERATOR_CHARS.has(c) || (c === "$" && (next === "(" || next === "{" || next === "'"))) {
+      return false; // $'...' has its own escapes: not pre-approved
+    }
+  }
+  return quote === null;
+}
+
+/**
+ * `git -C <path> <rest>` where <path> is the working folder or a folder inside it: the command as
+ * `git <rest>`. Anything else (another folder, a variable, a glob, a second -C) is null.
+ */
+export function withoutOwnC(command: string, cwd: string): string | null {
+  const m = command.match(/^git\s+-C\s+(?:"([^"$`\\]*)"|'([^']*)'|([^\s'"$`\\*?[\]{}~]+))\s+(\S.*)$/s);
+  if (!m) return null;
+  const path = m[1] ?? m[2] ?? m[3]!;
+  const rest = m[4]!;
+  if (path === "" || rest.startsWith("-C")) return null;
+  const real = (p: string) => (existsSync(p) ? realpathSync(p) : p);
+  const target = real(isAbsolute(path) ? resolve(path) : resolve(cwd, path));
+  return isInside(real(resolve(cwd)), target) ? `git ${rest}` : null;
+}
+
+/** Shell words of a command that passed `hasNoLiveOperator`, unquoted. Null for anything it cannot read with certainty. */
+function shellWords(command: string): string[] | null {
+  const words: string[] = [];
+  let word: string | null = null;
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < command.length; i++) {
+    const c = command[i]!;
+    if (quote === "'") {
+      if (c === "'") quote = null;
+      else word += c;
+    } else if (quote === '"') {
+      if (c === '"') quote = null;
+      else if (c === "\\") {
+        const next = command[++i];
+        if (next === undefined) return null;
+        word += next === '"' || next === "\\" || next === "$" || next === "`" ? next : "\\" + next;
+      } else word += c;
+    } else if (c === "'" || c === '"') {
+      quote = c;
+      word ??= "";
+    } else if (c === "\\") {
+      return null; // an escape outside quotes (a\ b): not read
+    } else if (/\s/.test(c)) {
+      if (word !== null) words.push(word);
+      word = null;
+    } else word = (word ?? "") + c;
+  }
+  if (quote !== null) return null;
+  if (word !== null) words.push(word);
+  return words;
+}
+
+/** Options that take the next word as their value, per command. */
+const VALUE_OPTIONS: Record<string, Set<string>> = {
+  cat: new Set(),
+  head: new Set(["-n", "-c", "--lines", "--bytes"]),
+  tail: new Set(["-n", "-c", "-s", "--lines", "--bytes", "--sleep-interval", "--pid", "--max-unchanged-stats"]),
+  od: new Set(["-N", "-j", "-A", "-t", "-w", "-S", "--read-bytes", "--skip-bytes", "--address-radix", "--format", "--width", "--strings"]),
+  wc: new Set(),
+  ls: new Set(["-I", "-w", "-T", "--ignore", "--hide", "--width", "--tabsize", "--block-size", "--format", "--sort", "--time", "--time-style", "--indicator-style", "--quoting-style"]),
+};
+
+/** The real path of `path`: of its nearest existing parent when it does not exist. Null when it cannot be told safely. */
+function realTarget(path: string, cwd: string): string | null {
+  const abs = isAbsolute(path) ? path : `${cwd}${sep}${path}`; // not join(): it would fold .. lexically, through symlinks
+  if (existsSync(abs)) return realpathSync(abs);
+  if (abs.split(sep).includes("..")) return null; // a .. through something that is not there
+  let probe = resolve(abs);
+  while (!existsSync(probe)) {
+    const up = dirname(probe);
+    if (up === probe) return null;
+    probe = up;
+  }
+  return resolve(realpathSync(probe), relative(probe, resolve(abs)));
+}
+
+/**
+ * For cat, head, tail, od, wc and ls: every argument that is not an option must lead to the working
+ * folder or inside it (symlinks followed). Variables, `~`, globs and braces are never approved.
+ * Other commands are not looked at.
+ */
+export function readersStayInside(command: string, cwd: string): boolean {
+  const words = shellWords(command);
+  if (!words || words.length === 0) return false;
+  const name = words[0]!;
+  const valued = VALUE_OPTIONS[name];
+  if (!valued) return true;
+  const base = realTarget(resolve(cwd), cwd);
+  if (!base) return false;
+  let optionsDone = false;
+  for (let i = 1; i < words.length; i++) {
+    const w = words[i]!;
+    if (/[~$*?[{]/.test(w)) return false;
+    if (!optionsDone && w === "--") {
+      optionsDone = true;
+    } else if (!optionsDone && w.startsWith("-") && w !== "-") {
+      if (name === "wc" && w.startsWith("--files0-from")) return false; // reads file names from a file
+      if (valued.has(w)) i++; // its value is not a path
+    } else if (w === "-" || /^\d+$/.test(w)) {
+      continue; // standard input, or a bare number: not a path
+    } else {
+      const real = realTarget(w, cwd);
+      if (real === null || !(real === base || real.startsWith(base + sep))) return false;
+    }
+  }
+  return true;
+}
 
 function globToRegExp(glob: string): RegExp {
   const escaped = glob.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*");
@@ -50,8 +181,12 @@ export function matchesRule(rule: string, tool: string, input: Record<string, un
   if (tool === "Bash") {
     const command = typeof input.command === "string" ? input.command.trim() : "";
     if (!command || pattern === null) return false; // a bare "Bash" rule never pre-approves
-    if (SHELL_OPERATORS.test(command)) return false;
-    return globToRegExp(pattern).test(command);
+    if (!hasNoLiveOperator(command)) return false;
+    if (!readersStayInside(command, cwd)) return false;
+    const re = globToRegExp(pattern);
+    if (re.test(command)) return true;
+    const own = withoutOwnC(command, cwd);
+    return own !== null && re.test(own);
   }
 
   const target = fileTarget(tool, input);
@@ -76,7 +211,7 @@ export function isPreApproved(rules: readonly string[], tool: string, input: Rec
 export function ruleForAlways(tool: string, input: Record<string, unknown>): string | null {
   if (tool === "Bash") {
     const command = typeof input.command === "string" ? input.command.trim() : "";
-    if (!command || SHELL_OPERATORS.test(command) || /[*()]/.test(command)) return null;
+    if (!command || !hasNoLiveOperator(command) || /[*()]/.test(command)) return null;
     return `Bash(${command})`;
   }
   return tool;

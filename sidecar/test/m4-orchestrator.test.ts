@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AgentSession } from "../src/agent";
@@ -36,6 +36,7 @@ async function gitProject() {
 function makeOrchestrator() {
   events = [];
   return new Orchestrator((e) => events.push(e), {
+    watch: { worktreePollMs: 50, notesDebounceMs: 30 },
     probe: async (_a, state) => {
       state.ok = true;
       state.checked = true;
@@ -137,14 +138,14 @@ test("memory.search sees shared notes and the caller's role memory, and records 
 
 test("the user's read and write: write is recorded as You and logged as from You", () => {
   o.openProject(project);
-  expect(o.memoryWriteRequest("shared", null, "conventions/errors.md", "# Errors\n")).toBeNull();
-  expect(o.memoryWriteRequest("role", "developer", "b.md", "# B\n")).toBeNull();
+  expect(o.memoryWriteRequest("shared", null, "conventions/errors.md", "# Errors\n", null)).toEqual({ conflict: null });
+  expect(o.memoryWriteRequest("role", "developer", "b.md", "# B\n", null)).toEqual({ conflict: null });
   const notes = o.snapshot().notes;
   expect(notes.map((n) => `${n.scope}/${n.role}/${n.path}`)).toEqual(["shared/null/conventions/errors.md", "role/developer/b.md"]);
   expect(notes[0]!.writers).toMatchObject([{ agentId: null, name: "You" }]);
   expect(o.snapshot().messages.map((m) => `${m.from}>${m.to} ${m.kind} ${m.text}`)).toEqual(["You>Shared notes memory conventions/errors.md", "You>Developer memory memory b.md"]);
-  expect(() => o.memoryWriteRequest("role", null, "b.md", "x")).toThrow(/role name/);
-  expect(() => o.memoryWriteRequest("role", "nonesuch", "b.md", "x")).toThrow(/no role "nonesuch"/);
+  expect(() => o.memoryWriteRequest("role", null, "b.md", "x", null)).toThrow(/role name/);
+  expect(() => o.memoryWriteRequest("role", "nonesuch", "b.md", "x", null)).toThrow(/no role "nonesuch"/);
   expect(() => o.memoryReadRequest("role", "nonesuch", "b.md")).toThrow(/no role "nonesuch"/);
   expect(o.memoryReadRequest("role", "developer", "b.md").body).toBe("# B\n");
 });
@@ -354,4 +355,176 @@ test("the memory, task and worktree tools are registered per role and call the h
   expect(text(await tools.task_update!.handler({ id: 1, status: "doing" }, {}))).toContain("owner Dev #1");
   expect(text(await tools.task_list!.handler({}, {}))).toContain("#1 [doing]");
   expect((await tools.task_update!.handler({ id: 5, status: "done" }, {})).isError).toBe(true);
+});
+
+// ---- saving a note against a newer version ----------------------------------
+
+const noteAt = (path: string) => o.snapshot().notes.find((n) => n.path === path)!.updatedAt;
+
+test("updatedAt is the same until the file changes, and every write changes it, also within a millisecond", () => {
+  o.openProject(project);
+  const dev = agent("a4", "Dev #1", "dev", "Dev");
+  o.memoryWrite(dev, "shared", "x.md", "# X\n");
+  const first = noteAt("x.md");
+  expect(noteAt("x.md")).toBe(first);
+  let previous = first;
+  for (let i = 0; i < 20; i++) {
+    o.memoryWrite(dev, "shared", "x.md", `# X\n${i}\n`);
+    expect(noteAt("x.md")).not.toBe(previous);
+    previous = noteAt("x.md");
+  }
+});
+
+test("saving with the matching base works and the next save needs the new version", () => {
+  o.openProject(project);
+  o.memoryWriteRequest("shared", null, "n.md", "# N\n", null);
+  const v1 = noteAt("n.md");
+  expect(o.memoryWriteRequest("shared", null, "n.md", "# N\none\n", v1)).toEqual({ conflict: null });
+  const v2 = noteAt("n.md");
+  expect(v2).not.toBe(v1);
+  expect(o.memoryWriteRequest("shared", null, "n.md", "# N\ntwo\n", v1).conflict).toMatchObject({ body: "# N\none\n", updatedAt: v2, writer: "You" });
+  expect(readFileSync(join(project, ".metal/memory/shared/n.md"), "utf8")).toBe("# N\none\n");
+});
+
+test("a save after an agent wrote is a conflict naming the agent; nothing is written", () => {
+  o.openProject(project);
+  const dev = agent("a4", "Dev #2", "dev", "Dev");
+  o.memoryWrite(dev, "shared", "n.md", "# N\nold\n");
+  const base = noteAt("n.md");
+  o.memoryWrite(dev, "shared", "n.md", "# N\nagent version\n");
+  const messages = o.snapshot().messages.length;
+  const r = o.memoryWriteRequest("shared", null, "n.md", "# N\nuser version\n", base);
+  expect(r.conflict).toEqual({ body: "# N\nagent version\n", updatedAt: noteAt("n.md"), writer: "Dev #2" });
+  expect(readFileSync(join(project, ".metal/memory/shared/n.md"), "utf8")).toBe("# N\nagent version\n");
+  expect(o.snapshot().messages.length).toBe(messages);
+  // The same save with the version from the conflict goes through.
+  expect(o.memoryWriteRequest("shared", null, "n.md", "# N\nmerged\n", r.conflict!.updatedAt)).toEqual({ conflict: null });
+});
+
+test("a save after a change by hand is a conflict from someone outside Metal", async () => {
+  o.openProject(project);
+  o.memoryWriteRequest("shared", null, "n.md", "# N\n", null);
+  const base = noteAt("n.md");
+  await Bun.sleep(20);
+  writeFileSync(join(project, ".metal/memory/shared/n.md"), "# N\nby hand\n");
+  const r = o.memoryWriteRequest("shared", null, "n.md", "# N\nuser\n", base);
+  expect(r.conflict).toMatchObject({ body: "# N\nby hand\n", writer: "Someone outside Metal" });
+  expect(readFileSync(join(project, ".metal/memory/shared/n.md"), "utf8")).toBe("# N\nby hand\n");
+  // A note nobody in Metal ever wrote is "someone outside Metal" too.
+  writeFileSync(join(project, ".metal/memory/shared/h.md"), "# H\n");
+  expect(o.memoryWriteRequest("shared", null, "h.md", "x", "2000-01-01T00:00:00.000+00:00").conflict!.writer).toBe("Someone outside Metal");
+});
+
+test("a null base overwrites, and a note deleted meanwhile is recreated", () => {
+  o.openProject(project);
+  const dev = agent("a4", "Dev #2", "dev", "Dev");
+  o.memoryWrite(dev, "shared", "n.md", "# N\nagent\n");
+  expect(o.memoryWriteRequest("shared", null, "n.md", "# N\nmine\n", null)).toEqual({ conflict: null });
+  expect(readFileSync(join(project, ".metal/memory/shared/n.md"), "utf8")).toBe("# N\nmine\n");
+  const base = noteAt("n.md");
+  rmSync(join(project, ".metal/memory/shared/n.md"));
+  expect(o.memoryWriteRequest("shared", null, "n.md", "# N\nagain\n", base)).toEqual({ conflict: null });
+  expect(readFileSync(join(project, ".metal/memory/shared/n.md"), "utf8")).toBe("# N\nagain\n");
+  expect(() => o.memoryWriteRequest("shared", null, "../x.md", "x", base)).toThrow();
+});
+
+// ---- changes made outside the app ------------------------------------------
+
+const memoryEvents = () => events.filter((e) => e.event === "memory.updated").length;
+
+test("a note made, changed and deleted by hand is sent; the app's own writes cause no second event", async () => {
+  o.openProject(project);
+  await Bun.sleep(100);
+  const start = memoryEvents();
+  const file = join(project, ".metal/memory/shared/hand.md");
+  mkdirSync(join(project, ".metal/memory/shared"), { recursive: true });
+  writeFileSync(file, "# Hand\n");
+  await Bun.sleep(400);
+  expect(memoryEvents()).toBe(start + 1);
+  expect(last("memory.updated").notes.map((n) => n.path)).toEqual(["hand.md"]);
+  writeFileSync(file, "# Hand two\n");
+  await Bun.sleep(400);
+  expect(memoryEvents()).toBe(start + 2);
+  expect(last("memory.updated").notes[0]!.title).toBe("Hand two");
+  // A write made by the sidecar sends one event, and the watcher adds none.
+  o.memoryWriteRequest("shared", null, "own.md", "# Own\n", null);
+  o.memoryWrite(agent("a4", "Dev #1", "dev", "Dev"), "shared", "own2.md", "# Own2\n");
+  await Bun.sleep(400);
+  expect(memoryEvents()).toBe(start + 4);
+  // Touching a file without changing the list sends nothing.
+  writeFileSync(join(project, ".metal/memory/shared/.scratch"), "x");
+  await Bun.sleep(400);
+  expect(memoryEvents()).toBe(start + 4);
+  rmSync(file);
+  await Bun.sleep(400);
+  expect(memoryEvents()).toBe(start + 5);
+  expect(last("memory.updated").notes.map((n) => n.path)).toEqual(["own.md", "own2.md"]);
+});
+
+test("the notes watcher stops when the project closes", async () => {
+  o.openProject(project);
+  await Bun.sleep(50);
+  o.shutdown();
+  const n = events.length;
+  mkdirSync(join(project, ".metal/memory/shared"), { recursive: true });
+  writeFileSync(join(project, ".metal/memory/shared/late.md"), "# Late\n");
+  await Bun.sleep(200);
+  expect(events.length).toBe(n);
+});
+
+test("the poll and the refresh show work done outside the app, and never remove anything", async () => {
+  await gitProject();
+  o.openProject(project);
+  await o.ready();
+  const dev = await o.spawnChild(boss(), "dev", "change it");
+  await Bun.sleep(300);
+  const wt = dev.info.cwd;
+  writeFileSync(join(wt, "wip.txt"), "wip");
+  dev.stop("done");
+  await dev.finished;
+  expect(o.snapshot().worktrees[0]).toMatchObject({ state: "dirty", ahead: 0, dirty: true });
+
+  // Nothing changed: refresh answers null and sends nothing.
+  const sent = () => events.filter((e) => e.event === "worktrees.updated").length;
+  const before = sent();
+  expect(await o.worktreesRefresh()).toBeNull();
+  expect(sent()).toBe(before);
+
+  // A commit made by hand: the poll alone notices it.
+  await g(wt, "add", "wip.txt");
+  await g(wt, "commit", "-m", "by hand");
+  await Bun.sleep(400);
+  expect(o.snapshot().worktrees[0]).toMatchObject({ state: "unmerged", ahead: 1, dirty: false });
+  expect(sent()).toBe(before + 1);
+
+  // Another file by hand: refresh notices it at once.
+  writeFileSync(join(wt, "more.txt"), "more");
+  expect(await o.worktreesRefresh()).toBeNull();
+  expect(o.snapshot().worktrees[0]).toMatchObject({ state: "dirty", ahead: 1, dirty: true });
+  expect(last("worktrees.updated").worktrees[0]!.dirty).toBe(true);
+
+  // A folder deleted outside the app drops out of the list; its branch stays.
+  rmSync(wt, { recursive: true, force: true });
+  await o.worktreesRefresh();
+  expect(o.snapshot().worktrees).toEqual([]);
+  expect(await g(project, "branch", "--list", dev.info.branch!)).toContain(dev.info.branch!);
+});
+
+test("the poll stops when the list is empty and when the project closes", async () => {
+  await gitProject();
+  o.openProject(project);
+  await o.ready();
+  expect((o as any).worktreePoll).toBeNull();
+  const dev = await o.spawnChild(boss(), "dev", "change it");
+  await Bun.sleep(300);
+  writeFileSync(join(dev.info.cwd, "wip.txt"), "wip");
+  dev.stop("done");
+  await dev.finished;
+  expect((o as any).worktreePoll).not.toBeNull();
+  await o.worktreeRemove(dev.info.branch!, true);
+  expect(o.snapshot().worktrees).toEqual([]);
+  expect((o as any).worktreePoll).toBeNull();
+  // A refresh with nothing listed starts no poll.
+  await o.worktreesRefresh();
+  expect((o as any).worktreePoll).toBeNull();
 });

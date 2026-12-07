@@ -157,3 +157,13 @@ test("start memory: full text when short, a list when over 6000 characters, one 
   expect(startMemory("D", [], 0, true, true).text).toBe("");
   expect(startMemory("D", [], 2, true, false).text).not.toContain("memory_search");
 });
+
+test("writeNote returns the file time, and two writes in one millisecond still differ", () => {
+  const p = project();
+  let previous = writeNote(p, "shared", null, "t.md", "one");
+  for (let i = 0; i < 30; i++) {
+    const next = writeNote(p, "shared", null, "t.md", `v${i}`);
+    expect(Math.floor(next)).toBeGreaterThan(Math.floor(previous));
+    previous = next;
+  }
+});

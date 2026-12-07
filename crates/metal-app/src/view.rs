@@ -543,7 +543,11 @@ impl AppView {
             .child(label)
             .when(badge > 0, |d| d.child(div().text_xs().text_color(warning).child(badge.to_string())))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                let opened_memory = screen == Screen::Memory && this.screen != Screen::Memory;
                 this.screen = screen;
+                if opened_memory {
+                    this.memory_opened();
+                }
                 if screen == Screen::Timeline {
                     this.timeline_scroll.scroll_to_bottom();
                 }
@@ -1298,7 +1302,10 @@ impl Render for AppView {
             Screen::Agents => h_flex().flex_1().min_w_0().h_full().child(self.render_tree(cx)).child(self.render_detail(cx)).into_any_element(),
             Screen::Inbox => self.render_inbox(cx),
             Screen::Timeline => self.render_timeline(cx),
-            Screen::Memory => self.render_memory(f32::from(window.viewport_size().width), cx),
+            Screen::Memory => {
+                let size = window.viewport_size();
+                self.render_memory(f32::from(size.width), f32::from(size.height), cx)
+            }
             Screen::Registry => self.render_registry(cx),
             Screen::Settings => self.render_settings(cx),
         };

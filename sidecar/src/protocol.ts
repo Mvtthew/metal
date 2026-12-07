@@ -356,8 +356,15 @@ export const Request = z.discriminatedUnion("method", [
   req("mcp.reconnect", z.object({ server: z.string() })),
   /** The user opens a note. Result: `{ body }`. Does not count as a read by an agent. */
   req("memory.read", z.object({ scope: NoteScope, role: z.string().nullable(), path: z.string() })),
-  /** The user writes a whole note (recorded as "You"). Result: null. */
-  req("memory.write", z.object({ scope: NoteScope, role: z.string().nullable(), path: z.string(), body: z.string() })),
+  /**
+   * The user writes a whole note (recorded as "You"). `baseUpdatedAt` is the `updatedAt` of the
+   * version the editor started from; null writes regardless. Result: `{ conflict: null }` when saved,
+   * or `{ conflict: { body, updatedAt, writer } }` when the file on disk has another `updatedAt`
+   * (nothing is written). A note deleted meanwhile is recreated.
+   */
+  req("memory.write", z.object({ scope: NoteScope, role: z.string().nullable(), path: z.string(), body: z.string(), baseUpdatedAt: z.string().nullable() })),
+  /** Recomputes the worktree states now and sends `worktrees.updated` when they changed. Result: null. */
+  req("worktrees.refresh", z.object({})),
   /** Merges the branch into the project folder (`git merge --no-ff`). Refused while the worktree is active or dirty. Result: null. */
   req("worktree.merge", z.object({ branch: z.string() })),
   /** Removes the worktree and its branch. Without `force` refused when dirty or unmerged. Result: null. */

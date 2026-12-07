@@ -3,7 +3,7 @@
 //   roles/<role>/**/*.md      what the next agent of that role should know
 // The files may be edited and committed by hand. This module is pure file work; who read or wrote
 // a note is kept in the store and joined in by `buildNotes`.
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { localTime, type Access, type Note, type NoteScope } from "./protocol";
 
@@ -144,14 +144,70 @@ export function readNote(project: string, scope: NoteScope, role: string | null,
   return readFileSync(file, "utf8");
 }
 
-export function writeNote(project: string, scope: NoteScope, role: string | null, path: string, body: string) {
+/** The note's version as the app sees it: the file's modification time in milliseconds, in local ISO form. Stable while the file is unchanged. */
+export function noteUpdatedAt(mtimeMs: number): string {
+  return localTime(new Date(mtimeMs));
+}
+
+/** Writes the note and returns the file's modification time. It always differs (by whole milliseconds) from the one before the write. */
+export function writeNote(project: string, scope: NoteScope, role: string | null, path: string, body: string): number {
   if (typeof body !== "string") throw new Error("the note body must be text");
   if (body.length > MAX_NOTE_CHARS) throw new Error(`the note is longer than ${MAX_NOTE_CHARS} characters`);
   const file = resolveNote(project, scope, role, path);
   mkdirSync(dirname(file), { recursive: true });
   // The folders now exist: check again, so a symlinked folder created meanwhile cannot lead out.
   resolveNote(project, scope, role, path);
+  let before: number | null = null;
+  try {
+    before = Math.floor(statSync(file).mtimeMs);
+  } catch {
+    // a new note
+  }
   writeFileSync(file, body);
+  let after = statSync(file).mtimeMs;
+  // The version string has millisecond resolution: two writes within one millisecond must still differ.
+  if (before !== null && Math.floor(after) <= before) {
+    const bumped = new Date(before + 1);
+    utimesSync(file, bumped, bumped);
+    after = statSync(file).mtimeMs;
+  }
+  return after;
+}
+
+export interface NoteConflict {
+  body: string;
+  updatedAt: string;
+  writer: string;
+}
+
+export const OUTSIDE_WRITER = "Someone outside Metal";
+
+/**
+ * Compares the file on disk with the version the editor started from. Null when the user may save:
+ * no base given, the file is gone (a deleted note is recreated), or the version is the same.
+ * `lastWrite` is the latest recorded write of the note (name and the file's time right after it).
+ */
+export function noteConflict(
+  project: string,
+  scope: NoteScope,
+  role: string | null,
+  path: string,
+  baseUpdatedAt: string | null,
+  lastWrite: { name: string; at: number } | null,
+): NoteConflict | null {
+  if (baseUpdatedAt === null) return null;
+  const file = resolveNote(project, scope, role, path);
+  let st;
+  try {
+    st = statSync(file);
+  } catch {
+    return null;
+  }
+  if (!st.isFile()) return null;
+  const updatedAt = noteUpdatedAt(st.mtimeMs);
+  if (updatedAt === baseUpdatedAt) return null;
+  const byHand = !lastWrite || Math.floor(st.mtimeMs) > lastWrite.at;
+  return { body: readFileSync(file, "utf8"), updatedAt, writer: byHand ? OUTSIDE_WRITER : lastWrite!.name };
 }
 
 export interface SearchHit {
@@ -248,7 +304,7 @@ export function buildNotes(files: NoteFile[], rows: AccessRow[], currentRun: str
       path: f.path,
       title: f.title,
       size: f.size,
-      updatedAt: localTime(new Date(f.mtimeMs)),
+      updatedAt: noteUpdatedAt(f.mtimeMs),
       writers: latestPerName(mine.filter((r) => r.kind === "write"), currentRun),
       readers: latestPerName(mine.filter((r) => r.kind === "read"), currentRun),
     };

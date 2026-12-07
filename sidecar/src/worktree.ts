@@ -71,7 +71,7 @@ export interface Inspection {
 
 /** Commits on `branch` that are not in `base`, and whether the worktree has uncommitted changes (untracked files count). */
 export async function inspect(project: string, row: Pick<WorktreeRow, "branch" | "path" | "base">): Promise<Inspection> {
-  const status = await gitOk(row.path, ["status", "--porcelain"]);
+  const status = await gitOk(row.path, ["--no-optional-locks", "status", "--porcelain"]);
   let ahead: number;
   const count = await git(project, ["rev-list", "--count", `${row.base}..${row.branch}`]);
   if (count.code === 0) ahead = Number(count.stdout.trim());
@@ -159,7 +159,11 @@ export class WorktreeManager {
   }
 
   /** The worktrees as sent to the app. A clean one with no agent in it is left out: it is about to be removed. */
-  async list(): Promise<Worktree[]> {
+  list(): Promise<Worktree[]> {
+    return this.serial(() => this.listNow());
+  }
+
+  private async listNow(): Promise<Worktree[]> {
     const out: Worktree[] = [];
     for (const row of this.rows.values()) {
       let i: Inspection;

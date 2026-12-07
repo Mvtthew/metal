@@ -1,1 +1,1 @@
-{ "id": 21, "method": "memory.write", "params": { "scope": "shared", "role": null, "path": "conventions/errors.md", "body": "# Errors\n\nNo unwrap outside tests.\n" } }
+{ "id": 21, "method": "memory.write", "params": { "scope": "shared", "role": null, "path": "conventions/errors.md", "body": "# Errors\n\nNo unwrap outside tests.\n", "baseUpdatedAt": "2026-12-07T14:11:00.000+01:00" } }

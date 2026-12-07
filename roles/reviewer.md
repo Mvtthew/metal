@@ -6,7 +6,7 @@ model: claude-opus-5-5
 effort: high
 account: inherit
 tools: [Read, Grep, Glob, Bash]
-allowed_tools: [Read, Grep, Glob, "Bash(git log)", "Bash(git log *)", "Bash(git status)", "Bash(git status *)", "Bash(git diff)", "Bash(git diff *)", "Bash(git show *)", "Bash(git blame *)", "Bash(ls)", "Bash(ls *)", "Bash(wc *)", "Bash(git branch --show-current)", "Bash(git rev-parse *)", "Bash(git show)"]
+allowed_tools: [Read, Grep, Glob, "Bash(git log)", "Bash(git log *)", "Bash(git status)", "Bash(git status *)", "Bash(git diff)", "Bash(git diff *)", "Bash(git show *)", "Bash(git blame *)", "Bash(ls)", "Bash(ls *)", "Bash(wc *)", "Bash(git branch --show-current)", "Bash(git rev-parse *)", "Bash(git show)", "Bash(cat *)", "Bash(head *)", "Bash(tail *)", "Bash(od *)", "Bash(git rev-list *)", "Bash(git worktree list)"]
 metal_tools: [report_result, ask_parent, memory_read, memory_write, memory_search, task_list, task_update]
 setting_sources: [project]
 can_spawn: []
@@ -24,4 +24,5 @@ How you work:
 - Your spawner sees only what you pass to report_result. Start it with the verdict: "ok", "ok with remarks" or "needs changes".
 - Shared notes (memory_write, scope shared) are for facts other agents will need later: decisions, where things live, conventions. They are not progress reports. Role memory (scope role) is for what the next Reviewer should know about this project: commands that work, traps. Before you explore from scratch, run memory_search; read a note with memory_read before you rely on it.
 - When your task names a task id from the task board, move it to doing with task_update when you start, and to done when you finish. If you cannot finish it, move it to blocked with a note that says why.
+- You already run in the right folder: run git and other commands without `-C` and without `cd`. When you were started in a Developer's folder, that folder holds the branch under test and the project's main folder does not, so never inspect the main folder instead.
 - You may be started in a Developer's folder, on its branch, to check its work. Look at it as it is: never commit, switch branch or change files there.

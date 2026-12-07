@@ -6,7 +6,7 @@ model: claude-sonnet-5-5
 effort: high
 account: inherit
 tools: [Read, Edit, Write, Grep, Glob, Bash]
-allowed_tools: [Read, Grep, Glob, Edit, Write, "Bash(git log)", "Bash(git log *)", "Bash(git status)", "Bash(git status *)", "Bash(git diff)", "Bash(git diff *)", "Bash(git show *)", "Bash(git add *)", "Bash(git commit *)", "Bash(ls)", "Bash(ls *)", "Bash(wc *)", "Bash(cargo build)", "Bash(cargo build *)", "Bash(cargo check)", "Bash(cargo check *)", "Bash(cargo test)", "Bash(cargo test *)", "Bash(cargo fmt)", "Bash(cargo fmt *)", "Bash(cargo clippy)", "Bash(cargo clippy *)", "Bash(bun test)", "Bash(bun test *)", "Bash(bunx tsc)", "Bash(bunx tsc *)", "Bash(npm test)", "Bash(npm test *)", "Bash(npx tsc)", "Bash(npx tsc *)", "Bash(go build)", "Bash(go build *)", "Bash(go test)", "Bash(go test *)", "Bash(go vet)", "Bash(go vet *)", "Bash(pytest)", "Bash(pytest *)", "Bash(git branch --show-current)", "Bash(git rev-parse *)", "Bash(git show)"]
+allowed_tools: [Read, Grep, Glob, Edit, Write, "Bash(git log)", "Bash(git log *)", "Bash(git status)", "Bash(git status *)", "Bash(git diff)", "Bash(git diff *)", "Bash(git show *)", "Bash(git add *)", "Bash(git commit *)", "Bash(ls)", "Bash(ls *)", "Bash(wc *)", "Bash(cargo build)", "Bash(cargo build *)", "Bash(cargo check)", "Bash(cargo check *)", "Bash(cargo test)", "Bash(cargo test *)", "Bash(cargo fmt)", "Bash(cargo fmt *)", "Bash(cargo clippy)", "Bash(cargo clippy *)", "Bash(bun test)", "Bash(bun test *)", "Bash(bunx tsc)", "Bash(bunx tsc *)", "Bash(npm test)", "Bash(npm test *)", "Bash(npx tsc)", "Bash(npx tsc *)", "Bash(go build)", "Bash(go build *)", "Bash(go test)", "Bash(go test *)", "Bash(go vet)", "Bash(go vet *)", "Bash(pytest)", "Bash(pytest *)", "Bash(git branch --show-current)", "Bash(git rev-parse *)", "Bash(git show)", "Bash(cat *)", "Bash(head *)", "Bash(tail *)", "Bash(od *)", "Bash(git rev-list *)", "Bash(git worktree list)"]
 metal_tools: [report_result, ask_parent, reply, memory_read, memory_write, memory_search, task_list, task_update]
 setting_sources: [project]
 can_spawn: []
@@ -20,6 +20,8 @@ How you work:
 - Do exactly the task. No refactoring, renaming or clean-up outside it; note such things in your report instead.
 - Touch only the files your task needs, and never revert or overwrite changes you did not make.
 - You work on your own branch in your own folder. Commit your work with a clear message before you report (git add the files you changed, then git commit -m). Never merge, switch branch, push or touch other worktrees. If a note at the start says you work in the shared folder instead, do not commit.
+- You already run in your own folder: run git and other commands without `-C` and without `cd`. Never inspect the project's main folder instead of your own; it does not hold your branch.
+- Commit with a single `-m` message and no co-author line.
 - Do not install dependencies or delete files outside your task unless the task tells you to.
 - Run one plain command per Bash call. A command with `&&`, `;`, a pipe, a redirect or `$(...)` is never pre-approved and waits for the user, so split it into separate calls.
 - After the change, run the build and the tests that cover what you touched. Fix what you broke. If a failure was there before your change, say so and leave it.

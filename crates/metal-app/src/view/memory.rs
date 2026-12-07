@@ -110,7 +110,7 @@ pub fn last_writer(note: &Note) -> Option<&Access> {
 pub fn note_meta(note: &Note, now: i64) -> String {
     let (who, time) = match last_writer(note) {
         Some(writer) => (writer.name.as_str(), time_label(&writer.time, now)),
-        None => ("Unknown writer", time_label(&note.updated_at, now)),
+        None => ("Written outside Metal", time_label(&note.updated_at, now)),
     };
     format!("{who} \u{b7} {time} \u{b7} read by {}", note.readers.len())
 }
@@ -251,6 +251,89 @@ pub fn board_columns_per_row(window_width: f32) -> usize {
     if column >= MIN_BOARD_COLUMN { 4 } else { 2 }
 }
 
+/// Whether the editor holds text the user has not saved: it differs from the body it started from.
+pub fn is_unsaved(text: &str, started_from: &str) -> bool {
+    text != started_from
+}
+
+/// Something the user asked for that closes the editor or moves away from its note.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Leave {
+    /// Cancel.
+    Close,
+    /// Another note was picked.
+    Select(NoteKey),
+    /// Another tab of the Memory screen was picked.
+    Tab(Tab),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Decision {
+    /// Do it at once.
+    Now,
+    /// Ask "Discard your changes?" first.
+    Ask,
+    /// The target is what is shown already; nothing to do, the editor stays.
+    Nothing,
+}
+
+/// What a request to leave does: `tab` and `shown` are what the screen shows now, `unsaved` says
+/// whether an open editor holds text that is not saved.
+pub fn decide_leave(leave: &Leave, tab: Tab, shown: Option<&NoteKey>, unsaved: bool) -> Decision {
+    match leave {
+        Leave::Tab(target) if *target == tab => Decision::Nothing,
+        Leave::Select(key) if Some(key) == shown => Decision::Nothing,
+        _ if unsaved => Decision::Ask,
+        _ => Decision::Now,
+    }
+}
+
+/// Where the screen lands after the leave is carried out (at once or after Discard). The editor
+/// is closed in every case. Returns the tab and the picked note.
+pub fn landing(leave: &Leave, tab: Tab, selected: Option<NoteKey>) -> (Tab, Option<NoteKey>) {
+    match leave {
+        Leave::Close => (tab, selected),
+        Leave::Select(key) => (tab, Some(key.clone())),
+        Leave::Tab(target) => (*target, selected),
+    }
+}
+
+/// The question above the editor when there is something to lose.
+pub fn discard_prompt(path: &str) -> String {
+    format!("Discard your changes to {path}?")
+}
+
+/// The line above the editor when the note was written after the version the editor started from;
+/// `None` while it is unchanged.
+pub fn changed_notice(note: &Note, base_updated_at: &str, now: i64) -> Option<String> {
+    if note.updated_at == base_updated_at {
+        return None;
+    }
+    // A file newer than its latest recorded write was changed by hand, not through Metal.
+    let who = match last_writer(note) {
+        Some(w) if epoch(&note.updated_at) <= epoch(&w.time) + 2 => w.name.as_str(),
+        _ => "Someone outside Metal",
+    };
+    Some(format!(
+        "{who} changed this note at {} while you were editing. Saving will ask what to keep.",
+        time_label(&note.updated_at, now)
+    ))
+}
+
+/// The first line of the conflict panel.
+pub fn conflict_heading(writer: &str, updated_at: &str, now: i64) -> String {
+    format!("{writer} changed this note at {}.", time_label(updated_at, now))
+}
+
+/// Height of the window taken by the toolbar, the status bar and the padding of the screen.
+const WINDOW_CHROME: f32 = 120.;
+const MIN_VERSION_HEIGHT: f32 = 80.;
+
+/// Most height one version block of the conflict panel may take: 40% of the pane.
+pub fn version_block_max_height(window_height: f32) -> f32 {
+    ((window_height - WINDOW_CHROME) * 0.4).max(MIN_VERSION_HEIGHT)
+}
+
 // ---- state and requests ---------------------------------------------------------
 
 /// A request to the sidecar whose answer the screen waits for.
@@ -267,15 +350,32 @@ struct Body {
     key: NoteKey,
     /// The `updatedAt` of the note this text was asked for.
     updated_at: String,
+    /// The `updatedAt` of the version the text belongs to; `None` when it is not known yet (for
+    /// instance the user's own text just saved). Differs from `updated_at` while a newer version
+    /// loads.
+    loaded_at: Option<String>,
     text: Option<String>,
     error: Option<String>,
+}
+
+/// The note as an agent or the user outside Metal left it while the editor was open.
+struct Conflict {
+    body: String,
+    updated_at: String,
+    writer: String,
 }
 
 struct Editor {
     key: NoteKey,
     input: Entity<TextareaState>,
+    /// The body the editor started from; the text is unsaved when it differs.
+    base_body: String,
+    /// The `updatedAt` of the version the editor started from; sent as `baseUpdatedAt`.
+    base_updated_at: String,
     saving: bool,
     error: Option<String>,
+    /// Set when the sidecar refused the save because the note changed.
+    conflict: Option<Conflict>,
 }
 
 pub struct State {
@@ -287,6 +387,8 @@ pub struct State {
     selected: Option<NoteKey>,
     body: Option<Body>,
     editor: Option<Editor>,
+    /// A leave that waits for the answer to "Discard your changes?".
+    leave: Option<Leave>,
     pending: HashMap<u64, Call>,
     /// The branch whose removal waits for a yes.
     confirm: Option<String>,
@@ -304,6 +406,7 @@ impl Default for State {
             selected: None,
             body: None,
             editor: None,
+            leave: None,
             pending: HashMap::new(),
             confirm: None,
             errors: HashMap::new(),
@@ -347,13 +450,16 @@ impl AppView {
     pub(super) fn sync_memory_body(&mut self) {
         let Some((key, updated_at)) = self.shown_note() else { return };
         if self.memory.editor.as_ref().is_some_and(|e| e.key != key) {
-            self.memory.editor = None;
+            self.close_editor();
         }
         if self.memory.body.as_ref().is_some_and(|b| b.key == key && b.updated_at == updated_at) {
             return;
         }
         // Keep the old text while the new one loads, so the pane does not flash.
-        let text = self.memory.body.take().filter(|b| b.key == key).and_then(|b| b.text);
+        let (text, loaded_at) = match self.memory.body.take().filter(|b| b.key == key) {
+            Some(b) => (b.text, b.loaded_at),
+            None => (None, None),
+        };
         let command = Command::MemoryRead { scope: key.scope, role: key.role.clone(), path: key.path.clone() };
         let error = match self.request(command) {
             Some(id) => {
@@ -362,42 +468,141 @@ impl AppView {
             }
             None => Some("The sidecar is not running.".to_string()),
         };
-        self.memory.body = Some(Body { key, updated_at, text, error });
+        self.memory.body = Some(Body { key, updated_at, loaded_at, text, error });
+    }
+
+    fn close_editor(&mut self) {
+        self.memory.editor = None;
+        self.memory.leave = None;
+    }
+
+    /// The note the detail pane shows, as a key.
+    fn shown_key(&self) -> Option<NoteKey> {
+        self.shown_note().map(|(key, _)| key)
+    }
+
+    /// Whether an open editor holds text that is not saved.
+    fn editor_unsaved(&self, cx: &App) -> bool {
+        self.memory.editor.as_ref().is_some_and(|e| is_unsaved(e.input.read(cx).value().as_ref(), &e.base_body))
+    }
+
+    /// Carries out a request to close the editor, pick a note or pick a tab, or asks first when
+    /// the editor holds unsaved text.
+    fn request_leave(&mut self, leave: Leave, cx: &mut Context<Self>) {
+        match decide_leave(&leave, self.memory.tab, self.shown_key().as_ref(), self.editor_unsaved(cx)) {
+            Decision::Nothing => {}
+            Decision::Now => self.perform_leave(leave, cx),
+            Decision::Ask => {
+                self.memory.leave = Some(leave);
+                cx.notify();
+            }
+        }
+    }
+
+    fn perform_leave(&mut self, leave: Leave, cx: &mut Context<Self>) {
+        let (tab, selected) = landing(&leave, self.memory.tab, self.memory.selected.take());
+        let to_worktrees = tab == Tab::Worktrees && self.memory.tab != Tab::Worktrees;
+        self.close_editor();
+        self.memory.tab = tab;
+        self.memory.selected = selected;
+        self.sync_memory_body();
+        if to_worktrees {
+            self.refresh_worktrees();
+        }
+        cx.notify();
+    }
+
+    fn discard_changes(&mut self, cx: &mut Context<Self>) {
+        if let Some(leave) = self.memory.leave.take() {
+            self.perform_leave(leave, cx);
+        }
+    }
+
+    fn keep_editing(&mut self, cx: &mut Context<Self>) {
+        self.memory.leave = None;
+        cx.notify();
+    }
+
+    /// Asks the sidecar to look at the worktrees; the answer is null and a change arrives as
+    /// `worktrees.updated`.
+    pub(super) fn memory_opened(&mut self) {
+        if self.memory.tab == Tab::Worktrees {
+            self.refresh_worktrees();
+        }
+    }
+
+    pub(super) fn refresh_worktrees(&mut self) {
+        if self.has_project {
+            self.request(Command::WorktreesRefresh {});
+        }
     }
 
     fn select_note(&mut self, key: NoteKey, cx: &mut Context<Self>) {
-        self.memory.selected = Some(key);
-        self.sync_memory_body();
-        cx.notify();
+        self.request_leave(Leave::Select(key), cx);
     }
 
     fn select_memory_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
-        self.memory.tab = tab;
-        self.sync_memory_body();
-        cx.notify();
+        self.request_leave(Leave::Tab(tab), cx);
     }
 
     fn start_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(body) = self.memory.body.as_ref() else { return };
         let (Some(text), true) = (body.text.clone(), self.memory.editor.is_none()) else { return };
         let key = body.key.clone();
+        let base_updated_at = body.loaded_at.clone().unwrap_or_else(|| body.updated_at.clone());
         let input = cx.new(|cx| TextareaState::new(window, cx));
-        input.update(cx, |state, cx| state.set_value(text, window, cx));
-        self.memory.editor = Some(Editor { key, input, saving: false, error: None });
+        input.update(cx, |state, cx| state.set_value(text.clone(), window, cx));
+        self.memory.leave = None;
+        self.memory.editor = Some(Editor { key, input, base_body: text, base_updated_at, saving: false, error: None, conflict: None });
         cx.notify();
     }
 
     fn cancel_edit(&mut self, cx: &mut Context<Self>) {
-        self.memory.editor = None;
-        cx.notify();
+        self.request_leave(Leave::Close, cx);
     }
 
     fn save_edit(&mut self, cx: &mut Context<Self>) {
+        self.send_write(cx);
+    }
+
+    /// "Overwrite with mine": writes again, based on the version the other writer left, so a third
+    /// change in between is caught as well.
+    fn overwrite_edit(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = self.memory.editor.as_mut().filter(|e| !e.saving) else { return };
+        if let Some(conflict) = editor.conflict.as_ref() {
+            editor.base_updated_at = conflict.updated_at.clone();
+        }
+        self.send_write(cx);
+    }
+
+    /// "Keep theirs": the user's text is dropped and the note is shown as it is now.
+    fn keep_theirs(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = self.memory.editor.as_ref().filter(|e| !e.saving) else { return };
+        let (key, conflict) = (editor.key.clone(), editor.conflict.as_ref().map(|c| (c.body.clone(), c.updated_at.clone())));
+        self.close_editor();
+        if let (Some((text, updated_at)), Some(shown)) = (conflict, self.memory.body.as_mut().filter(|b| b.key == key)) {
+            (shown.text, shown.loaded_at, shown.error) = (Some(text), Some(updated_at), None);
+        }
+        cx.notify();
+    }
+
+    /// "Back to editing": the conflict panel goes, the text and the remembered base stay.
+    fn back_to_editing(&mut self, cx: &mut Context<Self>) {
+        if let Some(editor) = self.memory.editor.as_mut().filter(|e| !e.saving) {
+            editor.conflict = None;
+            editor.error = None;
+        }
+        cx.notify();
+    }
+
+    fn send_write(&mut self, cx: &mut Context<Self>) {
         let Some(editor) = self.memory.editor.as_mut().filter(|e| !e.saving) else { return };
         let (key, body) = (editor.key.clone(), editor.input.read(cx).value().to_string());
+        let base_updated_at = Some(editor.base_updated_at.clone());
         editor.saving = true;
         editor.error = None;
-        let command = Command::MemoryWrite { scope: key.scope, role: key.role.clone(), path: key.path.clone(), body: body.clone() };
+        let command =
+            Command::MemoryWrite { scope: key.scope, role: key.role.clone(), path: key.path.clone(), body: body.clone(), base_updated_at };
         match self.request(command) {
             Some(id) => {
                 self.memory.pending.insert(id, Call::Write { key, body });
@@ -470,22 +675,28 @@ impl AppView {
                 match error {
                     Some(error) => body.error = Some(error),
                     None => match serde_json::from_value::<proto::MemoryBody>(response.result) {
-                        Ok(result) => (body.text, body.error) = (Some(result.body), None),
+                        Ok(result) => (body.text, body.loaded_at, body.error) = (Some(result.body), Some(updated_at), None),
                         Err(_) => body.error = Some("The sidecar answered without the text of the note.".into()),
                     },
                 }
             }
             Call::Write { key, body } => {
                 let Some(editor) = self.memory.editor.as_mut().filter(|e| e.key == key) else { return };
-                match error {
-                    Some(error) => (editor.saving, editor.error) = (false, Some(error)),
-                    None => {
-                        self.memory.editor = None;
-                        // Show the saved text at once; `memory.updated` makes the screen read it again.
-                        if let Some(shown) = self.memory.body.as_mut().filter(|b| b.key == key) {
-                            (shown.text, shown.error) = (Some(body), None);
-                        }
-                    }
+                if let Some(error) = error {
+                    (editor.saving, editor.error) = (false, Some(error));
+                    return;
+                }
+                // An answer that is not a result with a `conflict` field counts as saved.
+                let conflict = serde_json::from_value::<proto::MemoryWriteResult>(response.result).ok().and_then(|r| r.conflict);
+                if let Some(conflict) = conflict {
+                    editor.saving = false;
+                    editor.conflict = Some(Conflict { body: conflict.body, updated_at: conflict.updated_at, writer: conflict.writer });
+                    return;
+                }
+                self.close_editor();
+                // Show the saved text at once; `memory.updated` makes the screen read it again.
+                if let Some(shown) = self.memory.body.as_mut().filter(|b| b.key == key) {
+                    (shown.text, shown.loaded_at, shown.error) = (Some(body), None, None);
                 }
             }
             Call::Merge { branch } | Call::Remove { branch } => {
@@ -513,16 +724,16 @@ impl AppView {
         seg_group(items, cx)
     }
 
-    pub(super) fn render_memory(&self, window_width: f32, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_memory(&self, window_width: f32, window_height: f32, cx: &mut Context<Self>) -> AnyElement {
         let content = match self.memory.tab {
-            Tab::Shared | Tab::Role => self.render_notes(cx),
+            Tab::Shared | Tab::Role => self.render_notes(window_height, cx),
             Tab::Tasks => self.render_tasks(window_width, cx),
             Tab::Worktrees => self.render_worktrees(cx),
         };
         div().id("memory").flex_1().min_w_0().h_full().overflow_y_scroll().p_4().child(content).into_any_element()
     }
 
-    fn render_notes(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_notes(&self, window_height: f32, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let (border, muted, active, hover) = (theme.border, theme.muted_foreground, theme.list_active, theme.list_hover);
         let mono = theme.mono_font_family.clone();
@@ -569,19 +780,22 @@ impl AppView {
                 .child(div().text_color(muted).child(empty_notes_text(tab)))
                 .into_any_element();
         };
-        h_flex().flex_wrap().items_start().gap_4().child(list_card).child(self.render_note_detail(note, now, cx)).into_any_element()
+        h_flex().flex_wrap().items_start().gap_4().child(list_card).child(self.render_note_detail(note, now, window_height, cx)).into_any_element()
     }
 
-    fn render_note_detail(&self, note: &Note, now: i64, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_note_detail(&self, note: &Note, now: i64, window_height: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let (border, muted, danger, fill) = (theme.border, theme.muted_foreground, theme.danger, theme.secondary);
+        let (border, muted, danger, fill, warning) = (theme.border, theme.muted_foreground, theme.danger, theme.secondary, theme.warning);
         let mono = theme.mono_font_family.clone();
         let key = note_key(note);
         let body = self.memory.body.as_ref().filter(|b| b.key == key);
         let editor = self.memory.editor.as_ref().filter(|e| e.key == key);
         let loaded = body.is_some_and(|b| b.text.is_some());
 
+        let in_conflict = editor.is_some_and(|e| e.conflict.is_some());
         let actions = match editor {
+            // The conflict panel has its own buttons.
+            Some(_) if in_conflict => h_flex().gap_2(),
             Some(editor) => h_flex()
                 .gap_2()
                 .child(
@@ -608,8 +822,90 @@ impl AppView {
             ),
         };
 
+        // "Discard your changes to <path>?" above the editor.
+        let discard_row = editor.and(self.memory.leave.as_ref()).map(|_| {
+            h_flex()
+                .flex_wrap()
+                .gap_2()
+                .items_center()
+                .child(div().min_w_0().text_sm().text_color(warning).child(discard_prompt(&display_path(note))))
+                .child(
+                    h_flex()
+                        .flex_none()
+                        .gap_1()
+                        .child(
+                            Button::new("note-discard")
+                                .xsmall()
+                                .danger()
+                                .label("Discard")
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.discard_changes(cx))),
+                        )
+                        .child(
+                            Button::new("note-keep-editing")
+                                .xsmall()
+                                .label("Keep editing")
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.keep_editing(cx))),
+                        ),
+                )
+        });
+        // The note changed under the editor.
+        let notice = editor.filter(|_| !in_conflict).and_then(|e| changed_notice(note, &e.base_updated_at, now));
+
+        let max_block = version_block_max_height(window_height);
+        let version = |id: &'static str, title: &'static str, text: String| {
+            v_flex().gap_1().child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(muted).child(title)).child(
+                div()
+                    .id(id)
+                    .w_full()
+                    .max_h(px(max_block))
+                    .overflow_y_scroll()
+                    .p_3()
+                    .rounded_lg()
+                    .bg(fill)
+                    .text_sm()
+                    .font_family(mono.clone())
+                    .child(text),
+            )
+        };
+
         let text_block = match (editor, body) {
-            (Some(editor), _) => Textarea::new(&editor.input).h(px(300.)).font_family(mono.clone()).into_any_element(),
+            (Some(editor), _) => match editor.conflict.as_ref() {
+                Some(conflict) => v_flex()
+                    .gap_3()
+                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(conflict_heading(&conflict.writer, &conflict.updated_at, now)))
+                    .child(version("conflict-theirs", "Their version", conflict.body.clone()))
+                    .child(version("conflict-mine", "Your version", editor.input.read(cx).value().to_string()))
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                Button::new("conflict-overwrite")
+                                    .small()
+                                    .danger()
+                                    .label("Overwrite with mine")
+                                    .disabled(editor.saving)
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.overwrite_edit(cx))),
+                            )
+                            .child(
+                                Button::new("conflict-theirs")
+                                    .small()
+                                    .label("Keep theirs")
+                                    .disabled(editor.saving)
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.keep_theirs(cx))),
+                            )
+                            .child(
+                                Button::new("conflict-back")
+                                    .small()
+                                    .primary()
+                                    .label("Back to editing")
+                                    .disabled(editor.saving)
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.back_to_editing(cx))),
+                            ),
+                    )
+                    .into_any_element(),
+                None => Textarea::new(&editor.input).h(px(300.)).font_family(mono.clone()).into_any_element(),
+            },
             (None, Some(Body { text: Some(text), .. })) => {
                 div().p_3().rounded_lg().bg(fill).text_sm().font_family(mono.clone()).child(text.clone()).into_any_element()
             }
@@ -631,6 +927,8 @@ impl AppView {
                     .child(div().flex_1())
                     .child(actions),
             )
+            .when_some(discard_row, |col, row| col.child(row))
+            .when_some(notice, |col, text| col.child(div().text_sm().text_color(warning).child(text)))
             .child(text_block)
             .when_some(editor.and_then(|e| e.error.clone()), |col, error| col.child(div().text_xs().text_color(danger).child(error)))
             .child(
@@ -802,7 +1100,7 @@ impl AppView {
 mod tests {
     // Not `super::*`: that would bring GPUI's `test` macro in and shadow the built-in attribute.
     use super::{
-        Tab, access_text, can_merge, can_remove, changes_text, display_path, empty_notes_text, last_writer, list_title, note_key, note_meta,
+        Decision, Leave, Tab, changed_notice, conflict_heading, decide_leave, discard_prompt, is_unsaved, landing, version_block_max_height, access_text, can_merge, can_remove, changes_text, display_path, empty_notes_text, last_writer, list_title, note_key, note_meta,
         notes_in_tab, owner_line, board_columns_per_row, worktree_detail, removal_warning, selected_note, tab_counts, task_columns, time_label, worktree_footer, worktree_state_label,
     };
     use crate::resume_time::parse_iso;
@@ -912,7 +1210,7 @@ mod tests {
         n.readers.clear();
         assert_eq!(note_meta(&n, now()), "You \u{b7} 2 Dec \u{b7} read by 0");
         n.writers.clear();
-        assert_eq!(note_meta(&n, now()), "Unknown writer \u{b7} 14:11 \u{b7} read by 0");
+        assert_eq!(note_meta(&n, now()), "Written outside Metal \u{b7} 14:11 \u{b7} read by 0");
     }
 
     #[test]
@@ -1034,5 +1332,69 @@ mod tests {
         let mut other = worktree(WorktreeState::Unmerged, 1, false);
         other.base = "develop".into();
         assert!(worktree_footer(&[one[0].clone(), other]).contains("into its base;"));
+    }
+
+    fn key(path: &str) -> super::NoteKey {
+        note_key(&note(NoteScope::Shared, None, path, ""))
+    }
+
+    #[test]
+    fn text_is_unsaved_when_it_differs_from_where_the_editor_started() {
+        assert!(!is_unsaved("# A\n", "# A\n"));
+        assert!(is_unsaved("# A\nmore", "# A\n"));
+        assert!(is_unsaved("", "# A\n"));
+        assert!(!is_unsaved("", ""));
+    }
+
+    #[test]
+    fn leaving_asks_only_when_there_is_unsaved_text_and_the_target_is_elsewhere() {
+        let (a, b) = (key("a.md"), key("b.md"));
+        let cancel = Leave::Close;
+        assert_eq!(decide_leave(&cancel, Tab::Shared, Some(&a), true), Decision::Ask);
+        assert_eq!(decide_leave(&cancel, Tab::Shared, Some(&a), false), Decision::Now);
+        assert_eq!(decide_leave(&Leave::Select(b.clone()), Tab::Shared, Some(&a), true), Decision::Ask);
+        assert_eq!(decide_leave(&Leave::Select(b), Tab::Shared, Some(&a), false), Decision::Now);
+        assert_eq!(decide_leave(&Leave::Tab(Tab::Role), Tab::Shared, Some(&a), true), Decision::Ask);
+        assert_eq!(decide_leave(&Leave::Tab(Tab::Worktrees), Tab::Shared, Some(&a), false), Decision::Now);
+        // Picking what is shown already changes nothing, with or without unsaved text.
+        assert_eq!(decide_leave(&Leave::Select(a.clone()), Tab::Shared, Some(&a), true), Decision::Nothing);
+        assert_eq!(decide_leave(&Leave::Tab(Tab::Shared), Tab::Shared, Some(&a), true), Decision::Nothing);
+    }
+
+    #[test]
+    fn discard_performs_the_action_that_was_asked_for() {
+        let (a, b) = (key("a.md"), key("b.md"));
+        assert_eq!(landing(&Leave::Close, Tab::Shared, Some(a.clone())), (Tab::Shared, Some(a.clone())));
+        assert_eq!(landing(&Leave::Select(b.clone()), Tab::Shared, Some(a.clone())), (Tab::Shared, Some(b)));
+        assert_eq!(landing(&Leave::Tab(Tab::Tasks), Tab::Shared, Some(a.clone())), (Tab::Tasks, Some(a)));
+        assert_eq!(discard_prompt("developer/build.md"), "Discard your changes to developer/build.md?");
+    }
+
+    #[test]
+    fn a_note_changed_under_the_editor_names_the_last_writer_and_the_time() {
+        let mut n = note(NoteScope::Shared, None, "a.md", "2026-12-07T14:12:30.000+01:00");
+        n.writers = vec![access("You", "2026-12-02T09:30:00.000+01:00"), access("Developer #2", "2026-12-07T14:12:30.000+01:00")];
+        assert_eq!(changed_notice(&n, "2026-12-07T14:12:30.000+01:00", now()), None);
+        assert_eq!(
+            changed_notice(&n, "2026-12-07T14:11:00.000+01:00", now()).as_deref(),
+            Some("Developer #2 changed this note at 14:12 while you were editing. Saving will ask what to keep.")
+        );
+        n.writers.clear();
+        assert!(changed_notice(&n, "2026-12-02T09:30:00.000+01:00", now()).unwrap().starts_with("Someone outside Metal changed this note at 14:12 "));
+    }
+
+    #[test]
+    fn the_conflict_heading_names_the_writer_and_the_time() {
+        assert_eq!(conflict_heading("Developer #2", "2026-12-07T14:12:30.000+01:00", now()), "Developer #2 changed this note at 14:12.");
+        assert_eq!(
+            conflict_heading("Someone outside Metal", "2026-12-02T09:30:00.000+01:00", now()),
+            "Someone outside Metal changed this note at 2 Dec."
+        );
+    }
+
+    #[test]
+    fn a_version_block_takes_at_most_forty_percent_of_the_pane() {
+        assert_eq!(version_block_max_height(920.), 320.);
+        assert_eq!(version_block_max_height(100.), 80.);
     }
 }

@@ -1,0 +1,1 @@
+{ "id": 24, "method": "memory.write", "params": { "scope": "shared", "role": null, "path": "glossary.md", "body": "# Glossary\n", "baseUpdatedAt": null } }

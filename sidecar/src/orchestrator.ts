@@ -1,7 +1,7 @@
 import { localTime, type Hold, type LimitKey, type LimitLayers, type Limits, type Message, type MessageKind, type Note, type NoteScope, type Task, type TaskStatus, type Worktree } from "./protocol";
 // Owns one project's run: accounts, roles, the agent tree and the approvals inbox.
 import { query } from "@anthropic-ai/claude-agent-sdk";
-import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync, watch, type FSWatcher } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { AgentSession, InputQueue, type AgentHost, type AskTarget, type IncomingQuestion } from "./agent";
@@ -33,7 +33,7 @@ import type { AccountState, AgentEvent, AgentInfo, Approval, ApprovalDecision, E
 import { Router, RouterError, USER, type Outcome, type Party, type Resolution, type RoutedQuestion } from "./router";
 import { loadRoles, type Role } from "./roles";
 import { Store } from "./store";
-import { buildNotes, formatSearch, readNote, scanNotes, scanScope, searchNotes, startMemory, validateRoleName, writeNote, type AccessRow } from "./memory";
+import { buildNotes, formatSearch, memoryRoot, noteConflict, readNote, resolveNote, scanNotes, scanScope, searchNotes, startMemory, validateRoleName, writeNote, type AccessRow, type NoteConflict } from "./memory";
 import { TaskBoard, formatTasks, type Person } from "./tasks";
 import { WorktreeManager, hasCommit } from "./worktree";
 
@@ -120,6 +120,13 @@ export class Orchestrator implements AgentHost {
   private worktreeList: Worktree[] = [];
   private worktreeChain: Promise<unknown> = Promise.resolve();
   private reconciling: Promise<void> = Promise.resolve();
+  private worktreePoll: ReturnType<typeof setInterval> | null = null;
+  private worktreePolling = false;
+  /** The notes last sent to the app (as JSON), so a change on disk that is already known sends nothing. */
+  private notesJson: string | null = null;
+  private notesWatcher: FSWatcher | null = null;
+  private notesDebounce: ReturnType<typeof setTimeout> | null = null;
+  private closed = false;
   private initialCheck: ReturnType<typeof setTimeout> | null = null;
 
   constructor(
@@ -130,6 +137,8 @@ export class Orchestrator implements AgentHost {
       /** Replaces the billing probe of an account (tests). It must set `state.ok`. */
       probe?: (account: Account, state: AccountState) => Promise<void>;
       mcp?: { secrets?: SecretStore; sessions?: McpSessions; timing?: Partial<McpTiming> };
+      /** Milliseconds between worktree polls (default 5000) and the quiet time before a note change is read (default 300). Tests only. */
+      watch?: { worktreePollMs?: number; notesDebounceMs?: number };
     } = {},
   ) {
     this.router = new Router({
@@ -198,7 +207,9 @@ export class Orchestrator implements AgentHost {
       this.emit({ event: "log", level: "error", message: `MCP registry not loaded: ${(e as Error).message}` });
     }
     const snapshot = this.snapshot();
+    this.notesJson = JSON.stringify(snapshot.notes);
     this.emit({ event: "memory.updated", notes: snapshot.notes });
+    this.watchNotes();
     // Worktrees of earlier runs: drop what is gone, remove clean leftovers, then send the list.
     this.reconciling = this.worktrees
       .reconcile()
@@ -347,6 +358,10 @@ export class Orchestrator implements AgentHost {
     for (const t of this.pauseTimers.values()) clearTimeout(t);
     this.pauseTimers.clear();
     if (this.initialCheck) clearTimeout(this.initialCheck);
+    this.closed = true;
+    if (this.worktreePoll) clearInterval(this.worktreePoll);
+    this.worktreePoll = null;
+    this.stopWatchingNotes();
     this.mcp.shutdown();
     this.router.dispose();
     for (const agent of this.agents.values()) if (agent.isOpen) agent.stop("the app is closing");
@@ -765,11 +780,61 @@ export class Orchestrator implements AgentHost {
   }
 
   private emitNotes() {
-    if (this.project) this.emit({ event: "memory.updated", notes: this.notes() });
+    if (!this.project) return;
+    const notes = this.notes();
+    this.notesJson = JSON.stringify(notes);
+    this.emit({ event: "memory.updated", notes });
   }
 
-  private recordAccess(scope: NoteScope, role: string | null, path: string, kind: AccessRow["kind"], who: Person) {
-    this.store?.recordAccess({ scope, role, path, kind, runId: this.store.runId, agentId: who.id, agent: who.name, at: Date.now() });
+  /** Watches the notes folder, so a note made, changed or deleted by hand shows without a restart. */
+  private watchNotes() {
+    if (this.notesWatcher || !this.project) return;
+    const root = memoryRoot(this.project);
+    try {
+      mkdirSync(root, { recursive: true });
+      this.notesWatcher = watch(root, { recursive: true }, () => {
+        if (this.notesDebounce) clearTimeout(this.notesDebounce);
+        this.notesDebounce = setTimeout(() => {
+          this.notesDebounce = null;
+          this.notesChangedOnDisk();
+        }, this.opts.watch?.notesDebounceMs ?? 300);
+      });
+      this.notesWatcher.on("error", (e) => this.emit({ event: "log", level: "warn", message: `notes folder not watched any more: ${(e as Error).message}` }));
+    } catch (e) {
+      this.emit({ event: "log", level: "warn", message: `notes folder not watched: ${(e as Error).message}` });
+    }
+  }
+
+  private stopWatchingNotes() {
+    if (this.notesDebounce) clearTimeout(this.notesDebounce);
+    this.notesDebounce = null;
+    try {
+      this.notesWatcher?.close();
+    } catch {
+      // already closed
+    }
+    this.notesWatcher = null;
+  }
+
+  /** Rebuilds the list and sends it only when it differs from the last one sent. */
+  private notesChangedOnDisk() {
+    if (this.closed || !this.project) return;
+    let notes: Note[];
+    try {
+      notes = this.notes();
+    } catch (e) {
+      this.emit({ event: "log", level: "warn", message: `notes not listed: ${(e as Error).message}` });
+      return;
+    }
+    const json = JSON.stringify(notes);
+    if (json === this.notesJson) return;
+    this.notesJson = json;
+    this.emit({ event: "memory.updated", notes });
+  }
+
+  /** `at` is the file's time for a write, so a later change by hand can be told from it exactly. */
+  private recordAccess(scope: NoteScope, role: string | null, path: string, kind: AccessRow["kind"], who: Person, at = Date.now()) {
+    this.store?.recordAccess({ scope, role, path, kind, runId: this.store.runId, agentId: who.id, agent: who.name, at });
   }
 
   private roleTitle(role: string): string {
@@ -790,8 +855,8 @@ export class Orchestrator implements AgentHost {
 
   memoryWrite(agent: AgentSession, scope: NoteScope, path: string, content: string): string {
     const role = scope === "role" ? agent.role.name : null;
-    writeNote(this.requireProject(), scope, role, path, content);
-    this.recordAccess(scope, role, path, "write", { id: agent.info.id, name: agent.info.name });
+    const mtime = writeNote(this.requireProject(), scope, role, path, content);
+    this.recordAccess(scope, role, path, "write", { id: agent.info.id, name: agent.info.name }, Math.floor(mtime));
     this.logMessage(agent, { id: null, name: this.scopeLabel(scope, role) }, "memory", path);
     this.emitNotes();
     return `Saved ${path} (${content.length} characters).`;
@@ -817,13 +882,33 @@ export class Orchestrator implements AgentHost {
     return { body: readNote(this.requireProject(), scope, this.requestRole(scope, role), path) };
   }
 
-  memoryWriteRequest(scope: NoteScope, role: string | null, path: string, body: string): null {
+  /**
+   * The user saves a note. With a `baseUpdatedAt`, the file on disk must still have that version;
+   * otherwise nothing is written and the answer carries what is there now.
+   */
+  memoryWriteRequest(scope: NoteScope, role: string | null, path: string, body: string, baseUpdatedAt: string | null): { conflict: NoteConflict | null } {
+    const project = this.requireProject();
     const folder = this.requestRole(scope, role);
-    writeNote(this.requireProject(), scope, folder, path, body);
-    this.recordAccess(scope, folder, path, "write", YOU);
+    if (baseUpdatedAt !== null) {
+      resolveNote(project, scope, folder, path); // a bad path is an error, not a conflict
+      const last = this.lastWrite(scope, folder, path);
+      const conflict = noteConflict(project, scope, folder, path, baseUpdatedAt, last);
+      if (conflict) return { conflict };
+    }
+    const mtime = writeNote(project, scope, folder, path, body);
+    this.recordAccess(scope, folder, path, "write", YOU, Math.floor(mtime));
     this.logMessage(null, { id: null, name: this.scopeLabel(scope, folder) }, "memory", path);
     this.emitNotes();
-    return null;
+    return { conflict: null };
+  }
+
+  private lastWrite(scope: NoteScope, role: string | null, path: string): { name: string; at: number } | null {
+    let last: AccessRow | null = null;
+    for (const r of this.store?.allAccess() ?? []) {
+      if (r.kind !== "write" || r.scope !== scope || r.role !== role || r.path !== path) continue;
+      if (!last || r.at >= last.at) last = r;
+    }
+    return last ? { name: last.agent, at: last.at } : null;
   }
 
   /** Adds what the agent should know at the start to its first message: its role's notes and the count of shared notes. */
@@ -977,6 +1062,8 @@ export class Orchestrator implements AgentHost {
     const run = this.worktreeChain.then(async () => {
       if (!this.worktrees || !this.project) return;
       const list = await this.worktrees.list();
+      if (this.closed) return;
+      this.syncWorktreePoll(list.length > 0);
       const json = JSON.stringify(list);
       if (json === this.worktreeJson) return;
       this.worktreeJson = json;
@@ -985,6 +1072,30 @@ export class Orchestrator implements AgentHost {
     });
     this.worktreeChain = run.catch(() => {});
     return run.catch((e) => this.emit({ event: "log", level: "warn", message: `worktrees not listed: ${(e as Error).message}` }));
+  }
+
+  /** Polls while there is at least one worktree in the list; a tick is skipped while the last one still runs. */
+  private syncWorktreePoll(wanted: boolean) {
+    if (!wanted) {
+      if (this.worktreePoll) clearInterval(this.worktreePoll);
+      this.worktreePoll = null;
+      return;
+    }
+    if (this.worktreePoll) return;
+    this.worktreePoll = setInterval(() => {
+      if (this.worktreePolling) return;
+      this.worktreePolling = true;
+      this.refreshWorktrees().finally(() => (this.worktreePolling = false));
+    }, this.opts.watch?.worktreePollMs ?? 5000);
+    this.worktreePoll.unref?.();
+  }
+
+  /** The user asks for the list to be recomputed now (changes made outside the app). Nothing is removed. */
+  async worktreesRefresh(): Promise<null> {
+    this.requireProject();
+    await this.reconciling;
+    await this.refreshWorktrees();
+    return null;
   }
 
   async worktreeMerge(branch: string): Promise<null> {
