@@ -287,6 +287,25 @@ pub fn running_state(step: &StepRun, agents: &[AgentInfo], asking: &[&str]) -> R
     }
 }
 
+/// The step as its card shows it: a running workflow step whose open child runs are all paused
+/// counts as paused itself (its agents work in the children, so none of its own say so). Other
+/// steps are shown as they are.
+pub fn shown_step<'a>(step: &'a StepRun, runs: &[WorkflowRun]) -> std::borrow::Cow<'a, StepRun> {
+    if step.kind == StepKind::Workflow && step.status == StepStatus::Running && !step.paused {
+        let open: Vec<&WorkflowRun> = child_runs(step, runs).into_iter().filter(|r| r.status == RunStatus::Running).collect();
+        if !open.is_empty() && open.iter().all(|r| r.paused) {
+            return std::borrow::Cow::Owned(StepRun { paused: true, ..step.clone() });
+        }
+    }
+    std::borrow::Cow::Borrowed(step)
+}
+
+/// Whether the header of a run shows "Paused" in place of its status: only a run that still runs
+/// can be paused.
+pub fn shows_paused(run: &WorkflowRun) -> bool {
+    run.paused && run.status == RunStatus::Running
+}
+
 /// The state line of a step card.
 ///
 /// A running step follows its agents: one that needs the user (an approval or an open question)
@@ -1554,7 +1573,8 @@ impl AppView {
             .iter()
             .enumerate()
             .map(|(ix, step)| {
-                let look = step_look(step, &self.agents, &asking);
+                let shown = shown_step(step, &self.workflows.runs);
+                let look = step_look(&shown, &self.agents, &asking);
                 let selected = picked.is_some_and(|p| p.id == step.id);
                 let (run_id, step_id) = (run.id.clone(), step.id.clone());
                 v_flex()
@@ -1574,7 +1594,7 @@ impl AppView {
                     .child(div().min_w_0().text_xs().text_color(match look.text {
                         Tone::Plain => cx.theme().foreground,
                         tone => Self::card_color(tone, cx),
-                    }).child(step_state_line(step, &self.agents, &asking)))
+                    }).child(step_state_line(&shown, &self.agents, &asking)))
                     .when_some(step_progress_line(run, step, &self.workflows.runs), |card, text| card.child(div().min_w_0().text_xs().text_color(muted).child(text)))
                     .when_some(step_who(step, &self.agents), |card, who| card.child(div().min_w_0().text_xs().text_color(muted).child(who)))
                     .when_some(step_for_each_line(run, step), |card, text| card.child(div().min_w_0().text_xs().text_color(muted).child(text)))
@@ -1606,11 +1626,12 @@ impl AppView {
                     .items_center()
                     .child(div().min_w_0().text_lg().font_weight(FontWeight::SEMIBOLD).child(run.name.clone()))
                     .child(div().text_sm().text_color(muted).child(format!("Run {}", run.number)))
-                    .child(Self::run_tag(run.status))
-                    .when(run.paused && running, |row| row.child(Tag::warning().outline().small().child("Paused")))
+                    .when(!shows_paused(run), |row| row.child(Self::run_tag(run.status)))
+                    .when(shows_paused(run), |row| row.child(Tag::warning().outline().small().child("Paused")))
                     .child(div().text_sm().text_color(muted).child(run_time_line(run, now)))
                     .child(div().flex_1())
-                    .when(can_add_step(run), |row| {
+                    // The three buttons stay together: they wrap below the title as one group.
+                    .child(h_flex().flex_none().gap_2().when(can_add_step(run), |row| {
                         let run_id = run.id.clone();
                         row.child(
                             Button::new("workflow-add-step")
@@ -1638,7 +1659,7 @@ impl AppView {
                                 .disabled(stopping)
                                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.stop_workflow(run_id.clone(), cx))),
                         )
-                    }),
+                    })),
             )
             .when_some(part_of_line(run, &self.workflows.runs).zip(run.parent_run_id.clone()), |col, (line, parent_id)| {
                 let step_id = run.parent_step_id.clone();
@@ -1721,7 +1742,7 @@ impl AppView {
                             h_flex()
                                 .gap_2()
                                 .items_start()
-                                .child(div().flex_none().text_xs().text_color(muted).child(item.index.to_string()))
+                                .child(div().flex_none().w(px(24.)).text_xs().text_color(muted).child(item.index.to_string()))
                                 .child(div().flex_1().min_w_0().text_sm().child(item.text.clone()))
                                 .child(tag.small().child(item_status_label(item.status)))
                                 .when_some(worker, |row, text| row.child(div().flex_none().text_xs().text_color(muted).child(text))),
@@ -1769,7 +1790,7 @@ impl AppView {
                     .gap_2()
                     .items_center()
                     .child(div().min_w_0().font_weight(FontWeight::SEMIBOLD).child(step.title.clone()))
-                    .child(Self::step_tag(step, &self.agents, &self.asking_ids()))
+                    .child(Self::step_tag(&shown_step(step, &self.workflows.runs), &self.agents, &self.asking_ids()))
                     .child(div().flex_1())
                     .when_some(pause_step_label(run, step), |row, label| {
                         let (run_id, step_id, resume) = (run.id.clone(), step.id.clone(), step.paused);
@@ -2020,7 +2041,7 @@ impl AppView {
             .child(field("Title", Input::new(&form.title).into_any_element()))
             .when_some(role_row, |col, row| col.child(field("Role", row)))
             .when_some(workflow_row, |col, row| col.child(field("Workflow", row)))
-            .child(field(if agent || workflow { "Prompt" } else { "Text shown at the gate" }, Textarea::new(&form.prompt).h(px(60.)).into_any_element()))
+            .child(field(if agent { "Prompt" } else if workflow { "Extra input for the workflow (optional)" } else { "Text shown at the gate" }, Textarea::new(&form.prompt).h(px(60.)).into_any_element()))
             .child(field(
                 "Needs",
                 if needs.is_empty() { empty("This run has no other steps.") } else { tray(needs, cx).into_any_element() },
@@ -2118,7 +2139,7 @@ mod tests {
         def_for_each_text, item_outcome_text, item_status_label, item_tone, items_done, step_items_line, running_state, step_look, RunningState, changes_newest_first, duration_text, gate_title, gates_waiting, groups, library_line, needs_text, picked_step,
         recent_line, run_time_line, running_line, runs_in_text, selected_pick, step_state_line, step_who, upsert_run, waiting_gates, Pick,
         ErrorKey, State, Tone, list_is_stacked, stacked_list_max_height, agent_choices, blank_values, build_edit, can_add_step, can_change_step,
-        can_gate_before, child_run_line, child_runs, def_step_what, item_worker_text, kind_field, part_of_line, step_for_each_line, step_progress_line,
+        can_gate_before, shown_step, shows_paused, child_run_line, child_runs, def_step_what, item_worker_text, kind_field, part_of_line, step_for_each_line, step_progress_line,
         workflow_choices, form_fits, pause_command, pause_run_label, pause_step_label, step_pick_closes_form, need_choices, role_choices, values_of, FormMode, FormValues,
     };
     use crate::resume_time::parse_iso;
@@ -3208,5 +3229,41 @@ mod tests {
         running.status = StepStatus::Running;
         assert_eq!(pause_step_label(&r, &running), Some("Pause step"));
         assert!(!can_change_step(&r, &running));
+    }
+    #[test]
+    fn a_workflow_step_with_only_paused_open_children_shows_as_paused() {
+        let mut runs = parent_and_children();
+        let fix = runs[2].steps[1].clone();
+        // w4 is done, w5 runs and is not paused.
+        assert!(!shown_step(&fix, &runs).paused);
+        assert_eq!(step_state_line(&shown_step(&fix, &runs), &[], &[]), "Running");
+        // Every open child is paused: the done one does not count.
+        runs[0].paused = true;
+        let shown = shown_step(&fix, &runs);
+        assert!(shown.paused);
+        assert_eq!(step_state_line(&shown, &[], &[]), "Paused");
+        assert_eq!((step_look(&shown, &[], &[]).border, step_look(&shown, &[], &[]).text), (Tone::Muted, Tone::Muted));
+        // One open child that is not paused: the step runs.
+        runs[1].status = RunStatus::Running;
+        assert!(!shown_step(&fix, &runs).paused);
+        // No child in the list, a finished step and an agent step are shown as they are.
+        runs[1].status = RunStatus::Done;
+        let mut none = fix.clone();
+        none.child_run_ids.clear();
+        assert!(!shown_step(&none, &runs).paused);
+        let mut done = fix;
+        done.status = StepStatus::Done;
+        assert!(!shown_step(&done, &runs).paused);
+        assert!(!shown_step(&step("a", StepKind::Agent, StepStatus::Running), &runs).paused);
+    }
+
+    #[test]
+    fn a_paused_run_shows_the_paused_tag_in_place_of_its_status() {
+        let mut r = run("w1", 1, RunStatus::Running, "14:00", vec![]);
+        assert!(!shows_paused(&r));
+        r.paused = true;
+        assert!(shows_paused(&r));
+        r.status = RunStatus::Stopped;
+        assert!(!shows_paused(&r));
     }
 }
