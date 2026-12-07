@@ -19,11 +19,13 @@ beforeEach(() => {
   writeFileSync(join(base, "config", "accounts.toml"), `[accounts.me]\nconfig_dir = "${base}"\n`);
   saved = process.env.METAL_CONFIG_DIR;
   process.env.METAL_CONFIG_DIR = join(base, "config");
+  process.env.METAL_REGISTRY_FILE = join(base, "no-builtin-registry.toml"); // keep the repo's built-in registry out
 });
 
 afterEach(() => {
   if (saved === undefined) delete process.env.METAL_CONFIG_DIR;
   else process.env.METAL_CONFIG_DIR = saved;
+  delete process.env.METAL_REGISTRY_FILE;
 });
 
 test("limits.set writes the file, merges, and sends limits.updated", () => {

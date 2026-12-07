@@ -1,9 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import {
   buildSdkServer,
+  builtinRegistryFile,
   holdReason,
   loadRegistry,
   missingRequired,
@@ -107,15 +108,65 @@ describe("registry layering", () => {
     const base = mkdtempSync(join(tmpdir(), "metal-reg-"));
     const root = join(base, "config");
     const project = join(base, "project");
-    expect(loadRegistry(project, root)).toEqual([]);
+    const none = join(base, "no-builtin.toml");
+    expect(loadRegistry(project, root, none)).toEqual([]);
     mkdirSync(join(root, "registry"), { recursive: true });
     mkdirSync(join(project, ".metal"), { recursive: true });
     writeFileSync(join(root, "registry", "mcp.toml"), '[servers.a]\ntype="http"\nurl="https://global/mcp"\n[servers.b]\ntype="stdio"\ncommand="b"\n');
-    expect(loadRegistry(project, root).map((s) => `${s.name}:${s.source}`)).toEqual(["a:global", "b:global"]);
+    expect(loadRegistry(project, root, none).map((s) => `${s.name}:${s.source}`)).toEqual(["a:global", "b:global"]);
     writeFileSync(join(project, ".metal", "mcp.toml"), '[servers.a]\ntype="http"\nurl="https://project/mcp"\n[servers.c]\ntype="stdio"\ncommand="c"\n');
-    const merged = loadRegistry(project, root);
+    const merged = loadRegistry(project, root, none);
     expect(merged.map((s) => `${s.name}:${s.source}`)).toEqual(["a:project", "b:global", "c:project"]);
     expect(merged[0]!.url).toBe("https://project/mcp");
+  });
+});
+
+describe("built-in registry layer", () => {
+  const entry = (name: string, url: string) => `[servers.${name}]\ntype="http"\nurl="${url}"\n`;
+
+  test("the lowest layer; global and project replace a built-in server by name", () => {
+    const base = mkdtempSync(join(tmpdir(), "metal-reg-"));
+    const root = join(base, "config");
+    const project = join(base, "project");
+    const builtin = join(base, "builtin.toml");
+    mkdirSync(join(root, "registry"), { recursive: true });
+    mkdirSync(join(project, ".metal"), { recursive: true });
+    writeFileSync(builtin, entry("a", "https://builtin/a") + entry("b", "https://builtin/b") + entry("c", "https://builtin/c"));
+    const names = (list: ReturnType<typeof loadRegistry>) => list.map((s) => `${s.name}:${s.source}`);
+    expect(names(loadRegistry(project, root, builtin))).toEqual(["a:builtin", "b:builtin", "c:builtin"]);
+    writeFileSync(join(root, "registry", "mcp.toml"), entry("b", "https://global/b") + entry("d", "https://global/d"));
+    expect(names(loadRegistry(project, root, builtin))).toEqual(["a:builtin", "b:global", "c:builtin", "d:global"]);
+    writeFileSync(join(project, ".metal", "mcp.toml"), entry("c", "https://project/c") + entry("b", "https://project/b"));
+    const merged = loadRegistry(project, root, builtin);
+    expect(names(merged)).toEqual(["a:builtin", "b:project", "c:project", "d:global"]);
+    expect(merged.find((s) => s.name === "b")!.url).toBe("https://project/b");
+    expect(merged.find((s) => s.name === "a")!.file).toBe(builtin);
+  });
+
+  test("METAL_REGISTRY_FILE overrides the built-in file; a missing file is an empty layer", () => {
+    const saved = process.env.METAL_REGISTRY_FILE;
+    try {
+      process.env.METAL_REGISTRY_FILE = "/nonexistent/mcp.toml";
+      expect(builtinRegistryFile()).toBe("/nonexistent/mcp.toml");
+      expect(loadRegistry(null, "/nonexistent")).toEqual([]);
+      delete process.env.METAL_REGISTRY_FILE;
+      expect(builtinRegistryFile()).toBe(resolve(import.meta.dir, "..", "..", "registry", "mcp.toml"));
+    } finally {
+      if (saved === undefined) delete process.env.METAL_REGISTRY_FILE;
+      else process.env.METAL_REGISTRY_FILE = saved;
+    }
+  });
+
+  test("the shipped registry/mcp.toml parses and has chrome-devtools, pinned and isolated", () => {
+    const servers = loadRegistry(null, "/nonexistent", resolve(import.meta.dir, "..", "..", "registry", "mcp.toml"));
+    const chrome = servers.find((s) => s.name === "chrome-devtools")!;
+    expect(chrome.source).toBe("builtin");
+    expect(chrome.kind).toBe("stdio");
+    expect(chrome.command).toBe("npx");
+    expect(chrome.args[0]).toBe("-y");
+    expect(chrome.args[1]).toMatch(/^chrome-devtools-mcp@\d+\.\d+\.\d+$/);
+    expect(chrome.args).toContain("--isolated");
+    expect(chrome.auth).toBe("none");
   });
 });
 

@@ -13,7 +13,7 @@ Last updated: 2026-12-07. M2 (thin slice) is done; M3 is in progress.
 | M0 Rust install and GPUI version pin | Done. A blank window titled "Metal" builds and opens |
 | M1 design prototype | Done. Second version (native macOS layout) approved on 2026-12-07 as the first version of the UI |
 | M2 thin slice | Done on 2026-12-07. Acceptance passed through the app on the personal account; one Master turn ran on the work account (Claude Team, no API key) |
-| M3 messaging and guardrails | In progress. Questions, guardrails, the timeline, the settings screen and MCP are done; the seven remaining roles are left |
+| M3 messaging and guardrails | Done on 2026-12-07. Questions, guardrails, the timeline, the settings screen, MCP and all nine roles. The new roles were run through the driver only, not through the window |
 | M4 memory | Not started |
 | M5 workflows | Not started |
 | M6 editors and resume | Not started |
@@ -27,13 +27,14 @@ The repository holds:
 
 ## Next session: start here
 
-State at the end of the fourth session on 2026-12-07: M2 closed; questions, guardrails, the timeline, the settings screen and the MCP slice of M3 done. Typing "continue" means: start the roles slice below. Everything up to here is in the first commit (2026-12-07).
+State at the end of the fifth session on 2026-12-07: M3 closed with the roles slice (see "M3 progress"). Everything is committed (the roles slice is the second commit). Typing "continue" means: start M4 (memory) with the notes and the task board; worktree isolation for the Developer comes with it.
 
-1. **M3 is in progress.** Done: questions, guardrails, timeline, settings and MCP (see "M3 progress"). Next slice:
-   - The seven remaining roles (Leader, Planner, Developer, Reviewer, Tester, WebSearch, WebChrome). WebChrome needs a stdio browser MCP server in the registry (see "Chrome").
+1. **M4 is next.** Notes, role memory, task board, artifacts, worktree isolation (see "Milestones").
    - Working method (user's request, 2026-12-07): design and spec on the main thread, implementation by Sonnet subagents, to save session usage. What worked for the timeline slice: write the new protocol shapes as fixtures first, then one agent for `sidecar/` and one for `crates/` in parallel, then a Haiku agent that drives the real window on a scratch project whose `.metal/roles/` copies set the cheapest model.
 2. Accounts need no file: without `~/.config/metal/accounts.toml` the sidecar uses `~/.claude` as "personal" and `~/.claude-work` as "work". A project picks one with `account = "work"` in `.metal/project.toml`.
 3. **Known gaps, in order:**
+   - Roles: Planner and Reviewer have never run. The prompt changes made after the live runs (one plain command per Bash call for Developer and Tester, no re-check of a clear result for Master, no dictated shell commands for Leader) were not run again. The allow lists cover cargo, bun, npm, go and pytest only; a Python project without pytest asks for every `python3` call. Developer writes in the shared folder until M4 brings worktrees.
+   - The Registry screen does not show where a server comes from, so the built-in `chrome-devtools` appears without explanation; add a "Built-in" source label to the detail pane.
    - Closed runs in the tree: two stopped Masters are both named "Master" and differ only by their children; add the start time or the first message. The chevron is small. Newest-first order inside a group was built after the last look at the window.
    - Agents from earlier runs are not listed when the app starts again (resume belongs to M6).
    - Clipping of long inline code in Activity rows and truncation of a long Tools line were built but no run produced text long enough to show them.
@@ -110,6 +111,14 @@ Checks: `cargo build -p metal-app`, `cargo test -p metal-app -p metal-protocol`,
   - Pre-flight: a required server must be `connected` for the agent's account (stored state younger than 5 minutes, else a fresh check). Otherwise the agent is created with status `held` and one `Hold` per server (`holds.updated`); it holds no slot, and goes on through the pause and concurrency gate when the server connects. A Master can be held too.
   - App: `view/registry.rs` (table per account, detail pane, Connect, masked secret fields, Sign out, Test connection, Reconnect running agents, empty state), hold cards in the Inbox and in the agent's detail, status "held", sidebar group "Configure" with Registry and Settings.
   - Verified through the driver and in the window (scratch project, cheapest model, local fake OAuth server, real Keychain): `needs_login` and `not_set_up` at start; a secret saved from the masked field gives `connected`; an Explorer whose role requires the server is held with an Inbox card; Connect releases it, it runs and Master gets the result; Sign out returns both states. No Keychain entry was left.
+
+- Roles, done on 2026-12-07.
+  - All nine roles are in `roles/`. Spawn rights as planned: Master starts Leader, Explorer, Planner, WebSearch, WebChrome; Leader starts Explorer, Planner, Developer, Reviewer, Tester, WebSearch; the others start nothing.
+  - Models (my choice, change per project in `.metal/roles/`): Master, Planner and Reviewer on Opus; Leader, Developer, Tester and WebChrome on Sonnet; Explorer and WebSearch on Haiku. Only Developer has Edit and Write. All roles use `isolation: shared` or `none`.
+  - Each role has a `description` in its frontmatter. It is in `RoleSummary` and the `spawn_agent` tool lists every role the agent may start as `name: description`, so a spawner can choose.
+  - Built-in registry layer: `registry/mcp.toml` in the repository (or `METAL_REGISTRY_FILE`), below the global and the project file; `source` is `builtin`. It holds `chrome-devtools`: `npx -y chrome-devtools-mcp@1.15.0 --isolated --no-usage-statistics` (a temporary browser profile with no sign-ins). WebChrome requires it and pre-approves `mcp__chrome-devtools__*`.
+  - Bash rules never match a command with `&&`, `;`, a pipe, a redirect or `$(...)` (`permissions.ts`), so such commands always go to the Inbox.
+  - Verified through the driver, every role on Haiku, scratch project: Master to Leader to Developer and Tester added a function and the result came back up (9 approvals, all for compound or `python3` commands); WebChrome connected with no hold and no approval, read example.com and left no Chrome process; WebSearch answered with a link.
 
 ## Decisions from the survey
 

@@ -100,6 +100,31 @@
           "missingSecrets": []
         }
       ]
+    },
+    {
+      "name": "chrome-devtools",
+      "source": "builtin",
+      "kind": "stdio",
+      "address": "npx -y chrome-devtools-mcp@1.15.0 --isolated",
+      "auth": "none",
+      "secretKeys": [],
+      "tools": [],
+      "usedBy": [
+        {
+          "role": "webchrome",
+          "title": "Webchrome",
+          "optional": false
+        }
+      ],
+      "connections": [
+        {
+          "account": "personal",
+          "state": "unknown",
+          "detail": null,
+          "checkedAt": null,
+          "missingSecrets": []
+        }
+      ]
     }
   ]
 }

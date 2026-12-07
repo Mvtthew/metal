@@ -48,6 +48,8 @@ export interface AgentHost {
   rulesFor(role: Role): readonly string[];
   /** Starts a child and returns it; the caller waits for `child.finished`. */
   spawnChild(parent: AgentSession, roleName: string, task: string): Promise<AgentSession>;
+  /** The description of a role from the role map; "" when it has none or the role is unknown. */
+  roleDescription(roleName: string): string;
   childrenOf(agent: AgentSession): AgentInfo[];
   /** One of the agents `parent` started, by display name. */
   childByName(parent: AgentSession, name: string): AgentSession | undefined;
@@ -382,6 +384,17 @@ export class AgentSession {
     return lines.filter((l) => l !== "").join("\n");
   }
 
+  /** One line per spawnable role: "name: description", or the name alone without a description. */
+  private spawnableRoles(): string {
+    if (!this.role.canSpawn.length) return "none";
+    return this.role.canSpawn
+      .map((name) => {
+        const d = this.host.roleDescription(name);
+        return d ? `${name}: ${d}` : name;
+      })
+      .join("\n");
+  }
+
   private metalServer() {
     // The CLI runs calls to a tool one after another unless the tool is marked read-only. A call
     // that waits for a child must not hold up the next one, or agents could never run side by side.
@@ -393,7 +406,7 @@ export class AgentSession {
       tools.push(
         tool(
           "spawn_agent",
-          `Start another agent and wait for its result. If the agent asks you a question before it has finished, this returns early with the question; answer it with reply and call wait_agent. Roles you may start: ${this.role.canSpawn.join(", ") || "none"}. The agent has no context beyond the task you write. To run several agents side by side, call this tool several times in one message.`,
+          `Start another agent and wait for its result. If the agent asks you a question before it has finished, this returns early with the question; answer it with reply and call wait_agent. Roles you may start:\n${this.spawnableRoles()}\nThe agent has no context beyond the task you write. To run several agents side by side, call this tool several times in one message.`,
           { role: z.string().describe("Role name"), task: z.string().describe("Complete, self-contained task description") },
           async (args) => {
             try {

@@ -1,6 +1,7 @@
 ---
 name: explorer
 title: Explorer
+description: Finds and reads code in the project and reports facts with file paths and line numbers. Changes nothing. Cheap and fast.
 model: claude-haiku-5-5
 effort: low
 account: inherit

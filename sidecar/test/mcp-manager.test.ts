@@ -53,6 +53,7 @@ beforeEach(() => {
   writeFileSync(join(base, "config", "registry", "mcp.toml"), REGISTRY);
   saved = process.env.METAL_CONFIG_DIR;
   process.env.METAL_CONFIG_DIR = join(base, "config");
+  process.env.METAL_REGISTRY_FILE = join(base, "no-builtin-registry.toml"); // keep the repo's built-in registry out
   sessions = new FakeSessions();
   secrets = new MemorySecretStore();
   changes = 0;
@@ -75,6 +76,7 @@ afterEach(() => {
   manager.shutdown();
   if (saved === undefined) delete process.env.METAL_CONFIG_DIR;
   else process.env.METAL_CONFIG_DIR = saved;
+  delete process.env.METAL_REGISTRY_FILE;
 });
 
 test("the list shows the registry with usedBy and unknown states", () => {

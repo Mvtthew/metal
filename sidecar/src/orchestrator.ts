@@ -196,7 +196,7 @@ export class Orchestrator implements AgentHost {
       questions: this.router.all().filter((q) => q.targetId === USER.id).map(toWireQuestion),
       accounts: [...this.accountState.values()].map((a) => ({ ...a })),
       roles: [...this.roles.values()].map(
-        (r): RoleSummary => ({ name: r.name, title: r.title, model: r.model, effort: r.effort, account: r.account, source: r.source, canSpawn: r.canSpawn }),
+        (r): RoleSummary => ({ name: r.name, title: r.title, model: r.model, effort: r.effort, account: r.account, source: r.source, canSpawn: r.canSpawn, description: r.description }),
       ),
       limits: { ...this.limits, maxConcurrentByAccount: { ...this.limits.maxConcurrentByAccount } },
       limitLayers: structuredClone(this.limitLayers),
@@ -320,6 +320,10 @@ export class Orchestrator implements AgentHost {
   }
 
   // ---- AgentHost -----------------------------------------------------------
+
+  roleDescription(roleName: string): string {
+    return this.roles.get(roleName)?.description ?? "";
+  }
 
   agentChanged(agent: AgentInfo) {
     this.store?.saveAgent(agent);

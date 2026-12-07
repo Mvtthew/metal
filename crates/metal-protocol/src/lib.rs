@@ -183,6 +183,9 @@ pub struct RoleSummary {
     pub account: String,
     pub source: String,
     pub can_spawn: Vec<String>,
+    /// What the role is for; empty when it has none.
+    #[serde(default)]
+    pub description: String,
 }
 
 /// The limits the sidecar enforces on spawning and running agents.
@@ -310,6 +313,8 @@ pub struct McpConnection {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum McpSource {
+    /// Ships with Metal (the repo's `registry/mcp.toml`); the global or project file can override it.
+    Builtin,
     Global,
     Project,
 }
@@ -653,6 +658,25 @@ mod tests {
         assert_eq!((snapshot.holds[0].server.as_str(), snapshot.holds[0].account.as_str()), ("github", "work"));
     }
 
+    #[test]
+    fn mcp_builtin_source_and_role_description() {
+        let server: McpServer = serde_json::from_str(
+            r#"{"name":"docs","source":"builtin","kind":"http","address":"https://example.com","auth":"none","secretKeys":[],"tools":[],"usedBy":[],"connections":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(server.source, McpSource::Builtin);
+        let with: RoleSummary = serde_json::from_str(
+            r#"{"name":"dev","title":"Developer","model":"m","effort":null,"account":"work","source":"global","canSpawn":[],"description":"Writes code"}"#,
+        )
+        .unwrap();
+        assert_eq!(with.description, "Writes code");
+        let without: RoleSummary = serde_json::from_str(
+            r#"{"name":"dev","title":"Developer","model":"m","effort":null,"account":"work","source":"global","canSpawn":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(without.description, "");
+    }
+
     fn by_name(wanted: &str) -> String {
         fixtures().into_iter().find(|(n, _)| n == wanted).unwrap_or_else(|| panic!("missing fixture {wanted}")).1
     }
@@ -662,7 +686,8 @@ mod tests {
         let Ok(Incoming::Event(Event::McpUpdated { servers })) = parse_line(&by_name("event.mcp_updated.json")) else {
             panic!("not mcp.updated");
         };
-        assert_eq!(servers.len(), 3);
+        assert_eq!(servers.len(), 4);
+        assert_eq!((servers[3].name.as_str(), servers[3].source), ("chrome-devtools", McpSource::Builtin));
         assert_eq!(servers[0].connections[0].checked_at.as_deref(), Some("2026-12-07T14:10:00.000+01:00"));
         assert_eq!(servers[0].connections[0].detail, None);
         assert_eq!(servers[2].connections[0].detail.as_deref(), Some("Command not found (ENOENT)."));

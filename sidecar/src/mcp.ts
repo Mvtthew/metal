@@ -1,19 +1,22 @@
 // The MCP server registry and the pure decisions around it.
-// Files: <configRoot>/registry/mcp.toml (global), overridden by server name by <project>/.metal/mcp.toml.
+// Layers, later wins by server name: built-in (repo registry/mcp.toml), global (<configRoot>/registry/mcp.toml),
+// project (<project>/.metal/mcp.toml).
 // Secrets are never in these files; they come from the Keychain (secrets.ts) per account.
 import type { McpServerConfig } from "@anthropic-ai/claude-agent-sdk";
 import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { z } from "zod";
 import { configRoot, isBillingVariable } from "./env";
 import type { McpConnState } from "./protocol";
 import { secretAccount, type SecretStore } from "./secrets";
 
+export type RegistrySource = "builtin" | "global" | "project";
+
 export type McpAuth = "none" | "browser" | "token" | "secret";
 
 export interface RegistryServer {
   name: string;
-  source: "global" | "project";
+  source: RegistrySource;
   kind: "http" | "sse" | "stdio";
   url: string | null;
   command: string | null;
@@ -59,7 +62,7 @@ function checkEnvName(file: string, where: string, name: string) {
 }
 
 /** Parses one registry file. Unknown keys and inconsistent entries are errors that name the file. */
-export function parseRegistry(text: string, file: string, source: "global" | "project"): RegistryServer[] {
+export function parseRegistry(text: string, file: string, source: RegistrySource): RegistryServer[] {
   let raw: unknown;
   try {
     raw = Bun.TOML.parse(text);
@@ -134,6 +137,11 @@ export function parseRegistry(text: string, file: string, source: "global" | "pr
   return out;
 }
 
+/** The registry that ships with Metal: registry/mcp.toml at the repo root. */
+export function builtinRegistryFile(): string {
+  return process.env.METAL_REGISTRY_FILE ?? resolve(import.meta.dir, "..", "..", "registry", "mcp.toml");
+}
+
 export function globalRegistryFile(root = configRoot()): string {
   return join(root, "registry", "mcp.toml");
 }
@@ -142,13 +150,14 @@ export function projectRegistryFile(projectDir: string): string {
   return join(projectDir, ".metal", "mcp.toml");
 }
 
-function readRegistryFile(file: string, source: "global" | "project"): RegistryServer[] {
+function readRegistryFile(file: string, source: RegistrySource): RegistryServer[] {
   return existsSync(file) ? parseRegistry(readFileSync(file, "utf8"), file, source) : [];
 }
 
-/** Both files, the project one replacing a global server of the same name. Missing files are an empty registry. */
-export function loadRegistry(projectDir: string | null, root = configRoot()): RegistryServer[] {
+/** The three layers, a later one replacing a server of the same name. Missing files are an empty layer. */
+export function loadRegistry(projectDir: string | null, root = configRoot(), builtinFile = builtinRegistryFile()): RegistryServer[] {
   const byName = new Map<string, RegistryServer>();
+  for (const s of readRegistryFile(builtinFile, "builtin")) byName.set(s.name, s);
   for (const s of readRegistryFile(globalRegistryFile(root), "global")) byName.set(s.name, s);
   if (projectDir) for (const s of readRegistryFile(projectRegistryFile(projectDir), "project")) byName.set(s.name, s);
   return [...byName.values()];

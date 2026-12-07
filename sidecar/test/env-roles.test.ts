@@ -52,6 +52,34 @@ describe("roles", () => {
   const role = (name: string, extra = "") =>
     `---\nname: ${name}\nmodel: claude-haiku-5-5\n${extra}---\nPrompt for ${name}.\n`;
 
+  test("all nine built-in roles load with their spawn rights and a description", () => {
+    const roles = loadRoles(null, { global: "/nonexistent" });
+    const spawns: Record<string, string[]> = {
+      master: ["leader", "explorer", "planner", "websearch", "webchrome"],
+      leader: ["explorer", "planner", "developer", "reviewer", "tester", "websearch"],
+      explorer: [],
+      planner: [],
+      developer: [],
+      reviewer: [],
+      tester: [],
+      websearch: [],
+      webchrome: [],
+    };
+    expect([...roles.keys()].sort()).toEqual(Object.keys(spawns).sort());
+    for (const [name, can] of Object.entries(spawns)) {
+      const r = roles.get(name)!;
+      expect(r.source).toBe("builtin");
+      expect([...r.canSpawn].sort()).toEqual([...can].sort());
+      expect(r.description.length).toBeGreaterThan(0);
+    }
+    expect(roles.get("webchrome")!.mcpServers).toEqual([{ name: "chrome-devtools", optional: false }]);
+  });
+
+  test("description defaults to an empty string and is trimmed", () => {
+    expect(parseRole(role("a"), "a.md", "project").description).toBe("");
+    expect(parseRole(role("a", 'description: "  Does a thing.  "\n'), "a.md", "project").description).toBe("Does a thing.");
+  });
+
   test("the built-in roles load and reference each other correctly", () => {
     const roles = loadRoles(null, { global: "/nonexistent" });
     expect(roles.has("master")).toBe(true);

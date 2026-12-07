@@ -1,0 +1,7 @@
+# Built-in MCP servers, the lowest registry layer. The global file (~/.config/metal/registry/mcp.toml)
+# and the project file (.metal/mcp.toml) replace a server of the same name.
+
+[servers.chrome-devtools]
+type = "stdio"
+command = "npx"
+args = ["-y", "chrome-devtools-mcp@1.15.0", "--isolated", "--no-usage-statistics"]

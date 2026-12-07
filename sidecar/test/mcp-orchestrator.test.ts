@@ -41,6 +41,7 @@ beforeEach(() => {
   writeFileSync(join(roles, "master.md"), master);
   saved = process.env.METAL_CONFIG_DIR;
   process.env.METAL_CONFIG_DIR = join(base, "config");
+  process.env.METAL_REGISTRY_FILE = join(base, "no-builtin-registry.toml"); // keep the repo's built-in registry out
   sessions = new FakeSessions();
   sessions.needsAuth.add("github");
   secrets = new MemorySecretStore();
@@ -65,6 +66,7 @@ afterEach(() => {
   for (const s of spies.splice(0)) s.mockRestore();
   if (saved === undefined) delete process.env.METAL_CONFIG_DIR;
   else process.env.METAL_CONFIG_DIR = saved;
+  delete process.env.METAL_REGISTRY_FILE;
 });
 
 const parent = () =>

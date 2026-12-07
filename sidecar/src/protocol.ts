@@ -122,6 +122,8 @@ export const RoleSummary = z.object({
   account: z.string(),
   source: z.enum(["builtin", "global", "project"]),
   canSpawn: z.array(z.string()),
+  /** What the role is for; "" when the role file has none. */
+  description: z.string(),
 });
 export type RoleSummary = z.infer<typeof RoleSummary>;
 
@@ -192,10 +194,10 @@ export const McpConnection = z.object({
 });
 export type McpConnection = z.infer<typeof McpConnection>;
 
-/** A server from the registry (~/.config/metal/registry/mcp.toml, overridden by .metal/mcp.toml). */
+/** A server from the registry: built-in (repo registry/mcp.toml), overridden by ~/.config/metal/registry/mcp.toml, then by .metal/mcp.toml. */
 export const McpServer = z.object({
   name: z.string(),
-  source: z.enum(["global", "project"]),
+  source: z.enum(["builtin", "global", "project"]),
   kind: z.enum(["http", "sse", "stdio"]),
   /** The URL, or the command with its arguments. */
   address: z.string(),

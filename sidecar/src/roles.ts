@@ -11,6 +11,8 @@ const Frontmatter = z
   .object({
     name: z.string().regex(/^[a-z][a-z0-9-]*$/),
     title: z.string().optional(),
+    /** One or two sentences on what the role is for; shown to agents that may start it. */
+    description: z.string().default(""),
     model: z.string(),
     effort: z.enum(["low", "medium", "high", "xhigh", "max"]).optional(),
     account: z.string().default("inherit"),
@@ -32,6 +34,7 @@ export type RoleSource = "builtin" | "global" | "project";
 export interface Role {
   name: string;
   title: string;
+  description: string;
   model: string;
   effort: "low" | "medium" | "high" | "xhigh" | "max" | null;
   account: string;
@@ -66,6 +69,7 @@ export function parseRole(text: string, file: string, source: RoleSource): Role 
   return {
     name: f.name,
     title: f.title ?? f.name[0]!.toUpperCase() + f.name.slice(1),
+    description: f.description.trim(),
     model: f.model,
     effort: f.effort ?? null,
     account: f.account,
