@@ -319,6 +319,7 @@ impl AppView {
         self.limits = snapshot.limits;
         self.limit_layers = snapshot.limit_layers;
         self.apply_memory_snapshot(snapshot.notes, snapshot.tasks, snapshot.artifacts, snapshot.worktrees);
+        self.workflows.set_roles(snapshot.roles);
         self.workflows.apply_snapshot(snapshot.workflows, snapshot.workflow_runs);
         self.timeline_scroll.scroll_to_bottom();
     }

@@ -1220,3 +1220,252 @@ test("workflow_run waiting for approval resolves when the user approves or rejec
   expect(o.snapshot().approvals.map((a) => a.status)).toEqual(["allowed", "cancelled"]);
   expect(o.snapshot().workflowRuns).toHaveLength(1);
 });
+
+// ---- editing steps that have not started ----------------------------------------
+
+const form = (over: Record<string, unknown> = {}) => ({ id: null, title: "Extra", kind: "agent" as const, role: "checker", prompt: "Do the extra thing.", needs: [] as string[], inWorktreeOf: null, forEach: null, ...over });
+const edit = (e: Parameters<Orchestrator["workflowEditRequest"]>[1], runId = "w1") => o.workflowEditRequest(runId, e);
+const ids = () => run().steps.map((s) => s.id);
+const lastChange = () => run().changes[run().changes.length - 1]!.text;
+
+test("edit add: a step with no needs starts at once, with a slug id, a change line, and is stored", async () => {
+  projectFile("feature", FEATURE);
+  await open();
+  await o.workflowStartRequest("feature", "Task.");
+  await agentOf("explore");
+  expect(edit({ op: "add", step: form({ title: "Check the docs!" }) })).toEqual({ stepId: "check-the-docs" });
+  expect(ids()).toEqual(["explore", "approve", "build", "check-the-docs"]);
+  expect(lastChange()).toBe("Check the docs! started");
+  expect(run().changes.map((c) => c.text)).toContain("You added step Check the docs!");
+  const extra = await agentOf("check-the-docs");
+  expect(started1("Checker #2")!.message).toBe("Do the extra thing.\n\n## Input for this run\nTask.");
+  expect(step("check-the-docs")).toMatchObject({ status: "running", title: "Check the docs!", role: "checker", forEach: null, items: null });
+  // The same title again gets a free id; a given id must be unused.
+  expect(edit({ op: "add", step: form({ title: "Check the docs!", needs: ["build"] }) })).toEqual({ stepId: "check-the-docs-2" });
+  expect(() => edit({ op: "add", step: form({ id: "build" }) })).toThrow('The id "build" is already used by another step.');
+  expect(() => edit({ op: "add", step: form({ title: "  " }) })).toThrow("A step needs a title.");
+});
+
+test("edit add: a step after a pending one waits; a finished step may be named in needs; the run does not end before it", async () => {
+  projectFile("feature", FEATURE);
+  await open();
+  await o.workflowStartRequest("feature", "");
+  const explorer = await agentOf("explore");
+  await end(explorer, "done", "mapped");
+  expect(step("approve").status).toBe("gate");
+  expect(edit({ op: "add", step: form({ title: "Docs", needs: ["explore"] }) })).toEqual({ stepId: "docs" }); // explore is done: starts at once
+  expect(step("docs").status).toBe("running");
+  expect(edit({ op: "add", step: form({ title: "Ship", needs: ["build", "docs"] }) })).toEqual({ stepId: "ship" });
+  expect(step("ship")).toMatchObject({ status: "pending", needs: ["build", "docs"] });
+  o.workflowGateRequest("w1", "approve", true, null);
+  await end(await agentOf("build"));
+  await end(await agentOf("docs"));
+  expect(step("ship").status).toBe("running");
+  expect(run().status).toBe("running");
+  await end(await agentOf("ship"));
+  expect(run().status).toBe("done");
+  const stored = new Store(project);
+  expect(stored.loadWorkflowRun("w1")!.run.steps.map((s) => s.id)).toEqual(["explore", "approve", "build", "docs", "ship"]);
+  stored.close();
+});
+
+test("edit add: a step that needs a failed step is skipped", async () => {
+  projectFile("feature", FEATURE);
+  await open();
+  await o.workflowStartRequest("feature", "");
+  await end(await agentOf("explore"), "error");
+  expect(step("explore").status).toBe("failed");
+  expect(run().status).toBe("failed");
+  expect(() => edit({ op: "add", step: form({ needs: ["explore"] }) })).toThrow("Run w1 is over.");
+});
+
+test("edit add: a new step below a broken chain is skipped like any other", async () => {
+  projectFile(
+    "two",
+    `steps:
+  - {id: a, title: A, role: checker, prompt: a}
+  - {id: b, title: B, role: checker, prompt: b}
+  - {id: c, title: C, role: checker, prompt: c, needs: [b]}
+`,
+  );
+  await open();
+  await o.workflowStartRequest("two", "");
+  await end(await agentOf("b"), "error");
+  expect(run().status).toBe("running"); // a still runs
+  edit({ op: "add", step: form({ title: "After B", needs: ["b"] }) });
+  expect(step("after-b")).toMatchObject({ status: "skipped", note: "B failed" });
+});
+
+test("edit update: a pending step's prompt, role and needs change and its agent gets the new prompt", async () => {
+  projectFile("feature", FEATURE);
+  await open();
+  await o.workflowStartRequest("feature", "Task.");
+  await end(await agentOf("explore"), "done", "mapped");
+  o.workflowGateRequest("w1", "approve", true, null);
+  // Build already started. Add one that waits, then change it.
+  edit({ op: "add", step: form({ title: "Later", needs: ["build"] }) });
+  expect(edit({ op: "update", stepId: "later", step: form({ id: "ignored", title: "Later still", role: "other", prompt: "New words.", needs: ["build"] }) })).toEqual({ stepId: "later" });
+  expect(ids()).toEqual(["explore", "approve", "build", "later"]);
+  expect(step("later")).toMatchObject({ title: "Later still", role: "other", prompt: "New words.", status: "pending" });
+  expect(lastChange()).toBe("You changed step Later still");
+  await end(await agentOf("build"));
+  await agentOf("later");
+  expect(started1("Other #1")!.message).toContain("New words.");
+  expect(started1("Other #1")!.message).not.toContain("Do the extra thing.");
+});
+
+test("edit update: refused on a started step, on a changed kind, and when the result would be invalid", async () => {
+  projectFile("feature", FEATURE);
+  await open();
+  await o.workflowStartRequest("feature", "");
+  await agentOf("explore");
+  expect(() => edit({ op: "update", stepId: "explore", step: form({ title: "Explore", prompt: "x" }) })).toThrow("Explore has already started.");
+  expect(() => edit({ op: "update", stepId: "approve", step: form({ title: "Approve plan" }) })).toThrow("Approve plan is an approval gate; its kind cannot change.");
+  expect(() => edit({ op: "update", stepId: "build", step: form({ title: "Build", kind: "gate", role: null, needs: ["approve"] }) })).toThrow("Build is an agent step; its kind cannot change.");
+  expect(() => edit({ op: "update", stepId: "build", step: form({ title: "Build", needs: ["nope"] }) })).toThrow('Build: no step named "nope"');
+  expect(() => edit({ op: "update", stepId: "build", step: form({ title: "Build", role: "wizard" }) })).toThrow('Build: there is no role "wizard"');
+  expect(() => edit({ op: "update", stepId: "build", step: form({ title: "Build", prompt: "  " }) })).toThrow("Build: an agent step needs a prompt");
+  expect(() => edit({ op: "update", stepId: "build", step: form({ title: " " }) })).toThrow("A step needs a title.");
+  expect(() => edit({ op: "update", stepId: "ghost", step: form() })).toThrow('This run has no step "ghost".');
+  expect(step("build")).toMatchObject({ title: "Build", prompt: "Implement the task.", needs: ["approve"] });
+});
+
+test("edit gate_before: the gate takes the step's needs and holds the step until it is approved", async () => {
+  projectFile("feature", FEATURE);
+  await open();
+  await o.workflowStartRequest("feature", "");
+  await end(await agentOf("explore"), "done", "mapped");
+  expect(edit({ op: "gate_before", stepId: "build" })).toEqual({ stepId: "approve-before-build" });
+  expect(ids()).toEqual(["explore", "approve", "approve-before-build", "build"]);
+  expect(step("approve-before-build")).toMatchObject({ title: "Approve before Build", kind: "gate", prompt: "", needs: ["approve"], role: null, status: "pending" });
+  expect(step("build").needs).toEqual(["approve-before-build"]);
+  expect(lastChange()).toBe("You added an approval gate before Build");
+  o.workflowGateRequest("w1", "approve", true, null);
+  expect(step("approve-before-build").status).toBe("gate"); // opens: its need is done
+  expect(step("build").status).toBe("pending");
+  expect(o.snapshot().agents.filter((a) => a.workflowStep === "build")).toHaveLength(0);
+  o.workflowGateRequest("w1", "approve-before-build", true, null);
+  await agentOf("build");
+  expect(step("build").status).toBe("running");
+  expect(() => edit({ op: "gate_before", stepId: "build" })).toThrow("Build has already started.");
+});
+
+test("edit gate_before on a step whose needs are all done: the gate opens at once", async () => {
+  projectFile("feature", FEATURE);
+  await open();
+  await o.workflowStartRequest("feature", "");
+  expect(edit({ op: "gate_before", stepId: "approve" })).toEqual({ stepId: "approve-before-approve-plan" });
+  expect(step("approve-before-approve-plan")).toMatchObject({ needs: ["explore"], status: "pending" });
+  await end(await agentOf("explore"));
+  expect(step("approve-before-approve-plan").status).toBe("gate");
+});
+
+test("edit gate_before keeps the for_each source in the step's needs", async () => {
+  projectFile("each", EACH);
+  await open();
+  await o.workflowStartRequest("each", "");
+  await agentOf("find");
+  edit({ op: "gate_before", stepId: "fix" });
+  expect(step("fix")).toMatchObject({ forEach: "find", needs: ["find", "approve-before-fix-one-file"] });
+  expect(step("approve-before-fix-one-file").needs).toEqual(["find"]);
+});
+
+test("edit remove: what needed the step gets its needs, without duplicates", async () => {
+  projectFile(
+    "chain",
+    `steps:
+  - {id: a, title: A, role: checker, prompt: a}
+  - {id: b, title: B, role: checker, prompt: b, needs: [a]}
+  - {id: c, title: C, role: checker, prompt: c, needs: [a, b]}
+  - {id: d, title: D, role: checker, prompt: d, needs: [b]}
+`,
+  );
+  await open();
+  await o.workflowStartRequest("chain", "");
+  await agentOf("a");
+  expect(edit({ op: "remove", stepId: "b" })).toEqual({ stepId: "b" });
+  expect(ids()).toEqual(["a", "c", "d"]);
+  expect(step("c").needs).toEqual(["a"]);
+  expect(step("d").needs).toEqual(["a"]);
+  expect(lastChange()).toBe("You removed step B");
+  expect(() => edit({ op: "remove", stepId: "a" })).toThrow("A has already started.");
+  await end(await agentOf("a"));
+  await end(await agentOf("c"));
+  await end(await agentOf("d"));
+  expect(run().status).toBe("done");
+});
+
+test("edit remove: refused for a for_each source and for a worktree owner", async () => {
+  projectFile(
+    "held",
+    `steps:
+  - {id: ok, title: Ok, gate: approval}
+  - {id: find, title: Find, role: checker, prompt: list, needs: [ok]}
+  - {id: fix, title: Fix, role: checker, prompt: fix, needs: [find], for_each: find}
+  - {id: build, title: Build, role: dev, prompt: build, needs: [ok]}
+  - {id: test, title: Test, role: checker, prompt: test, needs: [build], in_worktree_of: build}
+`,
+  );
+  await open();
+  await o.workflowStartRequest("held", "");
+  expect(() => edit({ op: "remove", stepId: "find" })).toThrow("Fix repeats over it");
+  expect(() => edit({ op: "remove", stepId: "build" })).toThrow("Test works in its worktree");
+  expect(ids()).toEqual(["ok", "find", "fix", "build", "test"]);
+  expect(edit({ op: "remove", stepId: "fix" })).toEqual({ stepId: "fix" });
+  expect(edit({ op: "remove", stepId: "find" })).toEqual({ stepId: "find" }); // nothing repeats over it now
+});
+
+test("edit: a finished or stopped run is refused, and so is an unknown run", async () => {
+  projectFile("feature", FEATURE);
+  await open();
+  await o.workflowStartRequest("feature", "");
+  o.workflowStopRequest("w1");
+  expect(() => edit({ op: "add", step: form() })).toThrow("Run w1 is over.");
+  expect(() => edit({ op: "remove", stepId: "build" })).toThrow("Run w1 is over.");
+  expect(() => edit({ op: "add", step: form() }, "w9")).toThrow('there is no workflow run "w9"');
+});
+
+test("edit: a cycle, a for_each on a started step or a gate, and too many steps are refused and change nothing", async () => {
+  projectFile("feature", FEATURE);
+  await open();
+  await o.workflowStartRequest("feature", "");
+  await agentOf("explore");
+  edit({ op: "add", step: form({ title: "P", needs: ["build"] }) });
+  edit({ op: "add", step: form({ title: "Q", needs: ["p"] }) });
+  const before = JSON.stringify([run().steps, run().changes]);
+  const saves = events.length;
+  expect(() => edit({ op: "update", stepId: "p", step: form({ title: "P", needs: ["q"] }) })).toThrow("Steps need each other in a circle: P -> Q -> P");
+  expect(() => edit({ op: "add", step: form({ title: "R", forEach: "explore" }) })).toThrow("Explore has already started without being asked for items.");
+  expect(() => edit({ op: "add", step: form({ title: "R", forEach: "approve" }) })).toThrow("R: Approve plan is a gate, not an agent step");
+  expect(() => edit({ op: "add", step: form({ title: "R", needs: ["build"], inWorktreeOf: "p" }) })).toThrow("R: it does not depend on P (add it to needs)");
+  expect(JSON.stringify([run().steps, run().changes])).toBe(before);
+  expect(events.length).toBe(saves); // nothing was saved or sent
+  const stored = new Store(project);
+  expect(JSON.stringify(stored.loadWorkflowRun("w1")!.run.steps)).toBe(JSON.stringify(run().steps));
+  stored.close();
+  for (let i = run().steps.length; i < 50; i++) edit({ op: "add", step: form({ title: `S${i}`, needs: ["build"] }) });
+  expect(run().steps).toHaveLength(50);
+  expect(() => edit({ op: "add", step: form({ title: "One more" }) })).toThrow("A run has at most 50 steps.");
+});
+
+test("edit add: a for_each step may name a pending source, which is then asked for items", async () => {
+  projectFile(
+    "held",
+    `steps:
+  - {id: ok, title: Ok, gate: approval}
+  - {id: find, title: Find, role: checker, prompt: list, needs: [ok]}
+`,
+  );
+  await open();
+  await o.workflowStartRequest("held", "");
+  expect(edit({ op: "add", step: form({ title: "Each", forEach: "find" }) })).toEqual({ stepId: "each" });
+  expect(step("each")).toMatchObject({ forEach: "find", needs: ["find"] });
+  o.workflowGateRequest("w1", "ok", true, null);
+  const finder = await agentOf("find");
+  expect(started1("Checker #1")!.message).toContain("## Items to report");
+  expect(o.reportItems(finder, ["x", "y"])).toBe("Recorded 2 items.");
+  // Once the source has reported, another for_each step may name it too.
+  expect(edit({ op: "add", step: form({ title: "Each too", forEach: "find" }) })).toEqual({ stepId: "each-too" });
+  await end(finder, "done", "two");
+  expect(step("each").items).toHaveLength(2);
+});

@@ -2,7 +2,7 @@
 
 A Mac app (Rust, GPUI) that shows and drives a tree of Claude Code agents. A master session is always visible, agents have role-based tool lists, and their messages, shared memory and workflows are visible. Single-developer use only, never shared. All usage runs on flat-fee subscriptions, never on per-token API billing.
 
-Last updated: 2026-12-07. M2, M3 and M4 are done; of M5 the engine, gates, run tracker, `for_each` and workflows written by agents are built.
+Last updated: 2026-12-07. M2, M3 and M4 are done; of M5 the engine, gates, run tracker, `for_each`, workflows written by agents and editing of steps that have not started are built.
 
 ## Status
 
@@ -15,7 +15,7 @@ Last updated: 2026-12-07. M2, M3 and M4 are done; of M5 the engine, gates, run t
 | M2 thin slice | Done on 2026-12-07. Acceptance passed through the app on the personal account; one Master turn ran on the work account (Claude Team, no API key) |
 | M3 messaging and guardrails | Done on 2026-12-07. Questions, guardrails, the timeline, the settings screen, MCP and all nine roles. The new roles were run through the driver only, not through the window |
 | M4 memory | Done on 2026-12-07. Notes with History, role memory, task board, worktree isolation and artifacts (see "M4 progress"); small gaps listed there |
-| M5 workflows | In progress. First slice done on 2026-12-07 (see "M5 progress"): files, engine, gates, tools, Workflows screen. Second slice, same day: `for_each` and workflows written by agents. Left: editing pending steps, pause and resume, sub-workflows |
+| M5 workflows | In progress. First slice done on 2026-12-07 (see "M5 progress"): files, engine, gates, tools, Workflows screen. Second slice, same day: `for_each`, workflows written by agents, editing of steps that have not started. Left: pause and resume, sub-workflows |
 | M6 editors and resume | Not started |
 
 The repository holds:
@@ -27,9 +27,9 @@ The repository holds:
 
 ## Next session: start here
 
-State at the end of the ninth session on 2026-12-07: the first two items of the second M5 slice are built, checked through the driver and the window, and committed: `for_each` steps and workflows written by agents (see "Second slice" in "M5 progress"). The allowance of live runs up to 95% of the session window was for the eighth session only; the ninth stayed under the default 85% (it used about 3%). Typing "continue" means: the rest of M5, in the order under "Left" in "M5 progress".
+State at the end of the ninth session on 2026-12-07: three items of the second M5 slice are built, checked live and committed: `for_each` steps, workflows written by agents, and editing of steps that have not started (see "Second slice" in "M5 progress"). The allowance of live runs up to 95% of the session window was for the eighth session only; the ninth stayed under the default 85% (it used about 7%). Typing "continue" means: the rest of M5, in the order under "Left" in "M5 progress".
 
-1. **Rest of M5 next:** editing steps that have not started, then pause and resume, then sub-workflows.
+1. **Rest of M5 next:** pause and resume of a run, a step and an agent, then sub-workflows.
    - Working method (user's request, 2026-12-07): design and spec on the main thread, implementation by Sonnet subagents, to save session usage. What worked: write the new protocol shapes as fixtures first, then one agent for `sidecar/` and one for `crates/` in parallel, then the four checks through the runner, then Haiku agents that drive the driver and the real window on scratch projects whose `.metal/roles/` copies set the cheapest model (copy the roles again after a role file changes). Two specs written to the scratchpad, one per feature, kept both implementers on the same shapes. Do not start the live agents while implementers are still editing `sidecar/`. Live runs use the personal account's session window, so keep them few.
 2. Accounts need no file: without `~/.config/metal/accounts.toml` the sidecar uses `~/.claude` as "personal" and `~/.claude-work` as "work". A project picks one with `account = "work"` in `.metal/project.toml`.
 3. **Known gaps, in order:**
@@ -221,7 +221,14 @@ Checks: `cargo build -p metal-app`, `cargo test -p metal-app -p metal-protocol`,
   - Fixed from that look and seen again in dark and light: the kit's filled warning tag had yellow text on a yellow fill in dark, so all four warning tags on the Workflows screen are now outlined, and the Library row's tag is as wide as its text. In light the amber is pale on white, like the app's other warning text.
   - Not seen: Approve alone (without a run) in the window; the Inbox card for an agent's `workflow_run` in the window (driver only); a reject or rewrite while an agent waits, and a hand edit dropping the review (unit tests only); the Leader using the tools.
 - Also in the ninth session: removed the empty stray file `crates/metal-app/src/view/orkflows.rs`.
-- Left for M5, in order: editing steps that have not started in a running run ("Add step", "Edit step", "Add approval gate before", "Remove"); pause and resume of a run, a step and an agent; sub-workflows shown under their parent run (they would also allow a chain of steps per item).
+- Second slice, part 3, done on 2026-12-07 (ninth session): editing steps that have not started.
+  - Request `workflow.edit { runId, edit }`, from the user only, result `{ stepId }`. Edits: `add` (a null id becomes a slug of the title), `update` (a pending step; the id and kind stay), `gate_before` (a gate "Approve before <title>" that takes over the step's needs), `remove` (steps that needed it inherit its needs; refused when another step repeats over it or works in its worktree).
+  - The run must be running and the step pending. The new step list passes the same checks as a file (`checkSteps` in `workflow.ts`, now also used by `parseWorkflow`), and `forEach` may only name a step that is pending or has reported items. An invalid edit changes nothing. After an edit: a change line ("You added step …"), save, decide again (a new step with its needs done starts at once).
+  - App: "Add step" next to "Stop run"; "Edit step", "Add approval gate before" and "Remove" on a pending step; a form in the detail pane (kind, title, role from the snapshot's roles, prompt, Needs toggles, "For each item from", "Works in the worktree of"). An error keeps the form open; picking another step or run closes it; it closes when the edited step starts.
+  - Seen in the window (dark, gate-first workflow on a scratch project): the buttons only on pending steps; an edited prompt reaching the agent ("edited", and Sum answering "EDITED"); an added step running after its need ("extra"); a gate added before Sum and removed again with Sum's needs restored; a cycle refused with "Steps need each other in a circle: Look -> Extra -> Look" and the form kept; the form at 1000 wide; no edit buttons on the finished run.
+  - Fixed after that look, not seen again: no prompt box in the detail of a step with an empty prompt; a lower Prompt field so Save and Cancel are less often below the fold.
+  - Open: the window agent reported that after scrolling the form, small wheel steps did not scroll back up to the step cards (only a large one did); this came from synthetic scroll events and was not confirmed by hand. Naming a skipped step in "For each item from" is refused with the wrong reason ("has already started without being asked for items"). Not seen: an added step starting at once because its needs were already done, and `forEach` or a worktree set through the form (unit tests only).
+- Left for M5, in order: pause and resume of a run, a step and an agent; sub-workflows shown under their parent run (they would also allow a chain of steps per item).
 
 ## Decisions from the survey
 

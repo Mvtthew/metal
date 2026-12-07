@@ -4,7 +4,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import type { Workflow, WorkflowItem, WorkflowReview, WorkflowRun, WorkflowRunStep, WorkflowSource, WorkflowStepDef, WorkflowStepStatus } from "./protocol";
+import type { Workflow, WorkflowEdit, WorkflowEditStep, WorkflowItem, WorkflowReview, WorkflowRun, WorkflowRunStep, WorkflowSource, WorkflowStepDef, WorkflowStepStatus } from "./protocol";
 
 export const MAX_STEPS = 50;
 export const MAX_CHANGES = 100;
@@ -44,17 +44,11 @@ export function parseWorkflow(text: string, roles: ReadonlySet<string>): ParsedW
 
   // First pass: the shape of each step.
   const steps: WorkflowStepDef[] = [];
-  const seen = new Set<string>();
-  const inWorktree: (string | null)[] = [];
-  const forEach: (string | null)[] = [];
   for (const [i, item] of raw.steps.entries()) {
     const at = `steps[${i}]`;
     if (!isMap(item)) return fail(`${at}: must be a mapping with an id and a role or a gate`);
     for (const key of Object.keys(item)) if (!STEP_KEYS.includes(key)) return fail(`${at}: unknown key "${key}" (allowed: ${STEP_KEYS.join(", ")})`);
-    const id = typeof item.id === "number" ? String(item.id) : item.id;
-    if (typeof id !== "string" || !NAME.test(id)) return fail(`${at}.id: needs letters, digits, - and _ only`);
-    if (seen.has(id)) return fail(`${at}.id: "${id}" is used twice`);
-    seen.add(id);
+    const id = typeof item.id === "number" ? String(item.id) : typeof item.id === "string" ? item.id : ""; // checkSteps says what is wrong with the id
     if (item.title !== undefined && item.title !== null && typeof item.title !== "string") return fail(`${at}.title: must be text`);
     const title = typeof item.title === "string" && item.title.trim() ? item.title.trim() : id;
     if (item.prompt !== undefined && item.prompt !== null && typeof item.prompt !== "string") return fail(`${at}.prompt: must be text`);
@@ -75,50 +69,79 @@ export function parseWorkflow(text: string, roles: ReadonlySet<string>): ParsedW
       if (worktreeOf !== null) return fail(`${at}.in_worktree_of: a gate has no agent`);
       steps.push({ id, title, kind: "gate", role: null, prompt, needs, inWorktreeOf: null, forEach: null });
     } else {
-      if (typeof item.role !== "string" || !item.role.trim()) return fail(`${at}.role: an agent step needs a role (or gate: approval)`);
-      const role = item.role.trim();
-      if (!roles.has(role)) return fail(`${at}.role: there is no role "${role}"`);
-      if (!prompt) return fail(`${at}.prompt: an agent step needs a prompt`);
+      const role = typeof item.role === "string" && item.role.trim() ? item.role.trim() : null;
       steps.push({ id, title, kind: "agent", role, prompt, needs, inWorktreeOf: worktreeOf, forEach: each });
     }
-    inWorktree.push(worktreeOf);
-    forEach.push(each);
+  }
+  const bad = checkSteps(steps, roles, false);
+  if (bad) return fail(bad);
+  return { ok: true, description, steps: withForEachNeeds(steps) };
+}
+
+/** Each for_each step also needs the step it repeats over. */
+export function withForEachNeeds<T extends Pick<WorkflowStepDef, "needs" | "forEach">>(steps: readonly T[]): T[] {
+  return steps.map((s) => (s.forEach && !s.needs.includes(s.forEach) ? { ...s, needs: [s.forEach, ...s.needs] } : s));
+}
+
+/**
+ * The checks every step list passes, in a workflow file and in an edited run: ids, roles, prompts,
+ * gates, needs, for_each, in_worktree_of, cycles. Returns one line, or null when the list is fine.
+ * Pure: it changes nothing. `byTitle` names steps by their title (an edit) instead of `steps[i]` (a file).
+ */
+export function checkSteps(steps: readonly WorkflowStepDef[], roles: ReadonlySet<string>, byTitle: boolean): string | null {
+  if (byTitle && steps.length > MAX_STEPS) return `A run has at most ${MAX_STEPS} steps.`;
+  const titleOf = new Map(steps.map((s) => [s.id, s.title]));
+  const ref = (id: string) => (byTitle ? (titleOf.get(id) ?? `"${id}"`) : `"${id}"`);
+  const bad = (i: number, field: string, text: string) => (byTitle ? `${steps[i]!.title}: ${text}` : `steps[${i}].${field}: ${text}`);
+  const seen = new Set<string>();
+  for (const [i, s] of steps.entries()) {
+    if (!NAME.test(s.id)) return bad(i, "id", "needs letters, digits, - and _ only");
+    if (seen.has(s.id)) return bad(i, "id", `"${s.id}" is used twice`);
+    seen.add(s.id);
+    if (s.kind === "gate") {
+      if (s.role !== null) return bad(i, "role", "a gate has no role");
+      if (s.inWorktreeOf !== null) return bad(i, "in_worktree_of", "a gate has no agent");
+      if (s.forEach) return bad(i, "for_each", "a gate cannot run once per item");
+    } else {
+      if (!s.role) return bad(i, "role", "an agent step needs a role (or gate: approval)");
+      if (!roles.has(s.role)) return bad(i, "role", `there is no role "${s.role}"`);
+      if (!s.prompt.trim()) return bad(i, "prompt", "an agent step needs a prompt");
+    }
   }
 
-  // Second pass: references between steps.
+  // References between steps.
   const byId = new Map(steps.map((s) => [s.id, s]));
   for (const [i, s] of steps.entries()) {
     const source = s.forEach ?? null;
     if (source === null) continue;
-    const at = `steps[${i}].for_each`;
-    if (source === s.id) return fail(`${at}: "${s.id}" cannot name itself`);
+    if (source === s.id) return bad(i, "for_each", `"${s.id}" cannot name itself`);
     const named = byId.get(source);
-    if (!named) return fail(`${at}: no step named "${source}"`);
-    if (named.kind !== "agent") return fail(`${at}: "${source}" is a gate, not an agent step`);
-    if (named.forEach) return fail(`${at}: "${source}" has for_each itself, so it reports no items`);
-    if (s.inWorktreeOf !== null) return fail(`${at}: a for_each step cannot use in_worktree_of`);
-    if (!s.needs.includes(source)) s.needs = [source, ...s.needs];
+    if (!named) return bad(i, "for_each", `no step named "${source}"`);
+    if (named.kind !== "agent") return bad(i, "for_each", `${ref(source)} is a gate, not an agent step`);
+    if (named.forEach) return bad(i, "for_each", `${ref(source)} has for_each itself, so it reports no items`);
+    if (s.inWorktreeOf !== null) return bad(i, "for_each", "a for_each step cannot use in_worktree_of");
   }
-  for (const [i, s] of steps.entries()) {
+  const needsOf = withForEachNeeds(steps);
+  for (const [i, s] of needsOf.entries()) {
     for (const n of s.needs) {
-      if (n === s.id) return fail(`steps[${i}].needs: "${n}" cannot need itself`);
-      if (!byId.has(n)) return fail(`steps[${i}].needs: no step named "${n}"`);
+      if (n === s.id) return bad(i, "needs", `${ref(n)} cannot need itself`);
+      if (!byId.has(n)) return bad(i, "needs", `no step named "${n}"`);
     }
   }
-  const cycle = findCycle(steps);
-  if (cycle) return fail(`steps: ${cycle.join(" -> ")} need each other in a circle`);
+  const cycle = findCycle(needsOf);
+  if (cycle) return byTitle ? `Steps need each other in a circle: ${cycle.map(ref).join(" -> ")}` : `steps: ${cycle.join(" -> ")} need each other in a circle`;
   for (const [i, s] of steps.entries()) {
     const target = s.inWorktreeOf;
     if (target === null) continue;
-    const at = `steps[${i}].in_worktree_of`;
     const step = byId.get(target);
-    if (!step) return fail(`${at}: no step named "${target}"`);
-    if (step.kind !== "agent") return fail(`${at}: "${target}" is a gate, not an agent step`);
-    if (step.forEach) return fail(`${at}: "${target}" is a for_each step, which has one agent per item`);
-    if (!ancestors(steps, s.id).has(target)) return fail(`${at}: "${s.id}" does not depend on "${target}" (add it to needs)`);
+    if (!step) return bad(i, "in_worktree_of", `no step named "${target}"`);
+    if (step.kind !== "agent") return bad(i, "in_worktree_of", `${ref(target)} is a gate, not an agent step`);
+    if (step.forEach) return bad(i, "in_worktree_of", `${ref(target)} is a for_each step, which has one agent per item`);
+    if (!ancestors(needsOf, s.id).has(target)) return bad(i, "in_worktree_of", `${byTitle ? "it" : ref(s.id)} does not depend on ${ref(target)} (add it to needs)`);
   }
-  return { ok: true, description, steps };
+  return null;
 }
+
 
 /** The ids on a loop of `needs`, with the first one repeated at the end; null when there is none. */
 export function findCycle(steps: readonly Pick<WorkflowStepDef, "id" | "needs">[]): string[] | null {
@@ -157,6 +180,98 @@ export function ancestors(steps: readonly Pick<WorkflowStepDef, "id" | "needs">[
     stack.push(...(byId.get(n)?.needs ?? []));
   }
   return out;
+}
+
+// ---- editing the steps of a run ------------------------------------------------
+
+/** A step id made from a title: lowercase, other characters as "-", at most 30 characters, "step" when nothing is left; "-2", "-3"... when taken. */
+export function slugId(title: string, taken: ReadonlySet<string>): string {
+  const base = title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+/, "").slice(0, 30).replace(/-+$/, "") || "step";
+  if (!taken.has(base)) return base;
+  for (let n = 2; ; n++) if (!taken.has(`${base}-${n}`)) return `${base}-${n}`;
+}
+
+export type EditResult = { ok: true; steps: WorkflowRunStep[]; stepId: string; change: string } | { ok: false; error: string };
+
+const trimmedOrNull = (s: string | null | undefined): string | null => s?.trim() || null;
+
+/**
+ * Applies the user's edit to the steps of a run. Pure: the list passed in is not changed; steps the edit does not touch
+ * come back as the same objects. `reported` are the ids of the steps whose agents have reported items.
+ */
+export function applyEdit(steps: readonly WorkflowRunStep[], edit: WorkflowEdit, ctx: { roles: ReadonlySet<string>; reported: ReadonlySet<string> }): EditResult {
+  const fail = (error: string): EditResult => ({ ok: false, error });
+  const pending = (id: string): WorkflowRunStep | string => {
+    const s = steps.find((x) => x.id === id);
+    if (!s) return `This run has no step "${id}".`;
+    return s.status === "pending" ? s : `${s.title} has already started.`;
+  };
+  const taken = new Set(steps.map((s) => s.id));
+  /** The def a form describes, or one line saying what is missing. */
+  const fromForm = (e: WorkflowEditStep, id: string): WorkflowStepDef | string => {
+    const title = e.title.trim();
+    if (!title) return "A step needs a title.";
+    return {
+      id,
+      title,
+      kind: e.kind,
+      role: trimmedOrNull(e.role),
+      prompt: e.prompt.trim(),
+      needs: [...new Set(e.needs)],
+      inWorktreeOf: trimmedOrNull(e.inWorktreeOf),
+      forEach: trimmedOrNull(e.forEach),
+    };
+  };
+  /** The checks of a workflow file, then the one rule that only a run has. `changed` is the step the edit made or changed. */
+  const finish = (next: WorkflowRunStep[], stepId: string, change: string, changed?: WorkflowRunStep): EditResult => {
+    const bad = checkSteps(next, ctx.roles, true);
+    if (bad) return fail(bad);
+    const source = changed?.forEach ? next.find((s) => s.id === changed.forEach) : undefined;
+    if (changed && source && source.status !== "pending" && !ctx.reported.has(source.id)) return fail(`${source.title} has already started without being asked for items.`);
+    return { ok: true, steps: next, stepId, change };
+  };
+  const blank = (def: WorkflowStepDef): WorkflowRunStep => ({ ...withForEachNeeds([def])[0]!, status: "pending", items: null, agentIds: [], startedAt: null, endedAt: null, result: null, note: null });
+
+  switch (edit.op) {
+    case "add": {
+      const given = trimmedOrNull(edit.step.id);
+      if (given !== null && taken.has(given)) return fail(`The id "${given}" is already used by another step.`);
+      const def = fromForm(edit.step, given ?? slugId(edit.step.title, taken));
+      if (typeof def === "string") return fail(def);
+      const added = blank(def);
+      return finish([...steps, added], added.id, `You added step ${added.title}`, added);
+    }
+    case "update": {
+      const old = pending(edit.stepId);
+      if (typeof old === "string") return fail(old);
+      if (edit.step.kind !== old.kind) return fail(`${old.title} is ${old.kind === "gate" ? "an approval gate" : "an agent step"}; its kind cannot change.`);
+      const def = fromForm(edit.step, old.id);
+      if (typeof def === "string") return fail(def);
+      const changed: WorkflowRunStep = { ...old, ...withForEachNeeds([def])[0]! };
+      return finish(steps.map((s) => (s === old ? changed : s)), old.id, `You changed step ${changed.title}`, changed);
+    }
+    case "gate_before": {
+      const target = pending(edit.stepId);
+      if (typeof target === "string") return fail(target);
+      const title = `Approve before ${target.title}`;
+      const gate = blank({ id: slugId(title, taken), title, kind: "gate", role: null, prompt: "", needs: [...target.needs], inWorktreeOf: null, forEach: null });
+      const held: WorkflowRunStep = { ...target, needs: target.forEach ? [target.forEach, gate.id] : [gate.id] };
+      const next = steps.flatMap((s) => (s === target ? [gate, held] : [s]));
+      return finish(next, gate.id, `You added an approval gate before ${target.title}`);
+    }
+    case "remove": {
+      const gone = pending(edit.stepId);
+      if (typeof gone === "string") return fail(gone);
+      const repeating = steps.find((s) => s.forEach === gone.id);
+      if (repeating) return fail(`${repeating.title} repeats over it`);
+      const using = steps.find((s) => s.inWorktreeOf === gone.id);
+      if (using) return fail(`${using.title} works in its worktree`);
+      const next = steps
+        .filter((s) => s !== gone)
+        .map((s) => (s.needs.includes(gone.id) ? { ...s, needs: [...new Set(s.needs.flatMap((n) => (n === gone.id ? gone.needs : [n])))] } : s));
+      return finish(next, gone.id, `You removed step ${gone.title}`);
+    }
+  }
 }
 
 // ---- agent-written files and their review -----------------------------------

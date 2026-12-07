@@ -1,0 +1,1 @@
+{ "id": 41, "method": "workflow.edit", "params": { "runId": "w1", "edit": { "op": "update", "stepId": "test", "step": { "id": null, "title": "Test", "kind": "agent", "role": "tester", "prompt": "Run the tests and the linter on the Developer's change.", "needs": ["build"], "inWorktreeOf": "build", "forEach": null } } } }

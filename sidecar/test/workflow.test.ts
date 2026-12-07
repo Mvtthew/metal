@@ -2,9 +2,12 @@ import { describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { WorkflowRun, WorkflowStepStatus } from "../src/protocol";
+import type { WorkflowEditStep, WorkflowRun, WorkflowRunStep, WorkflowStepStatus } from "../src/protocol";
 import {
   ancestors,
+  applyEdit,
+  checkSteps,
+  slugId,
   checkItems,
   checkWorkflowName,
   cutWithNote,
@@ -520,5 +523,130 @@ describe("agent-written workflows", () => {
     const parsed = parseWorkflow(example, new Set(["explorer", "developer", "tester"]));
     expect(parsed).toMatchObject({ ok: true });
     expect(parsed.ok && parsed.steps.map((s) => s.id)).toEqual(["find", "ok", "fix", "test"]);
+  });
+});
+
+describe("editing the steps of a run", () => {
+  const rs = (id: string, over: Partial<WorkflowRunStep> = {}): WorkflowRunStep => ({
+    id,
+    title: id[0]!.toUpperCase() + id.slice(1),
+    kind: "agent",
+    role: "developer",
+    prompt: `do ${id}`,
+    needs: [],
+    inWorktreeOf: null,
+    forEach: null,
+    status: "pending",
+    items: null,
+    agentIds: [],
+    startedAt: null,
+    endedAt: null,
+    result: null,
+    note: null,
+    ...over,
+  });
+  const form = (over: Partial<WorkflowEditStep> = {}): WorkflowEditStep => ({ id: null, title: "New", kind: "agent", role: "tester", prompt: "p", needs: [], inWorktreeOf: null, forEach: null, ...over });
+  const ctx = { roles: ROLES, reported: new Set<string>() };
+  const steps = [rs("a", { status: "done" }), rs("b", { needs: ["a"] }), rs("c", { needs: ["b"] })];
+  const ok = (r: ReturnType<typeof applyEdit>) => {
+    if (!r.ok) throw new Error(r.error);
+    return r;
+  };
+  const bad = (r: ReturnType<typeof applyEdit>) => {
+    if (r.ok) throw new Error("expected an error");
+    return r.error;
+  };
+
+  test("slugId: lowercase, other characters as -, at most 30, step when empty, unique", () => {
+    expect(slugId("Check the Docs!", new Set())).toBe("check-the-docs");
+    expect(slugId("  ", new Set())).toBe("step");
+    expect(slugId("Ünï", new Set())).toBe("n");
+    expect(slugId("x".repeat(40), new Set())).toBe("x".repeat(30));
+    expect(slugId("Docs", new Set(["docs"]))).toBe("docs-2");
+    expect(slugId("Docs", new Set(["docs", "docs-2"]))).toBe("docs-3");
+  });
+
+  test("checkSteps is what parseWorkflow uses; by title it names steps by title", () => {
+    const defs = [rs("a"), rs("b", { needs: ["a", "x"] })];
+    expect(checkSteps(defs, ROLES, false)).toBe('steps[1].needs: no step named "x"');
+    expect(checkSteps(defs, ROLES, true)).toBe('B: no step named "x"');
+    expect(checkSteps([rs("a", { needs: ["b"] }), rs("b", { needs: ["a"] })], ROLES, true)).toBe("Steps need each other in a circle: A -> B -> A");
+    expect(checkSteps([rs("a"), rs("b")], ROLES, true)).toBeNull();
+  });
+
+  test("add: at the end, status pending, same objects for the others, input untouched", () => {
+    const before = JSON.stringify(steps);
+    const r = ok(applyEdit(steps, { op: "add", step: form({ title: "Ship it", needs: ["c", "c"] }) }, ctx));
+    expect(r).toMatchObject({ stepId: "ship-it", change: "You added step Ship it" });
+    expect(r.steps.slice(0, 3)).toEqual(steps);
+    expect(r.steps[0]).toBe(steps[0]!);
+    expect(r.steps[3]).toMatchObject({ id: "ship-it", title: "Ship it", kind: "agent", role: "tester", needs: ["c"], status: "pending", agentIds: [], items: null, result: null });
+    expect(JSON.stringify(steps)).toBe(before);
+    expect(bad(applyEdit(steps, { op: "add", step: form({ id: "b" }) }, ctx))).toBe('The id "b" is already used by another step.');
+    expect(ok(applyEdit(steps, { op: "add", step: form({ id: "mine" }) }, ctx)).stepId).toBe("mine");
+    expect(bad(applyEdit(steps, { op: "add", step: form({ id: "no good" }) }, ctx))).toContain("needs letters, digits");
+    expect(bad(applyEdit(steps, { op: "add", step: form({ title: " " }) }, ctx))).toBe("A step needs a title.");
+    expect(bad(applyEdit(steps, { op: "add", step: form({ role: "wizard" }) }, ctx))).toBe('New: there is no role "wizard"');
+    expect(bad(applyEdit(steps, { op: "add", step: form({ needs: ["zz"] }) }, ctx))).toBe('New: no step named "zz"');
+    expect(bad(applyEdit(steps, { op: "add", step: form({ kind: "gate", role: "tester" }) }, ctx))).toBe("New: a gate has no role");
+    expect(ok(applyEdit(steps, { op: "add", step: form({ kind: "gate", role: null, prompt: "" }) }, ctx)).steps[3]).toMatchObject({ kind: "gate", role: null });
+  });
+
+  test("add: at most 50 steps", () => {
+    const many = Array.from({ length: 50 }, (_, i) => rs(`s${i}`));
+    expect(bad(applyEdit(many, { op: "add", step: form() }, ctx))).toBe("A run has at most 50 steps.");
+    expect(ok(applyEdit(many.slice(1), { op: "add", step: form() }, ctx)).steps).toHaveLength(50);
+  });
+
+  test("update: replaces the fields, keeps the id and the run state, refuses a started step or another kind", () => {
+    const r = ok(applyEdit(steps, { op: "update", stepId: "b", step: form({ id: "zzz", title: "Bee", prompt: "new", needs: ["a"] }) }, ctx));
+    expect(r).toMatchObject({ stepId: "b", change: "You changed step Bee" });
+    expect(r.steps[1]).toMatchObject({ id: "b", title: "Bee", role: "tester", prompt: "new", status: "pending" });
+    expect(r.steps[0]).toBe(steps[0]!);
+    expect(r.steps[2]).toBe(steps[2]!);
+    expect(bad(applyEdit(steps, { op: "update", stepId: "a", step: form() }, ctx))).toBe("A has already started.");
+    expect(bad(applyEdit(steps, { op: "update", stepId: "b", step: form({ kind: "gate", role: null }) }, ctx))).toBe("B is an agent step; its kind cannot change.");
+    expect(bad(applyEdit(steps, { op: "update", stepId: "b", step: form({ needs: ["c"] }) }, ctx))).toBe("Steps need each other in a circle: New -> C -> New");
+    expect(bad(applyEdit(steps, { op: "update", stepId: "b", step: form({ needs: ["b"] }) }, ctx))).toBe("New: New cannot need itself");
+    expect(bad(applyEdit(steps, { op: "update", stepId: "q", step: form() }, ctx))).toBe('This run has no step "q".');
+  });
+
+  test("for_each: the source joins the needs; it must be pending or have reported items", () => {
+    const run = [rs("src", { status: "running" }), rs("later"), rs("fresh")];
+    const each = (source: string) => applyEdit(run, { op: "add", step: form({ title: "Each", forEach: source }) }, ctx);
+    expect(bad(each("src"))).toBe("Src has already started without being asked for items.");
+    expect(ok(each("later")).steps[3]!.needs).toEqual(["later"]);
+    const reported = applyEdit(run, { op: "add", step: form({ title: "Each", forEach: "src", needs: ["fresh"] }) }, { roles: ROLES, reported: new Set(["src"]) });
+    expect(ok(reported).steps[3]!.needs).toEqual(["src", "fresh"]);
+    expect(bad(applyEdit(run, { op: "add", step: form({ forEach: "src", inWorktreeOf: "src" }) }, { roles: ROLES, reported: new Set(["src"]) }))).toBe("New: a for_each step cannot use in_worktree_of");
+    expect(bad(applyEdit(run, { op: "add", step: form({ forEach: "ghost" }) }, ctx))).toBe('New: no step named "ghost"');
+  });
+
+  test("gate_before: the gate is before the step with the step's needs; the step needs the gate", () => {
+    const r = ok(applyEdit(steps, { op: "gate_before", stepId: "c" }, ctx));
+    expect(r).toMatchObject({ stepId: "approve-before-c", change: "You added an approval gate before C" });
+    expect(r.steps.map((s) => s.id)).toEqual(["a", "b", "approve-before-c", "c"]);
+    expect(r.steps[2]).toMatchObject({ title: "Approve before C", kind: "gate", role: null, prompt: "", needs: ["b"], status: "pending" });
+    expect(r.steps[3]!.needs).toEqual(["approve-before-c"]);
+    expect(bad(applyEdit(steps, { op: "gate_before", stepId: "a" }, ctx))).toBe("A has already started.");
+    // A second gate gets another id; a for_each step keeps its source.
+    const twice = ok(applyEdit(r.steps, { op: "gate_before", stepId: "c" }, ctx));
+    expect(twice.stepId).toBe("approve-before-c-2");
+    const each = [rs("src"), rs("each", { forEach: "src", needs: ["src"] })];
+    const g = ok(applyEdit(each, { op: "gate_before", stepId: "each" }, ctx));
+    expect(g.steps[2]!.needs).toEqual(["src", g.stepId]);
+    expect(g.steps[1]!.needs).toEqual(["src"]);
+  });
+
+  test("remove: dependants get its needs; refused for a for_each source or a worktree owner", () => {
+    const r = ok(applyEdit([...steps, rs("d", { needs: ["a", "b"] })], { op: "remove", stepId: "b" }, ctx));
+    expect(r).toMatchObject({ stepId: "b", change: "You removed step B" });
+    expect(r.steps.map((s) => [s.id, s.needs])).toEqual([["a", []], ["c", ["a"]], ["d", ["a"]]]);
+    expect(bad(applyEdit(steps, { op: "remove", stepId: "a" }, ctx))).toBe("A has already started.");
+    const each = [rs("src"), rs("each", { forEach: "src", needs: ["src"] })];
+    expect(bad(applyEdit(each, { op: "remove", stepId: "src" }, ctx))).toBe("Each repeats over it");
+    const tree = [rs("build"), rs("test", { needs: ["build"], inWorktreeOf: "build" })];
+    expect(bad(applyEdit(tree, { op: "remove", stepId: "build" }, ctx))).toBe("Test works in its worktree");
+    expect(ok(applyEdit(tree, { op: "remove", stepId: "test" }, ctx)).steps.map((s) => s.id)).toEqual(["build"]);
   });
 });

@@ -163,6 +163,12 @@ test("every protocol fixture parses", () => {
   const decision = Request.parse(read("request.workflow_review.json"));
   if (decision.method !== "workflow.review") throw new Error("wrong request");
   expect(decision.params).toEqual({ name: "lint-sweep", approve: true });
+  const edits = ["add", "update", "gate_before", "remove"].map((op) => {
+    const e = Request.parse(read(`request.workflow_edit.${op}.json`));
+    if (e.method !== "workflow.edit") throw new Error("wrong request");
+    return e.params.edit.op;
+  });
+  expect(edits).toEqual(["add", "update", "gate_before", "remove"]);
   const cancelled = Event.parse(read("event.approval_resolved_cancelled.json"));
   if (cancelled.event !== "approval.resolved") throw new Error("wrong event");
   expect(cancelled.approval.status).toBe("cancelled");

@@ -1,4 +1,4 @@
-import { localTime, type NoteVersion, type Artifact, type ArtifactKind, type Hold, type LimitKey, type LimitLayers, type Limits, type Message, type MessageKind, type Note, type NoteScope, type Task, type TaskStatus, type Workflow, type Worktree } from "./protocol";
+import { localTime, type NoteVersion, type Artifact, type ArtifactKind, type Hold, type LimitKey, type LimitLayers, type Limits, type Message, type MessageKind, type Note, type NoteScope, type Task, type TaskStatus, type Workflow, type WorkflowEdit, type Worktree } from "./protocol";
 // Owns one project's run: accounts, roles, the agent tree and the approvals inbox.
 import { query } from "@anthropic-ai/claude-agent-sdk";
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, watch, writeFileSync, type FSWatcher } from "node:fs";
@@ -179,6 +179,7 @@ export class Orchestrator implements AgentHost {
       startStepAgent: (parent, spec) =>
         this.startChild(parent, spec.role, spec.task, spec.message, { inWorktreeOf: spec.inWorktreeOf, fanOut: false, workflow: { run: spec.run, step: spec.step, item: spec.item, reportItems: spec.reportItems } }),
       stopAgent: (agent) => this.stop(agent.info.id),
+      roles: () => new Set(this.roles.keys()),
     });
     this.mcp = new McpManager({
       accounts: () => [...this.accounts.values()],
@@ -1332,6 +1333,10 @@ export class Orchestrator implements AgentHost {
   workflowGateRequest(runId: string, stepId: string, approve: boolean, note: string | null | undefined): null {
     this.runs.gate(runId, stepId, approve, note);
     return null;
+  }
+
+  workflowEditRequest(runId: string, edit: WorkflowEdit): { stepId: string } {
+    return { stepId: this.runs.edit(runId, edit) };
   }
 
   workflowsRefresh(): null {

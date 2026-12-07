@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use super::*;
 use gpui_kit::component::input::{Textarea, TextareaState};
 use proto::{
-    AgentInfo, RunChange, RunStatus, StepDef, StepKind, StepRun, StepStatus, WorkflowDef, WorkflowItem, WorkflowItemStatus, WorkflowRun,
+    AgentInfo, EditStep, RoleSummary, WorkflowEdit, WorkflowEdited, RunChange, RunStatus, StepDef, StepKind, StepRun, StepStatus, WorkflowDef, WorkflowItem, WorkflowItemStatus, WorkflowRun,
     WorkflowReview, WorkflowSource, WorkflowStarted,
 };
 
@@ -467,6 +467,133 @@ pub fn stacked_list_max_height(window_height: f32) -> f32 {
     ((window_height - memory::WINDOW_CHROME) / 3.).max(MIN_STACKED_LIST_HEIGHT)
 }
 
+// ---- editing steps that have not started ------------------------------------------
+
+/// What the step form does: add a step, or change the pending step with this id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FormMode {
+    Add,
+    Edit(String),
+}
+
+/// The choices of the step form that are not text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FormValues {
+    pub kind: StepKind,
+    pub role: Option<String>,
+    pub needs: Vec<String>,
+    pub for_each: Option<String>,
+    pub worktree: Option<String>,
+}
+
+/// A new agent step: the first role, nothing needed.
+pub fn blank_values(roles: &[RoleSummary]) -> FormValues {
+    FormValues { kind: StepKind::Agent, role: roles.first().map(|r| r.name.clone()), needs: vec![], for_each: None, worktree: None }
+}
+
+/// The values of a step, for "Edit step".
+pub fn values_of(step: &StepRun) -> FormValues {
+    FormValues {
+        kind: step.kind,
+        role: step.role.clone(),
+        needs: step.needs.clone(),
+        for_each: step.for_each.clone(),
+        worktree: step.in_worktree_of.clone(),
+    }
+}
+
+/// The role names to choose from; the step's own role is kept even when the list lacks it.
+pub fn role_choices(roles: &[RoleSummary], current: Option<&str>) -> Vec<String> {
+    let mut names: Vec<String> = roles.iter().map(|r| r.name.clone()).collect();
+    if let Some(role) = current.filter(|r| !names.iter().any(|n| n == r)) {
+        names.push(role.to_string());
+    }
+    names
+}
+
+/// The steps the "Needs" row offers: every other step of the run.
+pub fn need_choices<'a>(run: &'a WorkflowRun, editing: Option<&str>) -> Vec<&'a StepRun> {
+    run.steps.iter().filter(|s| Some(s.id.as_str()) != editing).collect()
+}
+
+/// The steps "For each item from" and "Works in the worktree of" offer: agent steps that are not
+/// `for_each` steps themselves, other than the edited one.
+pub fn agent_choices<'a>(run: &'a WorkflowRun, editing: Option<&str>) -> Vec<&'a StepRun> {
+    run.steps.iter().filter(|s| s.kind == StepKind::Agent && s.for_each.is_none() && Some(s.id.as_str()) != editing).collect()
+}
+
+impl FormValues {
+    /// Turns a need on or off.
+    pub fn toggle_need(&mut self, id: &str) {
+        match self.needs.iter().position(|n| n == id) {
+            Some(ix) => drop(self.needs.remove(ix)),
+            None => self.needs.push(id.to_string()),
+        }
+    }
+
+    /// Chooses the step to repeat over (`None` for no repeat). That step is needed as well.
+    pub fn choose_for_each(&mut self, id: Option<&str>) {
+        self.for_each = id.map(str::to_string);
+        if let Some(id) = id.filter(|id| !self.needs.iter().any(|n| n == id)) {
+            self.needs.push(id.to_string());
+        }
+    }
+}
+
+/// The `edit` of a `workflow.edit` request from the form. A gate carries no role, worktree or
+/// repeat; the step to repeat over is always among the needs.
+pub fn build_edit(mode: &FormMode, title: &str, prompt: &str, values: &FormValues) -> WorkflowEdit {
+    let agent = values.kind == StepKind::Agent;
+    let mut needs = values.needs.clone();
+    let for_each = values.for_each.clone().filter(|_| agent);
+    if let Some(source) = for_each.as_deref().filter(|s| !needs.iter().any(|n| n == s)) {
+        needs.insert(0, source.to_string());
+    }
+    let step = EditStep {
+        id: None,
+        title: title.trim().to_string(),
+        kind: values.kind,
+        role: values.role.clone().filter(|_| agent),
+        prompt: prompt.trim().to_string(),
+        needs,
+        in_worktree_of: values.worktree.clone().filter(|_| agent),
+        for_each,
+    };
+    match mode {
+        FormMode::Add => WorkflowEdit::Add { step },
+        FormMode::Edit(step_id) => WorkflowEdit::Update { step_id: step_id.clone(), step },
+    }
+}
+
+/// "Add step" is offered while the run runs.
+pub fn can_add_step(run: &WorkflowRun) -> bool {
+    run.status == RunStatus::Running
+}
+
+/// "Edit step" and "Remove": the run runs and the step has not started.
+pub fn can_change_step(run: &WorkflowRun, step: &StepRun) -> bool {
+    can_add_step(run) && step.status == StepStatus::Pending
+}
+
+/// "Add approval gate before": a step that has not started, and not a gate itself.
+pub fn can_gate_before(run: &WorkflowRun, step: &StepRun) -> bool {
+    can_change_step(run, step) && step.kind == StepKind::Agent
+}
+
+/// Picking a step card of a run closes that run's open form, so the click shows the step.
+pub fn step_pick_closes_form(form_run: Option<&str>, picked_run: &str) -> bool {
+    form_run == Some(picked_run)
+}
+
+/// Whether a form of this mode still makes sense for the run: it runs, and an edited step is
+/// there and has not started.
+pub fn form_fits(run: &WorkflowRun, mode: &FormMode) -> bool {
+    match mode {
+        FormMode::Add => can_add_step(run),
+        FormMode::Edit(id) => run.steps.iter().find(|s| s.id == *id).is_some_and(|s| can_change_step(run, s)),
+    }
+}
+
 // ---- state and requests ---------------------------------------------------------
 
 /// A request to the sidecar whose answer the screen waits for.
@@ -476,6 +603,10 @@ pub enum Call {
     Stop { run_id: String },
     Gate { run_id: String, step_id: String },
     Review { name: String },
+    /// Save or Add step of the form.
+    EditForm { run_id: String, mode: FormMode },
+    /// "Add approval gate before" (`picks_result`) or "Remove" on a step.
+    EditStep { run_id: String, step_id: String, picks_result: bool },
 }
 
 /// What an error text belongs to.
@@ -485,6 +616,20 @@ enum ErrorKey {
     Stop(String),
     Gate(String, String),
     Review(String),
+    /// The step form of a run.
+    Form(String),
+    /// A gate or a removal asked for from a step's detail.
+    StepEdit(String, String),
+}
+
+/// The open step form: its text boxes and choices. Dropping it drops the change handlers.
+struct Form {
+    run_id: String,
+    mode: FormMode,
+    values: FormValues,
+    title: Entity<InputState>,
+    prompt: Entity<TextareaState>,
+    _subs: Vec<Subscription>,
 }
 
 #[derive(Default)]
@@ -507,12 +652,37 @@ pub struct State {
     note_subs: HashMap<(String, String), Subscription>,
     pending: HashMap<u64, Call>,
     errors: HashMap<ErrorKey, String>,
+    /// The roles of the project, for the role choice of the step form.
+    roles: Vec<RoleSummary>,
+    /// The open step form, if any.
+    form: Option<Form>,
 }
 
 impl State {
     pub fn apply_snapshot(&mut self, workflows: Vec<WorkflowDef>, runs: Vec<WorkflowRun>) {
         self.set_workflows(workflows);
         self.runs = runs;
+        self.sync_form();
+    }
+
+    pub fn set_roles(&mut self, roles: Vec<RoleSummary>) {
+        self.roles = roles;
+    }
+
+    /// Closes the form when it no longer fits its run: the run is over or gone, or the step being
+    /// edited has started or is gone. After an edit that started, the detail shows that step.
+    fn sync_form(&mut self) {
+        let Some(form) = &self.form else { return };
+        let run = self.runs.iter().find(|r| r.id == form.run_id);
+        if run.is_some_and(|run| form_fits(run, &form.mode)) {
+            return;
+        }
+        let (run_id, mode) = (form.run_id.clone(), form.mode.clone());
+        self.form = None;
+        self.errors.remove(&ErrorKey::Form(run_id.clone()));
+        if let (FormMode::Edit(step_id), Some(_)) = (mode, self.run(&run_id)) {
+            self.step = Some((run_id, step_id));
+        }
     }
 
     /// The library changed: the error of a review goes once its workflow is no longer in review.
@@ -525,11 +695,28 @@ impl State {
     pub fn upsert_run(&mut self, run: WorkflowRun) {
         self.run_updated(&run.id);
         upsert_run(&mut self.runs, run);
+        self.sync_form();
     }
 
-    /// Drops the errors of stopping the run and of resolving its gates.
+    /// Drops the errors of stopping the run, of resolving its gates and of editing its steps from
+    /// their detail.
     fn run_updated(&mut self, run_id: &str) {
-        self.errors.retain(|key, _| !matches!(key, ErrorKey::Stop(r) | ErrorKey::Gate(r, _) if r == run_id));
+        self.errors.retain(|key, _| !matches!(key, ErrorKey::Stop(r) | ErrorKey::Gate(r, _) | ErrorKey::StepEdit(r, _) if r == run_id));
+    }
+
+    /// The user changed the form: its error is stale.
+    fn form_edited(&mut self) {
+        if let Some(form) = &self.form {
+            self.errors.remove(&ErrorKey::Form(form.run_id.clone()));
+        }
+    }
+
+    /// Changes the choices of the open form.
+    fn change_form(&mut self, change: impl FnOnce(&mut FormValues)) {
+        if let Some(form) = &mut self.form {
+            change(&mut form.values);
+        }
+        self.form_edited();
     }
 
     /// The user edited the input box of a library entry.
@@ -551,16 +738,21 @@ impl State {
     fn select(&mut self, pick: Pick) {
         if selected_pick(&groups(&self.workflows, &self.runs), self.chosen.as_ref()).as_ref() != Some(&pick) {
             self.errors.clear();
+            self.form = None;
         }
         self.chosen = Some(pick);
     }
 
     /// Chooses a step of a run. The gate errors of the run go when the step shown changes.
     fn select_step(&mut self, run_id: String, step_id: String) {
+        if step_pick_closes_form(self.form.as_ref().map(|f| f.run_id.as_str()), &run_id) {
+            self.form = None;
+            self.errors.remove(&ErrorKey::Form(run_id.clone()));
+        }
         let chosen = self.step.as_ref().filter(|(r, _)| *r == run_id).map(|(_, s)| s.as_str());
         let shown = self.run(&run_id).and_then(|run| picked_step(run, chosen)).map(|s| s.id.as_str());
         if shown != Some(step_id.as_str()) {
-            self.errors.retain(|key, _| !matches!(key, ErrorKey::Gate(r, _) if *r == run_id));
+            self.errors.retain(|key, _| !matches!(key, ErrorKey::Gate(r, _) | ErrorKey::StepEdit(r, _) if *r == run_id));
         }
         self.step = Some((run_id, step_id));
     }
@@ -724,6 +916,73 @@ impl AppView {
         cx.notify();
     }
 
+    /// Opens the step form in the detail of a running run: empty for a new step, filled for the
+    /// pending step being edited.
+    fn open_form(&mut self, run_id: String, mode: FormMode, window: &mut Window, cx: &mut Context<Self>) {
+        let state = &self.workflows;
+        let Some(run) = state.run(&run_id).filter(|run| form_fits(run, &mode)) else { return };
+        let (values, title, prompt) = match &mode {
+            FormMode::Add => (blank_values(&state.roles), String::new(), String::new()),
+            FormMode::Edit(id) => match run.steps.iter().find(|s| s.id == *id) {
+                Some(step) => (values_of(step), step.title.clone(), step.prompt.clone()),
+                None => return,
+            },
+        };
+        let title_box = cx.new(|cx| InputState::new(window, cx).placeholder("What the step is called"));
+        title_box.update(cx, |input, cx| input.set_value(title, window, cx));
+        let prompt_box = cx.new(|cx| TextareaState::new(window, cx));
+        prompt_box.update(cx, |input, cx| input.set_value(prompt, window, cx));
+        let subs = vec![
+            cx.subscribe(&title_box, |this, _, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    this.workflows.form_edited();
+                    cx.notify();
+                }
+            }),
+            cx.subscribe(&prompt_box, |this, _, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    this.workflows.form_edited();
+                    cx.notify();
+                }
+            }),
+        ];
+        self.workflows.errors.remove(&ErrorKey::Form(run_id.clone()));
+        self.workflows.form = Some(Form { run_id, mode, values, title: title_box, prompt: prompt_box, _subs: subs });
+        cx.notify();
+    }
+
+    fn close_form(&mut self, cx: &mut Context<Self>) {
+        if let Some(form) = self.workflows.form.take() {
+            self.workflows.errors.remove(&ErrorKey::Form(form.run_id));
+        }
+        cx.notify();
+    }
+
+    /// Sends the form as `workflow.edit`; the form stays open until the sidecar accepts it.
+    fn save_form(&mut self, cx: &mut Context<Self>) {
+        let Some(form) = &self.workflows.form else { return };
+        let (run_id, mode) = (form.run_id.clone(), form.mode.clone());
+        if self.workflows.busy(|c| matches!(c, Call::EditForm { run_id: r, .. } if *r == run_id)) {
+            return;
+        }
+        let edit = build_edit(&mode, form.title.read(cx).value().as_ref(), form.prompt.read(cx).value().as_ref(), &form.values);
+        let command = Command::WorkflowEdit { run_id: run_id.clone(), edit };
+        self.workflow_request(command, Call::EditForm { run_id: run_id.clone(), mode }, ErrorKey::Form(run_id));
+        cx.notify();
+    }
+
+    /// "Add approval gate before" (`gate`) or "Remove" on a pending step.
+    fn edit_step(&mut self, run_id: String, step_id: String, gate: bool, cx: &mut Context<Self>) {
+        if self.workflows.busy(|c| matches!(c, Call::EditStep { run_id: r, step_id: s, .. } if *r == run_id && *s == step_id)) {
+            return;
+        }
+        let edit = if gate { WorkflowEdit::GateBefore { step_id: step_id.clone() } } else { WorkflowEdit::Remove { step_id: step_id.clone() } };
+        let key = ErrorKey::StepEdit(run_id.clone(), step_id.clone());
+        let command = Command::WorkflowEdit { run_id: run_id.clone(), edit };
+        self.workflow_request(command, Call::EditStep { run_id, step_id, picks_result: gate }, key);
+        cx.notify();
+    }
+
     fn refresh_workflows(&mut self, cx: &mut Context<Self>) {
         self.request(Command::WorkflowsRefresh {});
         cx.notify();
@@ -767,6 +1026,29 @@ impl AppView {
                     state.errors.insert(ErrorKey::Review(name), error);
                 }
             }
+            Call::EditForm { run_id, mode } => match error {
+                Some(error) => drop(state.errors.insert(ErrorKey::Form(run_id), error)),
+                None => match serde_json::from_value::<WorkflowEdited>(response.result) {
+                    Ok(edited) => {
+                        if state.form.as_ref().is_some_and(|f| f.run_id == run_id && f.mode == mode) {
+                            state.form = None;
+                        }
+                        state.step = Some((run_id, edited.step_id));
+                    }
+                    Err(_) => {
+                        state.errors.insert(ErrorKey::Form(run_id), "The sidecar answered without the id of the step.".into());
+                    }
+                },
+            },
+            Call::EditStep { run_id, step_id, picks_result } => match error {
+                Some(error) => drop(state.errors.insert(ErrorKey::StepEdit(run_id, step_id), error)),
+                None if picks_result => {
+                    if let Ok(edited) = serde_json::from_value::<WorkflowEdited>(response.result) {
+                        state.step = Some((run_id, edited.step_id));
+                    }
+                }
+                None => {}
+            },
         }
     }
 
@@ -1097,6 +1379,15 @@ impl AppView {
                     .child(Self::run_tag(run.status))
                     .child(div().text_sm().text_color(muted).child(run_time_line(run, now)))
                     .child(div().flex_1())
+                    .when(can_add_step(run), |row| {
+                        let run_id = run.id.clone();
+                        row.child(
+                            Button::new("workflow-add-step")
+                                .small()
+                                .label("Add step")
+                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.open_form(run_id.clone(), FormMode::Add, window, cx))),
+                        )
+                    })
                     .when(running, |row| {
                         let run_id = run.id.clone();
                         row.child(
@@ -1111,7 +1402,10 @@ impl AppView {
             .when_some(run.note.clone(), |col, note| col.child(div().text_sm().child(note)))
             .when_some(stop_error, |col, error| col.child(div().text_xs().text_color(danger).child(error)))
             .child(h_flex().flex_wrap().items_stretch().gap_2().children(cards))
-            .when_some(picked, |col, step| col.child(self.render_step_detail(run, step, window_height, cx)))
+            .map(|col| match self.workflows.form.as_ref().filter(|f| f.run_id == run.id) {
+                Some(form) => col.child(self.render_step_form(run, form, cx)),
+                None => col.when_some(picked, |col, step| col.child(self.render_step_detail(run, step, window_height, cx))),
+            })
             .child(
                 v_flex()
                     .gap_1()
@@ -1208,7 +1502,7 @@ impl AppView {
                     .child(field("Needs", needs_text(run, step)))
                     .when_some(runs_in_text(run, step), |row, text| row.child(field("Runs in", text))),
             )
-            .child(
+            .when(!step.prompt.trim().is_empty(), |col| col.child(
                 v_flex().gap_1().child(heading("Prompt")).child(
                     div()
                         .id("wf-prompt")
@@ -1222,7 +1516,7 @@ impl AppView {
                         .font_family(mono)
                         .child(step.prompt.clone()),
                 ),
-            )
+            ))
             .child(
                 v_flex().gap_1().child(heading("Agents on this step")).child(if agents.is_empty() {
                     div().text_sm().text_color(muted).child(no_agents).into_any_element()
@@ -1255,9 +1549,182 @@ impl AppView {
                 )
             })
             .when(gate_waiting, |col| col.child(self.render_gate_actions(&run.id, &step.id, "detail", None, cx)))
+            .when(can_change_step(run, step), |col| col.child(self.render_step_edit_actions(run, step, cx)))
             .when(!gate_waiting && self.workflows.errors.contains_key(&ErrorKey::Gate(run.id.clone(), step.id.clone())), |col| {
                 col.child(div().text_xs().text_color(danger).child(self.workflows.errors[&ErrorKey::Gate(run.id.clone(), step.id.clone())].clone()))
             })
+    }
+
+    /// "Edit step", "Add approval gate before" and "Remove" of a step that has not started, and
+    /// the last error of the last two.
+    fn render_step_edit_actions(&self, run: &WorkflowRun, step: &StepRun, cx: &mut Context<Self>) -> impl IntoElement {
+        let danger = cx.theme().danger;
+        let busy = self.workflows.busy(|c| matches!(c, Call::EditStep { run_id, step_id, .. } if *run_id == run.id && *step_id == step.id));
+        let error = self.workflows.errors.get(&ErrorKey::StepEdit(run.id.clone(), step.id.clone())).cloned();
+        let (run_id, step_id) = (run.id.clone(), step.id.clone());
+        let edit = {
+            let (run_id, step_id) = (run_id.clone(), step_id.clone());
+            Button::new("workflow-step-edit")
+                .small()
+                .label("Edit step")
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.open_form(run_id.clone(), FormMode::Edit(step_id.clone()), window, cx)))
+        };
+        let gate = {
+            let (run_id, step_id) = (run_id.clone(), step_id.clone());
+            Button::new("workflow-step-gate")
+                .small()
+                .label("Add approval gate before")
+                .disabled(busy)
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.edit_step(run_id.clone(), step_id.clone(), true, cx)))
+        };
+        let remove = Button::new("workflow-step-remove")
+            .small()
+            .label("Remove")
+            .disabled(busy)
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.edit_step(run_id.clone(), step_id.clone(), false, cx)));
+        v_flex()
+            .gap_2()
+            .child(h_flex().flex_wrap().gap_2().child(edit).when(can_gate_before(run, step), |row| row.child(gate)).child(remove))
+            .when_some(error, |col, error| col.child(div().text_xs().text_color(danger).child(error)))
+    }
+
+    /// The form that takes the place of the step detail: a new step, or the edit of a pending one.
+    fn render_step_form(&self, run: &WorkflowRun, form: &Form, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (border, muted, danger) = (theme.border, theme.muted_foreground, theme.danger);
+        let editing = match &form.mode {
+            FormMode::Add => None,
+            FormMode::Edit(id) => Some(id.as_str()),
+        };
+        let agent = form.values.kind == StepKind::Agent;
+        let busy = self.workflows.busy(|c| matches!(c, Call::EditForm { run_id, .. } if *run_id == run.id));
+        let error = self.workflows.errors.get(&ErrorKey::Form(run.id.clone())).cloned();
+        let heading = |text: &'static str| div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(muted).child(text);
+        let tray = |items: Vec<AnyElement>, cx: &App| {
+            h_flex().flex_wrap().gap_0p5().p_0p5().rounded_lg().bg(cx.theme().secondary).whitespace_nowrap().min_w_0().children(items)
+        };
+        let empty = |text: &'static str| div().text_sm().text_color(muted).child(text).into_any_element();
+
+        let kinds = (editing.is_none()).then(|| {
+            let items = [("Agent", StepKind::Agent), ("Approval gate", StepKind::Gate)]
+                .into_iter()
+                .enumerate()
+                .map(|(ix, (label, kind))| {
+                    let first_role = self.workflows.roles.first().map(|r| r.name.clone());
+                    seg_item(("wf-form-kind", ix), label.to_string(), form.values.kind == kind, false, cx)
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            let first_role = first_role.clone();
+                            this.workflows.change_form(|v| {
+                                v.kind = kind;
+                                if kind == StepKind::Agent && v.role.is_none() {
+                                    v.role = first_role;
+                                }
+                            });
+                            cx.notify();
+                        }))
+                        .into_any_element()
+                })
+                .collect();
+            tray(items, cx)
+        });
+
+        let roles = role_choices(&self.workflows.roles, form.values.role.as_deref());
+        let role_row = agent.then(|| {
+            let items: Vec<AnyElement> = roles
+                .into_iter()
+                .enumerate()
+                .map(|(ix, role)| {
+                    let name = role.clone();
+                    seg_item(("wf-form-role", ix), role.clone(), form.values.role.as_deref() == Some(role.as_str()), false, cx)
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.workflows.change_form(|v| v.role = Some(name.clone()));
+                            cx.notify();
+                        }))
+                        .into_any_element()
+                })
+                .collect();
+            if items.is_empty() { empty("No roles known.") } else { tray(items, cx).into_any_element() }
+        });
+
+        let needs: Vec<AnyElement> = need_choices(run, editing)
+            .into_iter()
+            .enumerate()
+            .map(|(ix, step)| {
+                let id = step.id.clone();
+                seg_item(("wf-form-need", ix), step.title.clone(), form.values.needs.contains(&step.id), false, cx)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.workflows.change_form(|v| v.toggle_need(&id));
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            })
+            .collect();
+
+        // A single choice among agent steps, "None" first.
+        let single = |prefix: &'static str, current: Option<&str>, for_each: bool, cx: &mut Context<Self>| {
+            let mut items: Vec<AnyElement> = vec![];
+            let choices = std::iter::once((None, "None".to_string())).chain(agent_choices(run, editing).into_iter().map(|s| (Some(s.id.clone()), s.title.clone())));
+            for (ix, (id, label)) in choices.enumerate() {
+                let active = current == id.as_deref();
+                items.push(
+                    seg_item((prefix, ix), label, active, false, cx)
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.workflows.change_form(|v| {
+                                if for_each {
+                                    v.choose_for_each(id.as_deref());
+                                } else {
+                                    v.worktree = id.clone();
+                                }
+                            });
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                );
+            }
+            tray(items, cx)
+        };
+        let for_each_row = agent.then(|| single("wf-form-each", form.values.for_each.as_deref(), true, cx));
+        let worktree_row = agent.then(|| single("wf-form-tree", form.values.worktree.as_deref(), false, cx));
+
+        let field = |label: &'static str, content: AnyElement| v_flex().gap_1().child(heading(label)).child(content);
+        let save_label = if editing.is_some() { "Save" } else { "Add step" };
+        v_flex()
+            .gap_3()
+            .p_3()
+            .rounded_lg()
+            .border_1()
+            .border_color(border)
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(if editing.is_some() { "Edit step" } else { "Add step" }))
+            .when_some(kinds, |col, kinds| col.child(field("Kind", kinds.into_any_element())))
+            .child(field("Title", Input::new(&form.title).into_any_element()))
+            .when_some(role_row, |col, row| col.child(field("Role", row)))
+            .child(field(if agent { "Prompt" } else { "Text shown at the gate" }, Textarea::new(&form.prompt).h(px(60.)).into_any_element()))
+            .child(field(
+                "Needs",
+                if needs.is_empty() { empty("This run has no other steps.") } else { tray(needs, cx).into_any_element() },
+            ))
+            .when_some(for_each_row, |col, row| col.child(field("For each item from", row.into_any_element())))
+            .when_some(worktree_row, |col, row| col.child(field("Works in the worktree of", row.into_any_element())))
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        Button::new("workflow-form-save")
+                            .small()
+                            .primary()
+                            .label(save_label)
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save_form(cx))),
+                    )
+                    .child(
+                        Button::new("workflow-form-cancel")
+                            .small()
+                            .label("Cancel")
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close_form(cx))),
+                    ),
+            )
+            .when_some(error, |col, error| col.child(div().text_xs().text_color(danger).child(error)))
     }
 
     /// The note box with Approve and Reject of a waiting gate, and the last error. `extra` is put
@@ -1328,11 +1795,12 @@ mod tests {
         agent_workflow_line, badge_count, card_look, done_without_items, in_review, no_agents_text, reject_caption, result_text, review_notice, reviews_waiting,
         def_for_each_text, item_outcome_text, item_status_label, item_tone, items_done, step_items_line, running_state, step_look, RunningState, changes_newest_first, duration_text, gate_title, gates_waiting, groups, library_line, needs_text, picked_step,
         recent_line, role_text, run_time_line, running_line, runs_in_text, selected_pick, step_state_line, step_who, upsert_run, waiting_gates, Pick,
-        ErrorKey, State, Tone, list_is_stacked, stacked_list_max_height,
+        ErrorKey, State, Tone, list_is_stacked, stacked_list_max_height, agent_choices, blank_values, build_edit, can_add_step, can_change_step,
+        can_gate_before, form_fits, step_pick_closes_form, need_choices, role_choices, values_of, FormMode, FormValues,
     };
     use crate::resume_time::parse_iso;
     use metal_protocol::{
-        AgentInfo, AgentStatus, RunChange, RunStatus, StartedBy, StepKind, StepRun, StepStatus, WorkflowDef, WorkflowItem, WorkflowItemStatus,
+        AgentInfo, AgentStatus, RoleSummary, WorkflowEdit, RunChange, RunStatus, StartedBy, StepKind, StepRun, StepStatus, WorkflowDef, WorkflowItem, WorkflowItemStatus,
         WorkflowReview, WorkflowRun, WorkflowSource,
     };
 
@@ -1937,5 +2405,171 @@ mod tests {
         assert_eq!(stacked_list_max_height(860.), 740. / 3.);
         assert_eq!(stacked_list_max_height(600.), 160.);
         assert_eq!(stacked_list_max_height(300.), 140.);
+    }
+
+    fn role(name: &str) -> RoleSummary {
+        RoleSummary {
+            name: name.into(),
+            title: name.to_uppercase(),
+            model: "m".into(),
+            effort: None,
+            account: "work".into(),
+            source: "global".into(),
+            can_spawn: vec![],
+            description: String::new(),
+        }
+    }
+
+    fn edit_run() -> WorkflowRun {
+        let mut each = step("each", StepKind::Agent, StepStatus::Pending);
+        each.for_each = Some("explore".into());
+        run(
+            "w1",
+            1,
+            RunStatus::Running,
+            "14:00",
+            vec![
+                step("explore", StepKind::Agent, StepStatus::Done),
+                step("approve", StepKind::Gate, StepStatus::Gate),
+                each,
+                step("build", StepKind::Agent, StepStatus::Pending),
+            ],
+        )
+    }
+
+    #[test]
+    fn a_new_form_starts_as_an_agent_step_with_the_first_role() {
+        let values = blank_values(&[role("planner"), role("tester")]);
+        assert_eq!(values, FormValues { kind: StepKind::Agent, role: Some("planner".into()), needs: vec![], for_each: None, worktree: None });
+        assert_eq!(blank_values(&[]).role, None);
+    }
+
+    #[test]
+    fn an_edit_form_starts_with_the_values_of_the_step() {
+        let mut s = step("build", StepKind::Agent, StepStatus::Pending);
+        s.needs = vec!["explore".into()];
+        s.in_worktree_of = Some("explore".into());
+        let values = values_of(&s);
+        assert_eq!(values.role.as_deref(), Some("explorer"));
+        assert_eq!((values.needs, values.worktree.as_deref(), values.for_each), (vec!["explore".to_string()], Some("explore"), None));
+    }
+
+    #[test]
+    fn the_form_builds_an_add_request_with_no_id() {
+        let mut values = blank_values(&[role("reviewer")]);
+        values.toggle_need("build");
+        values.worktree = Some("build".into());
+        let WorkflowEdit::Add { step } = build_edit(&FormMode::Add, "  Review ", " Review the change.\n", &values) else { panic!("not add") };
+        assert_eq!((step.id, step.title.as_str(), step.prompt.as_str()), (None, "Review", "Review the change."));
+        assert_eq!((step.kind, step.role.as_deref(), step.needs), (StepKind::Agent, Some("reviewer"), vec!["build".to_string()]));
+        assert_eq!((step.in_worktree_of.as_deref(), step.for_each), (Some("build"), None));
+    }
+
+    #[test]
+    fn the_form_builds_an_update_request_for_the_step_being_edited() {
+        let values = blank_values(&[role("tester")]);
+        let edit = build_edit(&FormMode::Edit("test".into()), "Test", "Run it.", &values);
+        assert!(matches!(&edit, WorkflowEdit::Update { step_id, step } if step_id == "test" && step.id.is_none() && step.title == "Test"));
+    }
+
+    #[test]
+    fn a_gate_carries_no_role_worktree_or_repeat() {
+        let mut values = blank_values(&[role("tester")]);
+        values.kind = StepKind::Gate;
+        values.worktree = Some("build".into());
+        values.for_each = Some("explore".into());
+        let WorkflowEdit::Add { step } = build_edit(&FormMode::Add, "Approve", "Go on?", &values) else { panic!("not add") };
+        assert_eq!((step.kind, step.role, step.in_worktree_of, step.for_each), (StepKind::Gate, None, None, None));
+        assert!(step.needs.is_empty());
+    }
+
+    #[test]
+    fn the_step_to_repeat_over_is_always_needed() {
+        let mut values = blank_values(&[role("tester")]);
+        values.toggle_need("build");
+        values.choose_for_each(Some("explore"));
+        assert_eq!(values.needs, ["build", "explore"]);
+        // Already needed: not added twice.
+        values.choose_for_each(Some("explore"));
+        assert_eq!(values.needs, ["build", "explore"]);
+        // A request built from values that lack it still has it.
+        values.needs.clear();
+        let WorkflowEdit::Add { step } = build_edit(&FormMode::Add, "Each", "Do it.", &values) else { panic!("not add") };
+        assert_eq!(step.needs, ["explore"]);
+        values.choose_for_each(None);
+        assert_eq!(values.for_each, None);
+        values.toggle_need("explore");
+        assert_eq!(values.needs, ["explore"]);
+        values.toggle_need("explore");
+        assert!(values.needs.is_empty());
+    }
+
+    #[test]
+    fn the_pickers_offer_the_right_steps() {
+        let run = edit_run();
+        let ids = |steps: Vec<&StepRun>| steps.into_iter().map(|s| s.id.clone()).collect::<Vec<_>>();
+        // Needs: every other step.
+        assert_eq!(ids(need_choices(&run, None)), ["explore", "approve", "each", "build"]);
+        assert_eq!(ids(need_choices(&run, Some("build"))), ["explore", "approve", "each"]);
+        // Repeat and worktree: agent steps without for_each, not the edited step.
+        assert_eq!(ids(agent_choices(&run, None)), ["explore", "build"]);
+        assert_eq!(ids(agent_choices(&run, Some("build"))), ["explore"]);
+        // Roles: the list, plus the step's own role when the list lacks it.
+        let roles = [role("planner"), role("tester")];
+        assert_eq!(role_choices(&roles, Some("tester")), ["planner", "tester"]);
+        assert_eq!(role_choices(&roles, Some("old")), ["planner", "tester", "old"]);
+        assert_eq!(role_choices(&[], None), Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_edit_buttons_follow_the_run_and_the_step() {
+        let run = edit_run();
+        let (done, gate, each, build) = (&run.steps[0], &run.steps[1], &run.steps[2], &run.steps[3]);
+        assert!(can_add_step(&run));
+        // Only a step that has not started can be changed.
+        assert!(!can_change_step(&run, done) && !can_change_step(&run, gate));
+        assert!(can_change_step(&run, each) && can_change_step(&run, build));
+        assert!(can_gate_before(&run, build));
+        // A pending gate can be edited and removed, but gets no gate before it.
+        let pending_gate = step("g", StepKind::Gate, StepStatus::Pending);
+        assert!(can_change_step(&run, &pending_gate) && !can_gate_before(&run, &pending_gate));
+        // A run that is over offers nothing.
+        let mut over = run.clone();
+        over.status = RunStatus::Done;
+        assert!(!can_add_step(&over) && !can_change_step(&over, build) && !can_gate_before(&over, build));
+    }
+
+    #[test]
+    fn a_form_closes_when_its_step_starts_or_the_run_ends() {
+        let mut run = edit_run();
+        let edit = FormMode::Edit("build".into());
+        assert!(form_fits(&run, &FormMode::Add) && form_fits(&run, &edit));
+        assert!(!form_fits(&run, &FormMode::Edit("explore".into())));
+        assert!(!form_fits(&run, &FormMode::Edit("gone".into())));
+        run.steps[3].status = StepStatus::Running;
+        assert!(!form_fits(&run, &edit) && form_fits(&run, &FormMode::Add));
+        run.status = RunStatus::Stopped;
+        assert!(!form_fits(&run, &FormMode::Add));
+    }
+
+    #[test]
+    fn picking_a_step_of_the_run_closes_its_form() {
+        assert!(step_pick_closes_form(Some("w1"), "w1"));
+        assert!(!step_pick_closes_form(Some("w1"), "w2"));
+        assert!(!step_pick_closes_form(None, "w1"));
+    }
+
+    #[test]
+    fn step_edit_errors_clear_when_the_run_changes_or_another_step_is_picked() {
+        let mut state = state_with_errors();
+        state.errors.insert(ErrorKey::StepEdit("w2".into(), "x".into()), "no".into());
+        state.errors.insert(ErrorKey::Form("w2".into()), "form".into());
+        state.select_step("w2".into(), "x".into());
+        assert!(!state.errors.contains_key(&ErrorKey::StepEdit("w2".into(), "x".into())));
+        state.errors.insert(ErrorKey::StepEdit("w2".into(), "x".into()), "no".into());
+        state.upsert_run(run("w2", 2, RunStatus::Running, "14:30", vec![step("g", StepKind::Gate, StepStatus::Gate)]));
+        assert!(!state.errors.contains_key(&ErrorKey::StepEdit("w2".into(), "x".into())));
+        // The form's own error stays until the form changes.
+        assert!(state.errors.contains_key(&ErrorKey::Form("w2".into())));
     }
 }

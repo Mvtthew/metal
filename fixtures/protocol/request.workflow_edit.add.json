@@ -1,0 +1,1 @@
+{ "id": 40, "method": "workflow.edit", "params": { "runId": "w1", "edit": { "op": "add", "step": { "id": null, "title": "Review", "kind": "agent", "role": "reviewer", "prompt": "Review the Developer's change.", "needs": ["build"], "inWorktreeOf": "build", "forEach": null } } } }

@@ -757,6 +757,52 @@ pub struct WorkflowStarted {
     pub run_id: String,
 }
 
+/// A step as the user's form describes it, in `workflow.edit`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditStep {
+    /// For an added step: `None` makes an id from the title. Ignored for an update.
+    pub id: Option<String>,
+    pub title: String,
+    pub kind: StepKind,
+    pub role: Option<String>,
+    pub prompt: String,
+    pub needs: Vec<String>,
+    pub in_worktree_of: Option<String>,
+    pub for_each: Option<String>,
+}
+
+/// One change to the steps of a running run that have not started.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum WorkflowEdit {
+    /// A new step at the end.
+    Add { step: EditStep },
+    /// Replaces title, role, prompt, needs, worktree and `for_each`; the kind stays.
+    Update {
+        #[serde(rename = "stepId")]
+        step_id: String,
+        step: EditStep,
+    },
+    /// Adds an approval gate right before the step.
+    GateBefore {
+        #[serde(rename = "stepId")]
+        step_id: String,
+    },
+    /// Removes the step; the steps that needed it get its needs.
+    Remove {
+        #[serde(rename = "stepId")]
+        step_id: String,
+    },
+}
+
+/// The answer to `workflow.edit`: the step added, changed, the new gate, or the one removed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowEdited {
+    pub step_id: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Snapshot {
@@ -882,6 +928,10 @@ pub enum Command {
     /// deletes the file; the answer is null or an error text, and `workflows.updated` follows.
     #[serde(rename = "workflow.review")]
     WorkflowReview { name: String, approve: bool },
+    /// Changes the steps of a running run that have not started. The answer is a
+    /// [`WorkflowEdited`] or an error text, and `workflow.updated` follows.
+    #[serde(rename = "workflow.edit", rename_all = "camelCase")]
+    WorkflowEdit { run_id: String, edit: WorkflowEdit },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1493,6 +1543,43 @@ mod tests {
         let request = serde_json::from_str::<serde_json::Value>(&by_name("request.workflow_review.json")).unwrap();
         let again = Request { id: 33, command };
         assert_eq!(serde_json::to_value(&again).unwrap(), request);
+    }
+
+    #[test]
+    fn workflow_edit_requests_match_the_fixtures() {
+        let step = |role: &str, prompt: &str, title: &str, id: Option<&str>| EditStep {
+            id: id.map(str::to_string),
+            title: title.into(),
+            kind: StepKind::Agent,
+            role: Some(role.into()),
+            prompt: prompt.into(),
+            needs: vec!["build".into()],
+            in_worktree_of: Some("build".into()),
+            for_each: None,
+        };
+        let cases = [
+            (
+                "request.workflow_edit.add.json",
+                WorkflowEdit::Add { step: step("reviewer", "Review the Developer's change.", "Review", None) },
+            ),
+            (
+                "request.workflow_edit.update.json",
+                WorkflowEdit::Update {
+                    step_id: "test".into(),
+                    step: step("tester", "Run the tests and the linter on the Developer's change.", "Test", None),
+                },
+            ),
+            ("request.workflow_edit.gate_before.json", WorkflowEdit::GateBefore { step_id: "test".into() }),
+            ("request.workflow_edit.remove.json", WorkflowEdit::Remove { step_id: "test".into() }),
+        ];
+        for (name, edit) in cases {
+            let expected = serde_json::from_str::<serde_json::Value>(&by_name(name)).unwrap();
+            let Request { id, command } = serde_json::from_str(&by_name(name)).unwrap();
+            assert_eq!(command, Command::WorkflowEdit { run_id: "w1".into(), edit }, "{name}");
+            assert_eq!(serde_json::to_value(&Request { id, command }).unwrap(), expected, "{name}");
+        }
+        let edited: WorkflowEdited = serde_json::from_str(r#"{"stepId":"review"}"#).unwrap();
+        assert_eq!(edited.step_id, "review");
     }
 
     #[test]

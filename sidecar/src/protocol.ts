@@ -416,6 +416,27 @@ export const WorkflowRunStep = WorkflowStepDef.extend({
 });
 export type WorkflowRunStep = z.infer<typeof WorkflowRunStep>;
 
+/** A step as the user fills it in for `workflow.edit`. A null `id` on add becomes a slug of the title; `id` is ignored for update. */
+export const WorkflowEditStep = z.object({
+  id: z.string().nullish(),
+  title: z.string(),
+  kind: WorkflowStepKind,
+  role: z.string().nullable(),
+  prompt: z.string(),
+  needs: z.array(z.string()),
+  inWorktreeOf: z.string().nullish(),
+  forEach: z.string().nullish(),
+});
+export type WorkflowEditStep = z.infer<typeof WorkflowEditStep>;
+
+export const WorkflowEdit = z.discriminatedUnion("op", [
+  z.object({ op: z.literal("add"), step: WorkflowEditStep }),
+  z.object({ op: z.literal("update"), stepId: z.string(), step: WorkflowEditStep }),
+  z.object({ op: z.literal("gate_before"), stepId: z.string() }),
+  z.object({ op: z.literal("remove"), stepId: z.string() }),
+]);
+export type WorkflowEdit = z.infer<typeof WorkflowEdit>;
+
 export const WorkflowChange = z.object({ time: z.string(), text: z.string() });
 export type WorkflowChange = z.infer<typeof WorkflowChange>;
 
@@ -534,6 +555,13 @@ export const Request = z.discriminatedUnion("method", [
   req("workflows.refresh", z.object({})),
   /** Approves or rejects a workflow an agent wrote. Reject puts back the earlier text, or deletes the file of a new one. Refused when the workflow is not in review. Result: null. */
   req("workflow.review", z.object({ name: z.string(), approve: z.boolean() })),
+  /**
+   * The user edits the steps of a running run that have not started: `add` (at the end), `update` (title, role, prompt,
+   * needs, inWorktreeOf, forEach; the kind stays), `gate_before` (an approval gate before the step) or `remove`
+   * (what needed the step gets its needs). Refused when the run is over, the step has started, or the steps would not be valid.
+   * Result: `{ stepId }` (the step added, changed, the new gate, or the one removed).
+   */
+  req("workflow.edit", z.object({ runId: z.string(), edit: WorkflowEdit })),
 ]);
 export type Request = z.infer<typeof Request>;
 

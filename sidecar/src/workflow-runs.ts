@@ -2,9 +2,9 @@
 // the run's state, log and stored copy. What to do next is decided by `decide` in workflow.ts.
 import type { AgentSession, IncomingQuestion, Waitable } from "./agent";
 import { clip } from "./permissions";
-import { localTime, type Event, type Workflow, type WorkflowItem, type WorkflowRun, type WorkflowRunStep, type WorkflowStepStatus } from "./protocol";
+import { localTime, type Event, type Workflow, type WorkflowEdit, type WorkflowItem, type WorkflowRun, type WorkflowRunStep, type WorkflowStepStatus } from "./protocol";
 import type { Store } from "./store";
-import { MAX_CHANGES, checkItems, decide, failureNote, interruptRun, itemCount, itemsOutcome, itemsResult, newItems, resultSources, runReport, runStatusText, stepMessage, wireResult } from "./workflow";
+import { MAX_CHANGES, applyEdit, checkItems, decide, failureNote, interruptRun, itemCount, itemsOutcome, itemsResult, newItems, resultSources, runReport, runStatusText, stepMessage, wireResult } from "./workflow";
 
 export interface RunsHost {
   emit(event: Event): void;
@@ -16,6 +16,8 @@ export interface RunsHost {
   ): Promise<AgentSession>;
   /** Stops an agent the way the user's Stop does, with the agents it started. */
   stopAgent(agent: AgentSession): void;
+  /** The names of the roles that exist. */
+  roles(): ReadonlySet<string>;
 }
 
 interface Live {
@@ -128,6 +130,23 @@ export class WorkflowRuns {
       return;
     }
     this.stopRun(live, note);
+  }
+
+  /** The user edits the steps of a run that have not started. Returns the id of the step added, changed, the new gate, or removed. */
+  edit(runId: string, edit: WorkflowEdit): string {
+    const live = this.live.get(runId);
+    if (!live) {
+      if (!this.host.store()?.loadWorkflowRun(runId)) throw new Error(`there is no workflow run "${runId}"`);
+      throw new Error(`Run ${runId} is over.`);
+    }
+    if (live.run.status !== "running") throw new Error(`Run ${runId} is over.`);
+    const result = applyEdit(live.run.steps, edit, { roles: this.host.roles(), reported: new Set(live.reported.keys()) });
+    if (!result.ok) throw new Error(result.error);
+    live.run.steps = result.steps;
+    this.log(live, result.change);
+    this.save(live);
+    this.advance(live); // a step that is ready starts, a gate opens, a run with nothing left ends
+    return result.stepId;
   }
 
   /** An agent closed: the runs it is the parent of stop, since nobody is left to receive their results. */
