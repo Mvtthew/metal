@@ -132,6 +132,43 @@ test("every protocol fixture parses", () => {
   expect(versions.length).toBeGreaterThan(0);
   const snapshot = JSON.parse(readFileSync(join(dir, "response.snapshot.json"), "utf8"));
   expect(Snapshot.parse(snapshot.result).artifacts.length).toBeGreaterThan(0);
+  // The workflow fixtures are checked against the types, not just parsed: the run in the snapshot, its event and the library agree.
+  for (const f of ["event.workflows_updated.json", "event.workflow_updated.json", "request.workflow_start.json", "response.workflow_start.json", "request.workflow_stop.json", "request.workflow_gate.json", "request.workflows_refresh.json"]) expect(files, f).toContain(f);
+  const parsed = Snapshot.parse(snapshot.result);
+  expect(parsed.workflows.map((w) => [w.name, w.error === null, w.steps.length])).toEqual([["feature-build", true, 4]]);
+  expect(parsed.workflowRuns).toHaveLength(1);
+  expect(parsed.agents.every((a) => a.workflowRun === null && a.workflowStep === null)).toBe(true);
+  const read = (f: string) => JSON.parse(readFileSync(join(dir, f), "utf8"));
+  const updated = Event.parse(read("event.workflow_updated.json"));
+  if (updated.event !== "workflow.updated") throw new Error("wrong event");
+  expect(updated.run.steps.map((s) => s.status)).toEqual(["done", "gate", "pending", "pending"]);
+  const library = Event.parse(read("event.workflows_updated.json"));
+  if (library.event !== "workflows.updated") throw new Error("wrong event");
+  expect(library.workflows[0]).toEqual(parsed.workflows[0]);
+  expect(library.workflows[1]).toMatchObject({ name: "research-report", steps: [], error: expect.stringContaining("steps[1].needs") });
+  const start = Request.parse(read("request.workflow_start.json"));
+  if (start.method !== "workflow.start") throw new Error("wrong request");
+  expect(start.params).toEqual({ name: "feature-build", input: "Add a --verbose flag." });
+  const gate = Request.parse(read("request.workflow_gate.json"));
+  if (gate.method !== "workflow.gate") throw new Error("wrong request");
+  expect(gate.params).toMatchObject({ runId: "w1", stepId: "approve", approve: false });
+  // The agent events carry no workflow fields: they are optional when parsing.
+  expect(Event.parse(read("event.agent_created.json"))).toMatchObject({ event: "agent.created" });
+});
+
+test("only master and leader have the workflow tools", () => {
+  const roles = loadRoles(null, { global: "/nonexistent" });
+  for (const role of roles.values()) {
+    const has = ["workflow_list", "workflow_run", "workflow_status"].map((t) => (role.metalTools as string[]).includes(t));
+    expect(has, role.name).toEqual(["master", "leader"].includes(role.name) ? [true, true, true] : [false, false, false]);
+    expect(role.metalTools.includes("workflow_create" as never), role.name).toBe(false);
+  }
+});
+
+test("developer and tester must leave a clean git status", () => {
+  const roles = loadRoles(null, { global: "/nonexistent" });
+  expect(roles.get("developer")!.prompt).toContain("`git status --short` must show nothing");
+  expect(roles.get("tester")!.prompt).toContain("`git status --short` must show nothing");
 });
 
 describe("default roles for notes, tasks and worktrees", () => {

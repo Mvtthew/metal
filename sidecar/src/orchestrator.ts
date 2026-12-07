@@ -1,11 +1,11 @@
-import { localTime, type NoteVersion, type Artifact, type ArtifactKind, type Hold, type LimitKey, type LimitLayers, type Limits, type Message, type MessageKind, type Note, type NoteScope, type Task, type TaskStatus, type Worktree } from "./protocol";
+import { localTime, type NoteVersion, type Artifact, type ArtifactKind, type Hold, type LimitKey, type LimitLayers, type Limits, type Message, type MessageKind, type Note, type NoteScope, type Task, type TaskStatus, type Workflow, type Worktree } from "./protocol";
 // Owns one project's run: accounts, roles, the agent tree and the approvals inbox.
 import { query } from "@anthropic-ai/claude-agent-sdk";
 import { existsSync, mkdirSync, readFileSync, statSync, watch, type FSWatcher } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { AgentSession, InputQueue, type AgentHost, type AskTarget, type IncomingQuestion } from "./agent";
-import { buildEnv, loadAccounts, type Account } from "./env";
+import { AgentSession, InputQueue, type AgentHost, type AskTarget, type IncomingQuestion, type Waitable } from "./agent";
+import { buildEnv, configRoot, loadAccounts, type Account } from "./env";
 import {
   DEFAULT_LIMITS,
   PauseTracker,
@@ -47,6 +47,8 @@ import {
 import { MAX_NOTE_VERSIONS, buildNotes, formatSearch, memoryRoot, recordOutsideVersions, toVersion, noteConflict, readNote, resolveNote, scanNotes, scanScope, searchNotes, startMemory, validateRoleName, writeNote, type AccessRow, type NoteConflict, type NoteVersionRow } from "./memory";
 import { TaskBoard, formatTasks, type Person } from "./tasks";
 import { WorktreeManager, hasCommit } from "./worktree";
+import { loadWorkflows, projectWorkflowsDir, workflowListText } from "./workflow";
+import { WorkflowRuns } from "./workflow-runs";
 
 /** An agent created but waiting for a slot; its session is opened by `start`. */
 interface QueuedStart {
@@ -141,6 +143,12 @@ export class Orchestrator implements AgentHost {
   private artifactsJson: string | null = null;
   private artifactsWatcher: FSWatcher | null = null;
   private artifactsDebounce: ReturnType<typeof setTimeout> | null = null;
+  /** The workflow library last sent to the app. */
+  private workflows: Workflow[] = [];
+  private workflowsJson: string | null = null;
+  private workflowsWatcher: FSWatcher | null = null;
+  private workflowsDebounce: ReturnType<typeof setTimeout> | null = null;
+  private readonly runs: WorkflowRuns;
   private closed = false;
   private initialCheck: ReturnType<typeof setTimeout> | null = null;
 
@@ -160,6 +168,13 @@ export class Orchestrator implements AgentHost {
       timeoutMs: opts.questionTimeoutMs,
       limits: () => this.limits,
       onResolved: (q, how, outcome) => this.questionResolved(q, how, outcome),
+    });
+    this.runs = new WorkflowRuns({
+      emit: (event) => this.emit(event),
+      store: () => this.store,
+      startStepAgent: (parent, spec) =>
+        this.startChild(parent, spec.role, spec.task, spec.message, { inWorktreeOf: spec.inWorktreeOf, fanOut: false, workflow: { run: spec.run, step: spec.step } }),
+      stopAgent: (agent) => this.stop(agent.info.id),
     });
     this.mcp = new McpManager({
       accounts: () => [...this.accounts.values()],
@@ -204,7 +219,10 @@ export class Orchestrator implements AgentHost {
     this.limitLayers = loadLimitLayers(dir);
     this.project = dir;
     this.defaultAccount = this.readDefaultAccount(dir);
-    this.store ??= new Store(dir);
+    if (!this.store) {
+      this.store = new Store(dir);
+      this.runs.recoverInterrupted();
+    }
     this.board ??= new TaskBoard(this.store.runId, this.store.loadTasks());
     this.worktrees ??= new WorktreeManager(dir, {
       runId: this.store.runId,
@@ -222,6 +240,7 @@ export class Orchestrator implements AgentHost {
       this.emit({ event: "log", level: "error", message: `MCP registry not loaded: ${(e as Error).message}` });
     }
     this.recordOutsideChanges();
+    this.reloadWorkflows(true);
     const snapshot = this.snapshot();
     this.notesJson = JSON.stringify(snapshot.notes);
     this.emit({ event: "memory.updated", notes: snapshot.notes });
@@ -229,6 +248,7 @@ export class Orchestrator implements AgentHost {
     this.artifactsJson = JSON.stringify(snapshot.artifacts);
     this.emit({ event: "artifacts.updated", artifacts: snapshot.artifacts });
     this.watchArtifacts();
+    this.watchWorkflows();
     // Worktrees of earlier runs: drop what is gone, remove clean leftovers, then send the list.
     this.reconciling = this.worktrees
       .reconcile()
@@ -268,6 +288,8 @@ export class Orchestrator implements AgentHost {
       artifacts: this.project ? this.artifacts() : [],
       tasks: this.board?.list() ?? [],
       worktrees: this.worktreeList.map((w) => ({ ...w })),
+      workflows: structuredClone(this.workflows),
+      workflowRuns: this.runs.recent(),
     };
   }
 
@@ -383,6 +405,8 @@ export class Orchestrator implements AgentHost {
     this.worktreePoll = null;
     this.stopWatchingNotes();
     this.stopWatchingArtifacts();
+    this.stopWatchingWorkflows();
+    this.runs.shutdown(); // before the agents are stopped: a run that is still going stays "running" in the store
     this.mcp.shutdown();
     this.router.dispose();
     for (const agent of this.agents.values()) if (agent.isOpen) agent.stop("the app is closing");
@@ -447,17 +471,33 @@ export class Orchestrator implements AgentHost {
     if (!parent.role.canSpawn.includes(name)) {
       throw new Error(`the ${parent.role.title} role may not start "${roleName}". Allowed: ${parent.role.canSpawn.join(", ") || "none"}.`);
     }
+    return this.startChild(parent, name, task, task, { inWorktreeOf, fanOut: true });
+  }
+
+  /**
+   * Creates and starts a child of `parent`: depth cap, account pause, concurrency queue, MCP holds and
+   * worktree isolation apply. The spawn rights of the parent's role are checked by `spawnChild`; a
+   * workflow step skips them and the fan-out approval. `task` is what the agent's card shows, `message` its first message.
+   */
+  private async startChild(
+    parent: AgentSession,
+    roleName: string,
+    task: string,
+    message: string,
+    opts: { inWorktreeOf?: string; fanOut: boolean; workflow?: { run: string; step: string } },
+  ): Promise<AgentSession> {
+    const name = roleName;
     if (parent.info.depth + 1 > this.limits.maxDepth) {
       throw new Error(`spawn depth limit of ${this.limits.maxDepth} reached`);
     }
     if (!task.trim()) throw new Error("the task is empty");
-    const workplace = inWorktreeOf ? this.workplaceOf(inWorktreeOf) : undefined;
+    const workplace = opts.inWorktreeOf ? this.workplaceOf(opts.inWorktreeOf) : undefined;
     const role = this.role(name);
     const open = this.openChildren(parent) + (this.reservedSpawns.get(parent) ?? 0);
-    this.reservedSpawns.set(parent, (this.reservedSpawns.get(parent) ?? 0) + 1);
+    if (opts.fanOut) this.reservedSpawns.set(parent, (this.reservedSpawns.get(parent) ?? 0) + 1);
     let child: AgentSession;
     try {
-      if (needsFanOutApproval(open, this.limits, parent.role.name, this.fanOutAlways)) {
+      if (opts.fanOut && needsFanOutApproval(open, this.limits, parent.role.name, this.fanOutAlways)) {
         const input = { role: role.name, task };
         const decision = await parent.awaitingApproval(`Start ${role.title}: ${clip(task, 120)}`, () =>
           this.openApproval(parent, "spawn_agent", input, `Start ${role.title}: ${clip(task, 120)}`, fanOutReason(parent.info.name, open, this.limits), "fan_out"),
@@ -466,20 +506,22 @@ export class Orchestrator implements AgentHost {
           throw new Error("the user declined to start another agent. Continue your task with the agents you already have.");
         }
       }
-      child = await this.createAgent(role, parent, task, false, (account) => this.gate(account.name, parent), { text: task, from: parent.info.name }, workplace);
+      child = await this.createAgent(role, parent, task, false, (account) => this.gate(account.name, parent), { text: message, from: parent.info.name }, workplace, opts.workflow);
     } finally {
-      const left = (this.reservedSpawns.get(parent) ?? 1) - 1;
-      if (left > 0) this.reservedSpawns.set(parent, left);
-      else this.reservedSpawns.delete(parent);
+      if (opts.fanOut) {
+        const left = (this.reservedSpawns.get(parent) ?? 1) - 1;
+        if (left > 0) this.reservedSpawns.set(parent, left);
+        else this.reservedSpawns.delete(parent);
+      }
     }
     this.logMessage(parent, child, "spawn", task);
     if (child.info.status === "held") {
       // Waits for its holds to be released, see releaseHolds.
     } else if (child.info.status === "queued") {
-      this.queue.push({ agent: child, account: child.account.name, task, from: parent.info.name });
+      this.queue.push({ agent: child, account: child.account.name, task: message, from: parent.info.name });
       this.refresh();
     } else {
-      this.launch(child, task, parent.info.name);
+      this.launch(child, message, parent.info.name);
     }
     if (workplace) this.queueWorktreeRefresh();
     return child;
@@ -547,6 +589,7 @@ export class Orchestrator implements AgentHost {
   }
 
   agentClosed(agent: AgentSession, result: string): Promise<string> | void {
+    this.runs.parentClosed(agent);
     if (agent.parent) this.logMessage(agent, agent.parent, "result", result);
     this.router.agentClosed(agent.info.id);
     this.suspended.delete(agent);
@@ -748,6 +791,7 @@ export class Orchestrator implements AgentHost {
     gate: ((account: Account) => string | null) | undefined,
     first: FirstMessage,
     workplace?: { cwd: string; branch: string },
+    workflow?: { run: string; step: string },
   ): Promise<AgentSession> {
     const account = this.accountFor(role);
     await this.ensureAccount(account);
@@ -773,6 +817,8 @@ export class Orchestrator implements AgentHost {
       model: this.opts.modelOverride ?? role.model,
       queuedNow,
       heldNow,
+      workflowRun: workflow?.run,
+      workflowStep: workflow?.step,
     });
     if (resolved) agent.setMcp(resolved.servers, this.optionalOnly(role, resolved.unavailable));
     this.agents.set(agent.info.id, agent);
@@ -1092,6 +1138,120 @@ export class Orchestrator implements AgentHost {
     }
   }
 
+  // ---- workflows -----------------------------------------------------------
+
+  /** Reads the library again and sends it when it differs from the one sent last (or always with `force`). */
+  private reloadWorkflows(force = false): Workflow[] {
+    if (!this.project) return [];
+    let list: Workflow[];
+    try {
+      list = loadWorkflows(join(configRoot(), "workflows"), this.project, new Set(this.roles.keys()));
+    } catch (e) {
+      this.emit({ event: "log", level: "warn", message: `workflows not listed: ${(e as Error).message}` });
+      return this.workflows;
+    }
+    const json = JSON.stringify(list);
+    this.workflows = list;
+    if (force || json !== this.workflowsJson) {
+      this.workflowsJson = json;
+      this.emit({ event: "workflows.updated", workflows: structuredClone(list) });
+    }
+    return list;
+  }
+
+  /** Watches the project's workflow folder, so a file made, changed or deleted by hand shows without a restart. */
+  private watchWorkflows() {
+    if (this.workflowsWatcher || !this.project) return;
+    const root = projectWorkflowsDir(this.project);
+    try {
+      mkdirSync(root, { recursive: true });
+      this.workflowsWatcher = watch(root, { recursive: true }, () => {
+        if (this.workflowsDebounce) clearTimeout(this.workflowsDebounce);
+        this.workflowsDebounce = setTimeout(() => {
+          this.workflowsDebounce = null;
+          if (!this.closed) this.reloadWorkflows();
+        }, this.opts.watch?.notesDebounceMs ?? 300);
+      });
+      this.workflowsWatcher.on("error", (e) => this.emit({ event: "log", level: "warn", message: `workflow folder not watched any more: ${(e as Error).message}` }));
+    } catch (e) {
+      this.emit({ event: "log", level: "warn", message: `workflow folder not watched: ${(e as Error).message}` });
+    }
+  }
+
+  private stopWatchingWorkflows() {
+    if (this.workflowsDebounce) clearTimeout(this.workflowsDebounce);
+    this.workflowsDebounce = null;
+    try {
+      this.workflowsWatcher?.close();
+    } catch {
+      // already closed
+    }
+    this.workflowsWatcher = null;
+  }
+
+  /** A valid workflow by name, from the library as it is on disk now. */
+  private workflowNamed(name: string): Workflow {
+    const list = this.reloadWorkflows();
+    const w = list.find((x) => x.name === name.trim());
+    if (!w) {
+      const names = list.filter((x) => !x.error).map((x) => x.name);
+      throw new Error(`there is no workflow named "${name}". Workflows: ${names.join(", ") || "none"}.`);
+    }
+    if (w.error) throw new Error(`workflow "${w.name}" is not valid: ${w.error}`);
+    return w;
+  }
+
+  /** The user starts a run under the open Master. */
+  async workflowStartRequest(name: string, input: string): Promise<{ runId: string }> {
+    this.requireProject();
+    if (!this.master?.isOpen && this.masterStarting) await this.masterStarting.catch(() => {});
+    const master = this.master;
+    if (!master?.isOpen) throw new Error("Start a Master first: a workflow's agents run under it.");
+    const run = this.runs.start(this.workflowNamed(name), input, { agentId: null, name: "You" }, master);
+    return { runId: run.id };
+  }
+
+  workflowStopRequest(runId: string): null {
+    this.runs.stop(runId);
+    return null;
+  }
+
+  workflowGateRequest(runId: string, stepId: string, approve: boolean, note: string | null | undefined): null {
+    this.runs.gate(runId, stepId, approve, note);
+    return null;
+  }
+
+  workflowsRefresh(): null {
+    this.requireProject();
+    this.reloadWorkflows();
+    return null;
+  }
+
+  workflowList(_agent: AgentSession): string {
+    this.reloadWorkflows();
+    return workflowListText(this.workflows);
+  }
+
+  workflowStart(agent: AgentSession, name: string, input: string): Waitable {
+    this.requireProject();
+    return this.runs.start(this.workflowNamed(name), input, { agentId: agent.info.id, name: agent.info.name }, agent).waitable;
+  }
+
+  workflowStatus(_agent: AgentSession, runId: string): string {
+    return this.runs.statusText(runId);
+  }
+
+  workflowWaitable(_agent: AgentSession, runId: string): Waitable {
+    return this.runs.waitable(runId);
+  }
+
+  /** One line for the first message when valid workflows exist and the role can list them. */
+  private addWorkflowsToStart(agent: AgentSession) {
+    if (!(agent.role.metalTools as string[]).includes("workflow_list")) return;
+    const n = this.workflows.filter((w) => !w.error).length;
+    if (n > 0) agent.addStartNote(n === 1 ? "1 workflow exists; workflow_list shows it." : `${n} workflows exist; workflow_list shows them.`);
+  }
+
   // ---- tasks ---------------------------------------------------------------
 
   /** An owner named by a tool call: an agent id of this run, "me" (the caller) or, where allowed, "none". */
@@ -1171,6 +1331,7 @@ export class Orchestrator implements AgentHost {
   private startNow(agent: AgentSession, text: string, from: string) {
     this.addMemoryToStart(agent);
     this.addArtifactsToStart(agent);
+    this.addWorkflowsToStart(agent);
     agent.start(text, from);
   }
 

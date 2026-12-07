@@ -1,0 +1,98 @@
+{
+  "event": "workflow.updated",
+  "run": {
+    "id": "w1",
+    "number": 1,
+    "name": "feature-build",
+    "status": "running",
+    "input": "Add a --verbose flag.",
+    "startedBy": {
+      "agentId": null,
+      "name": "You"
+    },
+    "parentAgentId": "a1",
+    "startedAt": "2026-12-07T14:00:00.000+01:00",
+    "endedAt": null,
+    "note": null,
+    "steps": [
+      {
+        "id": "explore",
+        "title": "Explore",
+        "kind": "agent",
+        "role": "explorer",
+        "prompt": "Map the code that the task touches.",
+        "needs": [],
+        "inWorktreeOf": null,
+        "status": "done",
+        "agentIds": [
+          "a2"
+        ],
+        "startedAt": "2026-12-07T14:00:00.000+01:00",
+        "endedAt": "2026-12-07T14:04:00.000+01:00",
+        "result": "The flag parsing is in cli.py.",
+        "note": null
+      },
+      {
+        "id": "approve",
+        "title": "Approve plan",
+        "kind": "gate",
+        "role": null,
+        "prompt": "Check the Explorer's report before any code is changed.",
+        "needs": [
+          "explore"
+        ],
+        "inWorktreeOf": null,
+        "status": "gate",
+        "agentIds": [],
+        "startedAt": "2026-12-07T14:04:00.000+01:00",
+        "endedAt": null,
+        "result": null,
+        "note": null
+      },
+      {
+        "id": "build",
+        "title": "Build",
+        "kind": "agent",
+        "role": "developer",
+        "prompt": "Implement the task and commit it.",
+        "needs": [
+          "approve"
+        ],
+        "inWorktreeOf": null,
+        "status": "pending",
+        "agentIds": [],
+        "startedAt": null,
+        "endedAt": null,
+        "result": null,
+        "note": null
+      },
+      {
+        "id": "test",
+        "title": "Test",
+        "kind": "agent",
+        "role": "tester",
+        "prompt": "Run the tests on the Developer's change.",
+        "needs": [
+          "build"
+        ],
+        "inWorktreeOf": "build",
+        "status": "pending",
+        "agentIds": [],
+        "startedAt": null,
+        "endedAt": null,
+        "result": null,
+        "note": null
+      }
+    ],
+    "changes": [
+      {
+        "time": "2026-12-07T14:00:00.000+01:00",
+        "text": "You started run 1 from the project workflow feature-build"
+      },
+      {
+        "time": "2026-12-07T14:04:00.000+01:00",
+        "text": "Explore finished"
+      }
+    ]
+  }
+}

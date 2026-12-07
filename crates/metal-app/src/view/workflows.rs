@@ -1,0 +1,1241 @@
+//! The Workflows screen: the library of workflow files, the runs, and what the user can do about a
+//! run (start, stop, approve or reject a gate). Read-only: the files are edited outside the app.
+//! The pure parts come first and are unit tested.
+
+use std::collections::HashMap;
+
+use super::*;
+use gpui_kit::component::input::{Textarea, TextareaState};
+use proto::{
+    AgentInfo, RunChange, RunStatus, StepKind, StepRun, StepStatus, WorkflowDef, WorkflowRun, WorkflowSource, WorkflowStarted,
+};
+
+// ---- pure logic ---------------------------------------------------------------
+
+/// Epoch seconds of a time string; 0 when it cannot be read.
+fn epoch(time: &str) -> i64 {
+    resume_time::parse_iso(time).map_or(0, |t| t.epoch)
+}
+
+/// Every gate that waits for the user, with its run: the gates of running runs, oldest first.
+pub fn waiting_gates(runs: &[WorkflowRun]) -> Vec<(&WorkflowRun, &StepRun)> {
+    let mut gates: Vec<(&WorkflowRun, &StepRun)> = runs
+        .iter()
+        .filter(|r| r.status == RunStatus::Running)
+        .flat_map(|r| r.steps.iter().filter(|s| s.kind == StepKind::Gate && s.status == StepStatus::Gate).map(move |s| (r, s)))
+        .collect();
+    gates.sort_by_key(|(_, s)| s.started_at.as_deref().map_or(0, epoch));
+    gates
+}
+
+/// How many gates wait for the user.
+pub fn gates_waiting(runs: &[WorkflowRun]) -> usize {
+    waiting_gates(runs).len()
+}
+
+/// Replaces the run with the same id, or inserts it so the list stays newest first (by start time;
+/// a run that starts at the same time as another goes first).
+pub fn upsert_run(runs: &mut Vec<WorkflowRun>, run: WorkflowRun) {
+    if let Some(existing) = runs.iter_mut().find(|r| r.id == run.id) {
+        *existing = run;
+        return;
+    }
+    let started = epoch(&run.started_at);
+    let at = runs.iter().position(|r| epoch(&r.started_at) <= started).unwrap_or(runs.len());
+    runs.insert(at, run);
+}
+
+/// What the list on the left shows, in three groups.
+#[derive(Debug)]
+pub struct Groups<'a> {
+    pub running: Vec<&'a WorkflowRun>,
+    pub recent: Vec<&'a WorkflowRun>,
+    pub library: Vec<&'a WorkflowDef>,
+}
+
+impl Groups<'_> {
+    pub fn is_empty(&self) -> bool {
+        self.running.is_empty() && self.recent.is_empty() && self.library.is_empty()
+    }
+}
+
+/// Runs keep the order they are in (newest first); the library keeps its order.
+pub fn groups<'a>(workflows: &'a [WorkflowDef], runs: &'a [WorkflowRun]) -> Groups<'a> {
+    Groups {
+        running: runs.iter().filter(|r| r.status == RunStatus::Running).collect(),
+        recent: runs.iter().filter(|r| r.status != RunStatus::Running).collect(),
+        library: workflows.iter().collect(),
+    }
+}
+
+/// An entry of the list: a run by id or a library workflow by name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Pick {
+    Run(String),
+    Library(String),
+}
+
+/// The entry shown on the right: the chosen one while it is in the list, else the first entry of
+/// the list (running runs, recent runs, then the library).
+pub fn selected_pick(groups: &Groups, chosen: Option<&Pick>) -> Option<Pick> {
+    let all = || {
+        groups
+            .running
+            .iter()
+            .chain(&groups.recent)
+            .map(|r| Pick::Run(r.id.clone()))
+            .chain(groups.library.iter().map(|w| Pick::Library(w.name.clone())))
+    };
+    chosen.filter(|c| all().any(|p| p == **c)).cloned().or_else(|| all().next())
+}
+
+/// Steps that are finished.
+pub fn done_steps(run: &WorkflowRun) -> usize {
+    run.steps.iter().filter(|s| s.status == StepStatus::Done).count()
+}
+
+/// "You" reads as "you" in the middle of a sentence; an agent's name stays as it is.
+fn started_by_text(name: &str) -> String {
+    if name == "You" { "you".into() } else { name.to_string() }
+}
+
+/// A row of "Running": the second line, and whether a gate waits for the user.
+pub fn running_line(run: &WorkflowRun) -> (String, bool) {
+    let line = format!("Run {} \u{b7} step {} of {} \u{b7} started by {}", run.number, done_steps(run), run.steps.len(), started_by_text(&run.started_by.name));
+    let waiting = run.steps.iter().any(|s| s.status == StepStatus::Gate);
+    (line, waiting)
+}
+
+pub fn run_status_label(status: RunStatus) -> &'static str {
+    match status {
+        RunStatus::Running => "Running",
+        RunStatus::Done => "Done",
+        RunStatus::Failed => "Failed",
+        RunStatus::Stopped => "Stopped",
+    }
+}
+
+/// The time of a time string: the clock when it is today, else day and month.
+fn when(time: &str, now: i64) -> String {
+    memory::time_label(time, now)
+}
+
+/// A row of "Recent": "Run 3 · Done · 14:09".
+pub fn recent_line(run: &WorkflowRun, now: i64) -> String {
+    let at = run.ended_at.as_deref().unwrap_or(&run.started_at);
+    format!("Run {} \u{b7} {} \u{b7} {}", run.number, run_status_label(run.status), when(at, now))
+}
+
+/// A row of "Library".
+pub fn library_line(def: &WorkflowDef) -> String {
+    if def.error.is_some() {
+        return "Invalid file".into();
+    }
+    let source = match def.source {
+        WorkflowSource::Project => "This project",
+        WorkflowSource::Global => "Global",
+    };
+    let n = def.steps.len();
+    format!("{source} \u{b7} {n} {}", if n == 1 { "step" } else { "steps" })
+}
+
+/// "4 min", "1 h 5 min", "under 1 min".
+pub fn duration_text(seconds: i64) -> String {
+    let minutes = seconds.max(0) / 60;
+    match minutes {
+        0 => "under 1 min".into(),
+        1..=59 => format!("{minutes} min"),
+        _ if minutes % 60 == 0 => format!("{} h", minutes / 60),
+        _ => format!("{} h {} min", minutes / 60, minutes % 60),
+    }
+}
+
+/// The line under the title of a run: how long it runs, or when it ended.
+pub fn run_time_line(run: &WorkflowRun, now: i64) -> String {
+    match (run.status, run.ended_at.as_deref()) {
+        (RunStatus::Running, _) | (_, None) => format!("running for {}", duration_text(now - epoch(&run.started_at))),
+        (_, Some(ended)) => format!("ended {}", when(ended, now)),
+    }
+}
+
+/// The state line of a step card.
+pub fn step_state_line(step: &StepRun) -> String {
+    match step.status {
+        StepStatus::Pending => "Not started".into(),
+        StepStatus::Running => "Running".into(),
+        StepStatus::Gate => "Waiting for you".into(),
+        StepStatus::Done => match (step.started_at.as_deref(), step.ended_at.as_deref()) {
+            (Some(start), Some(end)) => format!("Done \u{b7} {}", duration_text(epoch(end) - epoch(start))),
+            _ => "Done".into(),
+        },
+        StepStatus::Failed => "Failed".into(),
+        StepStatus::Skipped => "Skipped".into(),
+        StepStatus::Stopped => "Stopped".into(),
+    }
+}
+
+/// The third line of a step card: the agents on the step by name, "You" for a gate.
+pub fn step_who(step: &StepRun, agents: &[AgentInfo]) -> String {
+    if step.kind == StepKind::Gate {
+        return "You".into();
+    }
+    let names: Vec<&str> = step.agent_ids.iter().filter_map(|id| agents.iter().find(|a| a.id == *id)).map(|a| a.name.as_str()).collect();
+    if names.is_empty() { "No agent yet".into() } else { names.join(", ") }
+}
+
+/// The step the detail card shows: the picked one while it is in the run; else the first step that
+/// runs or waits for the user; else the first step.
+pub fn picked_step<'a>(run: &'a WorkflowRun, chosen: Option<&str>) -> Option<&'a StepRun> {
+    chosen
+        .and_then(|id| run.steps.iter().find(|s| s.id == id))
+        .or_else(|| run.steps.iter().find(|s| matches!(s.status, StepStatus::Running | StepStatus::Gate)))
+        .or_else(|| run.steps.first())
+}
+
+/// "Explorer", or "None (gate)".
+pub fn role_text(step: &StepRun) -> String {
+    match (step.kind, step.role.as_deref()) {
+        (StepKind::Gate, _) | (_, None) => "None (gate)".into(),
+        (_, Some(role)) => role.to_string(),
+    }
+}
+
+fn title_of<'a>(steps: &'a [StepRun], id: &'a str) -> &'a str {
+    steps.iter().find(|s| s.id == id).map_or(id, |s| s.title.as_str())
+}
+
+/// The titles of the steps this one waits for, or "Nothing".
+pub fn needs_text(run: &WorkflowRun, step: &StepRun) -> String {
+    if step.needs.is_empty() {
+        return "Nothing".into();
+    }
+    step.needs.iter().map(|id| title_of(&run.steps, id)).collect::<Vec<_>>().join(", ")
+}
+
+/// "The worktree of Build", when the step works in another step's worktree.
+pub fn runs_in_text(run: &WorkflowRun, step: &StepRun) -> Option<String> {
+    step.in_worktree_of.as_deref().map(|id| format!("The worktree of {}", title_of(&run.steps, id)))
+}
+
+/// What a card's colours say.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tone {
+    /// Blue: the accent.
+    Accent,
+    Warning,
+    Danger,
+    /// The ordinary border and text colour.
+    Plain,
+    Muted,
+}
+
+/// How a step card looks, after the legend of the design.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CardLook {
+    pub border: Tone,
+    pub dashed: bool,
+    /// The colour of the state line.
+    pub text: Tone,
+    /// The title is muted too.
+    pub dim: bool,
+}
+
+pub fn card_look(status: StepStatus) -> CardLook {
+    let look = |border, dashed, text, dim| CardLook { border, dashed, text, dim };
+    match status {
+        StepStatus::Pending => look(Tone::Plain, true, Tone::Muted, true),
+        StepStatus::Running => look(Tone::Accent, false, Tone::Accent, false),
+        StepStatus::Gate => look(Tone::Warning, true, Tone::Warning, false),
+        StepStatus::Done => look(Tone::Plain, false, Tone::Muted, false),
+        StepStatus::Failed => look(Tone::Danger, false, Tone::Danger, false),
+        StepStatus::Skipped | StepStatus::Stopped => look(Tone::Plain, false, Tone::Muted, true),
+    }
+}
+
+/// The log of a run, newest first.
+pub fn changes_newest_first(run: &WorkflowRun) -> Vec<&RunChange> {
+    run.changes.iter().rev().collect()
+}
+
+/// The line of the agent detail that says which workflow the agent works for.
+pub fn agent_workflow_line(agent: &AgentInfo, runs: &[WorkflowRun]) -> Option<String> {
+    let run = runs.iter().find(|r| Some(&r.id) == agent.workflow_run.as_ref())?;
+    let mut line = format!("Workflow: {} \u{b7} run {}", run.name, run.number);
+    if let Some(step) = agent.workflow_step.as_deref().and_then(|id| run.steps.iter().find(|s| s.id == id)) {
+        line.push_str(&format!(" \u{b7} step {}", step.title));
+    }
+    Some(line)
+}
+
+/// "feature-build · run 1: Approve plan", the title of a gate card in the Inbox.
+pub fn gate_title(run: &WorkflowRun, step: &StepRun) -> String {
+    format!("{} \u{b7} run {}: {}", run.name, run.number, step.title)
+}
+
+// ---- state and requests ---------------------------------------------------------
+
+/// A request to the sidecar whose answer the screen waits for.
+#[derive(Clone, Debug)]
+pub enum Call {
+    Start { name: String },
+    Stop { run_id: String },
+    Gate { run_id: String, step_id: String },
+}
+
+/// What an error text belongs to.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum ErrorKey {
+    Start(String),
+    Stop(String),
+    Gate(String, String),
+}
+
+#[derive(Default)]
+pub struct State {
+    workflows: Vec<WorkflowDef>,
+    /// Newest first.
+    runs: Vec<WorkflowRun>,
+    /// What the user picked in the list; the first entry when `None` or gone.
+    chosen: Option<Pick>,
+    /// The step the user picked, as run id and step id.
+    step: Option<(String, String)>,
+    /// One "Input for this run" box per valid library workflow, by name. Created in `render`.
+    inputs: HashMap<String, Entity<TextareaState>>,
+    /// Boxes to empty at the next render, by workflow name.
+    clear_inputs: Vec<String>,
+    /// One note box per waiting gate, by run id and step id. Created in `render`.
+    gate_notes: HashMap<(String, String), Entity<InputState>>,
+    pending: HashMap<u64, Call>,
+    errors: HashMap<ErrorKey, String>,
+}
+
+impl State {
+    pub fn apply_snapshot(&mut self, workflows: Vec<WorkflowDef>, runs: Vec<WorkflowRun>) {
+        self.workflows = workflows;
+        self.runs = runs;
+    }
+
+    pub fn set_workflows(&mut self, workflows: Vec<WorkflowDef>) {
+        self.workflows = workflows;
+    }
+
+    pub fn upsert_run(&mut self, run: WorkflowRun) {
+        upsert_run(&mut self.runs, run);
+    }
+
+    pub fn has_running(&self) -> bool {
+        self.runs.iter().any(|r| r.status == RunStatus::Running)
+    }
+
+    pub fn gates_waiting(&self) -> usize {
+        gates_waiting(&self.runs)
+    }
+
+    pub fn runs(&self) -> &[WorkflowRun] {
+        &self.runs
+    }
+
+    fn run(&self, id: &str) -> Option<&WorkflowRun> {
+        self.runs.iter().find(|r| r.id == id)
+    }
+
+    fn busy(&self, matches: impl Fn(&Call) -> bool) -> bool {
+        self.pending.values().any(matches)
+    }
+}
+
+impl AppView {
+    pub(super) fn sync_workflow_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let state = &mut self.workflows;
+        // Boxes of workflows that are gone or invalid are dropped; the others are created.
+        let valid: Vec<String> = state.workflows.iter().filter(|w| w.error.is_none()).map(|w| w.name.clone()).collect();
+        state.inputs.retain(|name, _| valid.contains(name));
+        for name in valid {
+            if !state.inputs.contains_key(&name) {
+                let input = cx.new(|cx| TextareaState::new(window, cx).placeholder("What should this run work on?"));
+                state.inputs.insert(name, input);
+            }
+        }
+        for name in std::mem::take(&mut state.clear_inputs) {
+            if let Some(input) = state.inputs.get(&name) {
+                input.update(cx, |input, cx| input.set_value("", window, cx));
+            }
+        }
+        let gates: Vec<(String, String)> = waiting_gates(&state.runs).into_iter().map(|(r, s)| (r.id.clone(), s.id.clone())).collect();
+        state.gate_notes.retain(|key, _| gates.contains(key));
+        for key in gates {
+            if !state.gate_notes.contains_key(&key) {
+                let input = cx.new(|cx| InputState::new(window, cx).placeholder("Note (optional)"));
+                state.gate_notes.insert(key, input);
+            }
+        }
+    }
+
+    fn select_pick(&mut self, pick: Pick, cx: &mut Context<Self>) {
+        self.workflows.chosen = Some(pick);
+        cx.notify();
+    }
+
+    fn pick_step(&mut self, run_id: String, step_id: String, cx: &mut Context<Self>) {
+        self.workflows.step = Some((run_id, step_id));
+        cx.notify();
+    }
+
+    /// Opens the Workflows screen on one step of a run (the Inbox's "Open run").
+    fn open_run(&mut self, run_id: String, step_id: String, cx: &mut Context<Self>) {
+        self.workflows.chosen = Some(Pick::Run(run_id.clone()));
+        self.workflows.step = Some((run_id, step_id));
+        self.screen = Screen::Workflows;
+        cx.notify();
+    }
+
+    fn open_agent(&mut self, agent_id: String, cx: &mut Context<Self>) {
+        self.selected = Some(agent_id);
+        self.agent_scroll.scroll_to_bottom();
+        self.screen = Screen::Agents;
+        cx.notify();
+    }
+
+    /// Sends a request and remembers what it was for; an error text takes the place of the answer
+    /// when the sidecar is not running.
+    fn workflow_request(&mut self, command: Command, call: Call, key: ErrorKey) {
+        self.workflows.errors.remove(&key);
+        match self.request(command) {
+            Some(id) => {
+                self.workflows.pending.insert(id, call);
+            }
+            None => {
+                self.workflows.errors.insert(key, "The sidecar is not running.".into());
+            }
+        }
+    }
+
+    fn start_workflow(&mut self, name: String, cx: &mut Context<Self>) {
+        if self.workflows.busy(|c| matches!(c, Call::Start { name: n } if *n == name)) {
+            return;
+        }
+        let input = self.workflows.inputs.get(&name).map(|i| i.read(cx).value().to_string()).unwrap_or_default();
+        self.workflow_request(Command::WorkflowStart { name: name.clone(), input }, Call::Start { name: name.clone() }, ErrorKey::Start(name));
+        cx.notify();
+    }
+
+    fn stop_workflow(&mut self, run_id: String, cx: &mut Context<Self>) {
+        if self.workflows.busy(|c| matches!(c, Call::Stop { run_id: r } if *r == run_id)) {
+            return;
+        }
+        self.workflow_request(Command::WorkflowStop { run_id: run_id.clone() }, Call::Stop { run_id: run_id.clone() }, ErrorKey::Stop(run_id));
+        cx.notify();
+    }
+
+    pub(super) fn resolve_gate(&mut self, run_id: String, step_id: String, approve: bool, cx: &mut Context<Self>) {
+        if self.workflows.busy(|c| matches!(c, Call::Gate { run_id: r, step_id: s } if *r == run_id && *s == step_id)) {
+            return;
+        }
+        let note = self
+            .workflows
+            .gate_notes
+            .get(&(run_id.clone(), step_id.clone()))
+            .map(|i| i.read(cx).value().trim().to_string())
+            .filter(|n| !n.is_empty());
+        let command = Command::WorkflowGate { run_id: run_id.clone(), step_id: step_id.clone(), approve, note };
+        self.workflow_request(command, Call::Gate { run_id: run_id.clone(), step_id: step_id.clone() }, ErrorKey::Gate(run_id, step_id));
+        cx.notify();
+    }
+
+    fn refresh_workflows(&mut self, cx: &mut Context<Self>) {
+        self.request(Command::WorkflowsRefresh {});
+        cx.notify();
+    }
+
+    /// The pending call for this request id, if this screen made it.
+    pub(super) fn take_workflow_call(&mut self, id: i64) -> Option<Call> {
+        u64::try_from(id).ok().and_then(|id| self.workflows.pending.remove(&id))
+    }
+
+    /// Handles the answer to a request made by this screen.
+    pub(super) fn finish_workflow_call(&mut self, call: Call, response: proto::Response) {
+        let error = (!response.ok).then(|| response.error.clone().unwrap_or_else(|| "The request failed.".into()));
+        let state = &mut self.workflows;
+        match call {
+            Call::Start { name } => match error {
+                Some(error) => drop(state.errors.insert(ErrorKey::Start(name), error)),
+                None => match serde_json::from_value::<WorkflowStarted>(response.result) {
+                    Ok(started) => {
+                        state.chosen = Some(Pick::Run(started.run_id));
+                        state.step = None;
+                        state.clear_inputs.push(name);
+                    }
+                    Err(_) => {
+                        state.errors.insert(ErrorKey::Start(name), "The sidecar answered without the id of the run.".into());
+                    }
+                },
+            },
+            Call::Stop { run_id } => {
+                if let Some(error) = error {
+                    state.errors.insert(ErrorKey::Stop(run_id), error);
+                }
+            }
+            Call::Gate { run_id, step_id } => {
+                if let Some(error) = error {
+                    state.errors.insert(ErrorKey::Gate(run_id, step_id), error);
+                }
+            }
+        }
+    }
+
+    // ---- rendering ----------------------------------------------------------------
+
+    fn card_color(tone: Tone, cx: &App) -> Hsla {
+        let theme = cx.theme();
+        match tone {
+            Tone::Accent => accent(cx),
+            Tone::Warning => theme.warning,
+            Tone::Danger => theme.danger,
+            Tone::Plain => theme.border,
+            Tone::Muted => theme.muted_foreground,
+        }
+    }
+
+    /// The small tag with the state of a step.
+    fn step_tag(step: &StepRun) -> Tag {
+        let tag = match card_look(step.status).text {
+            Tone::Accent => Tag::primary(),
+            Tone::Warning => Tag::warning(),
+            Tone::Danger => Tag::danger(),
+            Tone::Plain | Tone::Muted => Tag::secondary(),
+        };
+        tag.small().child(step_state_line(step))
+    }
+
+    fn run_tag(status: RunStatus) -> Tag {
+        let tag = match status {
+            RunStatus::Running => Tag::primary(),
+            RunStatus::Done => Tag::success(),
+            RunStatus::Failed => Tag::danger(),
+            RunStatus::Stopped => Tag::secondary(),
+        };
+        tag.small().child(run_status_label(status))
+    }
+
+    pub(super) fn render_workflows(&self, window_height: f32, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let (border, muted, active, hover, warning, danger) =
+            (theme.border, theme.muted_foreground, theme.list_active, theme.list_hover, theme.warning, theme.danger);
+        let now = resume_time::now_epoch();
+        let state = &self.workflows;
+        let groups = groups(&state.workflows, &state.runs);
+        let shell = |content: AnyElement| div().id("workflows").flex_1().min_w_0().h_full().overflow_y_scroll().p_4().child(content).into_any_element();
+
+        if groups.is_empty() {
+            return shell(
+                v_flex()
+                    .items_start()
+                    .gap_3()
+                    .child(
+                        div().text_color(muted).child(
+                            "No workflows yet. A workflow is a YAML file in .metal/workflows/ of the project or in ~/.config/metal/workflows/.",
+                        ),
+                    )
+                    .child(
+                        Button::new("workflows-refresh")
+                            .small()
+                            .label("Refresh")
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.refresh_workflows(cx))),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        let picked = selected_pick(&groups, state.chosen.as_ref());
+        let heading = |text: &'static str| div().px_2().pt_1p5().pb_1().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(muted).child(text);
+        let row = |id: SharedString, selected: bool, pick: Pick, title: String, line: String, line_color: Option<Hsla>, extra: Option<&'static str>, cx: &mut Context<Self>| {
+            v_flex()
+                .id(id)
+                .px_2()
+                .py_1p5()
+                .rounded_md()
+                .cursor_pointer()
+                .when(selected, |d| d.bg(active))
+                .hover(move |s| s.bg(hover))
+                .child(div().min_w_0().text_sm().font_weight(FontWeight::MEDIUM).child(title))
+                .child(div().min_w_0().text_xs().text_color(line_color.unwrap_or(muted)).child(line))
+                .when_some(extra, |d, text| d.child(div().min_w_0().text_xs().text_color(warning).child(text)))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.select_pick(pick.clone(), cx)))
+                .into_any_element()
+        };
+        let mut rows: Vec<AnyElement> = Vec::new();
+        if !groups.running.is_empty() {
+            rows.push(heading("Running").into_any_element());
+            for run in &groups.running {
+                let (line, waiting) = running_line(run);
+                let pick = Pick::Run(run.id.clone());
+                let selected = picked.as_ref() == Some(&pick);
+                rows.push(row(format!("wf-run-{}", run.id).into(), selected, pick, run.name.clone(), line, None, waiting.then_some("waiting for you"), cx));
+            }
+        }
+        if !groups.recent.is_empty() {
+            rows.push(heading("Recent").into_any_element());
+            for run in &groups.recent {
+                let pick = Pick::Run(run.id.clone());
+                let selected = picked.as_ref() == Some(&pick);
+                rows.push(row(format!("wf-run-{}", run.id).into(), selected, pick, run.name.clone(), recent_line(run, now), None, None, cx));
+            }
+        }
+        if !groups.library.is_empty() {
+            rows.push(heading("Library").into_any_element());
+            for def in &groups.library {
+                let pick = Pick::Library(def.name.clone());
+                let selected = picked.as_ref() == Some(&pick);
+                let color = def.error.is_some().then_some(danger);
+                rows.push(row(format!("wf-lib-{}", def.name).into(), selected, pick, def.name.clone(), library_line(def), color, None, cx));
+            }
+        }
+        let list_card = v_flex().w(px(260.)).flex_none().p_1().rounded_lg().border_1().border_color(border).children(rows).child(
+            div().px_2().pt_2().pb_1().child(
+                Button::new("workflows-refresh")
+                    .xsmall()
+                    .label("Refresh")
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.refresh_workflows(cx))),
+            ),
+        );
+
+        let detail = match &picked {
+            Some(Pick::Run(id)) => state.run(id).map(|run| self.render_run_detail(run, now, window_height, cx).into_any_element()),
+            Some(Pick::Library(name)) => {
+                state.workflows.iter().find(|w| w.name == *name).map(|def| self.render_library_detail(def, cx).into_any_element())
+            }
+            None => None,
+        };
+        shell(h_flex().flex_wrap().items_start().gap_4().child(list_card).children(detail).into_any_element())
+    }
+
+    fn render_library_detail(&self, def: &WorkflowDef, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (border, muted, danger) = (theme.border, theme.muted_foreground, theme.danger);
+        let name = def.name.clone();
+        let busy = self.workflows.busy(|c| matches!(c, Call::Start { name: n } if *n == name));
+        let error = self.workflows.errors.get(&ErrorKey::Start(def.name.clone())).cloned();
+        let source = match def.source {
+            WorkflowSource::Project => "This project",
+            WorkflowSource::Global => "Global",
+        };
+        let cards: Vec<AnyElement> = def
+            .steps
+            .iter()
+            .enumerate()
+            .map(|(ix, step)| {
+                let needs = if step.needs.is_empty() {
+                    "Nothing".to_string()
+                } else {
+                    step.needs.iter().map(|id| def.steps.iter().find(|s| s.id == *id).map_or(id.as_str(), |s| s.title.as_str())).collect::<Vec<_>>().join(", ")
+                };
+                let what = match (step.kind, step.role.as_deref()) {
+                    (StepKind::Gate, _) | (_, None) => "Gate \u{b7} you".to_string(),
+                    (_, Some(role)) => role.to_string(),
+                };
+                v_flex()
+                    .id(("wf-def-step", ix))
+                    .flex_1()
+                    .min_w(px(130.))
+                    .max_w(px(200.))
+                    .px_3()
+                    .py_2()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(border)
+                    .child(div().min_w_0().font_weight(FontWeight::SEMIBOLD).child(step.title.clone()))
+                    .child(div().min_w_0().text_xs().child(what))
+                    .child(div().min_w_0().text_xs().text_color(muted).child(format!("Needs: {needs}")))
+                    .into_any_element()
+            })
+            .collect();
+
+        v_flex()
+            .flex_1()
+            .min_w(px(260.))
+            .gap_3()
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .items_center()
+                    .child(div().min_w_0().text_lg().font_weight(FontWeight::SEMIBOLD).child(def.name.clone()))
+                    .child(Tag::secondary().small().child(source)),
+            )
+            .when(!def.description.is_empty(), |col| col.child(div().text_sm().text_color(muted).child(def.description.clone())))
+            .map(|col| match &def.error {
+                Some(error) => col.child(div().text_sm().text_color(danger).child(error.clone())),
+                None => col
+                    .child(h_flex().flex_wrap().items_stretch().gap_2().children(cards))
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(muted).child("Input for this run"))
+                            .when_some(self.workflows.inputs.get(&def.name), |col, input| col.child(Textarea::new(input).h(px(90.)))),
+                    )
+                    .child(
+                        h_flex().child(
+                            Button::new("workflow-run")
+                                .primary()
+                                .small()
+                                .label("Run")
+                                .disabled(busy)
+                                .on_click({
+                                    let name = def.name.clone();
+                                    cx.listener(move |this, _: &ClickEvent, _, cx| this.start_workflow(name.clone(), cx))
+                                }),
+                        ),
+                    )
+                    .when_some(error, |col, error| col.child(div().text_xs().text_color(danger).child(error))),
+            })
+    }
+
+    fn render_run_detail(&self, run: &WorkflowRun, now: i64, window_height: f32, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (muted, active, background, danger) = (theme.muted_foreground, theme.list_active, theme.background, theme.danger);
+        let running = run.status == RunStatus::Running;
+        let run_id = run.id.clone();
+        let stopping = self.workflows.busy(|c| matches!(c, Call::Stop { run_id: r } if *r == run_id));
+        let stop_error = self.workflows.errors.get(&ErrorKey::Stop(run.id.clone())).cloned();
+        let chosen = self.workflows.step.as_ref().filter(|(r, _)| *r == run.id).map(|(_, s)| s.as_str());
+        let picked = picked_step(run, chosen);
+
+        let cards: Vec<AnyElement> = run
+            .steps
+            .iter()
+            .enumerate()
+            .map(|(ix, step)| {
+                let look = card_look(step.status);
+                let selected = picked.is_some_and(|p| p.id == step.id);
+                let (run_id, step_id) = (run.id.clone(), step.id.clone());
+                v_flex()
+                    .id(("wf-step", ix))
+                    .flex_1()
+                    .min_w(px(130.))
+                    .max_w(px(200.))
+                    .px_3()
+                    .py_2()
+                    .rounded_lg()
+                    .border_1()
+                    .when(look.dashed, |d| d.border_dashed())
+                    .border_color(Self::card_color(look.border, cx))
+                    .bg(if selected { active } else { background })
+                    .cursor_pointer()
+                    .child(div().min_w_0().font_weight(FontWeight::SEMIBOLD).when(look.dim, |d| d.text_color(muted)).child(step.title.clone()))
+                    .child(div().min_w_0().text_xs().text_color(match look.text {
+                        Tone::Plain => cx.theme().foreground,
+                        tone => Self::card_color(tone, cx),
+                    }).child(step_state_line(step)))
+                    .child(div().min_w_0().text_xs().text_color(muted).child(step_who(step, &self.agents)))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.pick_step(run_id.clone(), step_id.clone(), cx)))
+                    .into_any_element()
+            })
+            .collect();
+
+        let changes: Vec<AnyElement> = changes_newest_first(run)
+            .into_iter()
+            .map(|c| {
+                h_flex()
+                    .gap_2()
+                    .items_start()
+                    .child(div().w(px(40.)).flex_none().text_xs().text_color(muted).child(resume_time::clock(&c.time)))
+                    .child(div().flex_1().min_w_0().text_sm().child(c.text.clone()))
+                    .into_any_element()
+            })
+            .collect();
+
+        v_flex()
+            .flex_1()
+            .min_w(px(260.))
+            .gap_3()
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .items_center()
+                    .child(div().min_w_0().text_lg().font_weight(FontWeight::SEMIBOLD).child(run.name.clone()))
+                    .child(div().text_sm().text_color(muted).child(format!("Run {}", run.number)))
+                    .child(Self::run_tag(run.status))
+                    .child(div().text_sm().text_color(muted).child(run_time_line(run, now)))
+                    .child(div().flex_1())
+                    .when(running, |row| {
+                        let run_id = run.id.clone();
+                        row.child(
+                            Button::new("workflow-stop")
+                                .small()
+                                .label("Stop run")
+                                .disabled(stopping)
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.stop_workflow(run_id.clone(), cx))),
+                        )
+                    }),
+            )
+            .when_some(run.note.clone(), |col, note| col.child(div().text_sm().child(note)))
+            .when_some(stop_error, |col, error| col.child(div().text_xs().text_color(danger).child(error)))
+            .child(h_flex().flex_wrap().items_stretch().gap_2().children(cards))
+            .when_some(picked, |col, step| col.child(self.render_step_detail(run, step, window_height, cx)))
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(muted).child("Changes to this run"))
+                    .children(changes),
+            )
+    }
+
+    fn render_step_detail(&self, run: &WorkflowRun, step: &StepRun, window_height: f32, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (border, muted, fill, danger) = (theme.border, theme.muted_foreground, theme.secondary, theme.danger);
+        let mono = theme.mono_font_family.clone();
+        let field = |label: &'static str, value: String| {
+            v_flex()
+                .flex_1()
+                .min_w(px(110.))
+                .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(muted).child(label))
+                .child(div().min_w_0().text_sm().child(value))
+        };
+        let heading = |text: &'static str| div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(muted).child(text);
+        let max_height = memory::artifact_body_max_height(window_height) * 0.5;
+
+        let agents: Vec<AnyElement> = step
+            .agent_ids
+            .iter()
+            .enumerate()
+            .filter_map(|(ix, id)| self.agents.iter().find(|a| a.id == *id).map(|a| (ix, a)))
+            .map(|(ix, agent)| {
+                let id = agent.id.clone();
+                Button::new(("wf-agent", ix))
+                    .xsmall()
+                    .link()
+                    .label(format!("{} \u{b7} {}", agent.name, agent.status.label()))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.open_agent(id.clone(), cx)))
+                    .into_any_element()
+            })
+            .collect();
+        let no_agents = if step.kind == StepKind::Gate { "None. A gate starts no agent." } else { "None yet" };
+        let gate_waiting = step.status == StepStatus::Gate && run.status == RunStatus::Running;
+
+        v_flex()
+            .gap_3()
+            .p_3()
+            .rounded_lg()
+            .border_1()
+            .border_color(border)
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .items_center()
+                    .child(div().min_w_0().font_weight(FontWeight::SEMIBOLD).child(step.title.clone()))
+                    .child(Self::step_tag(step)),
+            )
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_x_3()
+                    .gap_y_2()
+                    .child(field("Role", role_text(step)))
+                    .child(field("Needs", needs_text(run, step)))
+                    .when_some(runs_in_text(run, step), |row, text| row.child(field("Runs in", text))),
+            )
+            .child(
+                v_flex().gap_1().child(heading("Prompt")).child(
+                    div()
+                        .id("wf-prompt")
+                        .w_full()
+                        .max_h(px(max_height))
+                        .overflow_y_scroll()
+                        .p_3()
+                        .rounded_lg()
+                        .bg(fill)
+                        .text_sm()
+                        .font_family(mono)
+                        .child(step.prompt.clone()),
+                ),
+            )
+            .child(
+                v_flex().gap_1().child(heading("Agents on this step")).child(if agents.is_empty() {
+                    div().text_sm().text_color(muted).child(no_agents).into_any_element()
+                } else {
+                    h_flex().flex_wrap().gap_x_3().children(agents).into_any_element()
+                }),
+            )
+            .when_some(step.note.clone(), |col, note| col.child(v_flex().gap_1().child(heading("Note")).child(div().text_sm().child(note))))
+            .when_some(step.result.clone(), |col, result| {
+                col.child(
+                    v_flex().gap_1().child(heading("Result")).child(
+                        div()
+                            .id("wf-result")
+                            .w_full()
+                            .max_h(px(max_height))
+                            .overflow_y_scroll()
+                            .p_3()
+                            .rounded_lg()
+                            .bg(fill)
+                            .text_sm()
+                            .child(TextView::markdown(SharedString::from(format!("wf-result-md-{}-{}", run.id, step.id)), result)),
+                    ),
+                )
+            })
+            .when(gate_waiting, |col| col.child(self.render_gate_actions(&run.id, &step.id, "detail", None, cx)))
+            .when(!gate_waiting && self.workflows.errors.contains_key(&ErrorKey::Gate(run.id.clone(), step.id.clone())), |col| {
+                col.child(div().text_xs().text_color(danger).child(self.workflows.errors[&ErrorKey::Gate(run.id.clone(), step.id.clone())].clone()))
+            })
+    }
+
+    /// The note box with Approve and Reject of a waiting gate, and the last error. `extra` is put
+    /// after the buttons.
+    pub(super) fn render_gate_actions(&self, run_id: &str, step_id: &str, prefix: &str, extra: Option<AnyElement>, cx: &mut Context<Self>) -> impl IntoElement {
+        let danger = cx.theme().danger;
+        let key = (run_id.to_string(), step_id.to_string());
+        let busy = self.workflows.busy(|c| matches!(c, Call::Gate { run_id: r, step_id: s } if *r == key.0 && *s == key.1));
+        let error = self.workflows.errors.get(&ErrorKey::Gate(key.0.clone(), key.1.clone())).cloned();
+        let button = |label: &'static str, approve: bool, cx: &mut Context<Self>| {
+            let (run_id, step_id) = (run_id.to_string(), step_id.to_string());
+            Button::new(SharedString::from(format!("{prefix}-gate-{label}-{run_id}-{step_id}")))
+                .small()
+                .label(label)
+                .disabled(busy)
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.resolve_gate(run_id.clone(), step_id.clone(), approve, cx)))
+        };
+        v_flex()
+            .gap_2()
+            .when_some(self.workflows.gate_notes.get(&key), |col, input| col.child(Input::new(input)))
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(button("Approve", true, cx).primary())
+                    .child(button("Reject", false, cx))
+                    .when_some(extra, |row, extra| row.child(div().flex_1()).child(extra)),
+            )
+            .when_some(error, |col, error| col.child(div().text_xs().text_color(danger).child(error)))
+    }
+
+    /// The Inbox card of a waiting gate.
+    pub(super) fn render_gate_card(&self, run: &WorkflowRun, step: &StepRun, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let (border, muted, warning) = (theme.border, theme.muted_foreground, theme.warning);
+        let (run_id, step_id) = (run.id.clone(), step.id.clone());
+        let open = Button::new(SharedString::from(format!("inbox-gate-open-{}-{}", run.id, step.id)))
+            .small()
+            .ghost()
+            .label("Open run")
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.open_run(run_id.clone(), step_id.clone(), cx)))
+            .into_any_element();
+        v_flex()
+            .p_3()
+            .gap_2()
+            .rounded_lg()
+            .border_1()
+            .border_color(border)
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .items_center()
+                    .child(div().text_xs().text_color(warning).child("Gate"))
+                    .child(div().min_w_0().font_weight(FontWeight::SEMIBOLD).child(gate_title(run, step)))
+                    .when_some(step.started_at.as_deref(), |row, time| row.child(div().text_xs().text_color(muted).child(resume_time::clock(time)))),
+            )
+            .child(div().text_sm().text_color(muted).child(step.prompt.clone()))
+            .child(self.render_gate_actions(&run.id, &step.id, "inbox", Some(open), cx))
+            .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Not `super::*`: that would bring GPUI's `test` macro in and shadow the built-in attribute.
+    use super::{
+        agent_workflow_line, card_look, changes_newest_first, duration_text, gate_title, gates_waiting, groups, library_line, needs_text, picked_step,
+        recent_line, role_text, run_time_line, running_line, runs_in_text, selected_pick, step_state_line, step_who, upsert_run, waiting_gates, Pick,
+        State, Tone,
+    };
+    use crate::resume_time::parse_iso;
+    use metal_protocol::{
+        AgentInfo, AgentStatus, RunChange, RunStatus, StartedBy, StepKind, StepRun, StepStatus, WorkflowDef, WorkflowRun, WorkflowSource,
+    };
+
+    /// 2026-12-07T15:00:00+01:00
+    fn now() -> i64 {
+        parse_iso("2026-12-07T15:00:00.000+01:00").unwrap().epoch
+    }
+
+    fn at(clock: &str) -> String {
+        format!("2026-12-07T{clock}:00.000+01:00")
+    }
+
+    fn step(id: &str, kind: StepKind, status: StepStatus) -> StepRun {
+        StepRun {
+            id: id.into(),
+            title: id.to_uppercase(),
+            kind,
+            role: (kind == StepKind::Agent).then(|| "explorer".to_string()),
+            prompt: "Do it.".into(),
+            needs: vec![],
+            in_worktree_of: None,
+            status,
+            agent_ids: vec![],
+            started_at: None,
+            ended_at: None,
+            result: None,
+            note: None,
+        }
+    }
+
+    fn run(id: &str, number: u32, status: RunStatus, started: &str, steps: Vec<StepRun>) -> WorkflowRun {
+        WorkflowRun {
+            id: id.into(),
+            number,
+            name: "feature-build".into(),
+            status,
+            input: String::new(),
+            started_by: StartedBy { agent_id: None, name: "You".into() },
+            parent_agent_id: None,
+            started_at: at(started),
+            ended_at: None,
+            note: None,
+            steps,
+            changes: vec![],
+        }
+    }
+
+    fn def(name: &str, source: WorkflowSource, steps: usize, error: Option<&str>) -> WorkflowDef {
+        let steps = (0..steps)
+            .map(|i| metal_protocol::StepDef {
+                id: format!("s{i}"),
+                title: format!("S{i}"),
+                kind: StepKind::Agent,
+                role: Some("explorer".into()),
+                prompt: String::new(),
+                needs: vec![],
+                in_worktree_of: None,
+            })
+            .collect();
+        WorkflowDef { name: name.into(), source, description: String::new(), steps, error: error.map(str::to_string) }
+    }
+
+    fn agent(id: &str, name: &str) -> AgentInfo {
+        AgentInfo {
+            id: id.into(),
+            parent_id: None,
+            role: "explorer".into(),
+            name: name.into(),
+            status: AgentStatus::Running,
+            account: "work".into(),
+            model: "m".into(),
+            effort: None,
+            cwd: "/".into(),
+            depth: 1,
+            task: String::new(),
+            now: String::new(),
+            session_id: None,
+            tools: vec![],
+            branch: None,
+            workflow_run: None,
+            workflow_step: None,
+        }
+    }
+
+    #[test]
+    fn the_list_has_three_groups_and_leaves_empty_ones_out() {
+        let runs = vec![
+            run("w3", 3, RunStatus::Running, "14:30", vec![]),
+            run("w2", 2, RunStatus::Done, "14:00", vec![]),
+            run("w1", 1, RunStatus::Stopped, "13:00", vec![]),
+        ];
+        let library = vec![def("a", WorkflowSource::Project, 1, None)];
+        let g = groups(&library, &runs);
+        assert_eq!((g.running.len(), g.recent.len(), g.library.len()), (1, 2, 1));
+        assert_eq!(g.recent[0].id, "w2");
+        assert!(!g.is_empty());
+        let only_library = groups(&library, &[]);
+        assert!(only_library.running.is_empty() && only_library.recent.is_empty());
+        assert!(groups(&[], &[]).is_empty());
+    }
+
+    #[test]
+    fn rows_say_progress_outcome_and_source() {
+        let mut gate_run = run("w1", 12, RunStatus::Running, "14:00", vec![
+            step("a", StepKind::Agent, StepStatus::Done),
+            step("b", StepKind::Gate, StepStatus::Gate),
+            step("c", StepKind::Agent, StepStatus::Pending),
+        ]);
+        gate_run.started_by.name = "Leader #1".into();
+        assert_eq!(running_line(&gate_run), ("Run 12 \u{b7} step 1 of 3 \u{b7} started by Leader #1".to_string(), true));
+        gate_run.started_by.name = "You".into();
+        gate_run.steps[1].status = StepStatus::Running;
+        assert_eq!(running_line(&gate_run), ("Run 12 \u{b7} step 1 of 3 \u{b7} started by you".to_string(), false));
+
+        let mut ended = run("w2", 2, RunStatus::Failed, "13:00", vec![]);
+        ended.ended_at = Some(at("14:09"));
+        assert_eq!(recent_line(&ended, now()), "Run 2 \u{b7} Failed \u{b7} 14:09");
+        ended.ended_at = Some("2026-12-02T14:09:00.000+01:00".into());
+        assert_eq!(recent_line(&ended, now()), "Run 2 \u{b7} Failed \u{b7} 2 Dec");
+
+        assert_eq!(library_line(&def("a", WorkflowSource::Project, 4, None)), "This project \u{b7} 4 steps");
+        assert_eq!(library_line(&def("a", WorkflowSource::Global, 1, None)), "Global \u{b7} 1 step");
+        assert_eq!(library_line(&def("a", WorkflowSource::Global, 0, Some("bad"))), "Invalid file");
+    }
+
+    #[test]
+    fn the_selection_follows_the_pick_and_falls_back_to_the_first_entry() {
+        let runs = vec![run("w2", 2, RunStatus::Done, "14:00", vec![]), run("w1", 1, RunStatus::Running, "13:00", vec![])];
+        let library = vec![def("a", WorkflowSource::Project, 1, None)];
+        let g = groups(&library, &runs);
+        // Running runs come first in the list, so the first entry is the running one.
+        assert_eq!(selected_pick(&g, None), Some(Pick::Run("w1".into())));
+        assert_eq!(selected_pick(&g, Some(&Pick::Run("w2".into()))), Some(Pick::Run("w2".into())));
+        assert_eq!(selected_pick(&g, Some(&Pick::Library("a".into()))), Some(Pick::Library("a".into())));
+        assert_eq!(selected_pick(&g, Some(&Pick::Run("gone".into()))), Some(Pick::Run("w1".into())));
+        assert_eq!(selected_pick(&groups(&[], &[]), None), None);
+    }
+
+    #[test]
+    fn step_state_lines_use_plain_words() {
+        let mut s = step("a", StepKind::Agent, StepStatus::Pending);
+        let line = |s: &StepRun| step_state_line(s);
+        assert_eq!(line(&s), "Not started");
+        for (status, text) in [
+            (StepStatus::Running, "Running"),
+            (StepStatus::Gate, "Waiting for you"),
+            (StepStatus::Done, "Done"),
+            (StepStatus::Failed, "Failed"),
+            (StepStatus::Skipped, "Skipped"),
+            (StepStatus::Stopped, "Stopped"),
+        ] {
+            s.status = status;
+            assert_eq!(line(&s), text);
+        }
+        s.status = StepStatus::Done;
+        (s.started_at, s.ended_at) = (Some(at("14:00")), Some(at("14:04")));
+        assert_eq!(line(&s), "Done \u{b7} 4 min");
+        assert_eq!(duration_text(20), "under 1 min");
+        assert_eq!(duration_text(3600), "1 h");
+        assert_eq!(duration_text(3900), "1 h 5 min");
+    }
+
+    #[test]
+    fn a_run_says_how_long_it_runs_or_when_it_ended() {
+        let mut r = run("w1", 1, RunStatus::Running, "14:36", vec![]);
+        assert_eq!(run_time_line(&r, now()), "running for 24 min");
+        r.status = RunStatus::Done;
+        r.ended_at = Some(at("14:50"));
+        assert_eq!(run_time_line(&r, now()), "ended 14:50");
+    }
+
+    #[test]
+    fn who_names_agents_and_a_gate_says_you() {
+        let agents = vec![agent("a2", "Explorer #1"), agent("a3", "Explorer #2")];
+        let mut s = step("a", StepKind::Agent, StepStatus::Running);
+        assert_eq!(step_who(&s, &agents), "No agent yet");
+        s.agent_ids = vec!["a2".into(), "gone".into(), "a3".into()];
+        assert_eq!(step_who(&s, &agents), "Explorer #1, Explorer #2");
+        let gate = step("g", StepKind::Gate, StepStatus::Gate);
+        assert_eq!(step_who(&gate, &agents), "You");
+    }
+
+    #[test]
+    fn the_picked_step_is_the_chosen_one_else_the_running_or_gate_step_else_the_first() {
+        let r = run("w1", 1, RunStatus::Running, "14:00", vec![
+            step("a", StepKind::Agent, StepStatus::Done),
+            step("b", StepKind::Gate, StepStatus::Gate),
+            step("c", StepKind::Agent, StepStatus::Pending),
+        ]);
+        assert_eq!(picked_step(&r, None).unwrap().id, "b");
+        assert_eq!(picked_step(&r, Some("c")).unwrap().id, "c");
+        assert_eq!(picked_step(&r, Some("gone")).unwrap().id, "b");
+        let finished = run("w2", 2, RunStatus::Done, "14:00", vec![step("a", StepKind::Agent, StepStatus::Done), step("b", StepKind::Agent, StepStatus::Done)]);
+        assert_eq!(picked_step(&finished, None).unwrap().id, "a");
+        assert!(picked_step(&run("w3", 3, RunStatus::Done, "14:00", vec![]), None).is_none());
+    }
+
+    #[test]
+    fn the_detail_names_role_needs_and_worktree() {
+        let mut test = step("test", StepKind::Agent, StepStatus::Pending);
+        test.title = "Test".into();
+        test.needs = vec!["build".into()];
+        test.in_worktree_of = Some("build".into());
+        let mut build = step("build", StepKind::Agent, StepStatus::Done);
+        build.title = "Build".into();
+        let gate = step("g", StepKind::Gate, StepStatus::Gate);
+        let r = run("w1", 1, RunStatus::Running, "14:00", vec![build.clone(), test.clone(), gate.clone()]);
+        assert_eq!(role_text(&test), "explorer");
+        assert_eq!(role_text(&gate), "None (gate)");
+        assert_eq!(needs_text(&r, &test), "Build");
+        assert_eq!(needs_text(&r, &build), "Nothing");
+        assert_eq!(runs_in_text(&r, &test).as_deref(), Some("The worktree of Build"));
+        assert_eq!(runs_in_text(&r, &build), None);
+    }
+
+    #[test]
+    fn cards_follow_the_legend() {
+        assert_eq!((card_look(StepStatus::Running).border, card_look(StepStatus::Running).dashed), (Tone::Accent, false));
+        assert_eq!((card_look(StepStatus::Gate).border, card_look(StepStatus::Gate).dashed), (Tone::Warning, true));
+        assert!(card_look(StepStatus::Pending).dashed && card_look(StepStatus::Pending).dim);
+        assert_eq!(card_look(StepStatus::Failed).border, Tone::Danger);
+        assert!(!card_look(StepStatus::Done).dim && card_look(StepStatus::Skipped).dim && card_look(StepStatus::Stopped).dim);
+    }
+
+    #[test]
+    fn gates_count_only_in_running_runs() {
+        let waiting = |id: &str, status: RunStatus, step_status: StepStatus| run(id, 1, status, "14:00", vec![step("g", StepKind::Gate, step_status)]);
+        let runs = vec![
+            waiting("w4", RunStatus::Running, StepStatus::Gate),
+            waiting("w3", RunStatus::Stopped, StepStatus::Gate),
+            waiting("w2", RunStatus::Running, StepStatus::Done),
+            run("w1", 1, RunStatus::Running, "14:00", vec![step("a", StepKind::Agent, StepStatus::Gate), step("g", StepKind::Gate, StepStatus::Gate)]),
+        ];
+        assert_eq!(gates_waiting(&runs), 2);
+        assert_eq!(gates_waiting(&[]), 0);
+        let gates = waiting_gates(&runs);
+        assert_eq!((gates[0].0.id.as_str(), gates[1].1.id.as_str()), ("w4", "g"));
+        assert_eq!(gate_title(gates[0].0, gates[0].1), "feature-build \u{b7} run 1: G");
+    }
+
+    #[test]
+    fn an_updated_run_replaces_its_old_self_and_a_new_one_goes_by_start_time() {
+        let mut state = State::default();
+        state.apply_snapshot(vec![], vec![run("w2", 2, RunStatus::Running, "14:00", vec![]), run("w1", 1, RunStatus::Done, "13:00", vec![])]);
+        state.upsert_run(run("w3", 3, RunStatus::Running, "14:30", vec![]));
+        let ids = |s: &State| s.runs().iter().map(|r| r.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&state), ["w3", "w2", "w1"]);
+        let mut changed = run("w2", 2, RunStatus::Done, "14:00", vec![]);
+        changed.note = Some("Stopped by you".into());
+        state.upsert_run(changed);
+        assert_eq!(ids(&state), ["w3", "w2", "w1"]);
+        assert_eq!(state.runs()[1].status, RunStatus::Done);
+        state.upsert_run(run("w0", 0, RunStatus::Done, "12:00", vec![]));
+        assert_eq!(ids(&state), ["w3", "w2", "w1", "w0"]);
+        let mut runs = Vec::new();
+        upsert_run(&mut runs, run("a", 1, RunStatus::Done, "14:00", vec![]));
+        upsert_run(&mut runs, run("b", 2, RunStatus::Done, "14:00", vec![]));
+        assert_eq!(runs[0].id, "b");
+        assert!(state.has_running());
+        assert_eq!(state.gates_waiting(), 0);
+    }
+
+    #[test]
+    fn the_log_reads_newest_first() {
+        let mut r = run("w1", 1, RunStatus::Running, "14:00", vec![]);
+        r.changes = vec![
+            RunChange { time: at("14:00"), text: "started".into() },
+            RunChange { time: at("14:04"), text: "Explore finished".into() },
+        ];
+        let texts: Vec<&str> = changes_newest_first(&r).iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(texts, ["Explore finished", "started"]);
+    }
+
+    #[test]
+    fn an_agent_on_a_workflow_says_which() {
+        let mut build = step("build", StepKind::Agent, StepStatus::Running);
+        build.title = "Build".into();
+        let runs = vec![run("w1", 7, RunStatus::Running, "14:00", vec![build])];
+        let mut a = agent("a2", "Developer #1");
+        assert_eq!(agent_workflow_line(&a, &runs), None);
+        a.workflow_run = Some("w1".into());
+        a.workflow_step = Some("build".into());
+        assert_eq!(agent_workflow_line(&a, &runs).as_deref(), Some("Workflow: feature-build \u{b7} run 7 \u{b7} step Build"));
+        a.workflow_run = Some("gone".into());
+        assert_eq!(agent_workflow_line(&a, &runs), None);
+    }
+}

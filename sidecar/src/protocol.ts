@@ -34,6 +34,9 @@ export const AgentInfo = z.object({
   tools: z.array(z.string()),
   /** The git branch the agent works on (its own, or the one it was started in); null when it works in the project folder. */
   branch: z.string().nullable(),
+  /** The workflow run (for example "w1") and step id the agent was started for; null otherwise. Always sent; optional when parsing. */
+  workflowRun: z.string().nullable().optional(),
+  workflowStep: z.string().nullable().optional(),
 });
 export type AgentInfo = z.infer<typeof AgentInfo>;
 
@@ -325,6 +328,82 @@ export const Worktree = z.object({
 });
 export type Worktree = z.infer<typeof Worktree>;
 
+export const WorkflowSource = z.enum(["project", "global"]);
+export type WorkflowSource = z.infer<typeof WorkflowSource>;
+
+export const WorkflowStepKind = z.enum(["agent", "gate"]);
+
+/** One step of a workflow file, with defaults filled in. */
+export const WorkflowStepDef = z.object({
+  id: z.string(),
+  /** The id when the file gives none. */
+  title: z.string(),
+  kind: WorkflowStepKind,
+  /** Null for a gate. */
+  role: z.string().nullable(),
+  /** The task of an agent step; for a gate the text shown to the user ("" when none). */
+  prompt: z.string(),
+  needs: z.array(z.string()),
+  /** Step whose agent's worktree this step's agent works in; null when none. */
+  inWorktreeOf: z.string().nullable(),
+});
+export type WorkflowStepDef = z.infer<typeof WorkflowStepDef>;
+
+/** A file of the workflow library. An invalid file is listed with `steps: []` and `error` set to one line. */
+export const Workflow = z.object({
+  name: z.string(),
+  source: WorkflowSource,
+  description: z.string(),
+  steps: z.array(WorkflowStepDef),
+  error: z.string().nullable(),
+});
+export type Workflow = z.infer<typeof Workflow>;
+
+/** pending: waiting for its needs. running: its agent was started (it may still be queued). gate: waiting for the user. skipped: a step it needs did not finish. */
+export const WorkflowStepStatus = z.enum(["pending", "running", "gate", "done", "failed", "skipped", "stopped"]);
+export type WorkflowStepStatus = z.infer<typeof WorkflowStepStatus>;
+
+export const WorkflowRunStatus = z.enum(["running", "done", "failed", "stopped"]);
+export type WorkflowRunStatus = z.infer<typeof WorkflowRunStatus>;
+
+export const WorkflowRunStep = WorkflowStepDef.extend({
+  status: WorkflowStepStatus,
+  /** Agents started for the step (ids of the sidecar process that ran it). */
+  agentIds: z.array(z.string()),
+  startedAt: z.string().nullable(),
+  endedAt: z.string().nullable(),
+  /** What the step's agent reported, cut to 2000 characters. */
+  result: z.string().nullable(),
+  /** Why the step failed, was rejected or skipped; "Approved by you" for an approved gate. */
+  note: z.string().nullable(),
+});
+export type WorkflowRunStep = z.infer<typeof WorkflowRunStep>;
+
+export const WorkflowChange = z.object({ time: z.string(), text: z.string() });
+export type WorkflowChange = z.infer<typeof WorkflowChange>;
+
+/** One run of a workflow. It holds a copy of the steps made at its start. */
+export const WorkflowRun = z.object({
+  /** "w" and the number. */
+  id: z.string(),
+  /** Counts per project, across restarts. */
+  number: z.number().int(),
+  name: z.string(),
+  status: WorkflowRunStatus,
+  input: z.string(),
+  /** The user (agentId null, name "You") or the agent that called workflow_run. */
+  startedBy: z.object({ agentId: z.string().nullable(), name: z.string() }),
+  /** The agent the step agents are children of. */
+  parentAgentId: z.string(),
+  startedAt: z.string(),
+  endedAt: z.string().nullable(),
+  note: z.string().nullable(),
+  steps: z.array(WorkflowRunStep),
+  /** The run's log, oldest first, at most 100 lines. */
+  changes: z.array(WorkflowChange),
+});
+export type WorkflowRun = z.infer<typeof WorkflowRun>;
+
 export const Snapshot = z.object({
   project: z.string().nullable(),
   defaultAccount: z.string().nullable(),
@@ -343,6 +422,10 @@ export const Snapshot = z.object({
   tasks: z.array(Task),
   worktrees: z.array(Worktree),
   artifacts: z.array(Artifact),
+  /** The workflow library, sorted by name. */
+  workflows: z.array(Workflow),
+  /** The 20 newest runs of the project, newest first. */
+  workflowRuns: z.array(WorkflowRun),
 });
 export type Snapshot = z.infer<typeof Snapshot>;
 
@@ -404,6 +487,14 @@ export const Request = z.discriminatedUnion("method", [
   req("worktree.merge", z.object({ branch: z.string() })),
   /** Removes the worktree and its branch. Without `force` refused when dirty or unmerged. Result: null. */
   req("worktree.remove", z.object({ branch: z.string(), force: z.boolean() })),
+  /** Starts a run of a workflow under the open Master. Fails without one. Result: `{ runId }`. */
+  req("workflow.start", z.object({ name: z.string(), input: z.string() })),
+  /** Stops the run: its running agents are stopped, unfinished steps become `stopped`. Result: null. */
+  req("workflow.stop", z.object({ runId: z.string() })),
+  /** Answers a gate that waits. Refused when the step is not waiting. Result: null. */
+  req("workflow.gate", z.object({ runId: z.string(), stepId: z.string(), approve: z.boolean(), note: z.string().nullish() })),
+  /** Reads the workflow folders again and sends `workflows.updated` when the list changed. Result: null. */
+  req("workflows.refresh", z.object({})),
 ]);
 export type Request = z.infer<typeof Request>;
 
@@ -438,6 +529,10 @@ export const Event = z.discriminatedUnion("event", [
   z.object({ event: z.literal("task.updated"), task: Task }),
   /** The whole worktree list. */
   z.object({ event: z.literal("worktrees.updated"), worktrees: z.array(Worktree) }),
+  /** The whole workflow library. */
+  z.object({ event: z.literal("workflows.updated"), workflows: z.array(Workflow) }),
+  /** One run, after any change of it. */
+  z.object({ event: z.literal("workflow.updated"), run: WorkflowRun }),
   z.object({ event: z.literal("log"), level: z.enum(["info", "warn", "error"]), message: z.string() }),
 ]);
 export type Event = z.infer<typeof Event>;

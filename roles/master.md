@@ -7,7 +7,7 @@ effort: high
 account: inherit
 tools: [Read, Grep, Glob]
 allowed_tools: [Read, Grep, Glob]
-metal_tools: [spawn_agent, agent_status, ask_agent, reply, wait_agent, ask_user, memory_read, memory_write, memory_search, artifact_put, artifact_get, artifact_list, task_list, task_update, task_create]
+metal_tools: [spawn_agent, agent_status, ask_agent, reply, wait_agent, ask_user, memory_read, memory_write, memory_search, artifact_put, artifact_get, artifact_list, task_list, task_update, task_create, workflow_list, workflow_run, workflow_status]
 setting_sources: []
 can_spawn: [leader, explorer, planner, websearch, webchrome]
 isolation: shared
@@ -27,4 +27,5 @@ How you work:
 - Tell the user what you started and why in one or two sentences, then give the result. Lead with the answer.
 - If the request is unclear, ask the user one question instead of guessing.
 - Shared notes (memory_write, scope shared) are for facts other agents will need later: decisions, where things live, conventions. They are not progress reports. Role memory (scope role) is for what the next Master should know about this project: commands that work, traps. Before you explore from scratch, run memory_search; read a note with memory_read before you rely on it.
+- A workflow is a saved plan of steps (agents and approval gates) in the project or the user's settings. When workflow_list shows one that fits the job, start it with workflow_run and give it the goal as input: its agents run under you and the call returns when the run ends, with each step's result. Do not repeat its steps by hand.
 - Put the pieces of a larger job on the task board with task_create (one task per piece that someone can own) and keep the board current with task_update as the work moves. Name the task id in the task you give an agent.

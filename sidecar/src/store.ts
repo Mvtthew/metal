@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ArtifactAccessRow, ArtifactRow } from "./artifacts";
 import type { AccessRow, NoteVersionRow } from "./memory";
-import type { AgentEvent, AgentInfo, Approval, Message, Question } from "./protocol";
+import type { AgentEvent, AgentInfo, Approval, Message, Question, WorkflowRun } from "./protocol";
 import type { StoredTask } from "./tasks";
 
 /** A worktree the sidecar made. Kept across runs; whether it still exists is checked against git. */
@@ -16,6 +16,11 @@ export interface WorktreeRow {
   agent: string;
   runId: string;
   agentId: string;
+}
+
+export interface StoredWorkflowRun {
+  run: WorkflowRun;
+  results: Record<string, string>;
 }
 
 export class Store {
@@ -45,6 +50,7 @@ export class Store {
       CREATE TABLE IF NOT EXISTS artifact_access (name TEXT NOT NULL, kind TEXT NOT NULL, run_id TEXT NOT NULL, agent_id TEXT, agent TEXT NOT NULL, at INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS artifact_access_name ON artifact_access (name);
       CREATE TABLE IF NOT EXISTS tasks (id INTEGER PRIMARY KEY, owner_run TEXT, data TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS workflow_runs (number INTEGER PRIMARY KEY, id TEXT NOT NULL, status TEXT NOT NULL, data TEXT NOT NULL, results TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS worktrees (branch TEXT PRIMARY KEY, path TEXT NOT NULL, base TEXT NOT NULL, agent TEXT NOT NULL, run_id TEXT NOT NULL, agent_id TEXT NOT NULL);
     `);
     const n = (this.db.query("SELECT COUNT(*) AS n FROM runs").get() as { n: number }).n;
@@ -161,6 +167,39 @@ export class Store {
   loadWorktrees(): WorktreeRow[] {
     const rows = this.db.query("SELECT branch, path, base, agent, run_id, agent_id FROM worktrees").all() as any[];
     return rows.map((r) => ({ branch: r.branch, path: r.path, base: r.base, agent: r.agent, runId: r.run_id, agentId: r.agent_id }));
+  }
+
+  /** `results` are the full texts the steps reported (the run keeps them cut to 2000 characters). */
+  saveWorkflowRun(run: WorkflowRun, results: Record<string, string>) {
+    this.db
+      .query("INSERT OR REPLACE INTO workflow_runs (number, id, status, data, results) VALUES (?, ?, ?, ?, ?)")
+      .run(run.number, run.id, run.status, JSON.stringify(run), JSON.stringify(results));
+  }
+
+  /** The newest runs, newest first. */
+  loadWorkflowRuns(limit: number): StoredWorkflowRun[] {
+    const rows = this.db.query("SELECT data, results FROM workflow_runs ORDER BY number DESC LIMIT ?").all(limit) as { data: string; results: string }[];
+    return rows.map((r) => ({ run: JSON.parse(r.data), results: JSON.parse(r.results) }));
+  }
+
+  loadWorkflowRun(id: string): StoredWorkflowRun | null {
+    const r = this.db.query("SELECT data, results FROM workflow_runs WHERE id = ?").get(id) as { data: string; results: string } | null;
+    return r ? { run: JSON.parse(r.data), results: JSON.parse(r.results) } : null;
+  }
+
+  /** The number of the next run: one more than the highest so far. */
+  nextWorkflowNumber(): number {
+    return ((this.db.query("SELECT MAX(number) AS n FROM workflow_runs").get() as { n: number | null }).n ?? 0) + 1;
+  }
+
+  /** Runs stored as running belong to a sidecar that is gone. `change` turns each into what is stored instead. Returns how many. */
+  interruptWorkflowRuns(change: (run: WorkflowRun) => WorkflowRun): number {
+    const rows = this.db.query("SELECT data FROM workflow_runs WHERE status = 'running'").all() as { data: string }[];
+    for (const r of rows) {
+      const run = change(JSON.parse(r.data));
+      this.db.query("UPDATE workflow_runs SET status = ?, data = ? WHERE number = ?").run(run.status, JSON.stringify(run), run.number);
+    }
+    return rows.length;
   }
 
   close() {

@@ -24,6 +24,7 @@ mod memory;
 mod registry;
 mod settings;
 mod timeline;
+mod workflows;
 
 /// The blue of the approved design: running agents, the user's messages, primary buttons.
 fn accent(cx: &App) -> Hsla {
@@ -74,6 +75,7 @@ enum Screen {
     Inbox,
     Timeline,
     Memory,
+    Workflows,
     Registry,
     Settings,
 }
@@ -102,6 +104,8 @@ pub struct AppView {
     timeline_scroll: ScrollHandle,
     /// Notes, tasks, artifacts and worktrees, and what the Memory screen shows of them.
     memory: memory::State,
+    /// The workflow library and the runs, and what the Workflows screen shows of them.
+    workflows: workflows::State,
     /// MCP servers of the registry, with their state per account.
     mcp: Vec<proto::McpServer>,
     /// Agents that wait for an MCP server; open holds only.
@@ -176,13 +180,13 @@ impl AppView {
             }
         };
 
-        // Repaint every 30 s while an account is paused with a resume time, so the countdown
-        // stays current. Started once here; it ends when the view is dropped.
+        // Repaint every 30 s while an account is paused with a resume time or a workflow runs, so the
+        // countdown and the running time stay current. Started once here; it ends when the view is dropped.
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(std::time::Duration::from_secs(30)).await;
                 let alive = this.update(cx, |this, cx| {
-                    if this.accounts.iter().any(|a| a.checked && a.paused && a.resumes_at.is_some()) {
+                    if this.accounts.iter().any(|a| a.checked && a.paused && a.resumes_at.is_some()) || this.workflows.has_running() {
                         cx.notify();
                     }
                 });
@@ -211,6 +215,7 @@ impl AppView {
             timeline_filter: timeline::Filter::All,
             timeline_scroll: ScrollHandle::new(),
             memory: memory::State::default(),
+            workflows: workflows::State::default(),
             mcp: Vec::new(),
             holds: Vec::new(),
             mcp_selected: None,
@@ -248,9 +253,16 @@ impl AppView {
         match proto::parse_line(line) {
             Ok(proto::Incoming::Response(response)) => {
                 let memory_call = self.take_memory_call(response.id);
-                let call = if memory_call.is_some() { None } else { u64::try_from(response.id).ok().and_then(|id| self.mcp_pending.remove(&id)) };
+                let workflow_call = if memory_call.is_some() { None } else { self.take_workflow_call(response.id) };
+                let call = if memory_call.is_some() || workflow_call.is_some() {
+                    None
+                } else {
+                    u64::try_from(response.id).ok().and_then(|id| self.mcp_pending.remove(&id))
+                };
                 if let Some(call) = memory_call {
                     self.finish_memory_call(call, response);
+                } else if let Some(call) = workflow_call {
+                    self.finish_workflow_call(call, response);
                 } else if let Some(call) = call {
                     self.finish_mcp_call(call, response, cx);
                 } else if !response.ok {
@@ -286,6 +298,7 @@ impl AppView {
         self.limits = snapshot.limits;
         self.limit_layers = snapshot.limit_layers;
         self.apply_memory_snapshot(snapshot.notes, snapshot.tasks, snapshot.artifacts, snapshot.worktrees);
+        self.workflows.apply_snapshot(snapshot.workflows, snapshot.workflow_runs);
         self.timeline_scroll.scroll_to_bottom();
     }
 
@@ -359,6 +372,8 @@ impl AppView {
             proto::Event::ArtifactsUpdated { artifacts } => self.set_artifacts(artifacts),
             proto::Event::TaskUpdated { task } => self.upsert_task(task),
             proto::Event::WorktreesUpdated { worktrees } => self.set_worktrees(worktrees),
+            proto::Event::WorkflowsUpdated { workflows } => self.workflows.set_workflows(workflows),
+            proto::Event::WorkflowUpdated { run } => self.workflows.upsert_run(run),
             proto::Event::Log { level, message } => {
                 if level != proto::LogLevel::Info {
                     self.notice = Some(message);
@@ -393,9 +408,9 @@ impl AppView {
         self.questions.iter().filter(|q| q.status == QuestionStatus::Pending)
     }
 
-    /// Everything that waits for the user: approvals, questions and held spawns.
+    /// Everything that waits for the user: approvals, questions, held spawns and workflow gates.
     fn pending_count(&self) -> usize {
-        registry::waiting_count(self.pending_approvals().count(), self.pending_questions().count(), self.holds.len())
+        registry::waiting_count(self.pending_approvals().count(), self.pending_questions().count(), self.holds.len() + self.workflows.gates_waiting())
     }
 
     /// Creates the answer box of every pending question that has none and drops the boxes of the others.
@@ -507,10 +522,11 @@ impl AppView {
         let muted = cx.theme().muted_foreground;
         let (title, subtitle) = match self.screen {
             Screen::Agents => ("Agents", agents_subtitle(&self.agents)),
-            Screen::Inbox => ("Inbox", "Approvals, questions and held spawns".to_string()),
+            Screen::Inbox => ("Inbox", "Approvals, questions, held spawns and gates".to_string()),
             Screen::Registry => ("Registry", "MCP servers, checked per account".to_string()),
             Screen::Timeline => ("Timeline", "Who wrote to whom in this run".to_string()),
             Screen::Memory => ("Memory", "Notes, tasks, artifacts and worktrees of this project".to_string()),
+            Screen::Workflows => ("Workflows", "Runs and the library of workflow files".to_string()),
             Screen::Settings => ("Settings", "Accounts, usage and limits".to_string()),
         };
         // The bar grows past its usual height when the controls do not fit one line and wrap.
@@ -581,6 +597,7 @@ impl AppView {
             .child(self.render_nav_item("nav-timeline", "Timeline", Screen::Timeline, 0, cx))
             .child(div().px_2().pt_2().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(muted).child("Knowledge"))
             .child(self.render_nav_item("nav-memory", "Memory", Screen::Memory, 0, cx))
+            .child(self.render_nav_item("nav-workflows", "Workflows", Screen::Workflows, self.workflows.gates_waiting(), cx))
             .child(div().px_2().pt_2().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(muted).child("Configure"))
             .child(self.render_nav_item("nav-registry", "Registry", Screen::Registry, 0, cx))
             .child(self.render_nav_item("nav-settings", "Settings", Screen::Settings, 0, cx))
@@ -803,11 +820,13 @@ impl AppView {
         let Some(agent) = self.selected_agent() else {
             return div()
                 .flex_1()
+                .min_w_0()
                 .flex()
                 .items_center()
                 .justify_center()
+                .px_4()
                 .text_color(muted)
-                .child("Select an agent to see what it is doing.")
+                .child(div().min_w_0().text_center().child("Select an agent to see what it is doing."))
                 .into_any_element();
         };
         let color = Self::status_color(agent.status, cx);
@@ -885,6 +904,9 @@ impl AppView {
                             )
                             .when_some(agent.branch.clone(), |card, branch| {
                                 card.child(h_flex().gap_3().child(Self::render_field("Branch", branch, muted)))
+                            })
+                            .when_some(workflows::agent_workflow_line(agent, self.workflows.runs()), |card, line| {
+                                card.child(div().min_w_0().text_sm().child(line))
                             }),
                     )
                     // A long task must not push the activity and the message box out of the window.
@@ -984,6 +1006,7 @@ impl AppView {
             Approval(&'a proto::Approval),
             Question(&'a proto::Question),
             Hold(&'a proto::Hold),
+            Gate(&'a proto::WorkflowRun, &'a proto::StepRun),
         }
         let theme = cx.theme();
         let (border, muted, warning) = (theme.border, theme.muted_foreground, theme.warning);
@@ -993,6 +1016,7 @@ impl AppView {
             .map(|a| (a.time.as_str(), Waiting::Approval(a)))
             .chain(self.pending_questions().map(|q| (q.time.as_str(), Waiting::Question(q))))
             .chain(self.holds.iter().map(|h| (h.time.as_str(), Waiting::Hold(h))))
+            .chain(workflows::waiting_gates(self.workflows.runs()).into_iter().map(|(r, s)| (s.started_at.as_deref().unwrap_or(r.started_at.as_str()), Waiting::Gate(r, s))))
             .collect();
         pending.sort_by(|a, b| a.0.cmp(b.0));
         let open_agent = |id: String, agent_id: String, cx: &mut Context<Self>| {
@@ -1048,6 +1072,7 @@ impl AppView {
                     .child(self.render_question_actions(question, "inbox", cx))
                     .child(h_flex().child(div().flex_1()).child(open_agent(question.id.clone(), question.agent_id.clone(), cx)))
                     .into_any_element(),
+                Waiting::Gate(run, step) => self.render_gate_card(run, step, cx),
                 Waiting::Hold(hold) => v_flex()
                     .p_3()
                     .gap_2()
@@ -1303,6 +1328,7 @@ impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_question_inputs(window, cx);
         self.sync_secret_inputs(window, cx);
+        self.sync_workflow_inputs(window, cx);
         let background = cx.theme().background;
         let foreground = cx.theme().foreground;
         let center = match self.screen {
@@ -1313,6 +1339,7 @@ impl Render for AppView {
                 let size = window.viewport_size();
                 self.render_memory(f32::from(size.width), f32::from(size.height), cx)
             }
+            Screen::Workflows => self.render_workflows(window.viewport_size().height.into(), cx),
             Screen::Registry => self.render_registry(cx),
             Screen::Settings => self.render_settings(cx),
         };
@@ -1386,6 +1413,8 @@ mod tests {
             session_id: None,
             tools: vec![],
             branch: None,
+            workflow_run: None,
+            workflow_step: None,
         }
     }
 

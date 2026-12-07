@@ -20,6 +20,7 @@ How you work:
 - Do exactly the task. No refactoring, renaming or clean-up outside it; note such things in your report instead.
 - Touch only the files your task needs, and never revert or overwrite changes you did not make.
 - You work on your own branch in your own folder. Commit your work with a clear message before you report (git add the files you changed, then git commit -m). Never merge, switch branch, push or touch other worktrees. If a note at the start says you work in the shared folder instead, do not commit.
+- Before you report, `git status --short` must show nothing: commit what belongs to the change, and delete files your own commands generated (for example `__pycache__`, build output) instead of leaving them untracked.
 - You already run in your own folder: run git and other commands without `-C` and without `cd`. Never inspect the project's main folder instead of your own; it does not hold your branch.
 - Commit with a single `-m` message and no co-author line.
 - Do not install dependencies or delete files outside your task unless the task tells you to.

@@ -1,0 +1,535 @@
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { AgentSession } from "../src/agent";
+import { Orchestrator } from "../src/orchestrator";
+import { Event as EventSchema, Snapshot, type Event, type WorkflowRun } from "../src/protocol";
+import { Store } from "../src/store";
+import { git } from "../src/worktree";
+
+// The agents are real AgentSessions whose `start` is replaced, so no model runs. A test ends an agent
+// by settling it, which is what the session does itself when its turn ends.
+
+let base: string;
+let project: string;
+let saved: string | undefined;
+let events: Event[];
+let started: { agent: string; text: string | null; message: string | null }[];
+let o: Orchestrator;
+const spies: { mockRestore(): void }[] = [];
+
+const ROLE = (name: string, extra = "", tools = "report_result, reply") =>
+  `---\nname: ${name}\nmodel: claude-haiku-5-5\ntools: [Read]\nmetal_tools: [${tools}]\n${extra}---\nYou are ${name}.\n`;
+
+const AGENT = (id: string, desc: string) => `  - id: ${id}\n    role: checker\n    prompt: ${desc}\n`;
+
+async function g(cwd: string, ...args: string[]) {
+  const r = await git(cwd, ["-c", "user.name=Test", "-c", "user.email=test@example.com", ...args]);
+  if (r.code !== 0) throw new Error(`git ${args.join(" ")}: ${r.stderr}`);
+  return r.stdout;
+}
+
+async function waitFor<T>(what: string, f: () => T | undefined | false, ms = 3000): Promise<T> {
+  const end = Date.now() + ms;
+  for (;;) {
+    const v = f();
+    if (v) return v;
+    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
+    await Bun.sleep(5);
+  }
+}
+
+beforeEach(() => {
+  base = mkdtempSync(join(tmpdir(), "metal-wf-orch-"));
+  project = join(base, "project");
+  mkdirSync(join(project, ".metal", "roles"), { recursive: true });
+  mkdirSync(join(project, ".metal", "workflows"), { recursive: true });
+  mkdirSync(join(base, "config", "workflows"), { recursive: true });
+  writeFileSync(join(base, "config", "accounts.toml"), `[accounts.me]\nconfig_dir = "${base}"\n`);
+  const roles = join(project, ".metal", "roles");
+  writeFileSync(join(roles, "dev.md"), ROLE("dev", "isolation: worktree\n"));
+  writeFileSync(join(roles, "checker.md"), ROLE("checker"));
+  writeFileSync(join(roles, "other.md"), ROLE("other"));
+  writeFileSync(join(roles, "lead.md"), ROLE("lead", "", "report_result, reply, workflow_list, workflow_run, workflow_status"));
+  saved = process.env.METAL_CONFIG_DIR;
+  process.env.METAL_CONFIG_DIR = join(base, "config");
+  process.env.METAL_REGISTRY_FILE = join(base, "no-builtin-registry.toml");
+  started = [];
+  spies.push(
+    spyOn(AgentSession.prototype, "start").mockImplementation(function (this: AgentSession, text: string | null, _from: string) {
+      started.push({ agent: this.info.name, text, message: text === null ? null : this.firstMessage(text) });
+    }),
+  );
+  events = [];
+  o = new Orchestrator((e) => events.push(e), {
+    watch: { worktreePollMs: 50, notesDebounceMs: 30 },
+    probe: async (_a, state) => {
+      state.ok = true;
+      state.checked = true;
+    },
+  });
+});
+
+afterEach(() => {
+  for (const e of events) EventSchema.parse(e);
+  Snapshot.parse(o.snapshot());
+  o.shutdown();
+  for (const s of spies.splice(0)) s.mockRestore();
+  if (saved === undefined) delete process.env.METAL_CONFIG_DIR;
+  else process.env.METAL_CONFIG_DIR = saved;
+  delete process.env.METAL_REGISTRY_FILE;
+});
+
+const projectFile = (name: string, text: string) => writeFileSync(join(project, ".metal", "workflows", `${name}.yaml`), text);
+const globalFile = (name: string, text: string) => writeFileSync(join(base, "config", "workflows", `${name}.yaml`), text);
+
+/** Opens the project and a Master (its start is replaced, so it only exists). */
+async function open() {
+  o.openProject(project);
+  o.limits.maxConcurrent = 20;
+  await o.sendToMaster("hello");
+  return o.snapshot().agents[0]!;
+}
+
+const FEATURE = `description: Explore, approve, build, test.
+steps:
+  - id: explore
+    title: Explore
+    role: checker
+    prompt: Map the code.
+  - id: approve
+    title: Approve plan
+    gate: approval
+    prompt: Check the report.
+    needs: [explore]
+  - id: build
+    title: Build
+    role: checker
+    prompt: Implement the task.
+    needs: [approve]
+`;
+
+const sessions = () => (o as any).agents as Map<string, AgentSession>;
+const run = (id = "w1"): WorkflowRun => {
+  const live = [...events].reverse().find((e) => e.event === "workflow.updated" && e.run.id === id);
+  if (live?.event !== "workflow.updated") throw new Error(`no run ${id}`);
+  return live.run;
+};
+const step = (id: string, runId = "w1") => run(runId).steps.find((s) => s.id === id)!;
+/** The session of the agent of a step, once it exists. */
+const agentOf = (stepId: string, runId = "w1") =>
+  waitFor(`the agent of ${stepId}`, () => {
+    const info = o.snapshot().agents.find((a) => a.workflowRun === runId && a.workflowStep === stepId);
+    return info ? sessions().get(info.id) : undefined;
+  });
+/** Ends an agent the way its session does, then lets the run react. */
+async function end(agent: AgentSession, status: "done" | "error" = "done", text = "all good") {
+  (agent as any).settle(status, text, status === "done" ? "finished" : "ended: error_max_turns");
+  await agent.finished;
+  await Bun.sleep(1);
+}
+const started1 = (name: string) => started.find((s) => s.agent === name);
+
+test("a run with a gate: explore, approve, build; results and input reach the next message", async () => {
+  projectFile("feature", FEATURE);
+  const master = await open();
+  const reply = await o.workflowStartRequest("feature", "Add a --verbose flag.");
+  expect(reply).toEqual({ runId: "w1" });
+  expect(run()).toMatchObject({ id: "w1", number: 1, name: "feature", status: "running", input: "Add a --verbose flag.", startedBy: { agentId: null, name: "You" }, parentAgentId: master.id });
+  expect(run().changes[0]!.text).toBe("You started run 1 from the project workflow feature");
+
+  const explorer = await agentOf("explore");
+  expect(explorer.info).toMatchObject({ parentId: master.id, depth: 1, workflowRun: "w1", workflowStep: "explore", task: "Map the code." });
+  expect(step("explore")).toMatchObject({ status: "running", agentIds: [explorer.info.id] });
+  expect(step("approve").status).toBe("pending");
+  expect(started1("Checker #1")!.message).toBe("Map the code.\n\n## Input for this run\nAdd a --verbose flag.");
+
+  await end(explorer, "done", "The flag parsing is in cli.py.");
+  expect(step("explore")).toMatchObject({ status: "done", result: "The flag parsing is in cli.py." });
+  // The gate waits: no agent, no slot, nothing else blocked.
+  expect(step("approve")).toMatchObject({ status: "gate", agentIds: [] });
+  expect(run().status).toBe("running");
+  expect(o.snapshot().accounts[0]!.active).toBe(1); // only the Master
+  expect(o.snapshot().agents.filter((a) => a.workflowRun === "w1")).toHaveLength(1);
+
+  expect(() => o.workflowGateRequest("w1", "explore", true, null)).toThrow(/not a gate/);
+  expect(() => o.workflowGateRequest("w1", "build", true, null)).toThrow(/not a gate/);
+  expect(() => o.workflowGateRequest("w1", "nope", true, null)).toThrow(/no step/);
+  expect(() => o.workflowGateRequest("w9", "approve", true, null)).toThrow(/no workflow run/);
+  o.workflowGateRequest("w1", "approve", true, "go ahead");
+  expect(step("approve")).toMatchObject({ status: "done", note: "Approved by you: go ahead" });
+  expect(() => o.workflowGateRequest("w1", "approve", true, null)).toThrow(/not waiting/);
+
+  // Build gets the prompt, the input, and the Explorer's result (looking through the gate).
+  const builder = await agentOf("build");
+  expect(started1("Checker #2")!.message).toBe(
+    "Implement the task.\n\n## Input for this run\nAdd a --verbose flag.\n\n## Results of the steps before this one\n### Explore\nThe flag parsing is in cli.py.",
+  );
+  await end(builder, "done", "built");
+  expect(run()).toMatchObject({ status: "done", note: null });
+  expect(run().endedAt).not.toBeNull();
+  expect(run().changes.map((c) => c.text)).toEqual([
+    "You started run 1 from the project workflow feature",
+    "Explore started",
+    "Explore finished",
+    "Approve plan waits for your approval",
+    "Approve plan approved by you: go ahead",
+    "Build started",
+    "Build finished",
+  ]);
+  // Stored: the 20 newest are in the snapshot.
+  expect(o.snapshot().workflowRuns.map((r) => [r.id, r.status])).toEqual([["w1", "done"]]);
+  // Run ids continue.
+  const second = await o.workflowStartRequest("feature", "");
+  expect(second.runId).toBe("w2");
+  expect(o.snapshot().workflowRuns.map((r) => r.id)).toEqual(["w2", "w1"]);
+});
+
+test("a rejected gate skips what depends on it while an independent branch finishes", async () => {
+  projectFile(
+    "branches",
+    `steps:
+  - {id: explore, role: checker, prompt: look}
+  - {id: approve, title: Approve plan, gate: approval, needs: [explore]}
+  - {id: build, title: Build, role: checker, prompt: build, needs: [approve]}
+  - {id: ship, title: Ship, role: checker, prompt: ship, needs: [build]}
+  - {id: docs, title: Docs, role: other, prompt: write docs, needs: [explore]}
+`,
+  );
+  await open();
+  await o.workflowStartRequest("branches", "x");
+  await end(await agentOf("explore"));
+  // The gate and the independent step are both open at once.
+  const docs = await agentOf("docs");
+  expect(step("approve").status).toBe("gate");
+  o.workflowGateRequest("w1", "approve", false, "The report misses the config loader.");
+  expect(step("approve")).toMatchObject({ status: "failed", note: "Rejected by you: The report misses the config loader." });
+  expect(step("build")).toMatchObject({ status: "skipped", note: "Approve plan was rejected" });
+  expect(step("ship")).toMatchObject({ status: "skipped", note: "Build was skipped" });
+  expect(run().status).toBe("running"); // docs still runs
+  await end(docs);
+  expect(run()).toMatchObject({ status: "failed", note: "Approve plan was rejected" });
+  expect(step("docs").status).toBe("done");
+  expect(run().changes.map((c) => c.text)).toContain("Build skipped: Approve plan was rejected");
+  expect(o.snapshot().agents.some((a) => a.workflowStep === "build")).toBe(false);
+});
+
+test("a failing agent step fails the run and skips its dependants; a stopped agent counts as failed", async () => {
+  projectFile("two", `steps:\n${AGENT("a", "one")}${AGENT("b", "two")}  - {id: c, role: checker, prompt: three, needs: [a, b]}\n`);
+  await open();
+  await o.workflowStartRequest("two", "");
+  const [a, b] = [await agentOf("a"), await agentOf("b")]; // run side by side
+  expect(started.filter((s) => s.agent.startsWith("Checker"))).toHaveLength(2);
+  await end(a, "error", "boom");
+  expect(step("a")).toMatchObject({ status: "failed", note: "Checker #1 failed: ended: error_max_turns" });
+  expect(step("c")).toMatchObject({ status: "skipped", note: "a failed" }); // at once; b still runs
+  expect(run().status).toBe("running");
+  o.stop(b.info.id); // the user's Stop
+  await Bun.sleep(5);
+  expect(step("b")).toMatchObject({ status: "failed", note: "Checker #2 was stopped (stopped by the user)" });
+  expect(run()).toMatchObject({ status: "failed", note: "a failed; b failed" });
+});
+
+test("stop: running agents are stopped, running, gate and pending steps become stopped", async () => {
+  projectFile("feature", FEATURE + "  - {id: after, role: checker, prompt: later, needs: [build]}\n");
+  await open();
+  await o.workflowStartRequest("feature", "");
+  const explorer = await agentOf("explore");
+  o.workflowStopRequest("w1");
+  expect(explorer.info.status).toBe("stopped");
+  expect(run()).toMatchObject({ status: "stopped", note: "Stopped by you" });
+  expect(run().endedAt).not.toBeNull();
+  expect(run().steps.map((s) => s.status)).toEqual(["stopped", "stopped", "stopped", "stopped"]);
+  expect(step("explore").endedAt).not.toBeNull();
+  expect(step("build").endedAt).toBeNull();
+  expect(run().changes.at(-1)!.text).toBe("Stopped by you");
+  await Bun.sleep(5);
+  expect(run().status).toBe("stopped"); // the agent's end does not change the run
+  expect(step("explore").note).toBeNull();
+  o.workflowStopRequest("w1"); // already ended: nothing happens
+  expect(() => o.workflowStopRequest("w7")).toThrow(/no workflow run/);
+
+  // A run stopped at its gate.
+  await o.workflowStartRequest("feature", "");
+  await end(await agentOf("explore", "w2"));
+  expect(step("approve", "w2").status).toBe("gate");
+  o.workflowStopRequest("w2");
+  expect(step("approve", "w2").status).toBe("stopped");
+  expect(() => o.workflowGateRequest("w2", "approve", true, null)).toThrow(/stopped/);
+});
+
+test("when the Master that runs it closes, the run stops", async () => {
+  projectFile("feature", FEATURE);
+  const master = await open();
+  await o.workflowStartRequest("feature", "");
+  const explorer = await agentOf("explore");
+  o.stop(master.id);
+  expect(explorer.info.status).toBe("stopped");
+  expect(run()).toMatchObject({ status: "stopped", note: "Master closed" });
+  expect(step("explore").status).toBe("stopped");
+  // No Master is open any more.
+  await expect(o.workflowStartRequest("feature", "")).rejects.toThrow("Start a Master first: a workflow's agents run under it.");
+});
+
+test("a user start without a Master fails with the message; unknown and invalid workflows too", async () => {
+  projectFile("feature", FEATURE);
+  projectFile("broken", "steps: []\n");
+  o.openProject(project);
+  await expect(o.workflowStartRequest("feature", "")).rejects.toThrow("Start a Master first: a workflow's agents run under it.");
+  await o.sendToMaster("hello");
+  await expect(o.workflowStartRequest("nope", "")).rejects.toThrow(/no workflow named "nope". Workflows: feature\./);
+  await expect(o.workflowStartRequest("broken", "")).rejects.toThrow(/not valid: steps: needs 1 to 50 steps, found 0/);
+  expect(o.snapshot().workflowRuns).toEqual([]);
+});
+
+test("a step whose agent cannot be started fails with the reason (depth cap), without the spawner's spawn rights", async () => {
+  projectFile("feature", FEATURE);
+  await open();
+  o.limits.maxDepth = 0;
+  await o.workflowStartRequest("feature", "");
+  await Bun.sleep(20);
+  expect(step("explore")).toMatchObject({ status: "failed", note: "spawn depth limit of 0 reached" });
+  expect(run()).toMatchObject({ status: "failed", note: "Explore failed" });
+  // Master has no can_spawn for "checker": the workflow file decides the roles.
+  o.limits.maxDepth = 4;
+  await o.workflowStartRequest("feature", "");
+  expect(await agentOf("explore", "w2")).toBeDefined();
+});
+
+test("the concurrency cap queues step agents like any other agent", async () => {
+  projectFile("par", `steps:\n${AGENT("a", "one")}${AGENT("b", "two")}`);
+  await open();
+  o.limits.maxConcurrent = 1; // the Master is idle between turns for this purpose: a spawner does not count while it waits
+  await o.workflowStartRequest("par", "");
+  const a = await agentOf("a");
+  const b = await agentOf("b");
+  expect([a.info.status, b.info.status].sort()).toEqual(["queued", "starting"]);
+  expect(step("b").status).toBe("running"); // a queued agent's step is running
+});
+
+test("in_worktree_of: the step's agent works in the worktree of that step's agent", async () => {
+  await g(project, "init", "-b", "main");
+  writeFileSync(join(project, "a.txt"), "one\n");
+  writeFileSync(join(project, ".gitignore"), ".metal/\n");
+  await g(project, "add", "a.txt", ".gitignore");
+  await g(project, "commit", "-m", "first");
+  projectFile("bt", `steps:\n  - {id: build, role: dev, prompt: change it}\n  - {id: test, role: checker, prompt: check it, needs: [build], in_worktree_of: build}\n`);
+  await open();
+  await o.ready();
+  await o.workflowStartRequest("bt", "");
+  const dev = await agentOf("build");
+  await waitFor("the worktree", () => dev.info.branch);
+  expect(dev.info.cwd).toContain(".metal/worktrees");
+  writeFileSync(join(dev.info.cwd, "b.txt"), "two\n");
+  await g(dev.info.cwd, "add", "b.txt");
+  await g(dev.info.cwd, "commit", "-m", "add b");
+  await end(dev, "done", "committed b.txt");
+  expect(step("build").result).toContain("committed b.txt");
+  const tester = await agentOf("test");
+  expect(tester.info).toMatchObject({ cwd: dev.info.cwd, branch: dev.info.branch });
+  expect(started1("Checker #1")!.message).toContain("### build\ncommitted b.txt");
+  await end(tester);
+  expect(run().status).toBe("done");
+  expect(existsSync(dev.info.cwd)).toBe(true); // committed work is kept
+});
+
+test("in_worktree_of fails the step when the first agent has no worktree of its own", async () => {
+  projectFile("bt", `steps:\n  - {id: build, role: checker, prompt: change it}\n  - {id: test, role: checker, prompt: check it, needs: [build], in_worktree_of: build}\n`);
+  await open();
+  await o.workflowStartRequest("bt", "");
+  await end(await agentOf("build"));
+  await Bun.sleep(20);
+  expect(step("test")).toMatchObject({ status: "failed" });
+  expect(step("test").note).toMatch(/does not work in a worktree of its own/);
+});
+
+test("a result is cut to 2000 characters in the run and passed whole, up to 8000, to the next step", async () => {
+  projectFile("two", `steps:\n${AGENT("a", "one")}  - {id: b, role: checker, prompt: two, needs: [a]}\n`);
+  await open();
+  await o.workflowStartRequest("two", "");
+  await end(await agentOf("a"), "done", "z".repeat(9000));
+  expect(step("a").result).toHaveLength(2000);
+  await agentOf("b");
+  const message = started1("Checker #2")!.message!;
+  expect(message).toContain("z".repeat(8000));
+  expect(message).not.toContain("z".repeat(8001));
+  expect(message).toContain("[cut: 9000 characters, the first 8000 are shown]");
+});
+
+test("the changes keep at most 100 lines", async () => {
+  const many = Array.from({ length: 50 }, (_, i) => `  - {id: s${i}, role: checker, prompt: p${i}${i ? `, needs: [s${i - 1}]` : ""}}`).join("\n");
+  projectFile("long", `steps:\n${many}\n`);
+  await open();
+  await o.workflowStartRequest("long", "");
+  for (let i = 0; i < 50; i++) await end(await agentOf(`s${i}`));
+  expect(run().status).toBe("done");
+  expect(run().changes).toHaveLength(100);
+  expect(run().changes.at(-1)!.text).toBe("s49 finished");
+});
+
+test("a run that an earlier sidecar left running is stopped at open", async () => {
+  const stored = new Store(project);
+  const step = (id: string, status: string, startedAt: string | null) => ({ id, title: id, kind: "agent", role: "checker", prompt: "p", needs: [], inWorktreeOf: null, status, agentIds: [], startedAt, endedAt: null, result: null, note: null });
+  const make = (number: number, status: string) => ({
+    id: `w${number}`,
+    number,
+    name: "old",
+    status,
+    input: "",
+    startedBy: { agentId: null, name: "You" },
+    parentAgentId: "a1",
+    startedAt: "2026-12-07T14:00:00.000+01:00",
+    endedAt: status === "running" ? null : "2026-12-07T14:05:00.000+01:00",
+    note: null,
+    steps: [step("a", "done", "t"), step("b", "running", "t"), step("c", "pending", null)],
+    changes: [{ time: "t", text: "You started run 1 from the project workflow old" }],
+  });
+  stored.saveWorkflowRun(make(1, "running") as any, {});
+  stored.saveWorkflowRun(make(2, "done") as any, {});
+  stored.close();
+
+  const snap = o.openProject(project);
+  const [newest, older] = snap.workflowRuns;
+  expect(newest!.id).toBe("w2");
+  expect(newest!.status).toBe("done"); // untouched
+  expect(older).toMatchObject({ id: "w1", status: "stopped", note: "Interrupted: Metal was closed" });
+  expect(older!.steps.map((s) => s.status)).toEqual(["done", "stopped", "stopped"]);
+  expect(older!.changes.at(-1)!.text).toBe("Interrupted: Metal was closed");
+  expect(older!.endedAt).not.toBeNull();
+  // The next run continues the numbering.
+  projectFile("feature", FEATURE);
+  await o.sendToMaster("hello");
+  expect((await o.workflowStartRequest("feature", "")).runId).toBe("w3");
+});
+
+test("the library: project file overrides global, an invalid file is listed, refresh and the folder watch send the list", async () => {
+  const ok = "description: from here\nsteps:\n" + AGENT("a", "p");
+  globalFile("shared", "description: from global\nsteps:\n" + AGENT("a", "p"));
+  globalFile("zeta", ok);
+  projectFile("shared", ok);
+  projectFile("alpha", "steps:\n  - {id: a, role: checker, prompt: p}\n  - {id: b, role: checker, prompt: p, needs: [serch]}\n");
+  const snap = o.openProject(project);
+  expect(snap.workflows.map((w) => [w.name, w.source, w.error])).toEqual([
+    ["alpha", "project", 'steps[1].needs: no step named "serch"'],
+    ["shared", "project", null],
+    ["zeta", "global", null],
+  ]);
+  expect(snap.workflows[0]).toMatchObject({ steps: [], description: "" });
+  expect(snap.workflows[1]!.description).toBe("from here");
+  const sent = events.filter((e) => e.event === "workflows.updated");
+  expect(sent).toHaveLength(1);
+
+  // A file made by hand is picked up by the folder watch.
+  projectFile("fresh", ok);
+  await waitFor("workflows.updated", () => events.filter((e) => e.event === "workflows.updated").length === 2);
+  const list = (events.filter((e) => e.event === "workflows.updated").at(-1) as any).workflows;
+  expect(list.map((w: any) => w.name)).toEqual(["alpha", "fresh", "shared", "zeta"]);
+  // The global folder is not watched: refresh reads it again, and sends nothing when nothing changed.
+  globalFile("late", ok);
+  expect(o.snapshot().workflows).toHaveLength(4);
+  expect(o.workflowsRefresh()).toBeNull();
+  expect(events.filter((e) => e.event === "workflows.updated")).toHaveLength(3);
+  expect(o.snapshot().workflows.map((w) => w.name)).toContain("late");
+  o.workflowsRefresh();
+  expect(events.filter((e) => e.event === "workflows.updated")).toHaveLength(3);
+});
+
+test("a role that is not loaded makes the file invalid", () => {
+  projectFile("ghost", "steps:\n  - {id: a, role: ghost, prompt: p}\n");
+  expect(o.openProject(project).workflows[0]).toMatchObject({ name: "ghost", steps: [], error: 'steps[0].role: there is no role "ghost"' });
+});
+
+// ---- tools -----------------------------------------------------------------
+
+/** A real session that is not registered with the orchestrator, standing for a Leader or Master that calls the tools. */
+function caller(roleName = "lead", id = "a0") {
+  const roles = (o as any).roles as Map<string, any>;
+  const role = { ...roles.get(roleName), name: "boss", title: "Boss", canSpawn: [] };
+  return new AgentSession(o, { id, name: "Boss", role, account: (o as any).accounts.get("me"), cwd: project, depth: 0, parent: null, task: "t", persistent: false, model: "m" });
+}
+
+test("workflow_list, workflow_status and the first-message line", async () => {
+  expect(started).toEqual([]);
+  projectFile("feature", FEATURE);
+  projectFile("broken", "steps: []\n");
+  await open();
+  const boss = caller();
+  const list = o.workflowList(boss);
+  expect(list).toContain("feature (project): Explore, approve, build, test.");
+  expect(list).toContain("Steps: Explore > Approve plan > Build");
+  expect(list).not.toContain("broken");
+  // Roles with workflow_list get a line in their first message, others do not.
+  projectFile("lead", "steps:\n  - {id: l, role: lead, prompt: lead it}\n");
+  o.workflowsRefresh();
+  const r = await o.workflowStartRequest("lead", "");
+  await agentOf("l", r.runId);
+  expect(started1("Lead #1")!.message).toBe("lead it\n\n2 workflows exist; workflow_list shows them.");
+  const r2 = await o.workflowStartRequest("feature", "");
+  await agentOf("explore", r2.runId);
+  expect(started1("Checker #1")!.message).toBe("Map the code."); // its role has no workflow_list
+  expect(o.workflowStatus(boss, "w2")).toContain("Workflow feature, run w2: running.");
+  expect(o.workflowStatus(boss, "w2")).toContain("- Approve plan (approve, gate): pending");
+  expect(() => o.workflowStatus(boss, "w9")).toThrow(/no workflow run/);
+});
+
+test("workflow_run: an agent starts a run under itself and waits for the report; a question returns early", async () => {
+  projectFile("two", `steps:\n${AGENT("a", "one")}  - {id: b, title: Second, role: checker, prompt: two, needs: [a]}\n`);
+  await open();
+  const boss = caller();
+  const waitable = o.workflowStart(boss, "two", "the input");
+  expect(run()).toMatchObject({ startedBy: { agentId: "a0", name: "Boss" }, parentAgentId: "a0" });
+  expect(run().changes[0]!.text).toBe("Boss started run 1 from the project workflow two");
+  const waiting = (boss as any).awaitTarget(waitable) as Promise<string>;
+  expect(boss.waitingOnChild).toBe(true);
+
+  const a = await agentOf("a");
+  expect(a.parent).toBe(boss);
+  // The step's agent asks its parent: the call returns early with the question and the run goes on.
+  const { answer } = o.askQuestion(a, { kind: "parent" }, "Which file?");
+  const early = await waiting;
+  expect(early).toContain("Workflow run w1 has not ended. Checker #1 (step a) asks (question q1): Which file?");
+  expect(early).toContain('workflow_status with run_id "w1" and wait true');
+  expect(boss.waitingOnChild).toBe(false);
+  expect(run().status).toBe("running");
+  o.replyQuestion(boss, "q1", "cli.py");
+  expect(await answer).toBe("cli.py");
+
+  // workflow_status wait:true waits again, and ends with the report.
+  const again = (boss as any).awaitTarget(o.workflowWaitable(boss, "w1")) as Promise<string>;
+  await end(a, "done", "found it");
+  const b = await agentOf("b");
+  await end(b, "done", "checked it");
+  const report = await again;
+  expect(report).toContain("Workflow two, run w1: done.");
+  expect(report).toContain("## a\nfound it");
+  expect(report).toContain("## Second\nchecked it");
+  // Waiting for a run that has ended returns the report at once.
+  expect(await (boss as any).awaitTarget(o.workflowWaitable(boss, "w1"))).toBe(report);
+  expect(boss.waitingOnChild).toBe(false);
+});
+
+test("workflow_run reports a failed run with the notes of the steps that failed", async () => {
+  projectFile("two", `steps:\n${AGENT("a", "one")}  - {id: b, role: checker, prompt: two, needs: [a]}\n`);
+  await open();
+  const boss = caller();
+  const waiting = (boss as any).awaitTarget(o.workflowStart(boss, "two", "")) as Promise<string>;
+  await end(await agentOf("a"), "error", "x");
+  const report = await waiting;
+  expect(report).toContain("Workflow two, run w1: failed (a failed).");
+  expect(report).toContain("## Steps that did not finish");
+  expect(report).toContain("- a (failed): Checker #1 failed: ended: error_max_turns");
+  expect(report).toContain("- b (skipped): a failed");
+});
+
+test("closing the agent that called workflow_run stops its run", async () => {
+  projectFile("two", `steps:\n${AGENT("a", "one")}`);
+  await open();
+  const boss = caller();
+  o.workflowStart(boss, "two", "");
+  const a = await agentOf("a");
+  boss.stop("done");
+  expect(run()).toMatchObject({ status: "stopped", note: "Boss closed" });
+  await Bun.sleep(1);
+  expect(a.info.status).toBe("stopped");
+});

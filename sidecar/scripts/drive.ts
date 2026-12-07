@@ -4,7 +4,10 @@
 //                                       then fetch the returned sign-in address, following redirects: this plays the browser against a fake OAuth server
 //     [--secret <server>:<account>:<key>=<value>]  send mcp.secret.set right after the project is open
 //     [--mcp-only]                      do not message Master (use "-" as the message); exit once no server is being checked
-// Also prints note, task and worktree changes (lines starting with #).
+//     [--workflow <name>]               start that workflow as the user, with the message as its input. A Master is opened first
+//                                       (with a throwaway message), the run starts when it is idle, and the driver exits when the run ends
+//     [--gate approve|reject]           answer every gate of the run (default approve)
+// Also prints note, task, worktree and workflow changes (lines starting with #).
 // Prints one line per event and exits when Master is idle again.
 import { resolve } from "node:path";
 
@@ -23,6 +26,12 @@ const say = flag("--say"); // e.g. "explorer=Also count the lines."
 const connect = flag("--connect"); // e.g. "fake-oauth" or "fake-oauth:personal"
 const secret = flag("--secret"); // e.g. "pg:personal:DATABASE_URL=postgres://x"
 const mcpOnly = rest.includes("--mcp-only");
+const workflowName = flag("--workflow");
+const gateAnswer = flag("--gate") ?? "approve";
+if (gateAnswer !== "approve" && gateAnswer !== "reject") {
+  console.error("--gate needs approve or reject");
+  process.exit(2);
+}
 
 const child = Bun.spawn(["bun", resolve(import.meta.dir, "..", "src", "main.ts")], {
   stdin: "pipe",
@@ -51,6 +60,9 @@ let lastMcp = "";
 let lastNotes = "";
 let lastArtifacts = "";
 let mcpChecking = false;
+let workflowStarted = false;
+const printedChanges = new Set<string>();
+const answeredGates = new Set<string>();
 let finish!: () => void;
 const finished = new Promise<void>((r) => (finish = r));
 
@@ -67,6 +79,14 @@ function onEvent(e: any) {
       if (say && !said && e.agent.status === "running" && e.agent.role === say.split("=")[0]) {
         said = true;
         void call("agent.send", { agentId: e.agent.id, text: say.slice(say.indexOf("=") + 1) }).then((r) => console.log(`${stamp()}   (sent a message to ${e.agent.name}: ${r.ok ? "ok" : r.error})`));
+      }
+      if (e.agent.id === masterId && workflowName) {
+        // The Master only has to exist: once it is idle, the workflow starts and the run decides when we are done.
+        if (e.agent.status === "idle" && !workflowStarted) {
+          workflowStarted = true;
+          void startWorkflow();
+        } else if (e.agent.status === "error" || e.agent.status === "stopped") finish();
+        break;
       }
       if (e.agent.id === masterId && (e.agent.status === "idle" || e.agent.status === "error" || e.agent.status === "stopped")) finish();
       break;
@@ -145,10 +165,50 @@ function onEvent(e: any) {
       console.log(`${stamp()} # worktrees ${e.worktrees.length}${line ? `: ${line}` : ""}`);
       break;
     }
+    case "workflows.updated":
+      console.log(`${stamp()} # workflows ${e.workflows.length}: ${e.workflows.map((w: any) => `${w.name} (${w.source}${w.error ? `, INVALID: ${w.error}` : `, ${w.steps.length} steps`})`).join("; ")}`);
+      break;
+    case "workflow.updated":
+      onRun(e.run);
+      break;
     case "log":
       console.log(`${stamp()} ! ${e.level}: ${e.message}`);
       break;
   }
+}
+
+async function startWorkflow() {
+  const r = await call("workflow.start", { name: workflowName, input: message === "-" ? "" : message });
+  if (!r.ok) {
+    console.log(`${stamp()} # workflow.start failed: ${r.error}`);
+    finish();
+    return;
+  }
+  console.log(`${stamp()} # workflow ${workflowName} started as ${r.result.runId}`);
+}
+
+/** Prints the log lines of a run that are new, answers its gates and, when it has ended, prints the results. */
+function onRun(run: any) {
+  for (const c of run.changes) {
+    const key = `${run.id}|${c.time}|${c.text}`;
+    if (printedChanges.has(key)) continue;
+    printedChanges.add(key);
+    console.log(`${stamp()} # ${run.id} ${c.text}`);
+  }
+  for (const step of run.steps) {
+    const key = `${run.id}/${step.id}`;
+    if (step.status !== "gate" || answeredGates.has(key)) continue;
+    answeredGates.add(key);
+    void call("workflow.gate", { runId: run.id, stepId: step.id, approve: gateAnswer === "approve", note: "answered by the driver" }).then((r) =>
+      console.log(`${stamp()} # ${run.id} gate ${step.id} ${gateAnswer}: ${r.ok ? "sent" : r.error}`),
+    );
+  }
+  if (run.status === "running") return;
+  console.log(`${stamp()} # ${run.id} ${run.status}${run.note ? `: ${run.note}` : ""}`);
+  for (const step of run.steps) {
+    console.log(`${stamp()} #   ${step.id} [${step.status}]${step.note ? ` ${step.note}` : ""}${step.result ? `\n${step.result}` : ""}`);
+  }
+  if (workflowName) finish();
 }
 
 /** mcp.connect, then the browser's part: GET the sign-in address and follow the redirects to the local callback. */
@@ -210,7 +270,7 @@ if (mcpOnly) {
   await child.exited;
   process.exit(0);
 }
-const sent = await call("master.send", { text: message });
+const sent = await call("master.send", { text: workflowName ? "Reply with the single word ready and do nothing else." : message });
 if (!sent.ok) {
   console.error("master.send failed:", sent.error);
   child.kill();

@@ -62,6 +62,14 @@ async function dispatch(req: Request): Promise<unknown> {
       return orchestrator.worktreeMerge(req.params.branch);
     case "worktree.remove":
       return orchestrator.worktreeRemove(req.params.branch, req.params.force);
+    case "workflow.start":
+      return orchestrator.workflowStartRequest(req.params.name, req.params.input);
+    case "workflow.stop":
+      return orchestrator.workflowStopRequest(req.params.runId);
+    case "workflow.gate":
+      return orchestrator.workflowGateRequest(req.params.runId, req.params.stepId, req.params.approve, req.params.note);
+    case "workflows.refresh":
+      return orchestrator.workflowsRefresh();
   }
 }
 

@@ -68,6 +68,12 @@ pub struct AgentInfo {
     pub tools: Vec<String>,
     /// The git branch of the agent's own worktree; `None` when it works in the project folder.
     pub branch: Option<String>,
+    /// The id of the workflow run this agent works for; absent from older sidecars.
+    #[serde(default)]
+    pub workflow_run: Option<String>,
+    /// The id of the workflow step this agent works on.
+    #[serde(default)]
+    pub workflow_step: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -574,6 +580,131 @@ pub struct MemoryWriteResult {
     pub conflict: Option<MemoryConflict>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkflowSource {
+    Project,
+    Global,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepKind {
+    /// An agent does the step.
+    Agent,
+    /// The step waits for the user to approve or reject.
+    Gate,
+}
+
+/// One step as the workflow file defines it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StepDef {
+    pub id: String,
+    pub title: String,
+    pub kind: StepKind,
+    /// The role of an agent step; `None` for a gate.
+    pub role: Option<String>,
+    pub prompt: String,
+    /// Ids of the steps that must be done first.
+    pub needs: Vec<String>,
+    /// Id of the step whose worktree this step works in.
+    pub in_worktree_of: Option<String>,
+}
+
+/// A workflow from the library (a YAML file). An invalid file has `error` set and no steps.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkflowDef {
+    pub name: String,
+    pub source: WorkflowSource,
+    pub description: String,
+    pub steps: Vec<StepDef>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepStatus {
+    Pending,
+    Running,
+    /// A gate that waits for the user.
+    Gate,
+    Done,
+    Failed,
+    Skipped,
+    Stopped,
+}
+
+/// One step of a run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StepRun {
+    pub id: String,
+    pub title: String,
+    pub kind: StepKind,
+    pub role: Option<String>,
+    pub prompt: String,
+    pub needs: Vec<String>,
+    pub in_worktree_of: Option<String>,
+    pub status: StepStatus,
+    pub agent_ids: Vec<String>,
+    pub started_at: Option<String>,
+    pub ended_at: Option<String>,
+    pub result: Option<String>,
+    /// A short reason, for example "Rejected by you: ...".
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunStatus {
+    Running,
+    Done,
+    Failed,
+    Stopped,
+}
+
+/// Who started a run: "You" (`agent_id` is `None`) or an agent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartedBy {
+    pub agent_id: Option<String>,
+    pub name: String,
+}
+
+/// One line of a run's log.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunChange {
+    pub time: String,
+    pub text: String,
+}
+
+/// One run of a workflow, whole.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowRun {
+    pub id: String,
+    pub number: u32,
+    pub name: String,
+    pub status: RunStatus,
+    pub input: String,
+    pub started_by: StartedBy,
+    pub parent_agent_id: Option<String>,
+    pub started_at: String,
+    pub ended_at: Option<String>,
+    pub note: Option<String>,
+    pub steps: Vec<StepRun>,
+    /// The run's log, oldest first.
+    pub changes: Vec<RunChange>,
+}
+
+/// The answer to `workflow.start`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowStarted {
+    pub run_id: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Snapshot {
@@ -596,6 +727,12 @@ pub struct Snapshot {
     /// Absent from a sidecar that predates artifacts.
     #[serde(default)]
     pub artifacts: Vec<Artifact>,
+    /// The workflow library. Absent from a sidecar that predates workflows.
+    #[serde(default)]
+    pub workflows: Vec<WorkflowDef>,
+    /// Runs, newest first, at most 20.
+    #[serde(default)]
+    pub workflow_runs: Vec<WorkflowRun>,
 }
 
 /// What the app asks the sidecar to do. Serialized as `{"method": ..., "params": {...}}`;
@@ -677,6 +814,18 @@ pub enum Command {
     /// Removes the worktree and its branch. `force` also drops unmerged commits and uncommitted changes.
     #[serde(rename = "worktree.remove")]
     WorktreeRemove { branch: String, force: bool },
+    /// Starts a run of a library workflow; the answer is a [`WorkflowStarted`] or an error text.
+    #[serde(rename = "workflow.start")]
+    WorkflowStart { name: String, input: String },
+    /// Stops a running run.
+    #[serde(rename = "workflow.stop", rename_all = "camelCase")]
+    WorkflowStop { run_id: String },
+    /// Approves or rejects a waiting gate.
+    #[serde(rename = "workflow.gate", rename_all = "camelCase")]
+    WorkflowGate { run_id: String, step_id: String, approve: bool, note: Option<String> },
+    /// Reads the workflow files again; `workflows.updated` follows.
+    #[serde(rename = "workflows.refresh")]
+    WorkflowsRefresh {},
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -747,6 +896,12 @@ pub enum Event {
     /// The whole list of worktrees.
     #[serde(rename = "worktrees.updated")]
     WorktreesUpdated { worktrees: Vec<Worktree> },
+    /// The whole workflow library.
+    #[serde(rename = "workflows.updated")]
+    WorkflowsUpdated { workflows: Vec<WorkflowDef> },
+    /// Inserts one whole run, or replaces the one with the same id.
+    #[serde(rename = "workflow.updated")]
+    WorkflowUpdated { run: WorkflowRun },
     #[serde(rename = "log")]
     Log { level: LogLevel, message: String },
 }
@@ -1146,6 +1301,68 @@ mod tests {
             let event: Event = serde_json::from_value(expected.clone()).unwrap();
             assert_eq!(serde_json::to_value(&event).unwrap(), expected, "{name}");
         }
+    }
+
+    #[test]
+    fn workflow_shapes_decode_and_round_trip() {
+        let Ok(Incoming::Event(Event::WorkflowsUpdated { workflows })) = parse_line(&by_name("event.workflows_updated.json"))
+        else {
+            panic!("not workflows.updated");
+        };
+        assert_eq!((workflows[0].source, workflows[0].steps.len()), (WorkflowSource::Project, 4));
+        assert_eq!((workflows[0].steps[1].kind, workflows[0].steps[1].role.as_deref()), (StepKind::Gate, None));
+        assert_eq!(workflows[0].steps[3].in_worktree_of.as_deref(), Some("build"));
+        assert!(workflows[1].steps.is_empty() && workflows[1].error.is_some());
+        let Ok(Incoming::Event(Event::WorkflowUpdated { run })) = parse_line(&by_name("event.workflow_updated.json")) else {
+            panic!("not workflow.updated");
+        };
+        assert_eq!((run.number, run.status, run.started_by.agent_id.clone()), (1, RunStatus::Running, None));
+        assert_eq!(run.steps[1].status, StepStatus::Gate);
+        assert_eq!(run.steps[0].agent_ids, ["a2"]);
+        assert_eq!(run.changes.len(), 2);
+        for name in ["event.workflows_updated.json", "event.workflow_updated.json"] {
+            let expected: serde_json::Value = serde_json::from_str(&by_name(name)).unwrap();
+            let event: Event = serde_json::from_value(expected.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&event).unwrap(), expected, "{name}");
+        }
+        let Ok(Incoming::Response(response)) = parse_line(&by_name("response.workflow_start.json")) else {
+            panic!("not a response");
+        };
+        let started: WorkflowStarted = serde_json::from_value(response.result).unwrap();
+        assert_eq!(started.run_id, "w1");
+        let Request { command, .. } = serde_json::from_str(&by_name("request.workflow_gate.json")).unwrap();
+        assert_eq!(
+            command,
+            Command::WorkflowGate {
+                run_id: "w1".into(),
+                step_id: "approve".into(),
+                approve: false,
+                note: Some("The report misses the config loader.".into())
+            }
+        );
+    }
+
+    #[test]
+    fn snapshot_carries_workflows_and_agents_know_their_step() {
+        let Ok(Incoming::Response(r)) = parse_line(&by_name("response.snapshot.json")) else { panic!() };
+        let snapshot: Snapshot = serde_json::from_value(r.result.clone()).unwrap();
+        assert_eq!((snapshot.workflows.len(), snapshot.workflow_runs.len()), (1, 1));
+        assert_eq!(snapshot.workflow_runs[0].status, RunStatus::Stopped);
+        assert_eq!(snapshot.workflow_runs[0].note.as_deref(), Some("Stopped by you"));
+        assert_eq!(snapshot.agents[0].workflow_run, None);
+        // An older sidecar sends neither the new snapshot keys nor the new agent keys.
+        let mut old = r.result;
+        let object = old.as_object_mut().unwrap();
+        object.remove("workflows");
+        object.remove("workflowRuns");
+        for agent in object["agents"].as_array_mut().unwrap() {
+            let agent = agent.as_object_mut().unwrap();
+            agent.remove("workflowRun");
+            agent.remove("workflowStep");
+        }
+        let snapshot: Snapshot = serde_json::from_value(old).unwrap();
+        assert!(snapshot.workflows.is_empty() && snapshot.workflow_runs.is_empty());
+        assert_eq!(snapshot.agents[0].workflow_step, None);
     }
 
     #[test]

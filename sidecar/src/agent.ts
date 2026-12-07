@@ -39,6 +39,16 @@ export class InputQueue implements AsyncIterable<SDKUserMessage> {
   }
 }
 
+/** Something a call can block on: an agent it started, or a workflow run. */
+export interface Waitable {
+  /** Resolves with the text the call returns. Never rejects. */
+  finished: Promise<string>;
+  /** True when a question from this agent id concerns what is waited for. */
+  owns(askerId: string): boolean;
+  /** What the call returns early when `q` arrives for the waiting agent. */
+  earlyText(q: IncomingQuestion): string;
+}
+
 /** What an agent needs from the orchestrator. */
 export interface AgentHost {
   agentChanged(agent: AgentInfo): void;
@@ -76,6 +86,12 @@ export interface AgentHost {
   taskCreate(agent: AgentSession, input: { title: string; detail?: string; owner?: string }): string;
   taskUpdate(agent: AgentSession, input: { id: number; status?: TaskStatus; note?: string; owner?: string; title?: string; detail?: string }): string;
   taskList(agent: AgentSession, status: TaskStatus | undefined): string;
+  /** The workflow tools. They throw an Error whose message is the tool's error text. */
+  workflowList(agent: AgentSession): string;
+  /** Starts a run with `agent` as the parent of its agents and returns what to wait for. */
+  workflowStart(agent: AgentSession, name: string, input: string): Waitable;
+  workflowStatus(agent: AgentSession, runId: string): string;
+  workflowWaitable(agent: AgentSession, runId: string): Waitable;
   rateLimit(account: Account, info: unknown): void;
   /** `agent` blocked on or woke up from a child, so the number of agents holding a slot changed. */
   slotsChanged(): void;
@@ -110,6 +126,9 @@ export interface AgentSpec {
   queuedNow?: string;
   /** Set for an agent that waits for an MCP server its role requires (status `held`). */
   heldNow?: string;
+  /** The workflow run and step the agent was started for. */
+  workflowRun?: string;
+  workflowStep?: string;
   /** A Master stays open between turns. Other agents finish after their task. */
   persistent: boolean;
   model: string;
@@ -146,8 +165,8 @@ export class AgentSession {
   private interrupted = false;
   /** Summaries of the calls waiting for the user, oldest first. */
   private waitingApprovals: string[] = [];
-  /** Calls blocked until a child has finished: spawn_agent and wait_agent. */
-  private blockedOnChild: { child: AgentSession; wake: (text: string) => void }[] = [];
+  /** Calls blocked until a child has finished or a run has ended: spawn_agent, wait_agent, workflow_run. */
+  private blockedOnChild: { target: Waitable; wake: (text: string) => void }[] = [];
   private resolveFinished!: (text: string) => void;
   /** Registry servers that were connected when the agent was cleared to start, with their secrets filled in. */
   private mcpConfigs: Record<string, McpServerConfig> = {};
@@ -182,6 +201,8 @@ export class AgentSession {
       sessionId: null,
       tools: [...spec.role.tools, ...spec.role.metalTools],
       branch: spec.branch ?? null,
+      workflowRun: spec.workflowRun ?? null,
+      workflowStep: spec.workflowStep ?? null,
     };
   }
 
@@ -281,11 +302,11 @@ export class AgentSession {
    */
   deliverQuestion(q: IncomingQuestion) {
     if (this.settled) throw new Error(`${this.info.name} has finished`);
-    const slot = this.blockedOnChild.find((b) => b.child.info.id === q.askerId) ?? this.blockedOnChild[0];
+    const slot = this.blockedOnChild.find((b) => b.target.owns(q.askerId)) ?? this.blockedOnChild[0];
     if (slot) {
       this.blockedOnChild.splice(this.blockedOnChild.indexOf(slot), 1);
       this.record("user", `Question ${q.id}: ${q.text}`, { from: q.askerName });
-      slot.wake(this.earlyReturnText(slot.child, q));
+      slot.wake(slot.target.earlyText(q));
       return;
     }
     this.push(`Question ${q.id}: ${q.text}`, q.askerName, `[Question ${q.id} from ${q.askerName}]\n${q.text}\nAnswer with the reply tool, id "${q.id}".`);
@@ -461,6 +482,47 @@ export class AgentSession {
               return text(await this.awaitChild(child));
             } catch (e) {
               return { ...text(`spawn_agent failed: ${(e as Error).message}`), isError: true };
+            }
+          },
+          PARALLEL,
+        ),
+      );
+    }
+    if (has("workflow_list")) {
+      tools.push(
+        tool("workflow_list", "List the workflows you can run with workflow_run: name, where it comes from, what it is for and its steps.", {}, () => guarded("workflow_list", () => this.host.workflowList(this)), PARALLEL),
+      );
+    }
+    if (has("workflow_run")) {
+      tools.push(
+        tool(
+          "workflow_run",
+          "Run a workflow (see workflow_list) and wait for it to end. Its agents work under you; steps that wait for the user's approval hold the run until the user answers. Returns the run's status, the result of each agent step that finished and notes of the steps that did not. If one of its agents asks you a question first, this returns early with the question; answer it with reply, then call workflow_status with the run id and wait true.",
+          { name: z.string().describe("Workflow name from workflow_list"), input: z.string().optional().describe("Free text the steps get as input for this run: the goal, the task, what to look at") },
+          async (args) => {
+            try {
+              return text(await this.awaitTarget(this.host.workflowStart(this, args.name.trim(), args.input ?? "")));
+            } catch (e) {
+              return { ...text(`workflow_run failed: ${(e as Error).message}`), isError: true };
+            }
+          },
+          PARALLEL,
+        ),
+      );
+    }
+    if (has("workflow_status")) {
+      tools.push(
+        tool(
+          "workflow_status",
+          "Show a workflow run: its status, each step's state and note, and the results of the steps that are done (cut to 2000 characters each). With wait true it waits for the run to end instead and returns what workflow_run returns; use that after answering a question that workflow_run returned early with.",
+          { run_id: z.string().describe('Run id, for example "w3"'), wait: z.boolean().optional() },
+          async (args) => {
+            try {
+              const id = args.run_id.trim();
+              if (args.wait) return text(await this.awaitTarget(this.host.workflowWaitable(this, id)));
+              return text(this.host.workflowStatus(this, id));
+            } catch (e) {
+              return { ...text(`workflow_status failed: ${(e as Error).message}`), isError: true };
             }
           },
           PARALLEL,
@@ -683,17 +745,26 @@ export class AgentSession {
   }
 
   /** Waits for a child's result. Returns early, with the question, when someone asks this agent something. */
-  private async awaitChild(child: AgentSession): Promise<string> {
-    const open = this.host.pendingQuestionsFor(this).find((q) => q.askerId === child.info.id);
-    if (open) return this.earlyReturnText(child, open);
-    let slot!: { child: AgentSession; wake: (text: string) => void };
+  private awaitChild(child: AgentSession): Promise<string> {
+    return this.awaitTarget({
+      finished: child.finished,
+      owns: (askerId) => askerId === child.info.id,
+      earlyText: (q) => this.earlyReturnText(child, q),
+    });
+  }
+
+  /** The same for anything with a result: a child, or a workflow run. */
+  private async awaitTarget(target: Waitable): Promise<string> {
+    const open = this.host.pendingQuestionsFor(this).find((q) => target.owns(q.askerId));
+    if (open) return target.earlyText(open);
+    let slot!: { target: Waitable; wake: (text: string) => void };
     const early = new Promise<{ early: string }>((resolve) => {
-      slot = { child, wake: (t) => resolve({ early: t }) };
+      slot = { target, wake: (t) => resolve({ early: t }) };
     });
     this.blockedOnChild.push(slot);
     this.host.slotsChanged();
     try {
-      const r = await Promise.race([child.finished.then((done) => ({ done })), early]);
+      const r = await Promise.race([target.finished.then((done) => ({ done })), early]);
       return "done" in r ? r.done : r.early;
     } finally {
       const i = this.blockedOnChild.indexOf(slot);

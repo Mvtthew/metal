@@ -2,7 +2,7 @@
 
 A Mac app (Rust, GPUI) that shows and drives a tree of Claude Code agents. A master session is always visible, agents have role-based tool lists, and their messages, shared memory and workflows are visible. Single-developer use only, never shared. All usage runs on flat-fee subscriptions, never on per-token API billing.
 
-Last updated: 2026-12-07. M2 and M3 are done; M4 is in progress (notes, tasks, worktrees and artifacts built; gaps left).
+Last updated: 2026-12-07. M2, M3 and M4 are done; the first slice of M5 (engine, gates, run tracker) is built.
 
 ## Status
 
@@ -14,8 +14,8 @@ Last updated: 2026-12-07. M2 and M3 are done; M4 is in progress (notes, tasks, w
 | M1 design prototype | Done. Second version (native macOS layout) approved on 2026-12-07 as the first version of the UI |
 | M2 thin slice | Done on 2026-12-07. Acceptance passed through the app on the personal account; one Master turn ran on the work account (Claude Team, no API key) |
 | M3 messaging and guardrails | Done on 2026-12-07. Questions, guardrails, the timeline, the settings screen, MCP and all nine roles. The new roles were run through the driver only, not through the window |
-| M4 memory | In progress. Notes, role memory, task board, worktree isolation and artifacts done on 2026-12-07 (see "M4 progress"). Note History and the gaps listed there are left |
-| M5 workflows | Not started |
+| M4 memory | Done on 2026-12-07. Notes with History, role memory, task board, worktree isolation and artifacts (see "M4 progress"); small gaps listed there |
+| M5 workflows | In progress. First slice done on 2026-12-07 (see "M5 progress"): files, engine, gates, tools, Workflows screen. Left: `for_each`, agent-authored workflows, editing pending steps, pause and resume |
 | M6 editors and resume | Not started |
 
 The repository holds:
@@ -27,13 +27,13 @@ The repository holds:
 
 ## Next session: start here
 
-State at the end of the seventh session on 2026-12-07: the artifacts slice of M4 is built and was run through the window (see "M4 progress"). Typing "continue" means: close the M4 gaps listed at the end of "M4 progress" (note History first, then the items never exercised live), then start M5.
+State at the end of the eighth session on 2026-12-07: note History is built, the M4 items that had only unit tests were run live, and the first slice of M5 is built and was run through the driver and the window (see "M5 progress"). The session stopped there because the personal account reached 85% of its session window during the window check (the app paused it, as designed). Typing "continue" means: the second M5 slice, in the order under "Left" in "M5 progress".
 
-1. **M4 gaps next, then M5 workflows.**
-   - Working method (user's request, 2026-12-07): design and spec on the main thread, implementation by Sonnet subagents, to save session usage. What worked for the timeline slice: write the new protocol shapes as fixtures first, then one agent for `sidecar/` and one for `crates/` in parallel, then a Haiku agent that drives the real window on a scratch project whose `.metal/roles/` copies set the cheapest model.
+1. **M5 second slice next.**
+   - Working method (user's request, 2026-12-07): design and spec on the main thread, implementation by Sonnet subagents, to save session usage. What worked: write the new protocol shapes as fixtures first, then one agent for `sidecar/` and one for `crates/` in parallel, then the four checks through the runner, then Haiku agents that drive the driver and the real window on scratch projects whose `.metal/roles/` copies set the cheapest model. Do not start the live agents while implementers are still editing `sidecar/`. Live runs use the personal account's session window, so keep them few.
 2. Accounts need no file: without `~/.config/metal/accounts.toml` the sidecar uses `~/.claude` as "personal" and `~/.claude-work` as "work". A project picks one with `account = "work"` in `.metal/project.toml`.
 3. **Known gaps, in order:**
-   - Roles: Planner and Reviewer have never run. The prompt changes made after the live runs (one plain command per Bash call for Developer and Tester, no re-check of a clear result for Master, no dictated shell commands for Leader) were not run again. The allow lists cover cargo, bun, npm, go and pytest only; a Python project without pytest asks for every `python3` call.
+   - Roles: Planner and Reviewer each ran once through the driver (eighth session). The prompt changes made after the live runs (one plain command per Bash call for Developer and Tester, no re-check of a clear result for Master, no dictated shell commands for Leader) were not run again. The allow lists cover cargo, bun, npm, go and pytest only; a Python project without pytest asks for every `python3` call.
    - The Registry screen does not show where a server comes from, so the built-in `chrome-devtools` appears without explanation; add a "Built-in" source label to the detail pane.
    - Closed runs in the tree: two stopped Masters are both named "Master" and differ only by their children; add the start time or the first message. The chevron is small. Newest-first order inside a group was built after the last look at the window.
    - Agents from earlier runs are not listed when the app starts again (resume belongs to M6).
@@ -119,7 +119,7 @@ Checks: `cargo build -p metal-app`, `cargo test -p metal-app -p metal-protocol`,
 - Seen in the window (dark, scratch git project, cheapest model): the four tabs with counts; a note's body and its "Written by" / "Read by"; Edit and Save writing the file and adding "You"; the task board in four columns at 1360 and two per row at 1000; a Master, Leader, Developer run with the branch in the Developer's detail, the task owned by "Developer #1" and done; Remove asking "Remove 1 unmerged commit?" and Cancel; Merge making the merge commit and removing worktree and branch (twice); the Memory filter with the user's edit; the worktree row at 1360 and 1000; a worktree with an uncommitted file after a restart ("Uncommitted changes · 1 commit ahead", Merge disabled); a forced Remove after "Remove 1 unmerged commit and uncommitted changes?", which left `main` untouched. A Leader started two Testers after the Developer in that run.
 - Gaps:
   - Note History: built in the eighth session, see "Note History" below.
-  - Not exercised live: role memory at start with existing notes, whether the Testers the Leader started were given `in_worktree_of` (not looked at), a project without git, a merge conflict, leftovers cleaned at open (unit tests cover them). Planner and Reviewer have still never run.
+  - The items not exercised live were run in the eighth session, see "Live runs of the M4 gaps" below.
   - Light appearance of the Memory screen was not looked at. The Edit button does not take keyboard focus.
   - The user cannot add or move tasks. Done tasks from all runs accumulate on the board.
 
@@ -150,6 +150,12 @@ Checks: `cargo build -p metal-app`, `cargo test -p metal-app -p metal-protocol`,
   - Seen in the window (dark, scratch git project, cheapest model, 1360 and 1000 wide): the first version of a hand-made note; "You" after Edit and Save; an outside append showing within 4 seconds; Restore and Save making a fourth version; Restore then Cancel asking to discard; history on a role note; a note written by Master with "Master" as the author and no approval.
   - Gaps: light appearance not looked at; choosing another note while History is open not tried (the lists had one note each); no diff between versions; the cap of 50 and a deleted-then-recreated note are covered by unit tests only.
 
+- Live runs of the M4 gaps, 2026-12-07 (eighth session, every role on the cheapest model, scratch projects):
+  - Through the driver: a role note reached an Explorer in its first message with no read call (the Haiku Explorer still said it had "not been told", so the mechanism works and the model's trust in the note is weak); Leader, Developer, Tester and Reviewer with the Tester and Reviewer running in the Developer's worktree folder (the `in_worktree_of` argument itself is cut from the stored spawn text, the folder is the evidence) and the Leader reporting branch and commits ahead; Reviewer's first run (verdict "approve"); Planner's first run, storing `plans/verbose.md`, which Master read with `artifact_get`; a project without git (warning logged, Developer in the project folder, no worktree); at open a recorded clean worktree removed and one with a commit ahead kept. A worktree made by hand with no row in `state.db` is left alone, on purpose.
+  - In the window: a conflicting merge shows "merging <branch> into main has conflicts. The merge was aborted and the project folder is unchanged." under the row, with the project clean and worktree and branch kept; the Timeline's Memory filter shows only `artifact` and `memory` rows; picking another note closes History.
+  - Found: Python left an untracked `__pycache__/` in the worktree, which makes it "Uncommitted changes" and disables Merge in a project without a `.gitignore` (Developer and Tester prompts now tell them to leave `git status` clean; not run again). Approvals in these runs: 6 in the build run (`python3 -c …`, `grep`, a compound `git diff; git log; git status`), 1 each for a compound git command and a `stat`. At 1000 wide the Memory tabs wrap to a line that starts at the left edge (fine); the code block's language label still sits far right above the code.
+  - Still not exercised: the artifact size limit and paging of `artifact_get`; the conflict panel with an agent as the other writer; light appearance of every screen built since M3.
+
 - MCP, done on 2026-12-07.
   - Registry: `~/.config/metal/registry/mcp.toml`, overridden by server name by `.metal/mcp.toml`. `[servers.<name>]` with `type` (`http`, `sse`, `stdio`); `url`, `auth` (`none`, `browser`, `token`), `header`, `header_prefix` for remote servers; `command`, `args`, `env`, `secret_env` for local ones. Unknown keys, billing variables and the name `metal` are errors. Code: `sidecar/src/mcp.ts` (pure), `mcp-manager.ts` (checks, connect, states), `secrets.ts`.
   - Secrets: macOS Keychain, service `metal-mcp`, account `<account>/<server>/<key>`, written through `security -i` on stdin so the value is not in a process's arguments. Values must be printable ASCII on one line.
@@ -167,6 +173,28 @@ Checks: `cargo build -p metal-app`, `cargo test -p metal-app -p metal-protocol`,
   - Built-in registry layer: `registry/mcp.toml` in the repository (or `METAL_REGISTRY_FILE`), below the global and the project file; `source` is `builtin`. It holds `chrome-devtools`: `npx -y chrome-devtools-mcp@1.15.0 --isolated --no-usage-statistics` (a temporary browser profile with no sign-ins). WebChrome requires it and pre-approves `mcp__chrome-devtools__*`.
   - Bash rules never match a command with `&&`, `;`, a pipe, a redirect or `$(...)` (`permissions.ts`), so such commands always go to the Inbox.
   - Verified through the driver, every role on Haiku, scratch project: Master to Leader to Developer and Tester added a function and the result came back up (9 approvals, all for compound or `python3` commands); WebChrome connected with no hold and no approval, read example.com and left no Chrome process; WebSearch answered with a link.
+
+## M5 progress
+
+- First slice, done on 2026-12-07 (eighth session). Fixtures first, one Sonnet agent per side, Haiku agents on the driver and the window.
+- Files. `.metal/workflows/<name>.yaml` (source `project`) overrides `~/.config/metal/workflows/<name>.yaml` (`global`) by name. Keys: `description`, `steps[]` with `id`, `title`, `role`, `prompt`, `needs`, `gate: approval`, `in_worktree_of`. Unknown keys, cycles, unknown needs or roles, more than 50 steps are errors; an invalid file is listed with its error. Read at project open and on `workflows.refresh`; the project folder is watched. Parsed with Bun's built-in YAML. Code: `sidecar/src/workflow.ts` (pure: validation, `decide`, message texts), `workflow-runs.ts` (runs, gates, stop, persistence).
+- Runs. A run copies the steps at start. A step starts when all its needs are done; independent steps run in parallel. Step states `pending`, `running`, `gate`, `done`, `failed`, `skipped`, `stopped`; run states `running`, `done`, `failed`, `stopped`. A step is skipped as soon as one of its needs failed, was skipped or stopped; other branches go on.
+  - Step agents are children of the run's parent: the agent that called `workflow_run`, or the open Master for a start by the user (without one `workflow.start` fails with "Start a Master first: a workflow's agents run under it."; a Master exists only after the first message to it). They go through the depth cap, pause, queue, MCP holds and worktrees, but not through the parent's spawn rights or the fan-out approval; they do count as the parent's open children for its own later spawns.
+  - A step's first message is its prompt, the run's input, and the results of the agent steps it needs, looking through gates (8000 characters each). The protocol copy of a result is cut to 2000.
+  - A gate waits for `workflow.gate { runId, stepId, approve, note }` and holds no slot. `workflow.stop` stops running agents and marks the rest stopped. A run stops when its parent agent closes. A run found `running` at project open becomes `stopped` with "Interrupted: Metal was closed".
+  - Tables for runs in `state.db`; run ids `w<n>` count per project. Events `workflows.updated` (whole library) and `workflow.updated` (one whole run, with `changes`, its log of at most 100 lines). Snapshot: `workflows`, `workflowRuns` (20 newest); agents carry `workflowRun` and `workflowStep`.
+- Tools for Master and Leader: `workflow_list`, `workflow_run { name, input? }` (waits like `spawn_agent`; a question for the waiting caller ends the call early with the run id), `workflow_status { run_id, wait? }`. Their first message says how many workflows exist.
+- Driver: `drive.ts --workflow <name>` starts a run as the user with the message as the input (it first sends Master a throwaway message so one exists); `--gate approve|reject` answers gates at once, also for runs an agent started.
+- App: `view/workflows.rs`, sidebar item "Workflows" after Memory with a badge for waiting gates. List groups Running, Recent, Library; a library entry shows its steps, an input field and Run; a run shows a status tag, Stop run, step cards that wrap (accent border running, dashed for a waiting gate and for not started), the picked step's detail (role, needs, "Runs in", prompt, agents, note, result), Approve and Reject with a note on a waiting gate, and "Changes to this run" newest first. Gates are also Inbox cards with "Open run" and count in the Inbox badge and "need you". An agent's detail has "Workflow: <name> · run <n> · step <title>". The Agents empty-state text now wraps.
+- Seen through the driver (cheapest model, scratch git projects): approved gate with all four steps done, Developer on its branch, Tester in that worktree, the Developer's message holding the input and the Explorer's result; rejected gate (later steps skipped, no Developer, run failed "Approve plan was rejected"); Master running the workflow by tool with no approval for `workflow_run`; `bad` refused with `steps[1].needs: no step named "nope"` and a non-YAML file listed as invalid; a run cut off by killing the driver marked stopped at the next open.
+- Seen in the window (dark, 1360 and 1000 wide): the empty state; the library appearing after the files were made; the error for an invalid file; "Start a Master first"; a run from Run to Done with the gate approved from its detail with a note; badges, "1 need you" and the Inbox card with "Open run" landing on the gate; the Explorer's "Workflow:" line; a rejected run; Stop run during Explore and at a gate. During these runs the personal account reached 85% of its session window and the status bar showed the pause with Resume.
+- Gaps:
+  - Not seen: whether the Tester's message held the Developer's result (the driver cuts lines; unit test only); parallel steps, a failing agent step, a held or queued step agent, a question from a step agent to a waiting `workflow_run` caller (unit tests only); the Inbox gate card and the step detail at 1000 wide; the Agents empty state at 1000 wide after the fix; light appearance; a global workflow file.
+  - The "Start a Master first" error stays under Run after a Master exists, until Run is pressed again. A start by the user costs a Master message first when none is open; starting a Master without a message, or runs with no parent, would remove that.
+  - At 1000 wide the run view sits below the list and needs scrolling.
+  - Each run of a Python project asks for approvals: `python3 -c …` and `rm -rf __pycache__` (the new "leave git status clean" prompt line makes the agents delete it, and `rm` is not pre-approved, on purpose). A Haiku Developer once added a co-author line to its commit against its prompt.
+  - The driver logs a gate answer as "gate approve reject: sent".
+- Left for M5, in order: `for_each` (a step repeated per item that an earlier step reports; needs a way for an agent to report items); `workflow_create` and `workflow_update` for agents, with the user's approval before a first run; editing steps that have not started in a running run ("Add step", "Edit step", "Add approval gate before", "Remove"); pause and resume of a run, a step and an agent; sub-workflows shown under their parent run.
 
 ## Decisions from the survey
 

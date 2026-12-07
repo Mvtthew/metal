@@ -1,0 +1,318 @@
+// Workflows: files that name steps (agent steps and approval gates) and which steps need which.
+// This file is pure: parsing and validation of a file, the decisions of the engine, and the texts
+// built from a run. The orchestrator (workflow-runs.ts) does the side effects.
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import type { Workflow, WorkflowRun, WorkflowRunStep, WorkflowSource, WorkflowStepDef, WorkflowStepStatus } from "./protocol";
+
+export const MAX_STEPS = 50;
+export const MAX_CHANGES = 100;
+/** Length of a step's result in the protocol copy of a run. */
+export const WIRE_RESULT_CHARS = 2000;
+/** Length of a result in the message of a later step and in the output of workflow_run. */
+export const MESSAGE_RESULT_CHARS = 8000;
+
+const NAME = /^[A-Za-z0-9_-]+$/;
+const TOP_KEYS = ["description", "steps"];
+const STEP_KEYS = ["id", "title", "role", "prompt", "needs", "gate", "in_worktree_of"];
+
+// ---- parsing and validation -------------------------------------------------
+
+export type ParsedWorkflow = { ok: true; description: string; steps: WorkflowStepDef[] } | { ok: false; error: string };
+
+const isMap = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+
+/** Turns the text of a workflow file into steps, or one line saying where the first problem is. `roles` are the names of the loaded roles. */
+export function parseWorkflow(text: string, roles: ReadonlySet<string>): ParsedWorkflow {
+  const fail = (error: string): ParsedWorkflow => ({ ok: false, error });
+  let raw: unknown;
+  try {
+    raw = Bun.YAML.parse(text);
+  } catch (e) {
+    return fail(`not valid YAML: ${(e as Error).message.split("\n")[0]!.replace(/^YAML Parse error:\s*/, "")}`);
+  }
+  if (!isMap(raw)) return fail("the file must be a YAML mapping with a description and a steps list");
+  for (const key of Object.keys(raw)) if (!TOP_KEYS.includes(key)) return fail(`unknown key "${key}" (allowed: ${TOP_KEYS.join(", ")})`);
+  if (raw.description !== undefined && raw.description !== null && typeof raw.description !== "string") return fail("description: must be text");
+  const description = ((raw.description as string | null | undefined) ?? "").trim();
+  if (!Array.isArray(raw.steps)) return fail("steps: must be a list of steps");
+  if (raw.steps.length < 1 || raw.steps.length > MAX_STEPS) return fail(`steps: needs 1 to ${MAX_STEPS} steps, found ${raw.steps.length}`);
+
+  // First pass: the shape of each step.
+  const steps: WorkflowStepDef[] = [];
+  const seen = new Set<string>();
+  const inWorktree: (string | null)[] = [];
+  for (const [i, item] of raw.steps.entries()) {
+    const at = `steps[${i}]`;
+    if (!isMap(item)) return fail(`${at}: must be a mapping with an id and a role or a gate`);
+    for (const key of Object.keys(item)) if (!STEP_KEYS.includes(key)) return fail(`${at}: unknown key "${key}" (allowed: ${STEP_KEYS.join(", ")})`);
+    const id = typeof item.id === "number" ? String(item.id) : item.id;
+    if (typeof id !== "string" || !NAME.test(id)) return fail(`${at}.id: needs letters, digits, - and _ only`);
+    if (seen.has(id)) return fail(`${at}.id: "${id}" is used twice`);
+    seen.add(id);
+    if (item.title !== undefined && item.title !== null && typeof item.title !== "string") return fail(`${at}.title: must be text`);
+    const title = typeof item.title === "string" && item.title.trim() ? item.title.trim() : id;
+    if (item.prompt !== undefined && item.prompt !== null && typeof item.prompt !== "string") return fail(`${at}.prompt: must be text`);
+    const prompt = typeof item.prompt === "string" ? item.prompt.trim() : "";
+    let needs: string[] = [];
+    if (item.needs !== undefined && item.needs !== null) {
+      if (!Array.isArray(item.needs) || item.needs.some((n) => typeof n !== "string" && typeof n !== "number")) return fail(`${at}.needs: must be a list of step ids`);
+      needs = [...new Set(item.needs.map(String))];
+    }
+    if (item.in_worktree_of !== undefined && item.in_worktree_of !== null && typeof item.in_worktree_of !== "string") return fail(`${at}.in_worktree_of: must be a step id`);
+    const worktreeOf = typeof item.in_worktree_of === "string" ? item.in_worktree_of : null;
+    if (item.gate !== undefined && item.gate !== null) {
+      if (item.gate !== "approval") return fail(`${at}.gate: only "approval" is known`);
+      if (item.role !== undefined && item.role !== null) return fail(`${at}.role: a gate has no role`);
+      if (worktreeOf !== null) return fail(`${at}.in_worktree_of: a gate has no agent`);
+      steps.push({ id, title, kind: "gate", role: null, prompt, needs, inWorktreeOf: null });
+    } else {
+      if (typeof item.role !== "string" || !item.role.trim()) return fail(`${at}.role: an agent step needs a role (or gate: approval)`);
+      const role = item.role.trim();
+      if (!roles.has(role)) return fail(`${at}.role: there is no role "${role}"`);
+      if (!prompt) return fail(`${at}.prompt: an agent step needs a prompt`);
+      steps.push({ id, title, kind: "agent", role, prompt, needs, inWorktreeOf: worktreeOf });
+    }
+    inWorktree.push(worktreeOf);
+  }
+
+  // Second pass: references between steps.
+  const byId = new Map(steps.map((s) => [s.id, s]));
+  for (const [i, s] of steps.entries()) {
+    for (const n of s.needs) {
+      if (n === s.id) return fail(`steps[${i}].needs: "${n}" cannot need itself`);
+      if (!byId.has(n)) return fail(`steps[${i}].needs: no step named "${n}"`);
+    }
+  }
+  const cycle = findCycle(steps);
+  if (cycle) return fail(`steps: ${cycle.join(" -> ")} need each other in a circle`);
+  for (const [i, s] of steps.entries()) {
+    const target = s.inWorktreeOf;
+    if (target === null) continue;
+    const at = `steps[${i}].in_worktree_of`;
+    const step = byId.get(target);
+    if (!step) return fail(`${at}: no step named "${target}"`);
+    if (step.kind !== "agent") return fail(`${at}: "${target}" is a gate, not an agent step`);
+    if (!ancestors(steps, s.id).has(target)) return fail(`${at}: "${s.id}" does not depend on "${target}" (add it to needs)`);
+  }
+  return { ok: true, description, steps };
+}
+
+/** The ids on a loop of `needs`, with the first one repeated at the end; null when there is none. */
+export function findCycle(steps: readonly Pick<WorkflowStepDef, "id" | "needs">[]): string[] | null {
+  const byId = new Map(steps.map((s) => [s.id, s]));
+  const state = new Map<string, "open" | "done">();
+  const path: string[] = [];
+  const visit = (id: string): string[] | null => {
+    if (state.get(id) === "done") return null;
+    if (state.get(id) === "open") return [...path.slice(path.indexOf(id)), id];
+    state.set(id, "open");
+    path.push(id);
+    for (const n of byId.get(id)?.needs ?? []) {
+      const c = visit(n);
+      if (c) return c;
+    }
+    path.pop();
+    state.set(id, "done");
+    return null;
+  };
+  for (const s of steps) {
+    const c = visit(s.id);
+    if (c) return c;
+  }
+  return null;
+}
+
+/** Every step the step needs, directly or through other steps. */
+export function ancestors(steps: readonly Pick<WorkflowStepDef, "id" | "needs">[], id: string): Set<string> {
+  const byId = new Map(steps.map((s) => [s.id, s]));
+  const out = new Set<string>();
+  const stack = [...(byId.get(id)?.needs ?? [])];
+  while (stack.length) {
+    const n = stack.pop()!;
+    if (out.has(n)) continue;
+    out.add(n);
+    stack.push(...(byId.get(n)?.needs ?? []));
+  }
+  return out;
+}
+
+// ---- the library ------------------------------------------------------------
+
+/** The folder of the project's workflows. */
+export function projectWorkflowsDir(project: string): string {
+  return join(project, ".metal", "workflows");
+}
+
+function readLayer(dir: string, source: WorkflowSource, roles: ReadonlySet<string>): Workflow[] {
+  if (!existsSync(dir)) return [];
+  const out: Workflow[] = [];
+  for (const file of readdirSync(dir).filter((f) => f.endsWith(".yaml")).sort()) {
+    const name = file.slice(0, -".yaml".length);
+    const bad = (error: string): Workflow => ({ name, source, description: "", steps: [], error });
+    if (!NAME.test(name)) {
+      out.push(bad("the file name may have letters, digits, - and _ only"));
+      continue;
+    }
+    let text: string;
+    try {
+      text = readFileSync(join(dir, file), "utf8");
+    } catch (e) {
+      out.push(bad(`could not read the file: ${(e as Error).message.split("\n")[0]}`));
+      continue;
+    }
+    const parsed = parseWorkflow(text, roles);
+    out.push(parsed.ok ? { name, source, description: parsed.description, steps: parsed.steps, error: null } : bad(parsed.error));
+  }
+  return out;
+}
+
+/** The global folder, then the project folder; a project file replaces the global one of the same name, valid or not. Sorted by name. */
+export function loadWorkflows(globalDir: string, projectDir: string | null, roles: ReadonlySet<string>): Workflow[] {
+  const byName = new Map<string, Workflow>();
+  const layers = [readLayer(globalDir, "global", roles), projectDir ? readLayer(projectWorkflowsDir(projectDir), "project", roles) : []];
+  for (const layer of layers) for (const w of layer) byName.set(w.name, w);
+  return [...byName.values()].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+}
+
+// ---- engine decisions -------------------------------------------------------
+
+export interface StepView {
+  id: string;
+  kind: "agent" | "gate";
+  needs: readonly string[];
+  status: WorkflowStepStatus;
+}
+
+export interface Decision {
+  /** Pending steps that cannot run because a step they need did not finish. Dependants of those are listed too. */
+  skip: string[];
+  /** Agent steps whose needs are all done. */
+  start: string[];
+  /** Gates whose needs are all done. */
+  openGates: string[];
+  /** Set when, after these changes, no step is running, at a gate or able to start. */
+  over: "done" | "failed" | null;
+}
+
+const FINISHED: readonly WorkflowStepStatus[] = ["done", "failed", "skipped", "stopped"];
+const BROKEN: readonly WorkflowStepStatus[] = ["failed", "skipped", "stopped"];
+
+/** What to do next, given the steps and their states. Pure: it changes nothing. */
+export function decide(steps: readonly StepView[]): Decision {
+  const status = new Map(steps.map((s) => [s.id, s.status]));
+  const skip: string[] = [];
+  for (let changed = true; changed; ) {
+    changed = false;
+    for (const s of steps) {
+      if (status.get(s.id) !== "pending") continue;
+      if (s.needs.some((n) => BROKEN.includes(status.get(n)!))) {
+        status.set(s.id, "skipped");
+        skip.push(s.id);
+        changed = true;
+      }
+    }
+  }
+  const start: string[] = [];
+  const openGates: string[] = [];
+  for (const s of steps) {
+    if (status.get(s.id) !== "pending" || !s.needs.every((n) => status.get(n) === "done")) continue;
+    (s.kind === "gate" ? openGates : start).push(s.id);
+    status.set(s.id, s.kind === "gate" ? "gate" : "running");
+  }
+  let over: Decision["over"] = null;
+  if ([...status.values()].every((st) => FINISHED.includes(st))) over = [...status.values()].every((st) => st === "done") ? "done" : "failed";
+  return { skip, start, openGates, over };
+}
+
+/** One line for the note of a failed run: the steps that failed or were rejected. */
+export function failureNote(steps: readonly Pick<WorkflowRunStep, "title" | "kind" | "status">[]): string {
+  const failed = steps.filter((s) => s.status === "failed");
+  if (failed.length === 0) return "A step did not finish";
+  return failed.map((s) => (s.kind === "gate" ? `${s.title} was rejected` : `${s.title} failed`)).join("; ");
+}
+
+// ---- texts ------------------------------------------------------------------
+
+/** The text cut to `max` characters, with a note saying so. */
+export function cutWithNote(text: string, max: number): string {
+  return text.length <= max ? text : `${text.slice(0, max)}\n[cut: ${text.length} characters, the first ${max} are shown]`;
+}
+
+/** The protocol copy of a result: at most `WIRE_RESULT_CHARS` characters. */
+export function wireResult(text: string): string {
+  return text.length <= WIRE_RESULT_CHARS ? text : `${text.slice(0, WIRE_RESULT_CHARS - 1)}…`;
+}
+
+/**
+ * The agent steps whose results a step gets: those it needs, and, where it needs a gate, the ones
+ * that gate needs (a gate has no result of its own), in the order of the file.
+ */
+export function resultSources(steps: readonly Pick<WorkflowStepDef, "id" | "kind" | "needs">[], id: string): string[] {
+  const byId = new Map(steps.map((s) => [s.id, s]));
+  const found = new Set<string>();
+  const visit = (stepId: string) => {
+    for (const n of byId.get(stepId)?.needs ?? []) {
+      const s = byId.get(n);
+      if (!s) continue;
+      if (s.kind === "gate") visit(n);
+      else found.add(n);
+    }
+  };
+  visit(id);
+  return steps.filter((s) => found.has(s.id)).map((s) => s.id);
+}
+
+/** The first message of a step's agent: the prompt, the run's input, and the results of the steps before it. */
+export function stepMessage(prompt: string, input: string, before: readonly { title: string; result: string }[]): string {
+  const parts = [prompt.trim()];
+  if (input.trim()) parts.push(`## Input for this run\n${input.trim()}`);
+  if (before.length) {
+    parts.push(`## Results of the steps before this one\n${before.map((b) => `### ${b.title}\n${cutWithNote(b.result, MESSAGE_RESULT_CHARS)}`).join("\n\n")}`);
+  }
+  return parts.join("\n\n");
+}
+
+/** The result of a run for the agent that called workflow_run: its status, each done agent step's result, notes of the steps that failed. */
+export function runReport(run: WorkflowRun, results: ReadonlyMap<string, string>, max = MESSAGE_RESULT_CHARS): string {
+  const head = `Workflow ${run.name}, run ${run.id}: ${run.status}${run.note ? ` (${run.note})` : ""}.`;
+  const lines = [head];
+  for (const s of run.steps) {
+    if (s.kind === "agent" && s.status === "done") lines.push(`\n## ${s.title}\n${cutWithNote(results.get(s.id) ?? s.result ?? "", max)}`);
+  }
+  const notes = run.steps.filter((s) => s.status !== "done" && s.status !== "pending" && s.note).map((s) => `- ${s.title} (${s.status}): ${s.note}`);
+  if (notes.length) lines.push(`\n## Steps that did not finish\n${notes.join("\n")}`);
+  return lines.join("\n");
+}
+
+/** The state of a run, step by step; results of done steps are cut to `max` characters. */
+export function runStatusText(run: WorkflowRun, results: ReadonlyMap<string, string>, max = WIRE_RESULT_CHARS): string {
+  const lines = [`Workflow ${run.name}, run ${run.id}: ${run.status}${run.note ? ` (${run.note})` : ""}.`];
+  for (const s of run.steps) {
+    lines.push(`- ${s.title} (${s.id}, ${s.kind === "gate" ? "gate" : s.role}): ${s.status}${s.note ? ` - ${s.note}` : ""}`);
+  }
+  for (const s of run.steps) {
+    if (s.kind === "agent" && s.status === "done") lines.push(`\n## ${s.title}\n${cutWithNote(results.get(s.id) ?? s.result ?? "", max)}`);
+  }
+  return lines.join("\n");
+}
+
+/** workflow_list: one block per valid workflow. */
+export function workflowListText(workflows: readonly Workflow[]): string {
+  const valid = workflows.filter((w) => !w.error);
+  if (!valid.length) return "There are no workflows.";
+  return valid.map((w) => `${w.name} (${w.source})${w.description ? `: ${w.description}` : ""}\n  Steps: ${w.steps.map((s) => s.title).join(" > ")}`).join("\n");
+}
+
+/** A run that a closed sidecar left as running: stopped, with its unfinished steps. */
+export function interruptRun(run: WorkflowRun, time: string): WorkflowRun {
+  const note = "Interrupted: Metal was closed";
+  return {
+    ...run,
+    status: "stopped",
+    endedAt: time,
+    note,
+    steps: run.steps.map((s) => (s.status === "pending" || s.status === "running" || s.status === "gate" ? { ...s, status: "stopped", endedAt: s.startedAt ? time : null } : s)),
+    changes: [...run.changes, { time, text: note }].slice(-MAX_CHANGES),
+  };
+}
