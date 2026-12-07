@@ -536,7 +536,7 @@ impl AppView {
             AgentStatus::Starting | AgentStatus::Running => accent(cx),
             AgentStatus::NeedsApproval | AgentStatus::Held => theme.warning,
             AgentStatus::Error => theme.danger,
-            AgentStatus::Queued | AgentStatus::Idle | AgentStatus::Done | AgentStatus::Stopped => theme.muted_foreground,
+            AgentStatus::Queued | AgentStatus::Paused | AgentStatus::Idle | AgentStatus::Done | AgentStatus::Stopped => theme.muted_foreground,
         }
     }
 
@@ -861,7 +861,8 @@ impl AppView {
         let approval = self.pending_approvals().find(|a| a.agent_id == agent.id).cloned();
         let question = self.pending_questions().find(|q| q.agent_id == agent.id).cloned();
         let hold = self.holds.iter().find(|h| h.agent_id == agent.id).cloned();
-        let (interrupt_id, stop_id) = (agent.id.clone(), agent.id.clone());
+        let (interrupt_id, stop_id, pause_id) = (agent.id.clone(), agent.id.clone(), agent.id.clone());
+        let (pause_label, pause_enabled) = pause_button(agent.status);
         let parent = agent
             .parent_id
             .as_ref()
@@ -888,6 +889,13 @@ impl AppView {
                             .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(agent.name.clone()))
                             .child(div().text_sm().text_color(color).child(agent.status.label()))
                             .child(div().flex_1())
+                            .child(Button::new("pause").small().label(pause_label).disabled(!pause_enabled).on_click(cx.listener(
+                                move |this, _: &ClickEvent, _, cx| {
+                                    let agent_id = pause_id.clone();
+                                    this.request(pause_command(agent_id, pause_label));
+                                    cx.notify();
+                                },
+                            )))
                             .child(
                                 Button::new("interrupt").small().label("Interrupt").disabled(agent.status != AgentStatus::Running).on_click(
                                     cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -1430,6 +1438,7 @@ fn agents_subtitle(agents: &[proto::AgentInfo]) -> String {
     let running = count(|s| matches!(s, AgentStatus::Running | AgentStatus::Starting));
     let queued = count(|s| s == AgentStatus::Queued);
     let held = count(|s| s == AgentStatus::Held);
+    let paused = count(|s| s == AgentStatus::Paused);
     let mut subtitle = format!("{} {} · {running} running", agents.len(), if agents.len() == 1 { "agent" } else { "agents" });
     if queued > 0 {
         subtitle.push_str(&format!(" · {queued} queued"));
@@ -1437,13 +1446,36 @@ fn agents_subtitle(agents: &[proto::AgentInfo]) -> String {
     if held > 0 {
         subtitle.push_str(&format!(" · {held} held"));
     }
+    if paused > 0 {
+        subtitle.push_str(&format!(" · {paused} paused"));
+    }
     subtitle
+}
+
+/// The detail's Pause button: "Resume" in its place for a paused agent, otherwise "Pause",
+/// enabled while the agent is running, waiting for an approval, queued, held or starting. An
+/// idle agent holds no turn to pause, and a closed one is over.
+fn pause_button(status: AgentStatus) -> (&'static str, bool) {
+    match status {
+        AgentStatus::Paused => ("Resume", true),
+        AgentStatus::Running | AgentStatus::NeedsApproval | AgentStatus::Queued | AgentStatus::Held | AgentStatus::Starting => ("Pause", true),
+        AgentStatus::Idle | AgentStatus::Done | AgentStatus::Error | AgentStatus::Stopped => ("Pause", false),
+    }
+}
+
+/// The request behind the button with that label.
+fn pause_command(agent_id: String, label: &str) -> Command {
+    if label == "Resume" {
+        Command::AgentResume { agent_id }
+    } else {
+        Command::AgentPause { agent_id }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     // Not `super::*`: that would bring GPUI's `test` macro in and shadow the built-in attribute.
-    use super::{agents_subtitle, billing_text, elide_start, parse_appearance, resolved_approval_line, resolved_approval_reason};
+    use super::{agents_subtitle, billing_text, pause_button, pause_command, elide_start, parse_appearance, resolved_approval_line, resolved_approval_reason};
     use gpui_kit::component::ThemeMode;
     use metal_protocol::{AccountState, AgentInfo, AgentStatus, Approval, ApprovalStatus};
 
@@ -1495,6 +1527,25 @@ mod tests {
             .map(agent);
         assert_eq!(agents_subtitle(&all), "6 agents · 2 running · 1 queued · 2 held");
         assert_eq!(agents_subtitle(&all[..1]), "1 agent · 1 running");
+    }
+
+    #[test]
+    fn paused_agents_do_not_count_as_running() {
+        let all = [AgentStatus::Running, AgentStatus::Paused, AgentStatus::Paused].map(agent);
+        assert_eq!(agents_subtitle(&all), "3 agents · 1 running · 2 paused");
+    }
+
+    #[test]
+    fn the_pause_button_follows_the_status() {
+        for status in [AgentStatus::Running, AgentStatus::NeedsApproval, AgentStatus::Queued, AgentStatus::Held, AgentStatus::Starting] {
+            assert_eq!(pause_button(status), ("Pause", true), "{status:?}");
+        }
+        assert_eq!(pause_button(AgentStatus::Paused), ("Resume", true));
+        for status in [AgentStatus::Idle, AgentStatus::Done, AgentStatus::Error, AgentStatus::Stopped] {
+            assert_eq!(pause_button(status), ("Pause", false), "{status:?}");
+        }
+        assert_eq!(pause_command("a2".into(), "Pause"), metal_protocol::Command::AgentPause { agent_id: "a2".into() });
+        assert_eq!(pause_command("a2".into(), "Resume"), metal_protocol::Command::AgentResume { agent_id: "a2".into() });
     }
 
     fn approval(status: ApprovalStatus) -> Approval {

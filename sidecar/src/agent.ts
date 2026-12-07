@@ -160,6 +160,11 @@ export class BillingGuardError extends Error {}
 
 const METAL_PREFIX = "mcp__metal__";
 
+/** The states `pause` accepts. */
+const PAUSABLE: readonly AgentStatus[] = ["running", "needs_approval", "queued", "held", "starting"];
+/** How long `pause` waits for the interrupted turn to report its result. */
+const PAUSE_WAIT_MS = 5000;
+
 export class AgentSession {
   readonly info: AgentInfo;
   readonly events: AgentEvent[] = [];
@@ -185,6 +190,19 @@ export class AgentSession {
   /** Input that arrived before the session was opened (a queued agent), delivered by `start`. */
   private held: string[] = [];
   private interrupted = false;
+  /** A turn is in progress (a message was delivered and its result has not come). */
+  private turnOpen = false;
+  /** Input that arrived while the agent was paused or waiting for a slot to continue, already recorded; delivered in one message by `continueAfterPause`. */
+  private kept: string[] = [];
+  /** An opened agent that was resumed and waits for a slot: new input is kept, not delivered. */
+  private resuming = false;
+  /** The agent was blocked on its children when it was paused; its resume message says to wait for them again. */
+  private pausedWhileWaiting = false;
+  /** Called by the result of an interrupted turn; `pause` waits for it. */
+  private interruptResult: (() => void) | null = null;
+  private pauseDone: Promise<void> = Promise.resolve();
+  /** From the pause request until the interrupted turn's result has arrived: what the stopped turn writes is not shown as a failure. */
+  private pausing = false;
   /** Summaries of the calls waiting for the user, oldest first. */
   private waitingApprovals: string[] = [];
   /** Calls blocked until a child has finished or a run has ended: spawn_agent, wait_agent, workflow_run. */
@@ -238,6 +256,20 @@ export class AgentSession {
     return !this.settled;
   }
 
+  get isPaused(): boolean {
+    return this.info.status === "paused";
+  }
+
+  /** True once the session was opened (the agent got its first message or was started). */
+  get wasOpened(): boolean {
+    return this.started;
+  }
+
+  /** True in a state `pause` accepts. */
+  get canPause(): boolean {
+    return !this.settled && PAUSABLE.includes(this.info.status);
+  }
+
   /** True for an agent whose session has not been opened and that waits for its first input. */
   get isDormant(): boolean {
     return this.dormant;
@@ -252,7 +284,7 @@ export class AgentSession {
 
   /** An agent that waits for an MCP server before its session can open. */
   hold(now: string) {
-    if (this.settled || this.started) return;
+    if (this.settled || this.started || this.info.status === "paused") return;
     this.setStatus("held", now);
   }
 
@@ -311,7 +343,7 @@ export class AgentSession {
 
   /** The agent is being prepared (a worktree is made) before its session opens. Keeps a queued agent's slot counted. */
   preparing(now: string) {
-    if (this.settled || this.started) return;
+    if (this.settled || this.started || this.info.status === "paused") return;
     this.setStatus("starting", now);
   }
 
@@ -351,7 +383,7 @@ export class AgentSession {
   deliverQuestion(q: IncomingQuestion) {
     if (this.settled) throw new Error(`${this.info.name} has finished`);
     const slot = this.blockedOnChild.find((b) => b.target.owns(q.askerId)) ?? this.blockedOnChild[0];
-    if (slot) {
+    if (slot && this.info.status !== "paused" && !this.resuming) {
       this.blockedOnChild.splice(this.blockedOnChild.indexOf(slot), 1);
       this.record("user", `Question ${q.id}: ${q.text}`, { from: q.askerName });
       slot.wake(slot.target.earlyText(q));
@@ -369,11 +401,22 @@ export class AgentSession {
       if (first) this.host.wakeRequested(this);
       return;
     }
+    if (this.started && (this.info.status === "paused" || this.resuming)) {
+      this.kept.push(inputText); // paused: recorded now, delivered with the resume message
+      return;
+    }
     if (!this.started) {
-      this.held.push(inputText); // queued: recorded now, delivered when a slot frees; status stays queued
+      this.held.push(inputText); // queued or paused before it was opened: recorded now, delivered at the start
       return;
     }
     this.deliver(inputText);
+  }
+
+  /** Keeps a delivery (a child's result, an answer) for the resume of a paused agent. False when the agent is not paused. */
+  keepIfPaused(label: string, text: string, from: string): boolean {
+    if (this.settled || !(this.info.status === "paused" || this.resuming)) return false;
+    this.push(`${label}: ${text}`, from, `[${label}]\n${text}`);
+    return true;
   }
 
   private deliver(inputText: string) {
@@ -381,6 +424,7 @@ export class AgentSession {
     this.repliesSincePush = 0;
     this.clearGrace();
     this.interrupted = false;
+    this.turnOpen = true;
     this.input.push(inputText);
     // A message does not unblock a call that waits for the user's approval.
     if (this.waitingApprovals.length === 0) this.setStatus("running", "thinking");
@@ -390,6 +434,74 @@ export class AgentSession {
     if (this.settled || !this.q) return;
     this.interrupted = true;
     await this.q.interrupt();
+  }
+
+  /**
+   * The user pauses the agent. A running agent's turn is interrupted (its result is not taken as an end or a
+   * failure); an agent that was never opened stays unopened. The status is `paused` at once; the promise
+   * resolves when the interrupted turn has ended. Throws "<Name> is not running." in any other state.
+   */
+  pause(): Promise<void> {
+    if (!this.canPause) throw new Error(`${this.info.name} is not running.`);
+    this.record("system", "paused by you");
+    this.resuming = false;
+    this.setStatus("paused", "paused by you");
+    if (!this.started) return Promise.resolve();
+    this.pausedWhileWaiting ||= this.blockedOnChild.length > 0;
+    this.blockedOnChild.splice(0); // the interrupted calls are gone; the agent holds no slot while paused anyway
+    this.interrupted = true;
+    this.pausing = this.turnOpen;
+    this.clearGrace();
+    this.pushesSinceResult = 0;
+    this.pauseDone = this.endTurnForPause();
+    return this.pauseDone;
+  }
+
+  private async endTurnForPause() {
+    const ended = this.turnOpen ? new Promise<void>((resolve) => (this.interruptResult = resolve)) : null;
+    try {
+      await this.q?.interrupt();
+    } catch {
+      // the session is closed
+    }
+    if (ended) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([ended, new Promise<void>((resolve) => (timer = setTimeout(resolve, PAUSE_WAIT_MS)))]);
+      clearTimeout(timer);
+    }
+    this.interruptResult = null;
+    this.pausing = false;
+  }
+
+  /** Resolves when the turn that `pause` interrupted has ended. */
+  pauseSettled(): Promise<void> {
+    return this.pauseDone;
+  }
+
+  /**
+   * The user resumed a paused agent: it leaves `paused` for `to` (`queued`, `held` or `starting`). An agent that was
+   * opened keeps what arrives until `continueAfterPause` (it must first get a slot).
+   */
+  unpause(to: "queued" | "held" | "starting", now: string) {
+    if (this.settled || this.info.status !== "paused") return;
+    this.record("system", "resumed by you");
+    if (this.started) this.resuming = true;
+    this.setStatus(to, now);
+  }
+
+  /**
+   * An opened agent that was resumed has a slot: it gets one message, "You were paused ..." followed by what was
+   * kept. `fromUser` is set when the user's own message resumed it; that message is among the kept ones and
+   * replaces the "Continue where you stopped" line.
+   */
+  continueAfterPause(fromUser: boolean) {
+    if (this.settled || !this.resuming) return;
+    this.resuming = false;
+    const open = this.host.childrenOf(this).some((c) => !["done", "error", "stopped"].includes(c.status));
+    const hint = this.pausedWhileWaiting && (this.role.metalTools as string[]).includes("wait_agent") && open ? " Call wait_agent for the agents you started." : "";
+    this.pausedWhileWaiting = false;
+    const head = fromUser ? (hint ? `You were paused by the user.${hint}` : null) : `You were paused by the user. Continue where you stopped.${hint}`;
+    this.deliver([...(head === null ? [] : [head]), ...this.kept.splice(0)].join("\n\n"));
   }
 
   stop(reason = "stopped by the user") {
@@ -464,12 +576,12 @@ export class AgentSession {
   async awaitingApproval<T>(summary: string, ask: () => Promise<T>): Promise<T> {
     const before = this.info.now;
     this.waitingApprovals.push(summary);
-    this.setStatus("needs_approval", summary);
+    if (this.info.status !== "paused") this.setStatus("needs_approval", summary);
     try {
       return await ask();
     } finally {
       this.waitingApprovals.splice(this.waitingApprovals.indexOf(summary), 1);
-      if (!this.settled) {
+      if (!this.settled && this.info.status !== "paused") {
         const next = this.waitingApprovals.at(-1);
         if (next === undefined) this.setStatus("running", before);
         else this.setStatus("needs_approval", next);
@@ -931,12 +1043,18 @@ export class AgentSession {
           const body = Array.isArray(block.content)
             ? block.content.map((c: any) => (c.type === "text" ? c.text : `<${c.type}>`)).join("\n")
             : String(block.content ?? "");
-          this.record(block.is_error ? "error" : "tool_result", clip(body, 400));
+          if (block.is_error && this.pausing) this.record("tool_result", "stopped by the pause");
+          else this.record(block.is_error ? "error" : "tool_result", clip(body, 400));
         }
         return;
       }
       case "result": {
-        if (m.subtype !== "success" && !this.interrupted) {
+        this.interruptResult?.(); // a pause waits for the result of the turn it interrupted
+        const pausedTurn = this.pausing;
+        this.pausing = false;
+        if (pausedTurn) {
+          // The turn the pause stopped: nothing to show, the log already says "paused by you".
+        } else if (m.subtype !== "success" && !this.interrupted) {
           this.record("error", `turn ended: ${m.subtype}`);
         } else {
           this.record("result", this.interrupted ? "interrupted" : "turn finished");
@@ -967,7 +1085,13 @@ export class AgentSession {
   private endOfTurn(failed: boolean, subtype: string) {
     this.clearGrace();
     this.pushesSinceResult = 0;
+    this.turnOpen = false;
     if (this.settled) return;
+    if (this.info.status === "paused") {
+      // The turn the pause interrupted: the agent stays paused; it is neither finished nor failed.
+      this.host.turnEnded(this);
+      return;
+    }
     if (this.persistent || this.interrupted) {
       this.setStatus("idle", this.interrupted ? "interrupted, waiting for a message" : "waiting for a message");
       this.host.turnEnded(this);
@@ -985,6 +1109,9 @@ export class AgentSession {
     if (this.settled) return;
     this.clearGrace();
     this.settled = true;
+    this.resuming = false;
+    this.pausing = false;
+    this.interruptResult?.();
     this.input.close();
     try {
       this.q?.close();

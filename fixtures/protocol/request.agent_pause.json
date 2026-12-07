@@ -1,0 +1,1 @@
+{ "id": 50, "method": "agent.pause", "params": { "agentId": "a2" } }

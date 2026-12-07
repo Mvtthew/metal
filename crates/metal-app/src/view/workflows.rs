@@ -134,7 +134,10 @@ fn started_by_text(name: &str) -> String {
 
 /// A row of "Running": the second line, and whether a gate waits for the user.
 pub fn running_line(run: &WorkflowRun) -> (String, bool) {
-    let line = format!("Run {} \u{b7} step {} of {} \u{b7} started by {}", run.number, done_steps(run), run.steps.len(), started_by_text(&run.started_by.name));
+    let mut line = format!("Run {} \u{b7} step {} of {} \u{b7} started by {}", run.number, done_steps(run), run.steps.len(), started_by_text(&run.started_by.name));
+    if run.paused {
+        line.push_str(" \u{b7} paused");
+    }
     let waiting = run.steps.iter().any(|s| s.status == StepStatus::Gate);
     (line, waiting)
 }
@@ -194,6 +197,8 @@ pub fn run_time_line(run: &WorkflowRun, now: i64) -> String {
 /// What a step with status `running` really does, by the statuses of its agents.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunningState {
+    /// The step is paused, or every open agent of it is.
+    Paused,
     NeedsYou,
     Held,
     Queued,
@@ -202,7 +207,11 @@ pub enum RunningState {
 
 pub fn running_state(step: &StepRun, agents: &[AgentInfo], asking: &[&str]) -> RunningState {
     let mine: Vec<&AgentInfo> = step.agent_ids.iter().filter_map(|id| agents.iter().find(|a| a.id == *id)).collect();
-    if mine.iter().any(|a| a.status == AgentStatus::NeedsApproval || asking.contains(&a.id.as_str())) {
+    let mut open = mine.iter().filter(|a| a.status.is_open()).peekable();
+    // A run pause pauses the agents without setting the step's own flag, so they count too.
+    if step.paused || (open.peek().is_some() && open.all(|a| a.status == AgentStatus::Paused)) {
+        RunningState::Paused
+    } else if mine.iter().any(|a| a.status == AgentStatus::NeedsApproval || asking.contains(&a.id.as_str())) {
         RunningState::NeedsYou
     } else if mine.iter().any(|a| a.status == AgentStatus::Held) {
         RunningState::Held
@@ -217,11 +226,15 @@ pub fn running_state(step: &StepRun, agents: &[AgentInfo], asking: &[&str]) -> R
 ///
 /// A running step follows its agents: one that needs the user (an approval or an open question)
 /// says "Needs you", else one that is held says "Held", else one that is queued says "Queued".
+/// A paused step, or one whose open agents are all paused, says "Paused"; so does a pending step
+/// the user paused.
 /// `asking` holds the ids of the agents with an open question.
 pub fn step_state_line(step: &StepRun, agents: &[AgentInfo], asking: &[&str]) -> String {
     match step.status {
+        StepStatus::Pending if step.paused => "Paused".into(),
         StepStatus::Pending => "Not started".into(),
         StepStatus::Running => match running_state(step, agents, asking) {
+            RunningState::Paused => "Paused",
             RunningState::NeedsYou => "Needs you",
             RunningState::Held => "Held",
             RunningState::Queued => "Queued",
@@ -412,8 +425,12 @@ pub fn card_look(status: StepStatus) -> CardLook {
 /// The look of a step card, with the agents of a running step taken into account.
 pub fn step_look(step: &StepRun, agents: &[AgentInfo], asking: &[&str]) -> CardLook {
     let mut look = card_look(step.status);
+    if step.status == StepStatus::Pending && step.paused {
+        (look.border, look.text) = (Tone::Muted, Tone::Muted);
+    }
     if step.status == StepStatus::Running {
         match running_state(step, agents, asking) {
+            RunningState::Paused => (look.border, look.text) = (Tone::Muted, Tone::Muted),
             RunningState::NeedsYou | RunningState::Held => look.text = Tone::Warning,
             RunningState::Queued => (look.border, look.text) = (Tone::Muted, Tone::Muted),
             RunningState::Running => {}
@@ -580,6 +597,28 @@ pub fn can_gate_before(run: &WorkflowRun, step: &StepRun) -> bool {
     can_change_step(run, step) && step.kind == StepKind::Agent
 }
 
+/// The run's pause button: "Pause run", or "Resume run" while it is paused. Only a running run
+/// has one.
+pub fn pause_run_label(run: &WorkflowRun) -> Option<&'static str> {
+    (run.status == RunStatus::Running).then_some(if run.paused { "Resume run" } else { "Pause run" })
+}
+
+/// The step's pause button: "Pause step", or "Resume step" while it is paused. Only an agent
+/// step that has not finished, in a running run, has one (a gate that waits cannot be paused).
+pub fn pause_step_label(run: &WorkflowRun, step: &StepRun) -> Option<&'static str> {
+    let open = matches!(step.status, StepStatus::Pending | StepStatus::Running);
+    (run.status == RunStatus::Running && step.kind == StepKind::Agent && open).then_some(if step.paused { "Resume step" } else { "Pause step" })
+}
+
+/// The request behind a pause button; `step_id` `None` is the whole run.
+pub fn pause_command(run_id: String, step_id: Option<String>, resume: bool) -> Command {
+    if resume {
+        Command::WorkflowResume { run_id, step_id }
+    } else {
+        Command::WorkflowPause { run_id, step_id }
+    }
+}
+
 /// Picking a step card of a run closes that run's open form, so the click shows the step.
 pub fn step_pick_closes_form(form_run: Option<&str>, picked_run: &str) -> bool {
     form_run == Some(picked_run)
@@ -601,6 +640,8 @@ pub fn form_fits(run: &WorkflowRun, mode: &FormMode) -> bool {
 pub enum Call {
     Start { name: String },
     Stop { run_id: String },
+    /// Pause or resume of a step, or of the run (`step_id` `None`).
+    Pause { run_id: String, step_id: Option<String> },
     Gate { run_id: String, step_id: String },
     Review { name: String },
     /// Save or Add step of the form.
@@ -614,6 +655,8 @@ pub enum Call {
 enum ErrorKey {
     Start(String),
     Stop(String),
+    /// Pause or resume of a step, or of the run (`None`).
+    Pause(String, Option<String>),
     Gate(String, String),
     Review(String),
     /// The step form of a run.
@@ -701,7 +744,7 @@ impl State {
     /// Drops the errors of stopping the run, of resolving its gates and of editing its steps from
     /// their detail.
     fn run_updated(&mut self, run_id: &str) {
-        self.errors.retain(|key, _| !matches!(key, ErrorKey::Stop(r) | ErrorKey::Gate(r, _) | ErrorKey::StepEdit(r, _) if r == run_id));
+        self.errors.retain(|key, _| !matches!(key, ErrorKey::Stop(r) | ErrorKey::Pause(r, _) | ErrorKey::Gate(r, _) | ErrorKey::StepEdit(r, _) if r == run_id));
     }
 
     /// The user changed the form: its error is stale.
@@ -752,7 +795,7 @@ impl State {
         let chosen = self.step.as_ref().filter(|(r, _)| *r == run_id).map(|(_, s)| s.as_str());
         let shown = self.run(&run_id).and_then(|run| picked_step(run, chosen)).map(|s| s.id.as_str());
         if shown != Some(step_id.as_str()) {
-            self.errors.retain(|key, _| !matches!(key, ErrorKey::Gate(r, _) | ErrorKey::StepEdit(r, _) if *r == run_id));
+            self.errors.retain(|key, _| !matches!(key, ErrorKey::Pause(r, Some(_)) | ErrorKey::Gate(r, _) | ErrorKey::StepEdit(r, _) if *r == run_id));
         }
         self.step = Some((run_id, step_id));
     }
@@ -892,6 +935,17 @@ impl AppView {
         cx.notify();
     }
 
+    /// "Pause run" / "Resume run" (`step_id` `None`) and "Pause step" / "Resume step".
+    fn pause_workflow(&mut self, run_id: String, step_id: Option<String>, resume: bool, cx: &mut Context<Self>) {
+        if self.workflows.busy(|c| matches!(c, Call::Pause { run_id: r, step_id: s } if *r == run_id && *s == step_id)) {
+            return;
+        }
+        let command = pause_command(run_id.clone(), step_id.clone(), resume);
+        let key = ErrorKey::Pause(run_id.clone(), step_id.clone());
+        self.workflow_request(command, Call::Pause { run_id, step_id }, key);
+        cx.notify();
+    }
+
     pub(super) fn resolve_gate(&mut self, run_id: String, step_id: String, approve: bool, cx: &mut Context<Self>) {
         if self.workflows.busy(|c| matches!(c, Call::Gate { run_id: r, step_id: s } if *r == run_id && *s == step_id)) {
             return;
@@ -1014,6 +1068,11 @@ impl AppView {
             Call::Stop { run_id } => {
                 if let Some(error) = error {
                     state.errors.insert(ErrorKey::Stop(run_id), error);
+                }
+            }
+            Call::Pause { run_id, step_id } => {
+                if let Some(error) = error {
+                    state.errors.insert(ErrorKey::Pause(run_id, step_id), error);
                 }
             }
             Call::Gate { run_id, step_id } => {
@@ -1316,6 +1375,8 @@ impl AppView {
         let run_id = run.id.clone();
         let stopping = self.workflows.busy(|c| matches!(c, Call::Stop { run_id: r } if *r == run_id));
         let stop_error = self.workflows.errors.get(&ErrorKey::Stop(run.id.clone())).cloned();
+        let pausing = self.workflows.busy(|c| matches!(c, Call::Pause { run_id: r, step_id: None } if *r == run_id));
+        let pause_error = self.workflows.errors.get(&ErrorKey::Pause(run.id.clone(), None)).cloned();
         let chosen = self.workflows.step.as_ref().filter(|(r, _)| *r == run.id).map(|(_, s)| s.as_str());
         let picked = picked_step(run, chosen);
         let asking = self.asking_ids();
@@ -1377,6 +1438,7 @@ impl AppView {
                     .child(div().min_w_0().text_lg().font_weight(FontWeight::SEMIBOLD).child(run.name.clone()))
                     .child(div().text_sm().text_color(muted).child(format!("Run {}", run.number)))
                     .child(Self::run_tag(run.status))
+                    .when(run.paused && running, |row| row.child(Tag::warning().outline().small().child("Paused")))
                     .child(div().text_sm().text_color(muted).child(run_time_line(run, now)))
                     .child(div().flex_1())
                     .when(can_add_step(run), |row| {
@@ -1386,6 +1448,16 @@ impl AppView {
                                 .small()
                                 .label("Add step")
                                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.open_form(run_id.clone(), FormMode::Add, window, cx))),
+                        )
+                    })
+                    .when_some(pause_run_label(run), |row, label| {
+                        let (run_id, resume) = (run.id.clone(), run.paused);
+                        row.child(
+                            Button::new("workflow-pause")
+                                .small()
+                                .label(label)
+                                .disabled(pausing)
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.pause_workflow(run_id.clone(), None, resume, cx))),
                         )
                     })
                     .when(running, |row| {
@@ -1401,6 +1473,7 @@ impl AppView {
             )
             .when_some(run.note.clone(), |col, note| col.child(div().text_sm().child(note)))
             .when_some(stop_error, |col, error| col.child(div().text_xs().text_color(danger).child(error)))
+            .when_some(pause_error, |col, error| col.child(div().text_xs().text_color(danger).child(error)))
             .child(h_flex().flex_wrap().items_stretch().gap_2().children(cards))
             .map(|col| match self.workflows.form.as_ref().filter(|f| f.run_id == run.id) {
                 Some(form) => col.child(self.render_step_form(run, form, cx)),
@@ -1491,8 +1564,19 @@ impl AppView {
                     .gap_2()
                     .items_center()
                     .child(div().min_w_0().font_weight(FontWeight::SEMIBOLD).child(step.title.clone()))
-                    .child(Self::step_tag(step, &self.agents, &self.asking_ids())),
+                    .child(Self::step_tag(step, &self.agents, &self.asking_ids()))
+                    .child(div().flex_1())
+                    .when_some(pause_step_label(run, step), |row, label| {
+                        let (run_id, step_id, resume) = (run.id.clone(), step.id.clone(), step.paused);
+                        let busy = self.workflows.busy(|c| matches!(c, Call::Pause { run_id: r, step_id: Some(s) } if *r == run_id && *s == step_id));
+                        row.child(Button::new("workflow-step-pause").small().label(label).disabled(busy).on_click(cx.listener(
+                            move |this, _: &ClickEvent, _, cx| this.pause_workflow(run_id.clone(), Some(step_id.clone()), resume, cx),
+                        )))
+                    }),
             )
+            .when_some(self.workflows.errors.get(&ErrorKey::Pause(run.id.clone(), Some(step.id.clone()))).cloned(), |col, error| {
+                col.child(div().text_xs().text_color(danger).child(error))
+            })
             .child(
                 h_flex()
                     .flex_wrap()
@@ -1796,11 +1880,11 @@ mod tests {
         def_for_each_text, item_outcome_text, item_status_label, item_tone, items_done, step_items_line, running_state, step_look, RunningState, changes_newest_first, duration_text, gate_title, gates_waiting, groups, library_line, needs_text, picked_step,
         recent_line, role_text, run_time_line, running_line, runs_in_text, selected_pick, step_state_line, step_who, upsert_run, waiting_gates, Pick,
         ErrorKey, State, Tone, list_is_stacked, stacked_list_max_height, agent_choices, blank_values, build_edit, can_add_step, can_change_step,
-        can_gate_before, form_fits, step_pick_closes_form, need_choices, role_choices, values_of, FormMode, FormValues,
+        can_gate_before, form_fits, pause_command, pause_run_label, pause_step_label, step_pick_closes_form, need_choices, role_choices, values_of, FormMode, FormValues,
     };
     use crate::resume_time::parse_iso;
     use metal_protocol::{
-        AgentInfo, AgentStatus, RoleSummary, WorkflowEdit, RunChange, RunStatus, StartedBy, StepKind, StepRun, StepStatus, WorkflowDef, WorkflowItem, WorkflowItemStatus,
+        AgentInfo, AgentStatus, Command, RoleSummary, WorkflowEdit, RunChange, RunStatus, StartedBy, StepKind, StepRun, StepStatus, WorkflowDef, WorkflowItem, WorkflowItemStatus,
         WorkflowReview, WorkflowRun, WorkflowSource,
     };
 
@@ -1830,6 +1914,7 @@ mod tests {
             ended_at: None,
             result: None,
             note: None,
+            paused: false,
         }
     }
 
@@ -1847,6 +1932,7 @@ mod tests {
             note: None,
             steps,
             changes: vec![],
+            paused: false,
         }
     }
 
@@ -2108,6 +2194,97 @@ mod tests {
         assert!(card_look(StepStatus::Pending).dashed && card_look(StepStatus::Pending).dim);
         assert_eq!(card_look(StepStatus::Failed).border, Tone::Danger);
         assert!(!card_look(StepStatus::Done).dim && card_look(StepStatus::Skipped).dim && card_look(StepStatus::Stopped).dim);
+    }
+
+    #[test]
+    fn pause_buttons_follow_the_run_and_the_step() {
+        let mut r = run("w1", 1, RunStatus::Running, "14:00", vec![
+            step("p", StepKind::Agent, StepStatus::Pending),
+            step("r", StepKind::Agent, StepStatus::Running),
+            step("g", StepKind::Gate, StepStatus::Gate),
+            step("d", StepKind::Agent, StepStatus::Done),
+            step("f", StepKind::Agent, StepStatus::Failed),
+        ]);
+        assert_eq!(pause_run_label(&r), Some("Pause run"));
+        let labels = |r: &WorkflowRun| r.steps.iter().map(|s| pause_step_label(r, s)).collect::<Vec<_>>();
+        assert_eq!(labels(&r), [Some("Pause step"), Some("Pause step"), None, None, None]);
+        r.steps[0].paused = true;
+        r.paused = true;
+        assert_eq!(pause_run_label(&r), Some("Resume run"));
+        assert_eq!(labels(&r)[0], Some("Resume step"));
+        // A run that is over has neither button.
+        r.status = RunStatus::Stopped;
+        assert_eq!(pause_run_label(&r), None);
+        assert!(labels(&r).iter().all(Option::is_none));
+        assert_eq!(
+            pause_command("w1".into(), Some("p".into()), false),
+            Command::WorkflowPause { run_id: "w1".into(), step_id: Some("p".into()) }
+        );
+        assert_eq!(pause_command("w1".into(), None, true), Command::WorkflowResume { run_id: "w1".into(), step_id: None });
+    }
+
+    #[test]
+    fn a_paused_step_reads_paused_with_a_muted_card() {
+        let with = |status: AgentStatus, id: &str| {
+            let mut a = agent(id, id);
+            a.status = status;
+            a
+        };
+        // A pending step with the flag.
+        let mut pending = step("p", StepKind::Agent, StepStatus::Pending);
+        assert_eq!(step_state_line(&pending, &[], &[]), "Not started");
+        pending.paused = true;
+        let look = step_look(&pending, &[], &[]);
+        assert_eq!((step_state_line(&pending, &[], &[]).as_str(), look.border, look.text, look.dashed), ("Paused", Tone::Muted, Tone::Muted, true));
+        // A running step with the flag, whatever its agents do.
+        let mut s = step("a", StepKind::Agent, StepStatus::Running);
+        s.agent_ids = vec!["x".into(), "y".into()];
+        let mixed = [with(AgentStatus::Paused, "x"), with(AgentStatus::Running, "y")];
+        assert_eq!(step_state_line(&s, &mixed, &[]), "Running");
+        s.paused = true;
+        assert_eq!(step_state_line(&s, &mixed, &[]), "Paused");
+        // Without the flag: every open agent paused (a run pause); closed ones do not count.
+        s.paused = false;
+        let all = [with(AgentStatus::Paused, "x"), with(AgentStatus::Paused, "y")];
+        let look = step_look(&s, &all, &[]);
+        assert_eq!((step_state_line(&s, &all, &[]).as_str(), look.border, look.text), ("Paused", Tone::Muted, Tone::Muted));
+        let one_done = [with(AgentStatus::Paused, "x"), with(AgentStatus::Done, "y")];
+        assert_eq!(running_state(&s, &one_done, &[]), RunningState::Paused);
+        // No agents, or none open: not paused.
+        assert_eq!(running_state(&s, &[], &[]), RunningState::Running);
+        let none_open = [with(AgentStatus::Done, "x"), with(AgentStatus::Stopped, "y")];
+        assert_eq!(running_state(&s, &none_open, &[]), RunningState::Running);
+        // A queued agent beside a paused one is still queued.
+        let queued = [with(AgentStatus::Paused, "x"), with(AgentStatus::Queued, "y")];
+        assert_eq!(step_state_line(&s, &queued, &[]), "Queued");
+    }
+
+    #[test]
+    fn a_paused_run_says_so_in_its_line() {
+        let mut r = run("w1", 1, RunStatus::Running, "14:00", vec![step("a", StepKind::Agent, StepStatus::Running)]);
+        assert_eq!(running_line(&r).0, "Run 1 \u{b7} step 0 of 1 \u{b7} started by you");
+        r.paused = true;
+        assert_eq!(running_line(&r).0, "Run 1 \u{b7} step 0 of 1 \u{b7} started by you \u{b7} paused");
+    }
+
+    #[test]
+    fn pause_errors_go_with_the_run_update_and_the_step_shown() {
+        let mut state = State::default();
+        state.runs = vec![run("w1", 1, RunStatus::Running, "14:00", vec![step("a", StepKind::Agent, StepStatus::Pending), step("b", StepKind::Agent, StepStatus::Pending)])];
+        state.step = Some(("w1".into(), "a".into()));
+        state.errors.insert(ErrorKey::Pause("w1".into(), None), "run".into());
+        state.errors.insert(ErrorKey::Pause("w1".into(), Some("a".into())), "step".into());
+        // Picking another step drops the step's error, not the run's.
+        state.select_step("w1".into(), "b".into());
+        assert!(!state.errors.contains_key(&ErrorKey::Pause("w1".into(), Some("a".into()))));
+        assert!(state.errors.contains_key(&ErrorKey::Pause("w1".into(), None)));
+        state.errors.insert(ErrorKey::Pause("w1".into(), Some("b".into())), "step".into());
+        state.errors.insert(ErrorKey::Pause("w2".into(), None), "other run".into());
+        // The run changing drops every pause error of that run only.
+        let mut updated = state.runs[0].clone();
+        updated.paused = true;
+        state.upsert_run(updated);
+        assert_eq!(state.errors.keys().collect::<Vec<_>>(), [&ErrorKey::Pause("w2".into(), None)]);
     }
 
     #[test]

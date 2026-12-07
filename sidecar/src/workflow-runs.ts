@@ -4,7 +4,7 @@ import type { AgentSession, IncomingQuestion, Waitable } from "./agent";
 import { clip } from "./permissions";
 import { localTime, type Event, type Workflow, type WorkflowEdit, type WorkflowItem, type WorkflowRun, type WorkflowRunStep, type WorkflowStepStatus } from "./protocol";
 import type { Store } from "./store";
-import { MAX_CHANGES, applyEdit, checkItems, decide, failureNote, interruptRun, itemCount, itemsOutcome, itemsResult, newItems, resultSources, runReport, runStatusText, stepMessage, wireResult } from "./workflow";
+import { MAX_CHANGES, agentsToPause, agentsToResume, applyEdit, checkItems, clearEndedPauses, decide, failureNote, interruptRun, itemCount, itemsOutcome, itemsResult, newItems, resultSources, runReport, runStatusText, stepMessage, stepPauseError, pauseScope, wireResult } from "./workflow";
 
 export interface RunsHost {
   emit(event: Event): void;
@@ -16,6 +16,10 @@ export interface RunsHost {
   ): Promise<AgentSession>;
   /** Stops an agent the way the user's Stop does, with the agents it started. */
   stopAgent(agent: AgentSession): void;
+  /** Pauses an agent the way the user's Pause does. Rejects when its state does not allow it. */
+  pauseAgent(agent: AgentSession): Promise<void>;
+  /** Resumes a paused agent the way the user's Resume does. */
+  resumeAgent(agent: AgentSession): Promise<void>;
   /** The names of the roles that exist. */
   roles(): ReadonlySet<string>;
 }
@@ -79,8 +83,9 @@ export class WorkflowRuns {
       startedAt: time,
       endedAt: null,
       note: null,
-      steps: workflow.steps.map((s) => ({ ...structuredClone(s), status: "pending", items: null, agentIds: [], startedAt: null, endedAt: null, result: null, note: null })),
+      steps: workflow.steps.map((s) => ({ ...structuredClone(s), status: "pending", items: null, agentIds: [], startedAt: null, endedAt: null, result: null, note: null, paused: false })),
       changes: [{ time, text: `${by.name} started run ${number} from the ${workflow.source} workflow ${workflow.name}` }],
+      paused: false,
     };
     const live: Live = { run, parent, results: new Map(), reported: new Map(), itemAgents: new Map(), agents: new Map(), done, finish };
     this.live.set(run.id, live);
@@ -130,6 +135,81 @@ export class WorkflowRuns {
       return;
     }
     this.stopRun(live, note);
+  }
+
+  /**
+   * The user pauses a step (`stepId`) or the run (null). A step that is pending does not start while paused; the open agents
+   * of a running step (or of every running step, for the run) are paused. Resolves when they are.
+   */
+  async pause(runId: string, stepId: string | null): Promise<void> {
+    const live = this.running(runId);
+    if (stepId === null) {
+      if (!live.run.paused) {
+        live.run.paused = true;
+        this.log(live, "You paused the run");
+      }
+    } else {
+      const step = this.stepOf(live, stepId);
+      const bad = stepPauseError(step);
+      if (bad) throw new Error(bad);
+      if (!step.paused) {
+        step.paused = true;
+        this.log(live, `You paused step ${step.title}`);
+      }
+    }
+    this.save(live);
+    await this.touchAgents(live, stepId, "pause");
+  }
+
+  /**
+   * The user resumes a step or the run: the flag is cleared, the agents the pause paused (any paused agent of the step,
+   * for the run those of steps that are not paused themselves) are resumed, and the engine decides again.
+   */
+  async resume(runId: string, stepId: string | null): Promise<void> {
+    const live = this.running(runId);
+    if (stepId === null) {
+      if (live.run.paused) {
+        live.run.paused = false;
+        this.log(live, "You resumed the run");
+      }
+    } else {
+      const step = this.stepOf(live, stepId);
+      const bad = stepPauseError(step);
+      if (bad) throw new Error(bad);
+      if (step.paused) {
+        step.paused = false;
+        this.log(live, `You resumed step ${step.title}`);
+      }
+    }
+    this.save(live);
+    this.advance(live); // a step that was held back starts
+    await this.touchAgents(live, stepId, "resume");
+  }
+
+  private stepOf(live: Live, stepId: string): WorkflowRunStep {
+    const step = live.run.steps.find((s) => s.id === stepId);
+    if (!step) throw new Error(`run ${live.run.id} has no step "${stepId}"`);
+    return step;
+  }
+
+  /** The open agents started for a step: its own, or one per item. */
+  private openAgentsOf(live: Live, stepId: string): AgentSession[] {
+    const own = live.agents.get(stepId);
+    const items = [...live.itemAgents].filter(([key]) => key.startsWith(`${stepId}#`)).map(([, a]) => a);
+    return [...(own ? [own] : []), ...items].filter((a) => a.isOpen);
+  }
+
+  private async touchAgents(live: Live, stepId: string | null, op: "pause" | "resume") {
+    const sessions = pauseScope(live.run.steps, stepId, op).flatMap((id) => this.openAgentsOf(live, id));
+    const views = sessions.map((a) => ({ id: a.info.id, status: a.info.status }));
+    const byId = new Map(sessions.map((a) => [a.info.id, a]));
+    const ids = op === "pause" ? agentsToPause(views) : agentsToResume(views); // in the order they are to be touched
+    await Promise.allSettled(ids.map((id) => (op === "pause" ? this.host.pauseAgent(byId.get(id)!) : this.host.resumeAgent(byId.get(id)!))));
+  }
+
+  /** An agent that starts for a step that is paused (or in a run that is) is paused as soon as it exists. */
+  private pauseIfHeld(live: Live, step: WorkflowRunStep, agent: AgentSession) {
+    if (live.run.paused || step.paused) void this.host.pauseAgent(agent).catch(() => {});
   }
 
   /** The user edits the steps of a run that have not started. Returns the id of the step added, changed, the new gate, or removed. */
@@ -190,7 +270,7 @@ export class WorkflowRuns {
   private advance(live: Live) {
     const run = live.run;
     if (this.closed || run.status !== "running") return;
-    const d = decide(run.steps);
+    const d = decide(run.steps, { runPaused: run.paused === true });
     const time = localTime();
     const step = (id: string) => run.steps.find((s) => s.id === id)!;
     for (const id of d.skip) {
@@ -279,6 +359,7 @@ export class WorkflowRuns {
     live.agents.set(step.id, agent);
     step.agentIds.push(agent.info.id);
     this.save(live);
+    this.pauseIfHeld(live, step, agent);
     void agent.finished.then((text) => this.agentFinished(live, step, agent, text));
   }
 
@@ -341,6 +422,7 @@ export class WorkflowRuns {
     live.itemAgents.set(itemKey(step.id, item.index), agent);
     step.agentIds.push(agent.info.id);
     this.save(live);
+    this.pauseIfHeld(live, step, agent);
     void agent.finished.then((text) => this.itemAgentFinished(live, step, item, agent, text));
   }
 
@@ -426,6 +508,7 @@ export class WorkflowRuns {
   }
 
   private save(live: Live) {
+    clearEndedPauses(live.run);
     this.host.store()?.saveWorkflowRun(live.run, Object.fromEntries(live.results));
     this.host.emit({ event: "workflow.updated", run: structuredClone(live.run) });
   }

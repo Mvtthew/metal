@@ -30,6 +30,10 @@ async function dispatch(req: Request): Promise<unknown> {
       return orchestrator.interrupt(req.params.agentId);
     case "agent.stop":
       return orchestrator.stop(req.params.agentId);
+    case "agent.pause":
+      return orchestrator.pauseAgent(req.params.agentId);
+    case "agent.resume":
+      return orchestrator.resumeAgent(req.params.agentId);
     case "approval.resolve":
       return orchestrator.resolveApproval(req.params.approvalId, req.params.decision);
     case "question.answer":
@@ -66,6 +70,10 @@ async function dispatch(req: Request): Promise<unknown> {
       return orchestrator.workflowStartRequest(req.params.name, req.params.input);
     case "workflow.stop":
       return orchestrator.workflowStopRequest(req.params.runId);
+    case "workflow.pause":
+      return orchestrator.workflowPauseRequest(req.params.runId, req.params.stepId);
+    case "workflow.resume":
+      return orchestrator.workflowResumeRequest(req.params.runId, req.params.stepId);
     case "workflow.gate":
       return orchestrator.workflowGateRequest(req.params.runId, req.params.stepId, req.params.approve, req.params.note);
     case "workflows.refresh":

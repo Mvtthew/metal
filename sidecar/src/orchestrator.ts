@@ -54,9 +54,17 @@ import { WorkflowRuns } from "./workflow-runs";
 interface QueuedStart {
   agent: AgentSession;
   account: string;
-  task: string;
+  task: string | null;
   from: string;
+  /** Set for an agent that was opened, paused and resumed: it waits for a slot to continue, not to start. */
+  resume?: { fromUser: boolean };
 }
+
+/** What an agent that was never opened leaves behind when it is paused, so that resume can put it back. */
+type ParkedStart =
+  | { kind: "queue"; entry: QueuedStart }
+  | { kind: "held"; entry: HeldStart }
+  | { kind: "start"; text: string | null; from: string };
 
 /** An agent created but held back by a required MCP server that is not connected for its account. */
 interface HeldStart {
@@ -116,6 +124,10 @@ export class Orchestrator implements AgentHost {
   private pauses = new PauseTracker();
   private pauseTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private queue: QueuedStart[] = [];
+  /** Paused agents that were never opened, with what resume needs to put them back. */
+  private parked = new Map<AgentSession, ParkedStart>();
+  /** Questions an agent asked and was still waiting for when it was paused: their answer is delivered as a message. */
+  private orphanedAsks = new Set<string>();
   private refreshing = false;
   private refreshAgain = false;
   /** Non-persistent agents parked by a usage limit, resumed when the account is. */
@@ -179,6 +191,8 @@ export class Orchestrator implements AgentHost {
       startStepAgent: (parent, spec) =>
         this.startChild(parent, spec.role, spec.task, spec.message, { inWorktreeOf: spec.inWorktreeOf, fanOut: false, workflow: { run: spec.run, step: spec.step, item: spec.item, reportItems: spec.reportItems } }),
       stopAgent: (agent) => this.stop(agent.info.id),
+      pauseAgent: (agent) => this.pauseSession(agent),
+      resumeAgent: (agent) => this.resumeSession(agent, false),
       roles: () => new Set(this.roles.keys()),
     });
     this.mcp = new McpManager({
@@ -316,6 +330,7 @@ export class Orchestrator implements AgentHost {
     if (this.master?.isOpen) {
       this.master.send(text, "you");
       this.logMessage(null, this.master, "you", text);
+      this.resumeForMessage(this.master);
       return this.master.info;
     }
     if (this.masterStarting) {
@@ -363,6 +378,13 @@ export class Orchestrator implements AgentHost {
     const agent = this.agent(agentId);
     agent.send(text, "you");
     this.logMessage(null, agent, "you", text);
+    this.resumeForMessage(agent);
+  }
+
+  /** A message from the user to a paused agent resumes it; the message is among the ones it was kept with. */
+  private resumeForMessage(agent: AgentSession) {
+    if (!agent.isPaused) return;
+    this.resumeSession(agent, true).catch((e) => this.emit({ event: "log", level: "error", message: `could not resume ${agent.info.name}: ${(e as Error).message}` }));
   }
 
   eventsOf(agentId: string): AgentEvent[] {
@@ -378,7 +400,90 @@ export class Orchestrator implements AgentHost {
     // Stopping an agent stops everything it started.
     for (const child of this.agents.values()) if (child.parent === agent && child.isOpen) this.stop(child.info.id);
     this.cancelApprovals(agent);
+    this.parked.delete(agent);
     agent.stop();
+  }
+
+  /** The user pauses an agent. Resolves when its turn has been interrupted. */
+  async pauseAgent(agentId: string): Promise<null> {
+    await this.pauseSession(this.agent(agentId));
+    return null;
+  }
+
+  /** The user resumes a paused agent. */
+  async resumeAgent(agentId: string): Promise<null> {
+    await this.resumeSession(this.agent(agentId), false);
+    return null;
+  }
+
+  /**
+   * Pauses one agent by its state. An agent that was never opened leaves the queue or the hold handling and is kept in
+   * `parked`; one that was opened has its pending approvals cancelled and its turn interrupted (see AgentSession.pause).
+   */
+  private pauseSession(agent: AgentSession): Promise<void> {
+    if (!agent.canPause) return Promise.reject(new Error(`${agent.info.name} is not running.`));
+    const queued = this.queue.find((q) => q.agent === agent);
+    const held = this.heldStarts.find((h) => h.agent === agent);
+    if (queued) this.queue = this.queue.filter((q) => q !== queued);
+    if (queued && !queued.resume) this.parked.set(agent, { kind: "queue", entry: queued });
+    if (held) this.parkHeld(agent);
+    // Questions the agent is waiting for come back as a message: the call that waits for them ends with the turn.
+    for (const q of this.router.all()) if (q.status === "pending" && q.askerId === agent.info.id) this.orphanedAsks.add(q.id);
+    const done = agent.pause();
+    this.cancelApprovals(agent);
+    return done;
+  }
+
+  /** An agent waiting for an MCP server leaves the hold handling; its holds stay listed. */
+  private parkHeld(agent: AgentSession) {
+    const entry = this.heldStarts.find((h) => h.agent === agent);
+    if (!entry) return;
+    this.heldStarts = this.heldStarts.filter((h) => h !== entry);
+    this.parked.set(agent, { kind: "held", entry });
+  }
+
+  private waitLine(account: string): string {
+    return waitNote(account, this.activeOn(account), capFor(this.limits, account), this.pauses.get(account));
+  }
+
+  /**
+   * Resumes a paused agent. One that was never opened goes back to `queued` (or `held`) and starts under the normal rules.
+   * One that was opened needs a slot like any start: it shows `queued` until it has one, then gets a message with what was kept.
+   */
+  private async resumeSession(agent: AgentSession, fromUser: boolean): Promise<void> {
+    if (!agent.isOpen || !agent.isPaused) throw new Error(`${agent.info.name} is not paused.`);
+    await agent.pauseSettled();
+    if (!agent.isOpen || !agent.isPaused) return; // stopped, or resumed by someone else, meanwhile
+    const parked = this.parked.get(agent);
+    this.parked.delete(agent);
+    const account = agent.account.name;
+    if (agent.wasOpened) {
+      agent.unpause("queued", this.waitLine(account));
+      this.queue.push({ agent, account, task: null, from: "you", resume: { fromUser } });
+      this.refresh();
+      return;
+    }
+    if (parked?.kind === "held") {
+      const left = this.holds.filter((h) => h.agentId === agent.info.id);
+      agent.unpause("held", left.length ? holdNow(left.map((h) => ({ server: h.server, reason: h.reason })), account) : "waiting for its MCP servers");
+      if (left.length) this.heldStarts.push(parked.entry);
+      else void this.proceed(parked.entry).catch((e) => this.startFailed(agent, e));
+      return;
+    }
+    if (!parked) {
+      // Paused while it was being made ready: that work goes on and starts it.
+      agent.unpause("starting", "starting");
+      return;
+    }
+    const entry: QueuedStart = parked.kind === "queue" ? parked.entry : { agent, account, task: parked.text, from: parked.from };
+    agent.unpause("queued", this.waitLine(account));
+    this.queue.push(entry);
+    this.refresh();
+  }
+
+  private startFailed(agent: AgentSession, e: unknown) {
+    this.emit({ event: "log", level: "error", message: `could not start ${agent.info.name}: ${(e as Error).message}` });
+    agent.stop(`could not start: ${(e as Error).message}`);
   }
 
   resolveApproval(approvalId: string, decision: ApprovalDecision) {
@@ -613,10 +718,23 @@ export class Orchestrator implements AgentHost {
     return {
       waitingFor: session ? session.info.name : "you",
       answer: outcome.then((o) => {
+        this.keepAnswer(asker, question.id, session ? session.info.name : "the user", o);
         if (o.ok) return o.answer;
         throw new Error(o.reason);
       }),
     };
+  }
+
+  /**
+   * The asker was paused while it waited: the call that waited is gone, so the answer (or the failure) is delivered as
+   * a message instead, kept for its resume while it is still paused.
+   */
+  private keepAnswer(asker: AgentSession, questionId: string, who: string, o: Outcome) {
+    const orphaned = this.orphanedAsks.delete(questionId);
+    if (!asker.isOpen || !(orphaned || asker.isPaused)) return;
+    const label = o.ok ? `Answer to your question ${questionId}, from ${who}` : `Your question ${questionId} to ${who} got no answer`;
+    const text = o.ok ? o.answer : o.reason;
+    if (!asker.keepIfPaused(label, text, who)) asker.send(`${label}:\n${text}`, "Metal");
   }
 
   replyQuestion(agent: AgentSession, questionId: string, answer: string): string {
@@ -631,8 +749,11 @@ export class Orchestrator implements AgentHost {
 
   agentClosed(agent: AgentSession, result: string): Promise<string> | void {
     this.cancelApprovals(agent);
+    this.parked.delete(agent);
     this.runs.parentClosed(agent);
     if (agent.parent) this.logMessage(agent, agent.parent, "result", result);
+    // A spawner that is paused cannot receive the result of its child (the call that waited ended with its turn): it is kept.
+    if (agent.parent && !agent.info.workflowRun) agent.parent.keepIfPaused(`Result from ${agent.info.name}`, result, agent.info.name);
     this.router.agentClosed(agent.info.id);
     this.suspended.delete(agent);
     this.queue = this.queue.filter((q) => q.agent !== agent);
@@ -732,7 +853,8 @@ export class Orchestrator implements AgentHost {
         for (const entry of ready) {
           this.queue = this.queue.filter((q) => q !== entry);
           try {
-            this.launch(entry.agent, entry.task, entry.from);
+            if (entry.resume) entry.agent.continueAfterPause(entry.resume.fromUser);
+            else this.launch(entry.agent, entry.task, entry.from);
           } catch (e) {
             this.emit({ event: "log", level: "error", message: `could not start ${entry.agent.info.name}: ${(e as Error).message}` });
             entry.agent.stop(`could not start: ${(e as Error).message}`);
@@ -902,6 +1024,7 @@ export class Orchestrator implements AgentHost {
     if (missing.length) {
       agent.hold(holdNow(missing, agent.account.name));
       this.registerHolds(agent, missing, { text: null, from: "you" }, null);
+      if (agent.isPaused) this.parkHeld(agent);
       return;
     }
     const resolved = await this.mcp.resolveForRole(agent.role, agent.account.name).catch(() => null);
@@ -1330,6 +1453,16 @@ export class Orchestrator implements AgentHost {
     return null;
   }
 
+  async workflowPauseRequest(runId: string, stepId: string | null): Promise<null> {
+    await this.runs.pause(runId, stepId);
+    return null;
+  }
+
+  async workflowResumeRequest(runId: string, stepId: string | null): Promise<null> {
+    await this.runs.resume(runId, stepId);
+    return null;
+  }
+
   workflowGateRequest(runId: string, stepId: string, approve: boolean, note: string | null | undefined): null {
     this.runs.gate(runId, stepId, approve, note);
     return null;
@@ -1504,6 +1637,10 @@ export class Orchestrator implements AgentHost {
 
   /** Starts an agent. One whose role wants a worktree gets it first. */
   private launch(agent: AgentSession, text: string | null, from: string) {
+    if (agent.isPaused) {
+      this.parked.set(agent, { kind: "start", text, from });
+      return;
+    }
     if (agent.role.isolation !== "worktree" || agent.info.branch) {
       this.startNow(agent, text, from);
       return;
@@ -1521,6 +1658,10 @@ export class Orchestrator implements AgentHost {
   }
 
   private startNow(agent: AgentSession, text: string | null, from: string) {
+    if (agent.isPaused) {
+      this.parked.set(agent, { kind: "start", text, from }); // paused while it was being made ready
+      return;
+    }
     this.addMemoryToStart(agent);
     this.addArtifactsToStart(agent);
     this.addWorkflowsToStart(agent);
@@ -1705,6 +1846,10 @@ export class Orchestrator implements AgentHost {
     const r = await this.mcp.resolveForRole(agent.role, entry.account).catch(() => ({ servers: {}, unavailable: agent.role.mcpServers.map((m) => m.name) }));
     if (!agent.isOpen) return;
     agent.setMcp(r.servers, this.optionalOnly(agent.role, r.unavailable));
+    if (agent.isPaused) {
+      this.parked.set(agent, { kind: "start", text: first.text, from: first.from });
+      return;
+    }
     const wait = parent ? this.gate(entry.account, parent) : null;
     if (wait === null) {
       this.launch(agent, first.text, first.from);

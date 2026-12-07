@@ -4,8 +4,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { WorkflowEditStep, WorkflowRun, WorkflowRunStep, WorkflowStepStatus } from "../src/protocol";
 import {
+  agentsToPause,
+  agentsToResume,
   ancestors,
   applyEdit,
+  clearEndedPauses,
+  pauseScope,
+  stepPauseError,
   checkSteps,
   slugId,
   checkItems,
@@ -648,5 +653,92 @@ describe("editing the steps of a run", () => {
     const tree = [rs("build"), rs("test", { needs: ["build"], inWorktreeOf: "build" })];
     expect(bad(applyEdit(tree, { op: "remove", stepId: "build" }, ctx))).toBe("Test works in its worktree");
     expect(ok(applyEdit(tree, { op: "remove", stepId: "test" }, ctx)).steps.map((s) => s.id)).toEqual(["build"]);
+  });
+});
+
+describe("pause and resume", () => {
+  const v = (id: string, status: WorkflowStepStatus, over: Partial<StepView> = {}): StepView => ({ id, kind: "agent", needs: [], status, ...over });
+
+  test("decide: a paused step does not start even when its needs are done", () => {
+    const steps = [v("a", "done"), v("b", "pending", { needs: ["a"], paused: true }), v("c", "pending", { needs: ["a"] })];
+    expect(decide(steps)).toEqual({ skip: [], start: ["c"], openGates: [], over: null });
+    expect(decide([v("a", "done"), v("b", "pending", { needs: ["a"], paused: true })])).toEqual({ skip: [], start: [], openGates: [], over: null }); // not over
+    expect(decide([v("a", "done"), v("b", "pending", { needs: ["a"], paused: false })]).start).toEqual(["b"]);
+  });
+
+  test("decide: a paused run starts no step and opens no gate, but still skips what cannot run", () => {
+    const steps = [v("a", "done"), v("g", "pending", { kind: "gate", needs: ["a"] }), v("b", "pending", { needs: ["a"] }), v("x", "failed"), v("y", "pending", { needs: ["x"] })];
+    expect(decide(steps, { runPaused: true })).toEqual({ skip: ["y"], start: [], openGates: [], over: null });
+    expect(decide(steps, { runPaused: false })).toEqual({ skip: ["y"], start: ["b"], openGates: ["g"], over: null });
+    expect(decide([v("a", "done")], { runPaused: true }).over).toBe("done");
+  });
+
+  test("stepPauseError: only agent steps that have not finished can be paused", () => {
+    const step = (kind: "agent" | "gate", status: WorkflowStepStatus) => stepPauseError({ title: "Build", kind, status });
+    expect(step("agent", "pending")).toBeNull();
+    expect(step("agent", "running")).toBeNull();
+    expect(step("gate", "gate")).toBe("A gate already waits for you.");
+    expect(step("gate", "pending")).toBe("A gate already waits for you.");
+    for (const st of ["done", "failed", "skipped", "stopped"] as const) expect(step("agent", st)).toBe("Build has already finished.");
+    expect(step("gate", "done")).toBe("Build has already finished.");
+  });
+
+  test("pauseScope: the running agent steps a pause or resume reaches", () => {
+    const steps = [
+      { id: "a", kind: "agent", status: "running", paused: false },
+      { id: "b", kind: "agent", status: "running", paused: true },
+      { id: "c", kind: "agent", status: "pending", paused: false },
+      { id: "g", kind: "gate", status: "gate", paused: false },
+      { id: "d", kind: "agent", status: "done", paused: false },
+    ] as const;
+    expect(pauseScope(steps, null, "pause")).toEqual(["a", "b"]);
+    expect(pauseScope(steps, null, "resume")).toEqual(["a"]); // b is paused itself
+    expect(pauseScope(steps, "b", "resume")).toEqual(["b"]);
+    expect(pauseScope(steps, "b", "pause")).toEqual(["b"]);
+    expect(pauseScope(steps, "c", "pause")).toEqual([]); // a pending step has no agents
+    expect(pauseScope(steps, "d", "resume")).toEqual([]);
+  });
+
+  test("agentsToPause and agentsToResume pick agents by state, the ones not open yet first", () => {
+    const agents = [
+      { id: "1", status: "running" },
+      { id: "2", status: "idle" },
+      { id: "3", status: "queued" },
+      { id: "4", status: "done" },
+      { id: "5", status: "needs_approval" },
+      { id: "6", status: "paused" },
+      { id: "7", status: "starting" },
+      { id: "8", status: "held" },
+      { id: "9", status: "stopped" },
+    ] as const;
+    expect(agentsToPause(agents)).toEqual(["3", "8", "7", "1", "5"]);
+    expect(agentsToResume(agents)).toEqual(["6"]);
+  });
+
+  const runWith = (steps: WorkflowRunStep[], over: Partial<WorkflowRun> = {}): WorkflowRun => ({
+    id: "w1", number: 1, name: "wf", status: "running", input: "", startedBy: { agentId: null, name: "You" }, parentAgentId: "a1", startedAt: "t", endedAt: null, note: null, changes: [], paused: true, steps, ...over,
+  });
+  const base: Omit<WorkflowRunStep, "id" | "title" | "status"> = { kind: "agent", role: "explorer", prompt: "p", needs: [], inWorktreeOf: null, agentIds: [], startedAt: "t", endedAt: null, result: null, note: null };
+
+  test("clearEndedPauses: a finished step and an ended run are not paused", () => {
+    const r = runWith([{ ...base, id: "a", title: "A", status: "pending", paused: true }, { ...base, id: "b", title: "B", status: "done", paused: true }, { ...base, id: "c", title: "C", status: "stopped", paused: true }]);
+    clearEndedPauses(r);
+    expect(r.steps.map((s) => s.paused)).toEqual([true, false, false]);
+    expect(r.paused).toBe(true);
+    r.status = "stopped";
+    clearEndedPauses(r);
+    expect(r.paused).toBe(false);
+  });
+
+  test("runStatusText says paused for the run and a paused step", () => {
+    const r = runWith([{ ...base, id: "a", title: "A", status: "running", paused: true }, { ...base, id: "b", title: "B", status: "pending" }]);
+    expect(runStatusText(r, new Map())).toBe("Workflow wf, run w1: running, paused.\n- A (a, explorer): running, paused\n- B (b, explorer): pending");
+  });
+
+  test("interruptRun clears the paused flags", () => {
+    const r = runWith([{ ...base, id: "a", title: "A", status: "running", paused: true }, { ...base, id: "b", title: "B", status: "done", paused: true }]);
+    const out = interruptRun(r, "now");
+    expect(out.paused).toBe(false);
+    expect(out.steps.map((s) => [s.status, s.paused])).toEqual([["stopped", false], ["done", false]]);
   });
 });

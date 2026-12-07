@@ -10,6 +10,7 @@ export const AgentStatus = z.enum([
   "running", // a turn is in progress
   "idle", // waiting for a message (Master between turns, or an interrupted agent)
   "needs_approval", // blocked on an inbox item
+  "paused", // paused by the user: no slot held, kept messages are delivered on resume
   "done", // finished and reported to its spawner
   "error",
   "stopped", // stopped by the user
@@ -413,6 +414,8 @@ export const WorkflowRunStep = WorkflowStepDef.extend({
   result: z.string().nullable(),
   /** Why the step failed, was rejected or skipped; "Approved by you" for an approved gate. */
   note: z.string().nullable(),
+  /** The user paused the step: it does not start while set. Always sent; optional when parsing (default false). */
+  paused: z.boolean().optional(),
 });
 export type WorkflowRunStep = z.infer<typeof WorkflowRunStep>;
 
@@ -459,6 +462,8 @@ export const WorkflowRun = z.object({
   steps: z.array(WorkflowRunStep),
   /** The run's log, oldest first, at most 100 lines. */
   changes: z.array(WorkflowChange),
+  /** The user paused the run: no step starts and no gate opens while set; the status stays `running`. Always sent; optional when parsing (default false). */
+  paused: z.boolean().optional(),
 });
 export type WorkflowRun = z.infer<typeof WorkflowRun>;
 
@@ -501,6 +506,10 @@ export const Request = z.discriminatedUnion("method", [
   req("agent.events", z.object({ agentId: z.string() })),
   req("agent.interrupt", z.object({ agentId: z.string() })),
   req("agent.stop", z.object({ agentId: z.string() })),
+  /** Pauses a running, waiting-for-approval, queued, held or starting agent: no slot, no turn; messages to it are kept. Errors for any other state. Result: null. */
+  req("agent.pause", z.object({ agentId: z.string() })),
+  /** Resumes a paused agent: it queues for a slot like any start, then gets one message with what was kept. Result: null. */
+  req("agent.resume", z.object({ agentId: z.string() })),
   req("approval.resolve", z.object({ approvalId: z.string(), decision: ApprovalDecision })),
   req("question.answer", z.object({ questionId: z.string(), text: z.string().min(1) })),
   req("account.resume", z.object({ account: z.string() })),
@@ -553,6 +562,10 @@ export const Request = z.discriminatedUnion("method", [
   req("workflow.gate", z.object({ runId: z.string(), stepId: z.string(), approve: z.boolean(), note: z.string().nullish() })),
   /** Reads the workflow folders again and sends `workflows.updated` when the list changed. Result: null. */
   req("workflows.refresh", z.object({})),
+  /** Pauses a step (`stepId`) or the whole run (null): see `paused` on the step and the run. Result: null. */
+  req("workflow.pause", z.object({ runId: z.string(), stepId: z.string().nullable() })),
+  /** Resumes a step or, with null, the whole run: clears the flag and resumes the agents it paused. Result: null. */
+  req("workflow.resume", z.object({ runId: z.string(), stepId: z.string().nullable() })),
   /** Approves or rejects a workflow an agent wrote. Reject puts back the earlier text, or deletes the file of a new one. Refused when the workflow is not in review. Result: null. */
   req("workflow.review", z.object({ name: z.string(), approve: z.boolean() })),
   /**

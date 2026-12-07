@@ -63,6 +63,7 @@ let mcpChecking = false;
 const printedChanges = new Set<string>();
 const answeredGates = new Set<string>();
 const printedItems = new Map<string, string>();
+const printedPaused = new Map<string, boolean>();
 let finish!: () => void;
 const finished = new Promise<void>((r) => (finish = r));
 
@@ -187,6 +188,12 @@ function onRun(run: any) {
     printedChanges.add(key);
     console.log(`${stamp()} # ${run.id} ${c.text}`);
   }
+  // Pause flags of the run and its steps: one line when one changes.
+  for (const [key, paused, what] of [[`${run.id}`, run.paused === true, "run"], ...run.steps.map((st: any) => [`${run.id}/${st.id}`, st.paused === true, `step ${st.id}`])] as [string, boolean, string][]) {
+    if ((printedPaused.get(key) ?? false) === paused) continue;
+    printedPaused.set(key, paused);
+    console.log(`${stamp()} # ${run.id} ${what}: ${paused ? "paused" : "resumed"}`);
+  }
   // Items of for_each steps: one line per item, printed again when its status changes.
   for (const step of run.steps) {
     for (const item of step.items ?? []) {
@@ -208,7 +215,7 @@ function onRun(run: any) {
   if (run.status === "running") return;
   console.log(`${stamp()} # ${run.id} ${run.status}${run.note ? `: ${run.note}` : ""}`);
   for (const step of run.steps) {
-    console.log(`${stamp()} #   ${step.id} [${step.status}]${step.note ? ` ${step.note}` : ""}${step.result ? `\n${step.result}` : ""}`);
+    console.log(`${stamp()} #   ${step.id} [${step.status}${step.paused ? ", paused" : ""}]${step.note ? ` ${step.note}` : ""}${step.result ? `\n${step.result}` : ""}`);
   }
   if (workflowName) finish();
 }

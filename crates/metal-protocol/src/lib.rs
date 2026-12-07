@@ -19,6 +19,8 @@ pub enum AgentStatus {
     Running,
     Idle,
     NeedsApproval,
+    /// Paused by the user: open, holds no slot and runs no turn until resumed.
+    Paused,
     Done,
     Error,
     Stopped,
@@ -28,7 +30,7 @@ impl AgentStatus {
     /// True while the agent can still receive messages.
     pub fn is_open(self) -> bool {
         match self {
-            Self::Queued | Self::Held | Self::Starting | Self::Running | Self::Idle | Self::NeedsApproval => true,
+            Self::Queued | Self::Held | Self::Starting | Self::Running | Self::Idle | Self::NeedsApproval | Self::Paused => true,
             Self::Done | Self::Error | Self::Stopped => false,
         }
     }
@@ -41,6 +43,7 @@ impl AgentStatus {
             Self::Running => "running",
             Self::Idle => "idle",
             Self::NeedsApproval => "needs approval",
+            Self::Paused => "paused",
             Self::Done => "done",
             Self::Error => "error",
             Self::Stopped => "stopped",
@@ -705,6 +708,9 @@ pub struct StepRun {
     pub result: Option<String>,
     /// A short reason, for example "Rejected by you: ...".
     pub note: Option<String>,
+    /// The user paused this step. Always sent; missing in older files, which count as false.
+    #[serde(default)]
+    pub paused: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -748,6 +754,9 @@ pub struct WorkflowRun {
     pub steps: Vec<StepRun>,
     /// The run's log, oldest first.
     pub changes: Vec<RunChange>,
+    /// The user paused the whole run (its status stays `running`). Missing counts as false.
+    #[serde(default)]
+    pub paused: bool,
 }
 
 /// The answer to `workflow.start`.
@@ -852,6 +861,12 @@ pub enum Command {
     AgentEvents { agent_id: String },
     #[serde(rename = "agent.interrupt", rename_all = "camelCase")]
     AgentInterrupt { agent_id: String },
+    /// Pauses an open agent that is not idle; the answer is null or an error text.
+    #[serde(rename = "agent.pause", rename_all = "camelCase")]
+    AgentPause { agent_id: String },
+    /// Resumes a paused agent; the answer is null or an error text.
+    #[serde(rename = "agent.resume", rename_all = "camelCase")]
+    AgentResume { agent_id: String },
     #[serde(rename = "agent.stop", rename_all = "camelCase")]
     AgentStop { agent_id: String },
     #[serde(rename = "approval.resolve", rename_all = "camelCase")]
@@ -918,6 +933,12 @@ pub enum Command {
     /// Stops a running run.
     #[serde(rename = "workflow.stop", rename_all = "camelCase")]
     WorkflowStop { run_id: String },
+    /// Pauses one step of a run, or the whole run when `step_id` is `None`.
+    #[serde(rename = "workflow.pause", rename_all = "camelCase")]
+    WorkflowPause { run_id: String, step_id: Option<String> },
+    /// Resumes one step of a run, or the whole run when `step_id` is `None`.
+    #[serde(rename = "workflow.resume", rename_all = "camelCase")]
+    WorkflowResume { run_id: String, step_id: Option<String> },
     /// Approves or rejects a waiting gate.
     #[serde(rename = "workflow.gate", rename_all = "camelCase")]
     WorkflowGate { run_id: String, step_id: String, approve: bool, note: Option<String> },
@@ -1459,7 +1480,7 @@ mod tests {
         );
     }
 
-    /// Older fixtures omit the `for_each` and `review` keys; the sidecar always sends them, so
+    /// Older fixtures omit the `for_each`, `review` and `paused` keys; the sidecar always sends them, so
     /// serialising adds them as null. Fills them into the expected JSON where they are missing.
     fn with_for_each_keys(value: &mut serde_json::Value) {
         match value {
@@ -1467,10 +1488,14 @@ mod tests {
                 if map.contains_key("source") && map.contains_key("steps") {
                     map.entry("review").or_insert(serde_json::Value::Null);
                 }
+                if map.contains_key("startedBy") {
+                    map.entry("paused").or_insert(serde_json::Value::Bool(false));
+                }
                 if map.contains_key("inWorktreeOf") {
                     map.entry("forEach").or_insert(serde_json::Value::Null);
                     if map.contains_key("agentIds") {
                         map.entry("items").or_insert(serde_json::Value::Null);
+                        map.entry("paused").or_insert(serde_json::Value::Bool(false));
                     }
                 }
                 map.values_mut().for_each(with_for_each_keys);
@@ -1478,6 +1503,36 @@ mod tests {
             serde_json::Value::Array(list) => list.iter_mut().for_each(with_for_each_keys),
             _ => {}
         }
+    }
+
+    #[test]
+    fn pause_requests_and_flags_decode_and_round_trip() {
+        let command = |name: &str| serde_json::from_str::<Request>(&by_name(name)).unwrap().command;
+        assert_eq!(command("request.agent_pause.json"), Command::AgentPause { agent_id: "a2".into() });
+        assert_eq!(command("request.agent_resume.json"), Command::AgentResume { agent_id: "a2".into() });
+        assert_eq!(
+            command("request.workflow_pause.json"),
+            Command::WorkflowPause { run_id: "w1".into(), step_id: Some("build".into()) }
+        );
+        assert_eq!(command("request.workflow_resume.json"), Command::WorkflowResume { run_id: "w1".into(), step_id: None });
+        let name = "event.workflow_updated.paused.json";
+        let Ok(Incoming::Event(Event::WorkflowUpdated { run })) = parse_line(&by_name(name)) else {
+            panic!("not workflow.updated");
+        };
+        assert!(run.paused);
+        assert_eq!(run.status, RunStatus::Running);
+        assert_eq!(run.steps.iter().map(|s| s.paused).collect::<Vec<_>>(), [false, false, true, false]);
+        let mut expected: serde_json::Value = serde_json::from_str(&by_name(name)).unwrap();
+        with_for_each_keys(&mut expected);
+        let event: Event = serde_json::from_value(expected.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&event).unwrap(), expected, "{name}");
+        // Older files have neither flag; both read as false.
+        let Ok(Incoming::Event(Event::WorkflowUpdated { run })) = parse_line(&by_name("event.workflow_updated.json")) else {
+            panic!("not workflow.updated");
+        };
+        assert!(!run.paused && run.steps.iter().all(|s| !s.paused));
+        let status: AgentStatus = serde_json::from_str("\"paused\"").unwrap();
+        assert_eq!((status, status.is_open(), status.label()), (AgentStatus::Paused, true, "paused"));
     }
 
     #[test]
@@ -1498,7 +1553,8 @@ mod tests {
         assert_eq!(items[2].status, WorkflowItemStatus::Failed);
         assert!(items[2].note.as_deref().unwrap().starts_with("Developer #3 failed"));
         assert_eq!(fix.agent_ids, ["a3", "a4", "a5"]);
-        let expected: serde_json::Value = serde_json::from_str(&by_name(name)).unwrap();
+        let mut expected: serde_json::Value = serde_json::from_str(&by_name(name)).unwrap();
+        with_for_each_keys(&mut expected);
         let event: Event = serde_json::from_value(expected.clone()).unwrap();
         assert_eq!(serde_json::to_value(&event).unwrap(), expected, "{name}");
         // The older run fixture has none of the three keys and still parses, with none of them set.

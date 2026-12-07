@@ -2,7 +2,7 @@
 
 A Mac app (Rust, GPUI) that shows and drives a tree of Claude Code agents. A master session is always visible, agents have role-based tool lists, and their messages, shared memory and workflows are visible. Single-developer use only, never shared. All usage runs on flat-fee subscriptions, never on per-token API billing.
 
-Last updated: 2026-12-07. M2, M3 and M4 are done; of M5 the engine, gates, run tracker, `for_each`, workflows written by agents and editing of steps that have not started are built.
+Last updated: 2026-12-07. M2, M3 and M4 are done; of M5 the engine, gates, run tracker, `for_each`, workflows written by agents, editing of steps that have not started, and pause and resume are built.
 
 ## Status
 
@@ -15,7 +15,7 @@ Last updated: 2026-12-07. M2, M3 and M4 are done; of M5 the engine, gates, run t
 | M2 thin slice | Done on 2026-12-07. Acceptance passed through the app on the personal account; one Master turn ran on the work account (Claude Team, no API key) |
 | M3 messaging and guardrails | Done on 2026-12-07. Questions, guardrails, the timeline, the settings screen, MCP and all nine roles. The new roles were run through the driver only, not through the window |
 | M4 memory | Done on 2026-12-07. Notes with History, role memory, task board, worktree isolation and artifacts (see "M4 progress"); small gaps listed there |
-| M5 workflows | In progress. First slice done on 2026-12-07 (see "M5 progress"): files, engine, gates, tools, Workflows screen. Second slice, same day: `for_each`, workflows written by agents, editing of steps that have not started. Left: pause and resume, sub-workflows |
+| M5 workflows | In progress. First slice done on 2026-12-07 (see "M5 progress"): files, engine, gates, tools, Workflows screen. Second slice, same day: `for_each`, workflows written by agents, editing of steps that have not started, pause and resume. Left: sub-workflows |
 | M6 editors and resume | Not started |
 
 The repository holds:
@@ -27,9 +27,9 @@ The repository holds:
 
 ## Next session: start here
 
-State at the end of the ninth session on 2026-12-07: three items of the second M5 slice are built, checked live and committed: `for_each` steps, workflows written by agents, and editing of steps that have not started (see "Second slice" in "M5 progress"). The allowance of live runs up to 95% of the session window was for the eighth session only; the ninth stayed under the default 85% (it used about 7%). Typing "continue" means: the rest of M5, in the order under "Left" in "M5 progress".
+State at the end of the ninth session on 2026-12-07: four items of the second M5 slice are built, checked live and committed: `for_each` steps, workflows written by agents, editing of steps that have not started, and pause and resume of an agent, a step and a run (see "Second slice" in "M5 progress"). The allowance of live runs up to 95% of the session window was for the eighth session only; the ninth stayed under the default 85% (it used about 10%). Typing "continue" means: the rest of M5, in the order under "Left" in "M5 progress".
 
-1. **Rest of M5 next:** pause and resume of a run, a step and an agent, then sub-workflows.
+1. **Rest of M5 next:** sub-workflows shown under their parent run (a step that runs another workflow; with `for_each` this gives a chain of steps per item). After that M5 is done and M6 (editors and resume) follows.
    - Working method (user's request, 2026-12-07): design and spec on the main thread, implementation by Sonnet subagents, to save session usage. What worked: write the new protocol shapes as fixtures first, then one agent for `sidecar/` and one for `crates/` in parallel, then the four checks through the runner, then Haiku agents that drive the driver and the real window on scratch projects whose `.metal/roles/` copies set the cheapest model (copy the roles again after a role file changes). Two specs written to the scratchpad, one per feature, kept both implementers on the same shapes. Do not start the live agents while implementers are still editing `sidecar/`. Live runs use the personal account's session window, so keep them few.
 2. Accounts need no file: without `~/.config/metal/accounts.toml` the sidecar uses `~/.claude` as "personal" and `~/.claude-work` as "work". A project picks one with `account = "work"` in `.metal/project.toml`.
 3. **Known gaps, in order:**
@@ -228,7 +228,15 @@ Checks: `cargo build -p metal-app`, `cargo test -p metal-app -p metal-protocol`,
   - Seen in the window (dark, gate-first workflow on a scratch project): the buttons only on pending steps; an edited prompt reaching the agent ("edited", and Sum answering "EDITED"); an added step running after its need ("extra"); a gate added before Sum and removed again with Sum's needs restored; a cycle refused with "Steps need each other in a circle: Look -> Extra -> Look" and the form kept; the form at 1000 wide; no edit buttons on the finished run.
   - Fixed after that look, not seen again: no prompt box in the detail of a step with an empty prompt; a lower Prompt field so Save and Cancel are less often below the fold.
   - Open: the window agent reported that after scrolling the form, small wheel steps did not scroll back up to the step cards (only a large one did); this came from synthetic scroll events and was not confirmed by hand. Naming a skipped step in "For each item from" is refused with the wrong reason ("has already started without being asked for items"). Not seen: an added step starting at once because its needs were already done, and `forEach` or a worktree set through the form (unit tests only).
-- Left for M5, in order: pause and resume of a run, a step and an agent; sub-workflows shown under their parent run (they would also allow a chain of steps per item).
+- Second slice, part 4, done on 2026-12-07 (ninth session): pause and resume.
+  - Agent: status `paused`, requests `agent.pause` and `agent.resume`. A running agent's turn is interrupted (pending approvals are cancelled) and it holds no slot; a queued or held one stays unopened. Resume goes through the queue like a start, then sends "You were paused by the user. Continue where you stopped." (plus a hint to call `wait_agent` when it has open children). A message from the user resumes it with that message; results and answers from other agents are kept in the orchestrator and delivered on resume. Children are not touched. `agent.interrupt` is unchanged.
+  - Workflow: `workflow.pause` and `workflow.resume { runId, stepId }`, `stepId: null` for the run; `paused` on the run and on each step. A paused pending step does not start when its needs are done; a paused running step has all its agents paused (every item agent of a `for_each` step). A paused run starts no step and opens no gate, and its running agents are paused; a waiting gate can still be answered. Resume of a run leaves steps that are paused themselves. Stop works on a paused run. Change lines "You paused the run" and so on.
+  - App: "paused" in the tree, Pause or Resume next to Interrupt and Stop in the agent's detail, "· N paused" in the Agents toolbar; "Pause run" / "Resume run", a "Paused" tag by the run's status, "Pause step" / "Resume step", the card word "Paused".
+  - Seen in the window against the real SDK (dark, scratch project, a step that waits 60 seconds): a run paused within a second with 0 running, nothing moving for 20 seconds, resumed and Done; a pending step held past its needs for 15 seconds and started by "Resume step"; an agent paused and resumed from its detail; a message to a paused agent resuming it while the paused run still held the next step; Stop on a paused run.
+  - Fixed after that look, not seen again: the agent's log showed the SDK's text for the stopped tool call as an `error` line after "paused by you"; it is now a plain line "stopped by the pause".
+  - Open: while a run is paused, a step's detail still offers "Pause step" (it sets the step's own flag, which then survives the run's resume); the wording could say so. Not seen: pause of a queued or held agent, a resume that queues under a full cap, a kept child result delivered on resume, pause of a `for_each` step's item agents (unit tests only).
+  - Learned on the way: the agent tool refuses a standalone `sleep 60`, so slow test steps use `python3 -c "import time; time.sleep(60)"`. A step whose agent ends its turn saying it could not do the task is still Done: a step's outcome is the agent's turn ending, not what it says.
+- Left for M5: sub-workflows shown under their parent run (they would also allow a chain of steps per item).
 
 ## Decisions from the survey
 

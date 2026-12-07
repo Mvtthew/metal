@@ -181,6 +181,26 @@ test("every protocol fixture parses", () => {
   expect(each.run.steps[1]!.agentIds).toEqual(["a3", "a4", "a5"]);
   expect(AgentInfo.parse({ ...read("event.agent_created.json").agent, workflowItem: 2 }).workflowItem).toBe(2);
   expect(AgentInfo.parse(read("event.agent_created.json").agent).workflowItem).toBeUndefined(); // older fixtures omit it
+  // Pause and resume: the four requests, and a run with both flags.
+  const pause = Request.parse(read("request.agent_pause.json"));
+  if (pause.method !== "agent.pause") throw new Error("wrong request");
+  expect(pause.params).toEqual({ agentId: "a2" });
+  const resume = Request.parse(read("request.agent_resume.json"));
+  if (resume.method !== "agent.resume") throw new Error("wrong request");
+  expect(resume.params).toEqual({ agentId: "a2" });
+  const stepPause = Request.parse(read("request.workflow_pause.json"));
+  if (stepPause.method !== "workflow.pause") throw new Error("wrong request");
+  expect(stepPause.params).toEqual({ runId: "w1", stepId: "build" });
+  const runResume = Request.parse(read("request.workflow_resume.json"));
+  if (runResume.method !== "workflow.resume") throw new Error("wrong request");
+  expect(runResume.params).toEqual({ runId: "w1", stepId: null });
+  const paused = Event.parse(read("event.workflow_updated.paused.json"));
+  if (paused.event !== "workflow.updated") throw new Error("wrong event");
+  expect(paused.run.paused).toBe(true);
+  expect(paused.run.status).toBe("running");
+  expect(paused.run.steps.map((s) => s.paused)).toEqual([false, false, true, false]);
+  expect(updated.run.paused).toBeUndefined(); // older fixtures omit the flags
+  expect(AgentInfo.parse({ ...read("event.agent_created.json").agent, status: "paused" }).status).toBe("paused");
   // The agent events carry no workflow fields: they are optional when parsing.
   expect(Event.parse(read("event.agent_created.json"))).toMatchObject({ event: "agent.created" });
 });

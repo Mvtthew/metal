@@ -4,7 +4,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import type { Workflow, WorkflowEdit, WorkflowEditStep, WorkflowItem, WorkflowReview, WorkflowRun, WorkflowRunStep, WorkflowSource, WorkflowStepDef, WorkflowStepStatus } from "./protocol";
+import type { AgentStatus, Workflow, WorkflowEdit, WorkflowEditStep, WorkflowItem, WorkflowReview, WorkflowRun, WorkflowRunStep, WorkflowSource, WorkflowStepDef, WorkflowStepStatus } from "./protocol";
 
 export const MAX_STEPS = 50;
 export const MAX_CHANGES = 100;
@@ -230,7 +230,7 @@ export function applyEdit(steps: readonly WorkflowRunStep[], edit: WorkflowEdit,
     if (changed && source && source.status !== "pending" && !ctx.reported.has(source.id)) return fail(`${source.title} has already started without being asked for items.`);
     return { ok: true, steps: next, stepId, change };
   };
-  const blank = (def: WorkflowStepDef): WorkflowRunStep => ({ ...withForEachNeeds([def])[0]!, status: "pending", items: null, agentIds: [], startedAt: null, endedAt: null, result: null, note: null });
+  const blank = (def: WorkflowStepDef): WorkflowRunStep => ({ ...withForEachNeeds([def])[0]!, status: "pending", items: null, agentIds: [], startedAt: null, endedAt: null, result: null, note: null, paused: false });
 
   switch (edit.op) {
     case "add": {
@@ -397,6 +397,8 @@ export interface StepView {
   kind: "agent" | "gate";
   needs: readonly string[];
   status: WorkflowStepStatus;
+  /** The user paused the step: it does not start while set (agent steps only). */
+  paused?: boolean;
 }
 
 export interface Decision {
@@ -413,8 +415,12 @@ export interface Decision {
 const FINISHED: readonly WorkflowStepStatus[] = ["done", "failed", "skipped", "stopped"];
 const BROKEN: readonly WorkflowStepStatus[] = ["failed", "skipped", "stopped"];
 
-/** What to do next, given the steps and their states. Pure: it changes nothing. */
-export function decide(steps: readonly StepView[]): Decision {
+/**
+ * What to do next, given the steps and their states. Pure: it changes nothing. While the run is paused no step
+ * starts and no gate opens; a paused step does not start. Steps that cannot run because a need broke are still
+ * skipped, and a run with a paused step that is pending is not over.
+ */
+export function decide(steps: readonly StepView[], opts: { runPaused?: boolean } = {}): Decision {
   const status = new Map(steps.map((s) => [s.id, s.status]));
   const skip: string[] = [];
   for (let changed = true; changed; ) {
@@ -432,12 +438,60 @@ export function decide(steps: readonly StepView[]): Decision {
   const openGates: string[] = [];
   for (const s of steps) {
     if (status.get(s.id) !== "pending" || !s.needs.every((n) => status.get(n) === "done")) continue;
+    if (opts.runPaused || (s.kind === "agent" && s.paused)) continue;
     (s.kind === "gate" ? openGates : start).push(s.id);
     status.set(s.id, s.kind === "gate" ? "gate" : "running");
   }
   let over: Decision["over"] = null;
   if ([...status.values()].every((st) => FINISHED.includes(st))) over = [...status.values()].every((st) => st === "done") ? "done" : "failed";
   return { skip, start, openGates, over };
+}
+
+// ---- pause and resume --------------------------------------------------------
+
+/** The agent states that a pause reaches; an agent that is idle, paused or closed is left alone. */
+const PAUSABLE_AGENT: readonly AgentStatus[] = ["running", "needs_approval", "queued", "held", "starting"];
+
+/** Why a step cannot be paused or resumed, or null: only an agent step that has not finished. */
+export function stepPauseError(step: Pick<WorkflowRunStep, "title" | "kind" | "status">): string | null {
+  const finished = step.status === "done" || step.status === "failed" || step.status === "skipped" || step.status === "stopped";
+  if (finished) return `${step.title} has already finished.`;
+  return step.kind === "gate" ? "A gate already waits for you." : null;
+}
+
+/**
+ * The running agent steps whose agents a pause or resume reaches. `stepId` null is the whole run: a run pause reaches
+ * every running step, a run resume the running steps that are not paused themselves. A step pause or resume reaches
+ * that step when it is running (a pending step has no agents).
+ */
+export function pauseScope(steps: readonly Pick<WorkflowRunStep, "id" | "kind" | "status" | "paused">[], stepId: string | null, op: "pause" | "resume"): string[] {
+  const running = steps.filter((s) => s.kind === "agent" && s.status === "running");
+  if (stepId !== null) return running.filter((s) => s.id === stepId).map((s) => s.id);
+  return running.filter((s) => op === "pause" || !s.paused).map((s) => s.id);
+}
+
+/**
+ * The agents a pause pauses: the ones that are running, waiting for approval, queued, held or starting. Agents that
+ * are not open yet come first: pausing a running one frees its slot, which would start a queued agent that is about to be paused.
+ */
+export function agentsToPause(agents: readonly { id: string; status: AgentStatus }[]): string[] {
+  const rank = (s: AgentStatus) => (s === "queued" || s === "held" ? 0 : s === "starting" ? 1 : 2);
+  return agents
+    .filter((a) => PAUSABLE_AGENT.includes(a.status))
+    .map((a, i) => ({ a, i }))
+    .sort((x, y) => rank(x.a.status) - rank(y.a.status) || x.i - y.i)
+    .map(({ a }) => a.id);
+}
+
+/** The agents a resume resumes: every paused one, also one the user paused by itself. */
+export function agentsToResume(agents: readonly { id: string; status: AgentStatus }[]): string[] {
+  return agents.filter((a) => a.status === "paused").map((a) => a.id);
+}
+
+/** A flag that no longer means anything is cleared: a finished step is not paused, a run that has ended is not paused. Changes the run in place. */
+export function clearEndedPauses(run: WorkflowRun): void {
+  for (const s of run.steps) if (s.paused && (s.status === "done" || s.status === "failed" || s.status === "skipped" || s.status === "stopped")) s.paused = false;
+  if (run.paused && run.status !== "running") run.paused = false;
 }
 
 /** One line for the note of a failed run: the steps that failed or were rejected. */
@@ -569,9 +623,9 @@ export function runReport(run: WorkflowRun, results: ReadonlyMap<string, string>
 
 /** The state of a run, step by step; results of done steps are cut to `max` characters. */
 export function runStatusText(run: WorkflowRun, results: ReadonlyMap<string, string>, max = WIRE_RESULT_CHARS): string {
-  const lines = [`Workflow ${run.name}, run ${run.id}: ${run.status}${run.note ? ` (${run.note})` : ""}.`];
+  const lines = [`Workflow ${run.name}, run ${run.id}: ${run.status}${run.paused ? ", paused" : ""}${run.note ? ` (${run.note})` : ""}.`];
   for (const s of run.steps) {
-    lines.push(`- ${s.title} (${s.id}, ${s.kind === "gate" ? "gate" : s.role}): ${s.status}${withProgress(s, ", ")}${s.note ? ` - ${s.note}` : ""}`);
+    lines.push(`- ${s.title} (${s.id}, ${s.kind === "gate" ? "gate" : s.role}): ${s.status}${s.paused ? ", paused" : ""}${withProgress(s, ", ")}${s.note ? ` - ${s.note}` : ""}`);
   }
   for (const s of run.steps) {
     if (s.kind === "agent" && s.status === "done") lines.push(`\n## ${s.title}\n${cutWithNote(results.get(s.id) ?? s.result ?? "", max)}`);
@@ -601,10 +655,11 @@ export function interruptRun(run: WorkflowRun, time: string): WorkflowRun {
     status: "stopped",
     endedAt: time,
     note,
+    paused: false,
     steps: run.steps.map((s) =>
       s.status === "pending" || s.status === "running" || s.status === "gate"
-        ? { ...s, status: "stopped", endedAt: s.startedAt ? time : null, items: s.items ? stopItems(s.items) : (s.items ?? null) }
-        : s,
+        ? { ...s, status: "stopped", paused: false, endedAt: s.startedAt ? time : null, items: s.items ? stopItems(s.items) : (s.items ?? null) }
+        : { ...s, paused: false },
     ),
     changes: [...run.changes, { time, text: note }].slice(-MAX_CHANGES),
   };
