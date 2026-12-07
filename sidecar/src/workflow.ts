@@ -3,7 +3,7 @@
 // built from a run. The orchestrator (workflow-runs.ts) does the side effects.
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import type { Workflow, WorkflowRun, WorkflowRunStep, WorkflowSource, WorkflowStepDef, WorkflowStepStatus } from "./protocol";
+import type { Workflow, WorkflowItem, WorkflowRun, WorkflowRunStep, WorkflowSource, WorkflowStepDef, WorkflowStepStatus } from "./protocol";
 
 export const MAX_STEPS = 50;
 export const MAX_CHANGES = 100;
@@ -11,10 +11,13 @@ export const MAX_CHANGES = 100;
 export const WIRE_RESULT_CHARS = 2000;
 /** Length of a result in the message of a later step and in the output of workflow_run. */
 export const MESSAGE_RESULT_CHARS = 8000;
+/** Most items a source step may report, and the longest item. */
+export const MAX_ITEMS = 20;
+export const MAX_ITEM_CHARS = 500;
 
 const NAME = /^[A-Za-z0-9_-]+$/;
 const TOP_KEYS = ["description", "steps"];
-const STEP_KEYS = ["id", "title", "role", "prompt", "needs", "gate", "in_worktree_of"];
+const STEP_KEYS = ["id", "title", "role", "prompt", "needs", "gate", "in_worktree_of", "for_each"];
 
 // ---- parsing and validation -------------------------------------------------
 
@@ -42,6 +45,7 @@ export function parseWorkflow(text: string, roles: ReadonlySet<string>): ParsedW
   const steps: WorkflowStepDef[] = [];
   const seen = new Set<string>();
   const inWorktree: (string | null)[] = [];
+  const forEach: (string | null)[] = [];
   for (const [i, item] of raw.steps.entries()) {
     const at = `steps[${i}]`;
     if (!isMap(item)) return fail(`${at}: must be a mapping with an id and a role or a gate`);
@@ -61,23 +65,39 @@ export function parseWorkflow(text: string, roles: ReadonlySet<string>): ParsedW
     }
     if (item.in_worktree_of !== undefined && item.in_worktree_of !== null && typeof item.in_worktree_of !== "string") return fail(`${at}.in_worktree_of: must be a step id`);
     const worktreeOf = typeof item.in_worktree_of === "string" ? item.in_worktree_of : null;
+    if (item.for_each !== undefined && item.for_each !== null && typeof item.for_each !== "string" && typeof item.for_each !== "number") return fail(`${at}.for_each: must be a step id`);
+    const each = item.for_each === undefined || item.for_each === null ? null : String(item.for_each);
     if (item.gate !== undefined && item.gate !== null) {
+      if (each !== null) return fail(`${at}.for_each: a gate cannot run once per item`);
       if (item.gate !== "approval") return fail(`${at}.gate: only "approval" is known`);
       if (item.role !== undefined && item.role !== null) return fail(`${at}.role: a gate has no role`);
       if (worktreeOf !== null) return fail(`${at}.in_worktree_of: a gate has no agent`);
-      steps.push({ id, title, kind: "gate", role: null, prompt, needs, inWorktreeOf: null });
+      steps.push({ id, title, kind: "gate", role: null, prompt, needs, inWorktreeOf: null, forEach: null });
     } else {
       if (typeof item.role !== "string" || !item.role.trim()) return fail(`${at}.role: an agent step needs a role (or gate: approval)`);
       const role = item.role.trim();
       if (!roles.has(role)) return fail(`${at}.role: there is no role "${role}"`);
       if (!prompt) return fail(`${at}.prompt: an agent step needs a prompt`);
-      steps.push({ id, title, kind: "agent", role, prompt, needs, inWorktreeOf: worktreeOf });
+      steps.push({ id, title, kind: "agent", role, prompt, needs, inWorktreeOf: worktreeOf, forEach: each });
     }
     inWorktree.push(worktreeOf);
+    forEach.push(each);
   }
 
   // Second pass: references between steps.
   const byId = new Map(steps.map((s) => [s.id, s]));
+  for (const [i, s] of steps.entries()) {
+    const source = s.forEach ?? null;
+    if (source === null) continue;
+    const at = `steps[${i}].for_each`;
+    if (source === s.id) return fail(`${at}: "${s.id}" cannot name itself`);
+    const named = byId.get(source);
+    if (!named) return fail(`${at}: no step named "${source}"`);
+    if (named.kind !== "agent") return fail(`${at}: "${source}" is a gate, not an agent step`);
+    if (named.forEach) return fail(`${at}: "${source}" has for_each itself, so it reports no items`);
+    if (s.inWorktreeOf !== null) return fail(`${at}: a for_each step cannot use in_worktree_of`);
+    if (!s.needs.includes(source)) s.needs = [source, ...s.needs];
+  }
   for (const [i, s] of steps.entries()) {
     for (const n of s.needs) {
       if (n === s.id) return fail(`steps[${i}].needs: "${n}" cannot need itself`);
@@ -93,6 +113,7 @@ export function parseWorkflow(text: string, roles: ReadonlySet<string>): ParsedW
     const step = byId.get(target);
     if (!step) return fail(`${at}: no step named "${target}"`);
     if (step.kind !== "agent") return fail(`${at}: "${target}" is a gate, not an agent step`);
+    if (step.forEach) return fail(`${at}: "${target}" is a for_each step, which has one agent per item`);
     if (!ancestors(steps, s.id).has(target)) return fail(`${at}: "${s.id}" does not depend on "${target}" (add it to needs)`);
   }
   return { ok: true, description, steps };
@@ -263,24 +284,91 @@ export function resultSources(steps: readonly Pick<WorkflowStepDef, "id" | "kind
   return steps.filter((s) => found.has(s.id)).map((s) => s.id);
 }
 
-/** The first message of a step's agent: the prompt, the run's input, and the results of the steps before it. */
-export function stepMessage(prompt: string, input: string, before: readonly { title: string; result: string }[]): string {
+/**
+ * The first message of a step's agent: the prompt, the item it is for (a for_each step), the run's
+ * input, and the results of the steps before it. A step whose items others use ends with the
+ * instruction to report them (`reportFor`: the titles of those steps).
+ */
+export function stepMessage(
+  prompt: string,
+  input: string,
+  before: readonly { title: string; result: string }[],
+  opts: { item?: { index: number; total: number; text: string }; reportFor?: readonly string[] } = {},
+): string {
   const parts = [prompt.trim()];
+  if (opts.item) parts.push(`## Item ${opts.item.index} of ${opts.item.total}\n${opts.item.text}`);
   if (input.trim()) parts.push(`## Input for this run\n${input.trim()}`);
   if (before.length) {
     parts.push(`## Results of the steps before this one\n${before.map((b) => `### ${b.title}\n${cutWithNote(b.result, MESSAGE_RESULT_CHARS)}`).join("\n\n")}`);
   }
+  if (opts.reportFor?.length) parts.push(itemsSection(opts.reportFor));
   return parts.join("\n\n");
 }
+
+/** The last part of a source step's first message: report the items with report_items. */
+export function itemsSection(forEachTitles: readonly string[]): string {
+  return `## Items to report\nBefore you finish, call report_items with one short string per item: what a later step (${forEachTitles.join(", ")}) should handle one at a time. Then give your usual result. An empty list means there is nothing to do.`;
+}
+
+/** The items a source agent reports, checked: trimmed texts, or one line saying what to fix. */
+export function checkItems(items: readonly string[]): { ok: true; items: string[] } | { ok: false; error: string } {
+  if (items.length > MAX_ITEMS) return { ok: false, error: `${items.length} items is too many: group them into at most ${MAX_ITEMS}.` };
+  const out: string[] = [];
+  for (const [i, raw] of items.entries()) {
+    const text = raw.trim();
+    if (!text) return { ok: false, error: `Item ${i + 1} is empty: give each item a short text.` };
+    if (text.length > MAX_ITEM_CHARS) return { ok: false, error: `Item ${i + 1} has ${text.length} characters: shorten it to at most ${MAX_ITEM_CHARS}.` };
+    const same = out.indexOf(text);
+    if (same >= 0) return { ok: false, error: `Items ${same + 1} and ${i + 1} are the same: list each item once.` };
+    out.push(text);
+  }
+  return { ok: true, items: out };
+}
+
+/** "1 item" or "N items". */
+export const itemCount = (n: number): string => (n === 1 ? "1 item" : `${n} items`);
+
+/** The items of a for_each step as they start: one per reported text, none running yet. */
+export function newItems(texts: readonly string[]): WorkflowItem[] {
+  return texts.map((text, i) => ({ index: i + 1, text, status: "pending", agentId: null, result: null, note: null }));
+}
+
+/** What a for_each step becomes when none of its items is open any more, with the note of a failure. */
+export function itemsOutcome(items: readonly Pick<WorkflowItem, "status">[]): { status: "done" | "failed"; note: string | null } {
+  const notDone = items.filter((i) => i.status !== "done").length;
+  if (notDone === 0) return { status: "done", note: null };
+  const word = items.some((i) => i.status === "stopped") ? "did not finish" : "failed";
+  return { status: "failed", note: `${notDone} of ${items.length} items ${word}` };
+}
+
+/** The result of a for_each step, which later steps get: each done item's result under its number and text. `results` are the full texts by item index. */
+export function itemsResult(items: readonly Pick<WorkflowItem, "index" | "text" | "status">[], results: ReadonlyMap<number, string>): string {
+  return items
+    .filter((i) => i.status === "done")
+    .map((i) => `### Item ${i.index}: ${i.text}\n${results.get(i.index) ?? ""}`)
+    .join("\n\n");
+}
+
+/** "K of N items done" for a for_each step that has items; "" for any other step. */
+export function itemsProgress(step: Pick<WorkflowRunStep, "items">): string {
+  const items = step.items;
+  if (!items) return "";
+  return `${items.filter((i) => i.status === "done").length} of ${items.length} items done`;
+}
+
+const withProgress = (step: Pick<WorkflowRunStep, "items">, before: string, after = ""): string => {
+  const p = itemsProgress(step);
+  return p ? `${before}${p}${after}` : "";
+};
 
 /** The result of a run for the agent that called workflow_run: its status, each done agent step's result, notes of the steps that failed. */
 export function runReport(run: WorkflowRun, results: ReadonlyMap<string, string>, max = MESSAGE_RESULT_CHARS): string {
   const head = `Workflow ${run.name}, run ${run.id}: ${run.status}${run.note ? ` (${run.note})` : ""}.`;
   const lines = [head];
   for (const s of run.steps) {
-    if (s.kind === "agent" && s.status === "done") lines.push(`\n## ${s.title}\n${cutWithNote(results.get(s.id) ?? s.result ?? "", max)}`);
+    if (s.kind === "agent" && s.status === "done") lines.push(`\n## ${s.title}${withProgress(s, " (", ")")}\n${cutWithNote(results.get(s.id) ?? s.result ?? "", max)}`);
   }
-  const notes = run.steps.filter((s) => s.status !== "done" && s.status !== "pending" && s.note).map((s) => `- ${s.title} (${s.status}): ${s.note}`);
+  const notes = run.steps.filter((s) => s.status !== "done" && s.status !== "pending" && s.note).map((s) => `- ${s.title} (${s.status}${withProgress(s, ", ")}): ${s.note}`);
   if (notes.length) lines.push(`\n## Steps that did not finish\n${notes.join("\n")}`);
   return lines.join("\n");
 }
@@ -289,7 +377,7 @@ export function runReport(run: WorkflowRun, results: ReadonlyMap<string, string>
 export function runStatusText(run: WorkflowRun, results: ReadonlyMap<string, string>, max = WIRE_RESULT_CHARS): string {
   const lines = [`Workflow ${run.name}, run ${run.id}: ${run.status}${run.note ? ` (${run.note})` : ""}.`];
   for (const s of run.steps) {
-    lines.push(`- ${s.title} (${s.id}, ${s.kind === "gate" ? "gate" : s.role}): ${s.status}${s.note ? ` - ${s.note}` : ""}`);
+    lines.push(`- ${s.title} (${s.id}, ${s.kind === "gate" ? "gate" : s.role}): ${s.status}${withProgress(s, ", ")}${s.note ? ` - ${s.note}` : ""}`);
   }
   for (const s of run.steps) {
     if (s.kind === "agent" && s.status === "done") lines.push(`\n## ${s.title}\n${cutWithNote(results.get(s.id) ?? s.result ?? "", max)}`);
@@ -304,6 +392,11 @@ export function workflowListText(workflows: readonly Workflow[]): string {
   return valid.map((w) => `${w.name} (${w.source})${w.description ? `: ${w.description}` : ""}\n  Steps: ${w.steps.map((s) => s.title).join(" > ")}`).join("\n");
 }
 
+/** The items of a step that is being stopped: the ones not closed yet become stopped. */
+export function stopItems(items: readonly WorkflowItem[]): WorkflowItem[] {
+  return items.map((i) => (i.status === "pending" || i.status === "running" ? { ...i, status: "stopped" } : i));
+}
+
 /** A run that a closed sidecar left as running: stopped, with its unfinished steps. */
 export function interruptRun(run: WorkflowRun, time: string): WorkflowRun {
   const note = "Interrupted: Metal was closed";
@@ -312,7 +405,11 @@ export function interruptRun(run: WorkflowRun, time: string): WorkflowRun {
     status: "stopped",
     endedAt: time,
     note,
-    steps: run.steps.map((s) => (s.status === "pending" || s.status === "running" || s.status === "gate" ? { ...s, status: "stopped", endedAt: s.startedAt ? time : null } : s)),
+    steps: run.steps.map((s) =>
+      s.status === "pending" || s.status === "running" || s.status === "gate"
+        ? { ...s, status: "stopped", endedAt: s.startedAt ? time : null, items: s.items ? stopItems(s.items) : (s.items ?? null) }
+        : s,
+    ),
     changes: [...run.changes, { time, text: note }].slice(-MAX_CHANGES),
   };
 }

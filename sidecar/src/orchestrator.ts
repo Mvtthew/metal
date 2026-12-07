@@ -175,7 +175,7 @@ export class Orchestrator implements AgentHost {
       emit: (event) => this.emit(event),
       store: () => this.store,
       startStepAgent: (parent, spec) =>
-        this.startChild(parent, spec.role, spec.task, spec.message, { inWorktreeOf: spec.inWorktreeOf, fanOut: false, workflow: { run: spec.run, step: spec.step } }),
+        this.startChild(parent, spec.role, spec.task, spec.message, { inWorktreeOf: spec.inWorktreeOf, fanOut: false, workflow: { run: spec.run, step: spec.step, item: spec.item, reportItems: spec.reportItems } }),
       stopAgent: (agent) => this.stop(agent.info.id),
     });
     this.mcp = new McpManager({
@@ -521,7 +521,7 @@ export class Orchestrator implements AgentHost {
     roleName: string,
     task: string,
     message: string,
-    opts: { inWorktreeOf?: string; fanOut: boolean; workflow?: { run: string; step: string } },
+    opts: { inWorktreeOf?: string; fanOut: boolean; workflow?: { run: string; step: string; item?: number; reportItems?: boolean } },
   ): Promise<AgentSession> {
     const name = roleName;
     if (parent.info.depth + 1 > this.limits.maxDepth) {
@@ -830,7 +830,7 @@ export class Orchestrator implements AgentHost {
     gate: ((account: Account) => string | null) | undefined,
     first: FirstMessage,
     workplace?: { cwd: string; branch: string },
-    workflow?: { run: string; step: string },
+    workflow?: { run: string; step: string; item?: number; reportItems?: boolean },
     dormant = false,
   ): Promise<AgentSession> {
     const account = this.accountFor(role);
@@ -860,6 +860,8 @@ export class Orchestrator implements AgentHost {
       heldNow,
       workflowRun: workflow?.run,
       workflowStep: workflow?.step,
+      workflowItem: workflow?.item,
+      reportsItems: workflow?.reportItems,
     });
     if (resolved) agent.setMcp(resolved.servers, this.optionalOnly(role, resolved.unavailable));
     this.agents.set(agent.info.id, agent);
@@ -1303,6 +1305,10 @@ export class Orchestrator implements AgentHost {
   workflowStart(agent: AgentSession, name: string, input: string): Waitable {
     this.requireProject();
     return this.runs.start(this.workflowNamed(name), input, { agentId: agent.info.id, name: agent.info.name }, agent).waitable;
+  }
+
+  reportItems(agent: AgentSession, items: string[]): string {
+    return this.runs.reportItems(agent, items);
   }
 
   workflowStatus(_agent: AgentSession, runId: string): string {

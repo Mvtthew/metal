@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { buildEnv, isBillingVariable, loadAccounts } from "../src/env";
-import { Event, NoteVersion, Request, Response, Snapshot } from "../src/protocol";
+import { AgentInfo, Event, NoteVersion, Request, Response, Snapshot } from "../src/protocol";
 import { builtinRolesDir, loadRoles, parseRole } from "../src/roles";
 
 describe("buildEnv", () => {
@@ -160,6 +160,15 @@ test("every protocol fixture parses", () => {
   const cancelled = Event.parse(read("event.approval_resolved_cancelled.json"));
   if (cancelled.event !== "approval.resolved") throw new Error("wrong event");
   expect(cancelled.approval.status).toBe("cancelled");
+  // The for_each fixture: a step with items in three states, and the agent field for them.
+  const each = Event.parse(read("event.workflow_updated.for_each.json"));
+  if (each.event !== "workflow.updated") throw new Error("wrong event");
+  expect(each.run.steps.map((s) => [s.id, s.forEach ?? null, s.items === null || s.items === undefined ? null : s.items.length])).toEqual([["find", null, null], ["fix", "find", 3], ["review", null, null]]);
+  expect(each.run.steps[1]!.items!.map((i) => [i.index, i.status, i.agentId])).toEqual([[1, "done", "a3"], [2, "running", "a4"], [3, "failed", "a5"]]);
+  expect(each.run.steps[1]!.items![2]!.note).toContain("failed");
+  expect(each.run.steps[1]!.agentIds).toEqual(["a3", "a4", "a5"]);
+  expect(AgentInfo.parse({ ...read("event.agent_created.json").agent, workflowItem: 2 }).workflowItem).toBe(2);
+  expect(AgentInfo.parse(read("event.agent_created.json").agent).workflowItem).toBeUndefined(); // older fixtures omit it
   // The agent events carry no workflow fields: they are optional when parsing.
   expect(Event.parse(read("event.agent_created.json"))).toMatchObject({ event: "agent.created" });
 });

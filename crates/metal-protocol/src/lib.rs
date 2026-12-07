@@ -74,6 +74,9 @@ pub struct AgentInfo {
     /// The id of the workflow step this agent works on.
     #[serde(default)]
     pub workflow_step: Option<String>,
+    /// The index (from 1) of the `for_each` item this agent works on.
+    #[serde(default)]
+    pub workflow_item: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -612,6 +615,9 @@ pub struct StepDef {
     pub needs: Vec<String>,
     /// Id of the step whose worktree this step works in.
     pub in_worktree_of: Option<String>,
+    /// Id of the step whose reported items this step runs once for; absent from older sidecars.
+    #[serde(default)]
+    pub for_each: Option<String>,
 }
 
 /// A workflow from the library (a YAML file). An invalid file has `error` set and no steps.
@@ -637,6 +643,29 @@ pub enum StepStatus {
     Stopped,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkflowItemStatus {
+    Pending,
+    Running,
+    Done,
+    Failed,
+    Stopped,
+}
+
+/// One item of a `for_each` step: one agent works on it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowItem {
+    /// Counts from 1.
+    pub index: u32,
+    pub text: String,
+    pub status: WorkflowItemStatus,
+    pub agent_id: Option<String>,
+    pub result: Option<String>,
+    pub note: Option<String>,
+}
+
 /// One step of a run.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -648,6 +677,11 @@ pub struct StepRun {
     pub prompt: String,
     pub needs: Vec<String>,
     pub in_worktree_of: Option<String>,
+    #[serde(default)]
+    pub for_each: Option<String>,
+    /// The items of a `for_each` step once it runs; `None` before that and for other steps.
+    #[serde(default)]
+    pub items: Option<Vec<WorkflowItem>>,
     pub status: StepStatus,
     pub agent_ids: Vec<String>,
     pub started_at: Option<String>,
@@ -1333,7 +1367,8 @@ mod tests {
         assert_eq!(run.steps[0].agent_ids, ["a2"]);
         assert_eq!(run.changes.len(), 2);
         for name in ["event.workflows_updated.json", "event.workflow_updated.json"] {
-            let expected: serde_json::Value = serde_json::from_str(&by_name(name)).unwrap();
+            let mut expected: serde_json::Value = serde_json::from_str(&by_name(name)).unwrap();
+            with_for_each_keys(&mut expected);
             let event: Event = serde_json::from_value(expected.clone()).unwrap();
             assert_eq!(serde_json::to_value(&event).unwrap(), expected, "{name}");
         }
@@ -1354,6 +1389,63 @@ mod tests {
         );
     }
 
+    /// Older fixtures omit the `for_each` keys; the sidecar always sends them, so serialising adds
+    /// them as null. Fills them into the expected JSON where they are missing.
+    fn with_for_each_keys(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::Object(map) => {
+                if map.contains_key("inWorktreeOf") {
+                    map.entry("forEach").or_insert(serde_json::Value::Null);
+                    if map.contains_key("agentIds") {
+                        map.entry("items").or_insert(serde_json::Value::Null);
+                    }
+                }
+                map.values_mut().for_each(with_for_each_keys);
+            }
+            serde_json::Value::Array(list) => list.iter_mut().for_each(with_for_each_keys),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn for_each_steps_and_items_decode_and_round_trip() {
+        let name = "event.workflow_updated.for_each.json";
+        let Ok(Incoming::Event(Event::WorkflowUpdated { run })) = parse_line(&by_name(name)) else {
+            panic!("not workflow.updated");
+        };
+        assert_eq!((run.steps[0].for_each.as_deref(), run.steps[0].items.is_none()), (None, true));
+        let fix = &run.steps[1];
+        assert_eq!(fix.for_each.as_deref(), Some("find"));
+        let items = fix.items.as_ref().unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!((items[0].index, items[0].text.as_str(), items[0].status), (1, "src/cli.py", WorkflowItemStatus::Done));
+        assert_eq!(items[0].agent_id.as_deref(), Some("a3"));
+        assert_eq!(items[0].result.as_deref(), Some("Removed two unused imports."));
+        assert_eq!((items[1].status, items[1].result.clone(), items[1].note.clone()), (WorkflowItemStatus::Running, None, None));
+        assert_eq!(items[2].status, WorkflowItemStatus::Failed);
+        assert!(items[2].note.as_deref().unwrap().starts_with("Developer #3 failed"));
+        assert_eq!(fix.agent_ids, ["a3", "a4", "a5"]);
+        let expected: serde_json::Value = serde_json::from_str(&by_name(name)).unwrap();
+        let event: Event = serde_json::from_value(expected.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&event).unwrap(), expected, "{name}");
+        // The older run fixture has none of the three keys and still parses, with none of them set.
+        let Ok(Incoming::Event(Event::WorkflowUpdated { run })) = parse_line(&by_name("event.workflow_updated.json")) else {
+            panic!("not workflow.updated");
+        };
+        assert!(run.steps.iter().all(|s| s.for_each.is_none() && s.items.is_none()));
+        let Ok(Incoming::Event(Event::WorkflowsUpdated { workflows })) = parse_line(&by_name("event.workflows_updated.json")) else {
+            panic!("not workflows.updated");
+        };
+        assert!(workflows.iter().flat_map(|w| &w.steps).all(|s| s.for_each.is_none()));
+        // A step definition with `forEach` set keeps it.
+        let def: StepDef = serde_json::from_value(serde_json::json!({
+            "id": "fix", "title": "Fix", "kind": "agent", "role": "developer", "prompt": "p",
+            "needs": ["find"], "inWorktreeOf": null, "forEach": "find"
+        }))
+        .unwrap();
+        assert_eq!(def.for_each.as_deref(), Some("find"));
+    }
+
     #[test]
     fn snapshot_carries_workflows_and_agents_know_their_step() {
         let Ok(Incoming::Response(r)) = parse_line(&by_name("response.snapshot.json")) else { panic!() };
@@ -1371,10 +1463,12 @@ mod tests {
             let agent = agent.as_object_mut().unwrap();
             agent.remove("workflowRun");
             agent.remove("workflowStep");
+            agent.remove("workflowItem");
         }
         let snapshot: Snapshot = serde_json::from_value(old).unwrap();
         assert!(snapshot.workflows.is_empty() && snapshot.workflow_runs.is_empty());
         assert_eq!(snapshot.agents[0].workflow_step, None);
+        assert_eq!(snapshot.agents[0].workflow_item, None);
     }
 
     #[test]

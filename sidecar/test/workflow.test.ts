@@ -3,7 +3,32 @@ import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { WorkflowRun, WorkflowStepStatus } from "../src/protocol";
-import { ancestors, cutWithNote, decide, failureNote, findCycle, interruptRun, loadWorkflows, parseWorkflow, resultSources, runReport, stepMessage, wireResult, type StepView } from "../src/workflow";
+import {
+  ancestors,
+  checkItems,
+  cutWithNote,
+  decide,
+  failureNote,
+  findCycle,
+  interruptRun,
+  itemCount,
+  itemsOutcome,
+  itemsProgress,
+  itemsResult,
+  itemsSection,
+  loadWorkflows,
+  MAX_ITEM_CHARS,
+  MAX_ITEMS,
+  newItems,
+  parseWorkflow,
+  resultSources,
+  runReport,
+  runStatusText,
+  stepMessage,
+  stopItems,
+  wireResult,
+  type StepView,
+} from "../src/workflow";
 
 const ROLES = new Set(["explorer", "developer", "tester"]);
 
@@ -60,7 +85,7 @@ describe("parseWorkflow", () => {
     expect(error("description: 1\nsteps: [{id: a, role: explorer, prompt: p}]")).toBe("description: must be text");
     expect(error("steps: 3")).toBe("steps: must be a list of steps");
     expect(error("extra: 1\nsteps: []")).toContain('unknown key "extra"');
-    expect(error(wf(["  - id: a", "    role: explorer", "    prompt: p", "    colour: red"]))).toBe('steps[0]: unknown key "colour" (allowed: id, title, role, prompt, needs, gate, in_worktree_of)');
+    expect(error(wf(["  - id: a", "    role: explorer", "    prompt: p", "    colour: red"]))).toBe('steps[0]: unknown key "colour" (allowed: id, title, role, prompt, needs, gate, in_worktree_of, for_each)');
     expect(error(wf(["  - just text"]))).toContain("steps[0]: must be a mapping");
     expect(error(wf(["  - id: a b", "    role: explorer", "    prompt: p"]))).toBe("steps[0].id: needs letters, digits, - and _ only");
     expect(error(wf(["  - role: explorer", "    prompt: p"]))).toBe("steps[0].id: needs letters, digits, - and _ only");
@@ -272,5 +297,151 @@ describe("texts", () => {
     expect(out.steps.map((s) => s.status)).toEqual(["done", "stopped", "stopped"]);
     expect(out.steps[2]).toMatchObject({ endedAt: null });
     expect(out.changes.at(-1)).toEqual({ time: "now", text: "Interrupted: Metal was closed" });
+  });
+});
+
+describe("for_each", () => {
+  const FE = (extra: string) => `steps:
+  - {id: find, role: explorer, prompt: list the files}
+  - {id: fix, role: developer, prompt: fix one file, for_each: find${extra}}
+`;
+
+  test("a for_each step gets the named step as its first need, once", () => {
+    const r = parse(FE(""));
+    if (!r.ok) throw new Error(r.error);
+    expect(r.steps.map((s) => [s.id, s.forEach, s.needs])).toEqual([
+      ["find", null, []],
+      ["fix", "find", ["find"]],
+    ]);
+    const listed = parse(`steps:\n  - {id: a, role: explorer, prompt: p}\n  - {id: find, role: explorer, prompt: p}\n  - {id: fix, role: developer, prompt: p, for_each: find, needs: [a, find]}\n`);
+    if (!listed.ok) throw new Error(listed.error);
+    expect(listed.steps[2]!.needs).toEqual(["a", "find"]);
+    const added = parse(`steps:\n  - {id: a, role: explorer, prompt: p}\n  - {id: find, role: explorer, prompt: p}\n  - {id: fix, role: developer, prompt: p, for_each: find, needs: [a]}\n`);
+    if (!added.ok) throw new Error(added.error);
+    expect(added.steps[2]!.needs).toEqual(["find", "a"]);
+  });
+
+  test("each problem is one line that says where it is", () => {
+    expect(error(`steps:\n  - {id: g, gate: approval, for_each: g}\n`)).toBe("steps[0].for_each: a gate cannot run once per item");
+    expect(error(`steps:\n  - {id: a, role: explorer, prompt: p, for_each: ghost}\n`)).toBe('steps[0].for_each: no step named "ghost"');
+    expect(error(`steps:\n  - {id: a, role: explorer, prompt: p, for_each: a}\n`)).toBe('steps[0].for_each: "a" cannot name itself');
+    expect(error(`steps:\n  - {id: g, gate: approval}\n  - {id: a, role: explorer, prompt: p, for_each: g}\n`)).toBe('steps[1].for_each: "g" is a gate, not an agent step');
+    expect(error(`steps:\n  - {id: a, role: explorer, prompt: p}\n  - {id: b, role: explorer, prompt: p, for_each: a}\n  - {id: c, role: explorer, prompt: p, for_each: b}\n`)).toBe('steps[2].for_each: "b" has for_each itself, so it reports no items');
+    expect(error(`steps:\n  - {id: a, role: explorer, prompt: p}\n  - {id: b, role: explorer, prompt: p, for_each: a, in_worktree_of: a}\n`)).toBe("steps[1].for_each: a for_each step cannot use in_worktree_of");
+    expect(error(`steps:\n  - {id: a, role: explorer, prompt: p}\n  - {id: b, role: developer, prompt: p, for_each: a}\n  - {id: c, role: tester, prompt: p, needs: [b], in_worktree_of: b}\n`)).toBe(
+      'steps[2].in_worktree_of: "b" is a for_each step, which has one agent per item',
+    );
+    expect(error(`steps:\n  - {id: a, role: explorer, prompt: p, for_each: 5}\n`)).toBe('steps[0].for_each: no step named "5"');
+    expect(error(`steps:\n  - {id: a, role: explorer, prompt: p, for_each: [x]}\n`)).toBe("steps[0].for_each: must be a step id");
+  });
+
+  test("the cycle check runs after the automatic need", () => {
+    expect(error(`steps:\n  - {id: a, role: explorer, prompt: p, needs: [b]}\n  - {id: b, role: developer, prompt: p, for_each: a}\n`)).toBe("steps: a -> b -> a need each other in a circle");
+  });
+
+  test("checkItems: trims, allows none, refuses too many, empty, long and repeated items", () => {
+    expect(checkItems(["  a.py ", "b.py"])).toEqual({ ok: true, items: ["a.py", "b.py"] });
+    expect(checkItems([])).toEqual({ ok: true, items: [] });
+    expect(checkItems(Array.from({ length: MAX_ITEMS }, (_, i) => `f${i}`)).ok).toBe(true);
+    expect(checkItems(Array.from({ length: MAX_ITEMS + 1 }, (_, i) => `f${i}`))).toEqual({ ok: false, error: "21 items is too many: group them into at most 20." });
+    expect(checkItems(["a", "  "])).toEqual({ ok: false, error: "Item 2 is empty: give each item a short text." });
+    expect(checkItems(["x".repeat(MAX_ITEM_CHARS)]).ok).toBe(true);
+    expect(checkItems(["a", "x".repeat(MAX_ITEM_CHARS + 1)])).toEqual({ ok: false, error: "Item 2 has 501 characters: shorten it to at most 500." });
+    expect(checkItems(["a", "b", " a"])).toEqual({ ok: false, error: "Items 1 and 3 are the same: list each item once." });
+  });
+
+  test("messages: the item section sits after the prompt, the report instruction ends a source's message", () => {
+    expect(stepMessage("Fix it.", "the input", [{ title: "Find", result: "r" }], { item: { index: 2, total: 3, text: "src/b.py" } })).toBe(
+      "Fix it.\n\n## Item 2 of 3\nsrc/b.py\n\n## Input for this run\nthe input\n\n## Results of the steps before this one\n### Find\nr",
+    );
+    const source = stepMessage("List.", "", [], { reportFor: ["Fix one file", "Check"] });
+    expect(source).toBe(`List.\n\n${itemsSection(["Fix one file", "Check"])}`);
+    expect(source).toContain("## Items to report\nBefore you finish, call report_items with one short string per item");
+    expect(source).toContain("(Fix one file, Check)");
+    expect(source).toContain("An empty list means there is nothing to do.");
+    expect(stepMessage("Plain.", "", [])).toBe("Plain.");
+  });
+
+  const items = (...status: string[]) => newItems(status.map((_, i) => `file${i + 1}`)).map((it, i) => ({ ...it, status: status[i] as any }));
+
+  test("newItems, itemCount", () => {
+    expect(newItems(["a", "b"])).toEqual([
+      { index: 1, text: "a", status: "pending", agentId: null, result: null, note: null },
+      { index: 2, text: "b", status: "pending", agentId: null, result: null, note: null },
+    ]);
+    expect(itemCount(1)).toBe("1 item");
+    expect(itemCount(0)).toBe("0 items");
+    expect(itemCount(3)).toBe("3 items");
+  });
+
+  test("itemsOutcome: done, failed, or did not finish when one was stopped", () => {
+    expect(itemsOutcome(items("done", "done"))).toEqual({ status: "done", note: null });
+    expect(itemsOutcome(items("done", "failed", "failed"))).toEqual({ status: "failed", note: "2 of 3 items failed" });
+    expect(itemsOutcome(items("done", "failed", "stopped"))).toEqual({ status: "failed", note: "2 of 3 items did not finish" });
+    expect(itemsOutcome(items("stopped"))).toEqual({ status: "failed", note: "1 of 1 items did not finish" });
+  });
+
+  test("itemsResult joins the done items, in order, by blank lines", () => {
+    const list = items("done", "failed", "done");
+    expect(itemsResult(list, new Map([[1, "one"], [2, "two"], [3, "three"]]))).toBe("### Item 1: file1\none\n\n### Item 3: file3\nthree");
+    expect(itemsResult(items("failed"), new Map())).toBe("");
+  });
+
+  test("itemsProgress, and K of N items done in the status text and the report", () => {
+    expect(itemsProgress({ items: null })).toBe("");
+    expect(itemsProgress({})).toBe("");
+    expect(itemsProgress({ items: items("done", "running", "failed") })).toBe("1 of 3 items done");
+    const base = { kind: "agent" as const, role: "developer", prompt: "p", needs: [] as string[], inWorktreeOf: null, forEach: null as string | null, agentIds: [] as string[], startedAt: "t" as string | null, endedAt: "t" as string | null };
+    const run: WorkflowRun = {
+      id: "w1",
+      number: 1,
+      name: "wf",
+      status: "failed",
+      input: "",
+      startedBy: { agentId: null, name: "You" },
+      parentAgentId: "a1",
+      startedAt: "t",
+      endedAt: "t",
+      note: "Fix failed",
+      steps: [
+        { ...base, id: "fix", title: "Fix", forEach: "find", items: items("done", "failed"), status: "failed", result: "### Item 1: file1\nok", note: "1 of 2 items failed" },
+        { ...base, id: "ok", title: "Okay", forEach: "find", items: items("done"), status: "done", result: "x", note: null },
+        { ...base, id: "plain", title: "Plain", items: null, status: "done", result: "y", note: null },
+      ],
+      changes: [],
+    };
+    const status = runStatusText(run, new Map());
+    expect(status).toContain("- Fix (fix, developer): failed, 1 of 2 items done - 1 of 2 items failed");
+    expect(status).toContain("- Okay (ok, developer): done, 1 of 1 items done\n");
+    expect(status).toContain("- Plain (plain, developer): done\n");
+    const report = runReport(run, new Map());
+    expect(report).toContain("## Okay (1 of 1 items done)\nx");
+    expect(report).toContain("## Plain\ny");
+    expect(report).toContain("- Fix (failed, 1 of 2 items done): 1 of 2 items failed");
+  });
+
+  test("stopItems and interruptRun stop the items that are not closed", () => {
+    expect(stopItems(items("done", "running", "pending", "failed")).map((i) => i.status)).toEqual(["done", "stopped", "stopped", "failed"]);
+    const step = { id: "fix", title: "Fix", kind: "agent" as const, role: "developer", prompt: "p", needs: [] as string[], inWorktreeOf: null, forEach: "find" as string | null, agentIds: [] as string[], startedAt: "t" as string | null, endedAt: null, result: null, note: null };
+    const out = interruptRun(
+      {
+        id: "w1",
+        number: 1,
+        name: "wf",
+        status: "running",
+        input: "",
+        startedBy: { agentId: null, name: "You" },
+        parentAgentId: "a1",
+        startedAt: "t",
+        endedAt: null,
+        note: null,
+        steps: [{ ...step, status: "running", items: items("done", "running", "pending") }, { ...step, id: "later", forEach: null, status: "pending", startedAt: null, items: null }],
+        changes: [],
+      },
+      "now",
+    );
+    expect(out.steps[0]).toMatchObject({ status: "stopped", endedAt: "now" });
+    expect(out.steps[0]!.items!.map((i) => i.status)).toEqual(["done", "stopped", "stopped"]);
+    expect(out.steps[1]!.items).toBeNull();
   });
 });

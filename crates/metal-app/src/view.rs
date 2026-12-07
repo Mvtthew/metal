@@ -1465,6 +1465,7 @@ mod tests {
             branch: None,
             workflow_run: None,
             workflow_step: None,
+            workflow_item: None,
         }
     }
 

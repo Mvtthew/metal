@@ -7,7 +7,8 @@ use std::collections::HashMap;
 use super::*;
 use gpui_kit::component::input::{Textarea, TextareaState};
 use proto::{
-    AgentInfo, RunChange, RunStatus, StepKind, StepRun, StepStatus, WorkflowDef, WorkflowRun, WorkflowSource, WorkflowStarted,
+    AgentInfo, RunChange, RunStatus, StepDef, StepKind, StepRun, StepStatus, WorkflowDef, WorkflowItem, WorkflowItemStatus, WorkflowRun,
+    WorkflowSource, WorkflowStarted,
 };
 
 // ---- pure logic ---------------------------------------------------------------
@@ -249,6 +250,70 @@ pub fn runs_in_text(run: &WorkflowRun, step: &StepRun) -> Option<String> {
     step.in_worktree_of.as_deref().map(|id| format!("The worktree of {}", title_of(&run.steps, id)))
 }
 
+/// "For each item from Find files": what a `for_each` step repeats over.
+fn for_each_text(source_title: &str) -> String {
+    format!("For each item from {source_title}")
+}
+
+/// The line of a library step that runs once per item of another step.
+pub fn def_for_each_text(def: &WorkflowDef, step: &StepDef) -> Option<String> {
+    let id = step.for_each.as_deref()?;
+    Some(for_each_text(def.steps.iter().find(|s| s.id == id).map_or(id, |s| s.title.as_str())))
+}
+
+/// How many items of the step are done; `None` before the step has items.
+pub fn items_done(step: &StepRun) -> Option<(usize, usize)> {
+    let items = step.items.as_ref()?;
+    Some((items.iter().filter(|i| i.status == WorkflowItemStatus::Done).count(), items.len()))
+}
+
+/// The line of a run step card under its state: "2 of 3 items done" once the step has items, else
+/// "For each item from Find files". `None` for a step that is not a `for_each` step.
+pub fn step_items_line(run: &WorkflowRun, step: &StepRun) -> Option<String> {
+    match items_done(step) {
+        Some((_, 0)) => Some("No items".into()),
+        Some((done, all)) => Some(format!("{done} of {all} items done")),
+        None => step.for_each.as_deref().map(|id| for_each_text(title_of(&run.steps, id))),
+    }
+}
+
+/// The step state an item status looks like, for its tag.
+fn item_step_status(status: WorkflowItemStatus) -> StepStatus {
+    match status {
+        WorkflowItemStatus::Pending => StepStatus::Pending,
+        WorkflowItemStatus::Running => StepStatus::Running,
+        WorkflowItemStatus::Done => StepStatus::Done,
+        WorkflowItemStatus::Failed => StepStatus::Failed,
+        WorkflowItemStatus::Stopped => StepStatus::Stopped,
+    }
+}
+
+/// The colour of an item's tag, the same as a step in that state.
+pub fn item_tone(status: WorkflowItemStatus) -> Tone {
+    card_look(item_step_status(status)).text
+}
+
+pub fn item_status_label(status: WorkflowItemStatus) -> &'static str {
+    match status {
+        WorkflowItemStatus::Pending => "Pending",
+        WorkflowItemStatus::Running => "Running",
+        WorkflowItemStatus::Done => "Done",
+        WorkflowItemStatus::Failed => "Failed",
+        WorkflowItemStatus::Stopped => "Stopped",
+    }
+}
+
+/// The text under an item: its note when it failed or was stopped (else its result), otherwise its
+/// result (else its note). Empty text counts as none.
+pub fn item_outcome_text(item: &WorkflowItem) -> Option<&str> {
+    let (result, note) = (item.result.as_deref(), item.note.as_deref());
+    let (first, second) = match item.status {
+        WorkflowItemStatus::Failed | WorkflowItemStatus::Stopped => (note, result),
+        _ => (result, note),
+    };
+    first.filter(|t| !t.trim().is_empty()).or(second.filter(|t| !t.trim().is_empty()))
+}
+
 /// What a card's colours say.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tone {
@@ -306,8 +371,15 @@ pub fn changes_newest_first(run: &WorkflowRun) -> Vec<&RunChange> {
 pub fn agent_workflow_line(agent: &AgentInfo, runs: &[WorkflowRun]) -> Option<String> {
     let run = runs.iter().find(|r| Some(&r.id) == agent.workflow_run.as_ref())?;
     let mut line = format!("Workflow: {} \u{b7} run {}", run.name, run.number);
-    if let Some(step) = agent.workflow_step.as_deref().and_then(|id| run.steps.iter().find(|s| s.id == id)) {
+    let step = agent.workflow_step.as_deref().and_then(|id| run.steps.iter().find(|s| s.id == id));
+    if let Some(step) = step {
         line.push_str(&format!(" \u{b7} step {}", step.title));
+    }
+    if let Some(item) = agent.workflow_item {
+        line.push_str(&format!(" \u{b7} item {item}"));
+        if let Some(items) = step.and_then(|s| s.items.as_ref()) {
+            line.push_str(&format!(" of {}", items.len()));
+        }
     }
     Some(line)
 }
@@ -795,6 +867,7 @@ impl AppView {
                     .child(div().min_w_0().font_weight(FontWeight::SEMIBOLD).child(step.title.clone()))
                     .child(div().min_w_0().text_xs().child(what))
                     .child(div().min_w_0().text_xs().text_color(muted).child(format!("Needs: {needs}")))
+                    .when_some(def_for_each_text(def, step), |card, text| card.child(div().min_w_0().text_xs().text_color(muted).child(text)))
                     .into_any_element()
             })
             .collect();
@@ -876,6 +949,7 @@ impl AppView {
                         Tone::Plain => cx.theme().foreground,
                         tone => Self::card_color(tone, cx),
                     }).child(step_state_line(step, &self.agents, &asking)))
+                    .when_some(step_items_line(run, step), |card, text| card.child(div().min_w_0().text_xs().text_color(muted).child(text)))
                     .child(div().min_w_0().text_xs().text_color(muted).child(step_who(step, &self.agents)))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.pick_step(run_id.clone(), step_id.clone(), cx)))
                     .into_any_element()
@@ -960,6 +1034,39 @@ impl AppView {
                     .into_any_element()
             })
             .collect();
+        let items: Option<Vec<AnyElement>> = step.items.as_ref().map(|items| {
+            items
+                .iter()
+                .map(|item| {
+                    let tag = match item_tone(item.status) {
+                        Tone::Accent => Tag::primary(),
+                        Tone::Warning => Tag::warning(),
+                        Tone::Danger => Tag::danger(),
+                        Tone::Plain | Tone::Muted => Tag::secondary(),
+                    };
+                    let agent = item.agent_id.as_deref().and_then(|id| self.agents.iter().find(|a| a.id == id));
+                    v_flex()
+                        .gap_1()
+                        .p_2()
+                        .rounded_lg()
+                        .bg(fill)
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_start()
+                                .child(div().flex_none().text_xs().text_color(muted).child(item.index.to_string()))
+                                .child(div().flex_1().min_w_0().text_sm().child(item.text.clone()))
+                                .child(tag.small().child(item_status_label(item.status)))
+                                .when_some(agent, |row, a| row.child(div().flex_none().text_xs().text_color(muted).child(a.name.clone()))),
+                        )
+                        .when_some(item_outcome_text(item), |col, text| {
+                            let color = if item.status == WorkflowItemStatus::Failed { danger } else { muted };
+                            col.child(div().min_w_0().pl_4().text_xs().text_color(color).child(text.to_string()))
+                        })
+                        .into_any_element()
+                })
+                .collect()
+        });
         let no_agents = if step.kind == StepKind::Gate { "None. A gate starts no agent." } else { "None yet" };
         let gate_waiting = step.status == StepStatus::Gate && run.status == RunStatus::Running;
 
@@ -1008,6 +1115,13 @@ impl AppView {
                     h_flex().flex_wrap().gap_x_3().children(agents).into_any_element()
                 }),
             )
+            .when_some(items, |col, items| {
+                col.child(v_flex().gap_1().child(heading("Items")).child(if items.is_empty() {
+                    div().text_sm().text_color(muted).child("No items").into_any_element()
+                } else {
+                    v_flex().gap_1().children(items).into_any_element()
+                }))
+            })
             .when_some(step.note.clone(), |col, note| col.child(v_flex().gap_1().child(heading("Note")).child(div().text_sm().child(note))))
             .when_some(step.result.clone(), |col, result| {
                 col.child(
@@ -1096,13 +1210,14 @@ impl AppView {
 mod tests {
     // Not `super::*`: that would bring GPUI's `test` macro in and shadow the built-in attribute.
     use super::{
-        agent_workflow_line, card_look, running_state, step_look, RunningState, changes_newest_first, duration_text, gate_title, gates_waiting, groups, library_line, needs_text, picked_step,
+        agent_workflow_line, card_look, def_for_each_text, item_outcome_text, item_status_label, item_tone, items_done, step_items_line, running_state, step_look, RunningState, changes_newest_first, duration_text, gate_title, gates_waiting, groups, library_line, needs_text, picked_step,
         recent_line, role_text, run_time_line, running_line, runs_in_text, selected_pick, step_state_line, step_who, upsert_run, waiting_gates, Pick,
         ErrorKey, State, Tone, list_is_stacked, stacked_list_max_height,
     };
     use crate::resume_time::parse_iso;
     use metal_protocol::{
-        AgentInfo, AgentStatus, RunChange, RunStatus, StartedBy, StepKind, StepRun, StepStatus, WorkflowDef, WorkflowRun, WorkflowSource,
+        AgentInfo, AgentStatus, RunChange, RunStatus, StartedBy, StepKind, StepRun, StepStatus, WorkflowDef, WorkflowItem, WorkflowItemStatus,
+        WorkflowRun, WorkflowSource,
     };
 
     /// 2026-12-07T15:00:00+01:00
@@ -1123,6 +1238,8 @@ mod tests {
             prompt: "Do it.".into(),
             needs: vec![],
             in_worktree_of: None,
+            for_each: None,
+            items: None,
             status,
             agent_ids: vec![],
             started_at: None,
@@ -1159,6 +1276,7 @@ mod tests {
                 prompt: String::new(),
                 needs: vec![],
                 in_worktree_of: None,
+                for_each: None,
             })
             .collect();
         WorkflowDef { name: name.into(), source, description: String::new(), steps, error: error.map(str::to_string) }
@@ -1183,6 +1301,7 @@ mod tests {
             branch: None,
             workflow_run: None,
             workflow_step: None,
+            workflow_item: None,
         }
     }
 
@@ -1432,6 +1551,123 @@ mod tests {
         assert_eq!(agent_workflow_line(&a, &runs).as_deref(), Some("Workflow: feature-build \u{b7} run 7 \u{b7} step Build"));
         a.workflow_run = Some("gone".into());
         assert_eq!(agent_workflow_line(&a, &runs), None);
+    }
+
+    fn item(index: u32, status: WorkflowItemStatus) -> WorkflowItem {
+        WorkflowItem { index, text: format!("file{index}.py"), status, agent_id: None, result: None, note: None }
+    }
+
+    /// Find (done) then Fix, which runs once per item of Find.
+    fn for_each_run(items: Option<Vec<WorkflowItem>>) -> WorkflowRun {
+        let mut find = step("find", StepKind::Agent, StepStatus::Done);
+        find.title = "Find files".into();
+        let mut fix = step("fix", StepKind::Agent, StepStatus::Running);
+        fix.for_each = Some("find".into());
+        fix.items = items;
+        run("w2", 2, RunStatus::Running, "14:00", vec![find, fix])
+    }
+
+    #[test]
+    fn a_for_each_step_says_where_its_items_come_from() {
+        let mut d = def("fix-each", WorkflowSource::Project, 2, None);
+        d.steps[0].title = "Find files".into();
+        d.steps[1].for_each = Some("s0".into());
+        assert_eq!(def_for_each_text(&d, &d.steps[0]), None);
+        assert_eq!(def_for_each_text(&d, &d.steps[1]).as_deref(), Some("For each item from Find files"));
+        // A source that is not in the file shows its id.
+        d.steps[1].for_each = Some("gone".into());
+        assert_eq!(def_for_each_text(&d, &d.steps[1]).as_deref(), Some("For each item from gone"));
+    }
+
+    #[test]
+    fn a_for_each_card_counts_its_items() {
+        // Before it has items: where they come from.
+        let r = for_each_run(None);
+        assert_eq!(step_items_line(&r, &r.steps[0]), None);
+        assert_eq!(step_items_line(&r, &r.steps[1]).as_deref(), Some("For each item from Find files"));
+        assert_eq!(items_done(&r.steps[1]), None);
+        // With items: how many are done.
+        let r = for_each_run(Some(vec![
+            item(1, WorkflowItemStatus::Done),
+            item(2, WorkflowItemStatus::Running),
+            item(3, WorkflowItemStatus::Failed),
+            item(4, WorkflowItemStatus::Done),
+        ]));
+        assert_eq!(items_done(&r.steps[1]), Some((2, 4)));
+        assert_eq!(step_items_line(&r, &r.steps[1]).as_deref(), Some("2 of 4 items done"));
+        // No items at all.
+        let r = for_each_run(Some(vec![]));
+        assert_eq!(step_items_line(&r, &r.steps[1]).as_deref(), Some("No items"));
+    }
+
+    #[test]
+    fn an_item_tag_looks_like_the_step_in_that_state() {
+        assert_eq!(item_tone(WorkflowItemStatus::Running), Tone::Accent);
+        assert_eq!(item_tone(WorkflowItemStatus::Failed), Tone::Danger);
+        for status in [WorkflowItemStatus::Pending, WorkflowItemStatus::Done, WorkflowItemStatus::Stopped] {
+            assert_eq!(item_tone(status), Tone::Muted);
+        }
+        assert_eq!(item_status_label(WorkflowItemStatus::Pending), "Pending");
+        assert_eq!(item_status_label(WorkflowItemStatus::Stopped), "Stopped");
+    }
+
+    #[test]
+    fn an_item_shows_its_result_or_its_note_when_it_failed() {
+        let mut i = item(1, WorkflowItemStatus::Done);
+        assert_eq!(item_outcome_text(&i), None);
+        i.result = Some("Removed two unused imports.".into());
+        assert_eq!(item_outcome_text(&i), Some("Removed two unused imports."));
+        let mut failed = item(2, WorkflowItemStatus::Failed);
+        failed.note = Some("Developer #3 failed".into());
+        failed.result = Some("partial".into());
+        assert_eq!(item_outcome_text(&failed), Some("Developer #3 failed"));
+        failed.note = Some("  ".into());
+        assert_eq!(item_outcome_text(&failed), Some("partial"));
+        let mut running = item(3, WorkflowItemStatus::Running);
+        running.note = Some("note".into());
+        assert_eq!(item_outcome_text(&running), Some("note"));
+    }
+
+    #[test]
+    fn a_running_for_each_step_follows_all_its_item_agents() {
+        let with = |status: AgentStatus, id: &str| {
+            let mut a = agent(id, id);
+            a.status = status;
+            a
+        };
+        let mut r = for_each_run(Some(vec![
+            item(1, WorkflowItemStatus::Running),
+            item(2, WorkflowItemStatus::Running),
+            item(3, WorkflowItemStatus::Running),
+        ]));
+        r.steps[1].agent_ids = vec!["a3".into(), "a4".into(), "a5".into()];
+        let agents = vec![with(AgentStatus::Running, "a3"), with(AgentStatus::Queued, "a4"), with(AgentStatus::Running, "a5")];
+        assert_eq!(running_state(&r.steps[1], &agents, &[]), RunningState::Queued);
+        let agents = vec![with(AgentStatus::Running, "a3"), with(AgentStatus::Queued, "a4"), with(AgentStatus::NeedsApproval, "a5")];
+        assert_eq!(step_state_line(&r.steps[1], &agents, &[]), "Needs you");
+        assert_eq!(running_state(&r.steps[1], &agents, &["a4"]), RunningState::NeedsYou);
+    }
+
+    #[test]
+    fn an_item_agent_says_which_item_it_works_on() {
+        let mut r = for_each_run(Some(vec![item(1, WorkflowItemStatus::Running), item(2, WorkflowItemStatus::Running), item(3, WorkflowItemStatus::Pending)]));
+        r.steps[1].title = "Fix one file".into();
+        let mut a = agent("a4", "Developer #2");
+        a.workflow_run = Some("w2".into());
+        a.workflow_step = Some("fix".into());
+        a.workflow_item = Some(2);
+        let runs = vec![r];
+        assert_eq!(
+            agent_workflow_line(&a, &runs).as_deref(),
+            Some("Workflow: feature-build \u{b7} run 2 \u{b7} step Fix one file \u{b7} item 2 of 3")
+        );
+        // Items not known: no "of".
+        let mut r = runs[0].clone();
+        r.steps[1].items = None;
+        assert_eq!(
+            agent_workflow_line(&a, &[r]).as_deref(),
+            Some("Workflow: feature-build \u{b7} run 2 \u{b7} step Fix one file \u{b7} item 2")
+        );
     }
 
     fn state_with_errors() -> State {

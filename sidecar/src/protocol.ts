@@ -37,6 +37,8 @@ export const AgentInfo = z.object({
   /** The workflow run (for example "w1") and step id the agent was started for; null otherwise. Always sent; optional when parsing. */
   workflowRun: z.string().nullable().optional(),
   workflowStep: z.string().nullable().optional(),
+  /** The item (counting from 1) of a for_each step that the agent was started for; null otherwise. Always sent; optional when parsing. */
+  workflowItem: z.number().int().nullable().optional(),
 });
 export type AgentInfo = z.infer<typeof AgentInfo>;
 
@@ -347,6 +349,8 @@ export const WorkflowStepDef = z.object({
   needs: z.array(z.string()),
   /** Step whose agent's worktree this step's agent works in; null when none. */
   inWorktreeOf: z.string().nullable(),
+  /** Id of the step whose reported items this step runs once for; null when none. Always sent; optional when parsing. */
+  forEach: z.string().nullable().optional(),
 });
 export type WorkflowStepDef = z.infer<typeof WorkflowStepDef>;
 
@@ -367,7 +371,26 @@ export type WorkflowStepStatus = z.infer<typeof WorkflowStepStatus>;
 export const WorkflowRunStatus = z.enum(["running", "done", "failed", "stopped"]);
 export type WorkflowRunStatus = z.infer<typeof WorkflowRunStatus>;
 
+/** pending: its agent is not made yet. running: its agent exists (it may still be queued). */
+export const WorkflowItemStatus = z.enum(["pending", "running", "done", "failed", "stopped"]);
+export type WorkflowItemStatus = z.infer<typeof WorkflowItemStatus>;
+
+/** One item of a for_each step, with the agent that handles it. */
+export const WorkflowItem = z.object({
+  /** Counts from 1. */
+  index: z.number().int(),
+  text: z.string(),
+  status: WorkflowItemStatus,
+  agentId: z.string().nullable(),
+  /** What the item's agent reported, cut to 2000 characters. */
+  result: z.string().nullable(),
+  note: z.string().nullable(),
+});
+export type WorkflowItem = z.infer<typeof WorkflowItem>;
+
 export const WorkflowRunStep = WorkflowStepDef.extend({
+  /** The items of a for_each step once it has started; null for any other step and for one that was skipped. Always sent; optional when parsing. */
+  items: z.array(WorkflowItem).nullable().optional(),
   status: WorkflowStepStatus,
   /** Agents started for the step (ids of the sidecar process that ran it). */
   agentIds: z.array(z.string()),

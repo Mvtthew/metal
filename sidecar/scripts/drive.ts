@@ -62,6 +62,7 @@ let lastArtifacts = "";
 let mcpChecking = false;
 const printedChanges = new Set<string>();
 const answeredGates = new Set<string>();
+const printedItems = new Map<string, string>();
 let finish!: () => void;
 const finished = new Promise<void>((r) => (finish = r));
 
@@ -185,6 +186,16 @@ function onRun(run: any) {
     if (printedChanges.has(key)) continue;
     printedChanges.add(key);
     console.log(`${stamp()} # ${run.id} ${c.text}`);
+  }
+  // Items of for_each steps: one line per item, printed again when its status changes.
+  for (const step of run.steps) {
+    for (const item of step.items ?? []) {
+      const key = `${run.id}/${step.id}/${item.index}`;
+      if (printedItems.get(key) === item.status) continue;
+      printedItems.set(key, item.status);
+      const text = item.text.replace(/\s+/g, " ");
+      console.log(`${stamp()} # ${run.id} ${step.id} item ${item.index} [${item.status}] ${text.length > 60 ? `${text.slice(0, 59)}…` : text}`);
+    }
   }
   for (const step of run.steps) {
     const key = `${run.id}/${step.id}`;

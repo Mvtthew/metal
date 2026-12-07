@@ -1,0 +1,76 @@
+{
+  "event": "workflow.updated",
+  "run": {
+    "id": "w2",
+    "number": 2,
+    "name": "fix-each",
+    "status": "running",
+    "input": "Fix the lint warnings.",
+    "startedBy": { "agentId": null, "name": "You" },
+    "parentAgentId": "a1",
+    "startedAt": "2026-12-07T15:00:00.000+01:00",
+    "endedAt": null,
+    "note": null,
+    "steps": [
+      {
+        "id": "find",
+        "title": "Find files",
+        "kind": "agent",
+        "role": "explorer",
+        "prompt": "List the files that have lint warnings.",
+        "needs": [],
+        "inWorktreeOf": null,
+        "forEach": null,
+        "items": null,
+        "status": "done",
+        "agentIds": ["a2"],
+        "startedAt": "2026-12-07T15:00:00.000+01:00",
+        "endedAt": "2026-12-07T15:02:00.000+01:00",
+        "result": "Three files have warnings.",
+        "note": null
+      },
+      {
+        "id": "fix",
+        "title": "Fix one file",
+        "kind": "agent",
+        "role": "developer",
+        "prompt": "Fix the lint warnings in the file named as the item.",
+        "needs": ["find"],
+        "inWorktreeOf": null,
+        "forEach": "find",
+        "items": [
+          { "index": 1, "text": "src/cli.py", "status": "done", "agentId": "a3", "result": "Removed two unused imports.", "note": null },
+          { "index": 2, "text": "src/config.py", "status": "running", "agentId": "a4", "result": null, "note": null },
+          { "index": 3, "text": "src/report.py", "status": "failed", "agentId": "a5", "result": null, "note": "Developer #3 failed: the turn ended with an error" }
+        ],
+        "status": "running",
+        "agentIds": ["a3", "a4", "a5"],
+        "startedAt": "2026-12-07T15:02:00.000+01:00",
+        "endedAt": null,
+        "result": null,
+        "note": null
+      },
+      {
+        "id": "review",
+        "title": "Review",
+        "kind": "agent",
+        "role": "reviewer",
+        "prompt": "Review the fixes.",
+        "needs": ["fix"],
+        "inWorktreeOf": null,
+        "forEach": null,
+        "items": null,
+        "status": "pending",
+        "agentIds": [],
+        "startedAt": null,
+        "endedAt": null,
+        "result": null,
+        "note": null
+      }
+    ],
+    "changes": [
+      { "time": "2026-12-07T15:02:00.000+01:00", "text": "Find files reported 3 items" },
+      { "time": "2026-12-07T15:02:00.000+01:00", "text": "Fix one file started for 3 items" }
+    ]
+  }
+}

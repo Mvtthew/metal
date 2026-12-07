@@ -7,6 +7,7 @@ import { clip, isPreApproved, summarizeCall } from "./permissions";
 import type { AgentEvent, AgentInfo, AgentStatus, ArtifactKind, EventKind, NoteScope, TaskStatus } from "./protocol";
 import type { Role } from "./roles";
 import { unavailableNote } from "./mcp";
+import { MAX_ITEM_CHARS, MAX_ITEMS } from "./workflow";
 
 /** Push-style async iterable used as the session's prompt. */
 export class InputQueue implements AsyncIterable<SDKUserMessage> {
@@ -94,6 +95,8 @@ export interface AgentHost {
   workflowStart(agent: AgentSession, name: string, input: string): Waitable;
   workflowStatus(agent: AgentSession, runId: string): string;
   workflowWaitable(agent: AgentSession, runId: string): Waitable;
+  /** The agent of a source step reports its items. Throws an Error whose message is the tool's error text. Returns the line for the tool result. */
+  reportItems(agent: AgentSession, items: string[]): string;
   rateLimit(account: Account, info: unknown): void;
   /** `agent` blocked on or woke up from a child, so the number of agents holding a slot changed. */
   slotsChanged(): void;
@@ -131,6 +134,10 @@ export interface AgentSpec {
   /** The workflow run and step the agent was started for. */
   workflowRun?: string;
   workflowStep?: string;
+  /** The item (from 1) of a for_each step the agent handles. */
+  workflowItem?: number;
+  /** The agent is started for a step whose items other steps use: it gets the report_items tool (see `workflowItems`). */
+  reportsItems?: boolean;
   /** A Master stays open between turns. Other agents finish after their task. */
   persistent: boolean;
   /**
@@ -182,6 +189,8 @@ export class AgentSession {
   /** Lines added to the first message after the MCP notes: role memory, a worktree warning. */
   private startNotes: string[] = [];
   private readonly persistent: boolean;
+  /** Has the report_items tool, which no role lists: the engine gives it to the agent of a source step. */
+  readonly reportsItems: boolean;
   private dormant: boolean;
 
   constructor(
@@ -212,7 +221,9 @@ export class AgentSession {
       branch: spec.branch ?? null,
       workflowRun: spec.workflowRun ?? null,
       workflowStep: spec.workflowStep ?? null,
+      workflowItem: spec.workflowItem ?? null,
     };
+    this.reportsItems = spec.reportsItems === true;
   }
 
   get isOpen(): boolean {
@@ -383,7 +394,7 @@ export class AgentSession {
 
   private buildOptions(): Options {
     const role = this.role;
-    const metalNames = role.metalTools.map((t) => METAL_PREFIX + t);
+    const metalNames = [...role.metalTools, ...(this.reportsItems ? ["report_items"] : [])].map((t) => METAL_PREFIX + t);
     const options: Options = {
       model: this.info.model,
       cwd: this.info.cwd,
@@ -739,6 +750,16 @@ export class AgentSession {
     if (has("task_list")) {
       tools.push(
         tool("task_list", "List the tasks on the board: id, status, owner, title and note.", { status: status.optional() }, (args) => guarded("task_list", () => this.host.taskList(this, args.status)), PARALLEL),
+      );
+    }
+    if (this.reportsItems) {
+      tools.push(
+        tool(
+          "report_items",
+          `Report the items that a later step of this workflow handles one at a time, one agent per item. Give one short string per item (at most ${MAX_ITEMS} items, each at most ${MAX_ITEM_CHARS} characters, no duplicates). An empty list means there is nothing to do. Calling it again replaces the list. Call it before you finish.`,
+          { items: z.array(z.string()).describe("One short string per item") },
+          (args) => guarded("report_items", () => this.host.reportItems(this, args.items)),
+        ),
       );
     }
     if (has("report_result")) {

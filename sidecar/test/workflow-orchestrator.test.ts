@@ -673,3 +673,319 @@ test("a fan-out approval of a parent that is stopped is cancelled, and a questio
   const q = o.snapshot().questions[0]!;
   expect(q.status).toBe("expired");
 });
+
+// ---- for_each ---------------------------------------------------------------
+
+const EACH = `description: One agent per file.
+steps:
+  - {id: find, title: Find files, role: checker, prompt: List the files}
+  - {id: fix, title: Fix one file, role: dev, prompt: Fix the file, for_each: find}
+  - {id: review, title: Review, role: other, prompt: Review the fixes, needs: [fix]}
+`;
+
+/** The session of the agent of one item of a for_each step, once it exists. */
+const itemAgent = (stepId: string, index: number, runId = "w1") =>
+  waitFor(`the agent of ${stepId} item ${index}`, () => {
+    const info = o.snapshot().agents.find((a) => a.workflowRun === runId && a.workflowStep === stepId && a.workflowItem === index);
+    return info ? sessions().get(info.id) : undefined;
+  });
+const items = (id: string, runId = "w1") => step(id, runId).items!.map((i) => [i.index, i.text, i.status]);
+const metalTools = (agent: AgentSession) => ((agent as any).buildOptions().allowedTools as string[]).filter((t) => t.startsWith("mcp__metal__"));
+
+test("a source step reports items and the for_each step starts one agent per item", async () => {
+  projectFile("each", EACH);
+  const master = await open();
+  await o.workflowStartRequest("each", "Fix the lint warnings.");
+  const finder = await agentOf("find");
+  // Only the agent of a source step has report_items, and it needs no approval (it is a metal tool).
+  expect(metalTools(finder)).toContain("mcp__metal__report_items");
+  expect(finder.info.tools).not.toContain("report_items");
+  expect(finder.info.workflowItem).toBeNull();
+  const finderMessage = started1("Checker #1")!.message!;
+  expect(finderMessage).toBe(`List the files\n\n## Input for this run\nFix the lint warnings.\n\n## Items to report\nBefore you finish, call report_items with one short string per item: what a later step (Fix one file) should handle one at a time. Then give your usual result. An empty list means there is nothing to do.`);
+  expect(step("find").items).toBeNull();
+  expect(step("fix")).toMatchObject({ forEach: "find", needs: ["find"], items: null, status: "pending" });
+
+  expect(o.reportItems(finder, ["src/cli.py", " src/config.py ", "src/report.py"])).toBe("Recorded 3 items.");
+  expect(o.reportItems(finder, ["src/cli.py", "src/config.py", "src/report.py"])).toBe("Recorded 3 items."); // a second call replaces the first
+  await end(finder, "done", "Three files have warnings.");
+  expect(step("find")).toMatchObject({ status: "done", result: "Three files have warnings." });
+
+  expect(items("fix")).toEqual([
+    [1, "src/cli.py", "running"],
+    [2, "src/config.py", "running"],
+    [3, "src/report.py", "running"],
+  ]);
+  expect(step("fix")).toMatchObject({ status: "running", note: null });
+  const agents = [await itemAgent("fix", 1), await itemAgent("fix", 2), await itemAgent("fix", 3)];
+  for (const a of agents) {
+    expect(a.info).toMatchObject({ parentId: master.id, depth: 1, workflowRun: "w1", workflowStep: "fix", role: "dev" });
+    expect(metalTools(a)).not.toContain("mcp__metal__report_items");
+  }
+  expect(step("fix").items!.map((i) => i.agentId)).toEqual(agents.map((a) => a.info.id));
+  expect(step("fix").agentIds).toEqual(agents.map((a) => a.info.id));
+  await waitFor("the three item agents to start", () => started.filter((s) => s.agent.startsWith("Dev")).length === 3);
+  expect(started.filter((s) => s.agent.startsWith("Dev")).map((s) => s.text).sort()).toEqual([
+    "Fix the file\n\n## Item 1 of 3\nsrc/cli.py\n\n## Input for this run\nFix the lint warnings.\n\n## Results of the steps before this one\n### Find files\nThree files have warnings.",
+    "Fix the file\n\n## Item 2 of 3\nsrc/config.py\n\n## Input for this run\nFix the lint warnings.\n\n## Results of the steps before this one\n### Find files\nThree files have warnings.",
+    "Fix the file\n\n## Item 3 of 3\nsrc/report.py\n\n## Input for this run\nFix the lint warnings.\n\n## Results of the steps before this one\n### Find files\nThree files have warnings.",
+  ]);
+  expect(run().changes.map((c) => c.text)).toContain("Find files reported 3 items");
+  expect(run().changes.map((c) => c.text)).toContain("Fix one file started for 3 items");
+  expect(step("review").status).toBe("pending");
+
+  await end(agents[1]!, "done", "fixed config");
+  expect(items("fix").map((i) => i[2])).toEqual(["running", "done", "running"]);
+  expect(step("fix").items![1]).toMatchObject({ result: "fixed config", note: null });
+  expect(step("fix").status).toBe("running");
+  await end(agents[0]!, "done", "fixed cli");
+  await end(agents[2]!, "done", "fixed report");
+  expect(step("fix")).toMatchObject({ status: "done", note: null });
+  expect(step("fix").result).toBe("### Item 1: src/cli.py\nfixed cli\n\n### Item 2: src/config.py\nfixed config\n\n### Item 3: src/report.py\nfixed report");
+
+  // The next step gets the joined result.
+  const reviewer = await agentOf("review");
+  expect(started1("Other #1")!.message).toBe(`Review the fixes\n\n## Input for this run\nFix the lint warnings.\n\n## Results of the steps before this one\n### Fix one file\n${step("fix").result}`);
+  await end(reviewer);
+  expect(run().status).toBe("done");
+
+  // Items and their full results are stored with the run.
+  const stored = new Store(project);
+  const row = stored.loadWorkflowRun("w1")!;
+  expect(row.run.steps[1]!.items!.map((i) => i.status)).toEqual(["done", "done", "done"]);
+  expect(row.results["fix#2"]).toBe("fixed config");
+  expect(row.results["fix"]).toBe(step("fix").result!);
+  stored.close();
+});
+
+test("the wire copy of an item's result is cut to 2000 characters, the next step gets it whole", async () => {
+  projectFile("each", EACH);
+  await open();
+  await o.workflowStartRequest("each", "");
+  const finder = await agentOf("find");
+  o.reportItems(finder, ["one"]);
+  await end(finder);
+  const worker = await itemAgent("fix", 1);
+  await end(worker, "done", "x".repeat(5000));
+  expect(step("fix").items![0]!.result).toBe(`${"x".repeat(1999)}…`);
+  expect(step("fix").result!.length).toBe(2000);
+  await agentOf("review");
+  expect(started1("Other #1")!.message).toContain("x".repeat(5000));
+});
+
+test("zero items: the for_each step is done at once with a note and the run goes on", async () => {
+  projectFile("each", EACH);
+  await open();
+  await o.workflowStartRequest("each", "");
+  const finder = await agentOf("find");
+  expect(o.reportItems(finder, [])).toBe("Recorded 0 items.");
+  await end(finder);
+  expect(step("fix")).toMatchObject({ status: "done", note: "No items", items: [], result: "" });
+  expect(step("fix").endedAt).not.toBeNull();
+  expect(o.snapshot().agents.some((a) => a.workflowStep === "fix")).toBe(false);
+  expect(run().changes.map((c) => c.text)).toContain("Find files reported 0 items");
+  const reviewer = await agentOf("review");
+  expect(started1("Other #1")!.message).toContain("### Fix one file\n");
+  await end(reviewer);
+  expect(run()).toMatchObject({ status: "done", note: null });
+
+  // One item says "1 item".
+  await o.workflowStartRequest("each", "");
+  o.reportItems(await agentOf("find", "w2"), ["only"]);
+  await end(await agentOf("find", "w2"));
+  expect(run("w2").changes.map((c) => c.text)).toContain("Find files reported 1 item");
+  expect(run("w2").changes.map((c) => c.text)).toContain("Fix one file started for 1 item");
+});
+
+test("report_items refuses what does not fit and tells what to fix; other agents may not call it", async () => {
+  projectFile("each", EACH);
+  await open();
+  await o.workflowStartRequest("each", "");
+  const finder = await agentOf("find");
+  expect(() => o.reportItems(finder, Array.from({ length: 21 }, (_, i) => `f${i}`))).toThrow("group them into at most 20");
+  expect(() => o.reportItems(finder, ["a", "a"])).toThrow(/same/);
+  expect(() => o.reportItems(finder, ["a", " "])).toThrow(/empty/);
+  expect(() => o.reportItems(finder, ["x".repeat(501)])).toThrow(/at most 500/);
+  expect(run().steps.find((s) => s.id === "find")!.status).toBe("running");
+  // Nothing was recorded: finishing now is a failure.
+  await end(finder, "done", "forgot");
+  expect(step("find")).toMatchObject({ status: "failed" });
+
+  // A step nobody uses for_each on has no such tool; a Master has no run.
+  projectFile("plain", `steps:\n${AGENT("a", "p")}`);
+  await o.workflowStartRequest("plain", "");
+  const plain = await agentOf("a", "w2");
+  expect(metalTools(plain)).not.toContain("mcp__metal__report_items");
+  expect(() => o.reportItems(plain, ["a"])).toThrow(/nothing to report/);
+  expect(() => o.reportItems(sessions().get(o.snapshot().agents[0]!.id)!, ["a"])).toThrow(/nothing to report/);
+});
+
+test("a source agent that never calls report_items fails its step, keeps its result, and skips what needs it", async () => {
+  projectFile("each", EACH);
+  await open();
+  await o.workflowStartRequest("each", "");
+  await end(await agentOf("find"), "done", "Some files.");
+  expect(step("find")).toMatchObject({ status: "failed", note: "Finished without calling report_items", result: "Some files." });
+  expect(step("fix")).toMatchObject({ status: "skipped", note: "Find files failed", items: null });
+  expect(step("review")).toMatchObject({ status: "skipped" });
+  expect(run()).toMatchObject({ status: "failed", note: "Find files failed" });
+  expect(run().changes.map((c) => c.text)).toContain("Find files failed: Finished without calling report_items");
+  expect(o.snapshot().agents.some((a) => a.workflowStep === "fix")).toBe(false);
+});
+
+test("one item failing: the others finish, then the step fails with how many did not", async () => {
+  projectFile("each", EACH);
+  await open();
+  await o.workflowStartRequest("each", "");
+  const finder = await agentOf("find");
+  o.reportItems(finder, ["a.py", "b.py", "c.py"]);
+  await end(finder);
+  const [a, b, c] = [await itemAgent("fix", 1), await itemAgent("fix", 2), await itemAgent("fix", 3)];
+  await end(b, "error", "boom");
+  expect(items("fix").map((i) => i[2])).toEqual(["running", "failed", "running"]);
+  expect(step("fix").items![1]!.note).toBe("Dev #2 failed: ended: error_max_turns");
+  expect(step("fix").status).toBe("running");
+  expect(run().status).toBe("running");
+  await end(a, "done", "ra");
+  expect(step("fix").status).toBe("running");
+  await end(c, "done", "rc");
+  expect(step("fix")).toMatchObject({ status: "failed", note: "1 of 3 items failed" });
+  expect(step("fix").result).toBe("### Item 1: a.py\nra\n\n### Item 3: c.py\nrc");
+  expect(step("review")).toMatchObject({ status: "skipped", note: "Fix one file failed" });
+  expect(run()).toMatchObject({ status: "failed", note: "Fix one file failed" });
+  expect(run().changes.map((c) => c.text)).toContain("Fix one file failed: 1 of 3 items failed");
+});
+
+test("an item whose agent was stopped by the user counts as not finished", async () => {
+  projectFile("each", EACH);
+  await open();
+  await o.workflowStartRequest("each", "");
+  const finder = await agentOf("find");
+  o.reportItems(finder, ["a.py", "b.py"]);
+  await end(finder);
+  const [a, b] = [await itemAgent("fix", 1), await itemAgent("fix", 2)];
+  o.stop(b.info.id);
+  await Bun.sleep(5);
+  expect(step("fix").items![1]).toMatchObject({ status: "stopped", note: "Dev #2 was stopped (stopped by the user)" });
+  expect(run().status).toBe("running");
+  await end(a);
+  expect(step("fix")).toMatchObject({ status: "failed", note: "1 of 2 items did not finish" });
+});
+
+test("an item whose agent cannot be started fails with the reason; the others go on", async () => {
+  projectFile("each", EACH);
+  await open();
+  o.limits.maxDepth = 1; // the Master is at depth 0, so a step agent at depth 1 is the deepest
+  await o.workflowStartRequest("each", "");
+  const finder = await agentOf("find");
+  o.reportItems(finder, ["a.py", "b.py"]);
+  o.limits.maxDepth = 0;
+  await end(finder);
+  await waitFor("the step to end", () => step("fix").status === "failed");
+  expect(items("fix").map((i) => i[2])).toEqual(["failed", "failed"]);
+  expect(step("fix").items![0]!.note).toBe("spawn depth limit of 0 reached");
+  expect(step("fix").note).toBe("2 of 2 items failed");
+});
+
+test("stopping the run while items run: running and pending items become stopped, their agents are stopped", async () => {
+  projectFile("each", EACH);
+  await open();
+  o.limits.maxConcurrent = 1; // item agents queue behind the cap
+  await o.workflowStartRequest("each", "");
+  const finder = await agentOf("find");
+  o.reportItems(finder, ["a.py", "b.py", "c.py"]);
+  await end(finder);
+  const [a, b, c] = [await itemAgent("fix", 1), await itemAgent("fix", 2), await itemAgent("fix", 3)];
+  await end(a, "done", "ra");
+  o.workflowStopRequest("w1");
+  expect(b.info.status).toBe("stopped");
+  expect(c.info.status).toBe("stopped");
+  expect(run()).toMatchObject({ status: "stopped", note: "Stopped by you" });
+  expect(step("fix")).toMatchObject({ status: "stopped" });
+  expect(items("fix").map((i) => i[2])).toEqual(["done", "stopped", "stopped"]);
+  expect(step("fix").items![1]!.note).toBeNull();
+  expect(step("review").status).toBe("stopped");
+  await Bun.sleep(5);
+  expect(items("fix").map((i) => i[2])).toEqual(["done", "stopped", "stopped"]); // the agents' ends change nothing
+  expect(run().status).toBe("stopped");
+});
+
+test("closing the parent while items run stops the run and its items", async () => {
+  projectFile("each", EACH);
+  const master = await open();
+  await o.workflowStartRequest("each", "");
+  const finder = await agentOf("find");
+  o.reportItems(finder, ["a.py", "b.py"]);
+  await end(finder);
+  const [a, b] = [await itemAgent("fix", 1), await itemAgent("fix", 2)];
+  o.stop(master.id);
+  expect(a.info.status).toBe("stopped");
+  expect(b.info.status).toBe("stopped");
+  expect(run()).toMatchObject({ status: "stopped", note: "Master closed" });
+  expect(items("fix").map((i) => i[2])).toEqual(["stopped", "stopped"]);
+});
+
+test("a run left running at open: items that were running or pending become stopped", async () => {
+  const stored = new Store(project);
+  const base = { kind: "agent", role: "dev", prompt: "p", inWorktreeOf: null, agentIds: [], endedAt: null, result: null, note: null };
+  stored.saveWorkflowRun(
+    {
+      id: "w1",
+      number: 1,
+      name: "old",
+      status: "running",
+      input: "",
+      startedBy: { agentId: null, name: "You" },
+      parentAgentId: "a1",
+      startedAt: "t",
+      endedAt: null,
+      note: null,
+      steps: [
+        { ...base, id: "find", title: "Find", needs: [], forEach: null, items: null, status: "done", startedAt: "t" },
+        {
+          ...base,
+          id: "fix",
+          title: "Fix",
+          needs: ["find"],
+          forEach: "find",
+          status: "running",
+          startedAt: "t",
+          items: [
+            { index: 1, text: "a", status: "done", agentId: "a2", result: "ok", note: null },
+            { index: 2, text: "b", status: "running", agentId: "a3", result: null, note: null },
+            { index: 3, text: "c", status: "pending", agentId: null, result: null, note: null },
+          ],
+        },
+      ],
+      changes: [],
+    } as any,
+    { "fix#1": "ok" },
+  );
+  stored.close();
+  const snap = o.openProject(project);
+  expect(snap.workflowRuns[0]).toMatchObject({ status: "stopped", note: "Interrupted: Metal was closed" });
+  expect(snap.workflowRuns[0]!.steps[1]!.items!.map((i) => i.status)).toEqual(["done", "stopped", "stopped"]);
+  expect(snap.workflowRuns[0]!.steps[1]!.status).toBe("stopped");
+});
+
+test("a status text shows K of N items done; a workflow can have two for_each steps on one source", async () => {
+  projectFile(
+    "two",
+    `steps:
+  - {id: find, title: Find, role: checker, prompt: List}
+  - {id: fix, title: Fix, role: dev, prompt: Fix, for_each: find}
+  - {id: doc, title: Doc, role: other, prompt: Document, for_each: find}
+`,
+  );
+  await open();
+  await o.workflowStartRequest("two", "");
+  const finder = await agentOf("find");
+  expect(started1("Checker #1")!.message).toContain("(Fix, Doc)");
+  o.reportItems(finder, ["a", "b"]);
+  await end(finder);
+  await end(await itemAgent("fix", 1), "done", "x");
+  const text = o.workflowStatus(sessions().values().next().value!, "w1");
+  expect(text).toContain("- Fix (fix, dev): running, 1 of 2 items done");
+  expect(text).toContain("- Doc (doc, other): running, 0 of 2 items done");
+  expect(step("doc").items).toHaveLength(2); // both start from the same report
+});
