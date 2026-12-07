@@ -602,6 +602,8 @@ pub enum StepKind {
     Agent,
     /// The step waits for the user to approve or reject.
     Gate,
+    /// The step runs another workflow of the library as a child run.
+    Workflow,
 }
 
 /// One step as the workflow file defines it.
@@ -611,7 +613,7 @@ pub struct StepDef {
     pub id: String,
     pub title: String,
     pub kind: StepKind,
-    /// The role of an agent step; `None` for a gate.
+    /// The role of an agent step; `None` for a gate or a workflow step.
     pub role: Option<String>,
     pub prompt: String,
     /// Ids of the steps that must be done first.
@@ -621,6 +623,9 @@ pub struct StepDef {
     /// Id of the step whose reported items this step runs once for; absent from older sidecars.
     #[serde(default)]
     pub for_each: Option<String>,
+    /// Name of the library workflow a workflow step runs; absent from older sidecars.
+    #[serde(default)]
+    pub workflow: Option<String>,
 }
 
 /// That an agent wrote or changed a workflow file and the user has not accepted it yet.
@@ -681,6 +686,9 @@ pub struct WorkflowItem {
     pub text: String,
     pub status: WorkflowItemStatus,
     pub agent_id: Option<String>,
+    /// The child run that works on the item, for a workflow step; absent from older sidecars.
+    #[serde(default)]
+    pub run_id: Option<String>,
     pub result: Option<String>,
     pub note: Option<String>,
 }
@@ -701,6 +709,12 @@ pub struct StepRun {
     /// The items of a `for_each` step once it runs; `None` before that and for other steps.
     #[serde(default)]
     pub items: Option<Vec<WorkflowItem>>,
+    /// Name of the library workflow a workflow step runs.
+    #[serde(default)]
+    pub workflow: Option<String>,
+    /// The child runs of a workflow step (one per item for `for_each`); empty for other steps.
+    #[serde(default)]
+    pub child_run_ids: Vec<String>,
     pub status: StepStatus,
     pub agent_ids: Vec<String>,
     pub started_at: Option<String>,
@@ -748,6 +762,14 @@ pub struct WorkflowRun {
     pub input: String,
     pub started_by: StartedBy,
     pub parent_agent_id: Option<String>,
+    /// The run whose workflow step started this run; absent from older sidecars.
+    #[serde(default)]
+    pub parent_run_id: Option<String>,
+    #[serde(default)]
+    pub parent_step_id: Option<String>,
+    /// The item of the parent's `for_each` step this run works on (counts from 1).
+    #[serde(default)]
+    pub parent_item: Option<u32>,
     pub started_at: String,
     pub ended_at: Option<String>,
     pub note: Option<String>,
@@ -779,6 +801,9 @@ pub struct EditStep {
     pub needs: Vec<String>,
     pub in_worktree_of: Option<String>,
     pub for_each: Option<String>,
+    /// The library workflow of a workflow step. Always sent; missing counts as none.
+    #[serde(default)]
+    pub workflow: Option<String>,
 }
 
 /// One change to the steps of a running run that have not started.
@@ -787,7 +812,7 @@ pub struct EditStep {
 pub enum WorkflowEdit {
     /// A new step at the end.
     Add { step: EditStep },
-    /// Replaces title, role, prompt, needs, worktree and `for_each`; the kind stays.
+    /// Replaces title, role, prompt, needs, worktree, `for_each` and workflow; the kind stays.
     Update {
         #[serde(rename = "stepId")]
         step_id: String,
@@ -1095,8 +1120,10 @@ mod tests {
             if !name.starts_with("request.") {
                 continue;
             }
-            let expected: serde_json::Value = serde_json::from_str(&text).unwrap();
+            let mut expected: serde_json::Value = serde_json::from_str(&text).unwrap();
             let request: Request = serde_json::from_value(expected.clone()).unwrap();
+            // Older fixtures omit keys the app always sends (as null).
+            with_for_each_keys(&mut expected);
             let actual: serde_json::Value =
                 serde_json::from_str(&request_line(request.id, request.command)).unwrap();
             assert_eq!(actual, expected, "{name}");
@@ -1480,7 +1507,7 @@ mod tests {
         );
     }
 
-    /// Older fixtures omit the `for_each`, `review` and `paused` keys; the sidecar always sends them, so
+    /// Older fixtures omit the `for_each`, `review`, `paused`, workflow and parent keys; the sidecar always sends them, so
     /// serialising adds them as null. Fills them into the expected JSON where they are missing.
     fn with_for_each_keys(value: &mut serde_json::Value) {
         match value {
@@ -1490,13 +1517,21 @@ mod tests {
                 }
                 if map.contains_key("startedBy") {
                     map.entry("paused").or_insert(serde_json::Value::Bool(false));
+                    for key in ["parentRunId", "parentStepId", "parentItem"] {
+                        map.entry(key).or_insert(serde_json::Value::Null);
+                    }
                 }
                 if map.contains_key("inWorktreeOf") {
                     map.entry("forEach").or_insert(serde_json::Value::Null);
+                    map.entry("workflow").or_insert(serde_json::Value::Null);
                     if map.contains_key("agentIds") {
                         map.entry("items").or_insert(serde_json::Value::Null);
                         map.entry("paused").or_insert(serde_json::Value::Bool(false));
+                        map.entry("childRunIds").or_insert(serde_json::json!([]));
                     }
+                }
+                if map.contains_key("index") && map.contains_key("agentId") {
+                    map.entry("runId").or_insert(serde_json::Value::Null);
                 }
                 map.values_mut().for_each(with_for_each_keys);
             }
@@ -1576,6 +1611,51 @@ mod tests {
     }
 
     #[test]
+    fn sub_workflow_runs_decode_and_round_trip() {
+        let load = |name: &str| {
+            let Ok(Incoming::Event(Event::WorkflowUpdated { run })) = parse_line(&by_name(name)) else { panic!("not workflow.updated") };
+            run
+        };
+        let parent = load("event.workflow_updated.sub_parent.json");
+        assert_eq!((parent.parent_run_id.clone(), parent.parent_step_id.clone(), parent.parent_item), (None, None, None));
+        let fix = &parent.steps[1];
+        assert_eq!((fix.kind, fix.workflow.as_deref(), fix.for_each.as_deref()), (StepKind::Workflow, Some("fix-one"), Some("find")));
+        assert_eq!((fix.child_run_ids.as_slice(), fix.agent_ids.is_empty()), (["w4".to_string(), "w5".to_string()].as_slice(), true));
+        let items = fix.items.as_ref().unwrap();
+        assert_eq!((items[0].run_id.as_deref(), items[0].agent_id.as_deref()), (Some("w4"), None));
+        assert_eq!(items[1].status, WorkflowItemStatus::Running);
+        assert!(parent.steps[2].child_run_ids.is_empty() && parent.steps[2].items.is_none());
+        let child = load("event.workflow_updated.sub_child.json");
+        assert_eq!(
+            (child.parent_run_id.as_deref(), child.parent_step_id.as_deref(), child.parent_item, child.parent_agent_id.as_deref()),
+            (Some("w3"), Some("fix"), Some(2), Some("a1"))
+        );
+        assert_eq!((child.steps[0].kind, child.steps[0].workflow.clone()), (StepKind::Agent, None));
+        for name in ["event.workflow_updated.sub_parent.json", "event.workflow_updated.sub_child.json"] {
+            let expected: serde_json::Value = serde_json::from_str(&by_name(name)).unwrap();
+            let event: Event = serde_json::from_value(expected.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&event).unwrap(), expected, "{name}");
+        }
+        // Older runs have none of the new keys: they default to none, and to no child runs.
+        let old = load("event.workflow_updated.json");
+        assert!(old.parent_run_id.is_none() && old.parent_step_id.is_none() && old.parent_item.is_none());
+        assert!(old.steps.iter().all(|s| s.workflow.is_none() && s.child_run_ids.is_empty()));
+        let Ok(Incoming::Event(Event::WorkflowsUpdated { workflows })) = parse_line(&by_name("event.workflows_updated.json")) else {
+            panic!("not workflows.updated");
+        };
+        assert!(workflows.iter().flat_map(|w| &w.steps).all(|s| s.workflow.is_none()));
+        let def: StepDef = serde_json::from_value(serde_json::json!({
+            "id": "fix", "title": "Fix", "kind": "workflow", "role": null, "prompt": "", "needs": [],
+            "inWorktreeOf": null, "forEach": null, "workflow": "fix-one"
+        }))
+        .unwrap();
+        assert_eq!((def.kind, def.workflow.as_deref()), (StepKind::Workflow, Some("fix-one")));
+        let older = load("event.workflow_updated.for_each.json");
+        let items = older.steps[1].items.as_ref().unwrap();
+        assert!(items.iter().all(|i| i.run_id.is_none()));
+    }
+
+    #[test]
     fn workflow_review_decodes_and_round_trips() {
         let name = "event.workflows_updated.review.json";
         let Ok(Incoming::Event(Event::WorkflowsUpdated { workflows })) = parse_line(&by_name(name)) else {
@@ -1586,7 +1666,8 @@ mod tests {
         assert_eq!(new.time, "2026-12-07T16:10:00.000+01:00");
         assert!(!workflows[1].review.as_ref().unwrap().is_new);
         assert!(workflows[2].review.is_none());
-        let expected: serde_json::Value = serde_json::from_str(&by_name(name)).unwrap();
+        let mut expected: serde_json::Value = serde_json::from_str(&by_name(name)).unwrap();
+        with_for_each_keys(&mut expected);
         let event: Event = serde_json::from_value(expected.clone()).unwrap();
         assert_eq!(serde_json::to_value(&event).unwrap(), expected, "{name}");
         // The older fixture has no `review` key and still parses, with none set.
@@ -1612,6 +1693,7 @@ mod tests {
             needs: vec!["build".into()],
             in_worktree_of: Some("build".into()),
             for_each: None,
+            workflow: None,
         };
         let cases = [
             (
@@ -1632,8 +1714,19 @@ mod tests {
             let expected = serde_json::from_str::<serde_json::Value>(&by_name(name)).unwrap();
             let Request { id, command } = serde_json::from_str(&by_name(name)).unwrap();
             assert_eq!(command, Command::WorkflowEdit { run_id: "w1".into(), edit }, "{name}");
+            // The fixtures predate the `workflow` key; the app always sends it, as null when unset.
+            let mut expected = expected;
+            with_for_each_keys(&mut expected);
             assert_eq!(serde_json::to_value(&Request { id, command }).unwrap(), expected, "{name}");
         }
+        // A workflow step carries its workflow name.
+        let edit = serde_json::json!({"op": "add", "step": {
+            "id": null, "title": "Fix", "kind": "workflow", "role": null, "prompt": "", "needs": [],
+            "inWorktreeOf": null, "forEach": null, "workflow": "fix-one"
+        }});
+        let WorkflowEdit::Add { step } = serde_json::from_value(edit.clone()).unwrap() else { panic!("not add") };
+        assert_eq!((step.kind, step.workflow.as_deref()), (StepKind::Workflow, Some("fix-one")));
+        assert_eq!(serde_json::to_value(WorkflowEdit::Add { step }).unwrap(), edit);
         let edited: WorkflowEdited = serde_json::from_str(r#"{"stepId":"review"}"#).unwrap();
         assert_eq!(edited.step_id, "review");
     }

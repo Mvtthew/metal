@@ -1,0 +1,118 @@
+{
+  "event": "workflow.updated",
+  "run": {
+    "id": "w3",
+    "number": 3,
+    "name": "fix-all",
+    "status": "running",
+    "paused": false,
+    "input": "Fix the lint warnings.",
+    "startedBy": {
+      "agentId": null,
+      "name": "You"
+    },
+    "parentAgentId": "a1",
+    "parentRunId": null,
+    "parentStepId": null,
+    "parentItem": null,
+    "startedAt": "2026-12-07T16:00:00.000+01:00",
+    "endedAt": null,
+    "note": null,
+    "steps": [
+      {
+        "id": "find",
+        "title": "Find files",
+        "kind": "agent",
+        "role": "explorer",
+        "prompt": "List the files that have lint warnings.",
+        "needs": [],
+        "inWorktreeOf": null,
+        "forEach": null,
+        "workflow": null,
+        "items": null,
+        "childRunIds": [],
+        "paused": false,
+        "status": "done",
+        "agentIds": [
+          "a2"
+        ],
+        "startedAt": "2026-12-07T16:00:00.000+01:00",
+        "endedAt": "2026-12-07T16:01:00.000+01:00",
+        "result": "Two files.",
+        "note": null
+      },
+      {
+        "id": "fix",
+        "title": "Fix and test one file",
+        "kind": "workflow",
+        "role": null,
+        "prompt": "Handle the file named as the item.",
+        "needs": [
+          "find"
+        ],
+        "inWorktreeOf": null,
+        "forEach": "find",
+        "workflow": "fix-one",
+        "items": [
+          {
+            "index": 1,
+            "text": "src/cli.py",
+            "status": "done",
+            "agentId": null,
+            "runId": "w4",
+            "result": "Fixed and tested.",
+            "note": null
+          },
+          {
+            "index": 2,
+            "text": "src/config.py",
+            "status": "running",
+            "agentId": null,
+            "runId": "w5",
+            "result": null,
+            "note": null
+          }
+        ],
+        "childRunIds": [
+          "w4",
+          "w5"
+        ],
+        "paused": false,
+        "status": "running",
+        "agentIds": [],
+        "startedAt": "2026-12-07T16:01:00.000+01:00",
+        "endedAt": null,
+        "result": null,
+        "note": null
+      },
+      {
+        "id": "docs",
+        "title": "Update docs",
+        "kind": "workflow",
+        "role": null,
+        "prompt": "",
+        "needs": [
+          "fix"
+        ],
+        "inWorktreeOf": null,
+        "forEach": null,
+        "workflow": "docs-refresh",
+        "items": null,
+        "childRunIds": [],
+        "paused": false,
+        "status": "pending",
+        "agentIds": [],
+        "startedAt": null,
+        "endedAt": null,
+        "result": null,
+        "note": null
+      }
+    ],
+    "changes": [
+      {
+        "time": "2026-12-07T16:01:00.000+01:00",
+        "text": "Fix and test one file started for 2 items"
+      }
+    ]
+  }
+}

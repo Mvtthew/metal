@@ -178,10 +178,23 @@ export class Store {
       .run(run.number, run.id, run.status, JSON.stringify(run), JSON.stringify(results));
   }
 
-  /** The newest runs, newest first. */
+  /**
+   * The `limit` newest top-level runs, newest first, each followed by all its child runs (recursively, children in
+   * the order they were made): parents come before their children.
+   */
   loadWorkflowRuns(limit: number): StoredWorkflowRun[] {
-    const rows = this.db.query("SELECT data, results FROM workflow_runs ORDER BY number DESC LIMIT ?").all(limit) as { data: string; results: string }[];
-    return rows.map((r) => ({ run: JSON.parse(r.data), results: JSON.parse(r.results) }));
+    const parse = (r: { data: string; results: string }): StoredWorkflowRun => ({ run: JSON.parse(r.data), results: JSON.parse(r.results) });
+    const tops = this.db
+      .query("SELECT data, results FROM workflow_runs WHERE json_extract(data, '$.parentRunId') IS NULL ORDER BY number DESC LIMIT ?")
+      .all(limit) as { data: string; results: string }[];
+    const children = this.db.query("SELECT data, results FROM workflow_runs WHERE json_extract(data, '$.parentRunId') = ? ORDER BY number");
+    const out: StoredWorkflowRun[] = [];
+    const add = (r: StoredWorkflowRun) => {
+      out.push(r);
+      for (const c of children.all(r.run.id) as { data: string; results: string }[]) add(parse(c));
+    };
+    for (const t of tops) add(parse(t));
+    return out;
   }
 
   loadWorkflowRun(id: string): StoredWorkflowRun | null {

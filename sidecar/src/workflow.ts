@@ -18,7 +18,9 @@ export const MAX_ITEM_CHARS = 500;
 
 const NAME = /^[A-Za-z0-9_-]+$/;
 const TOP_KEYS = ["description", "steps"];
-const STEP_KEYS = ["id", "title", "role", "prompt", "needs", "gate", "in_worktree_of", "for_each"];
+const STEP_KEYS = ["id", "title", "role", "prompt", "needs", "gate", "in_worktree_of", "for_each", "workflow"];
+/** Most levels of child runs below a top-level run; a child that would be deeper is refused when it would start. */
+export const MAX_RUN_DEPTH = 3;
 
 // ---- parsing and validation -------------------------------------------------
 
@@ -46,7 +48,7 @@ export function parseWorkflow(text: string, roles: ReadonlySet<string>): ParsedW
   const steps: WorkflowStepDef[] = [];
   for (const [i, item] of raw.steps.entries()) {
     const at = `steps[${i}]`;
-    if (!isMap(item)) return fail(`${at}: must be a mapping with an id and a role or a gate`);
+    if (!isMap(item)) return fail(`${at}: must be a mapping with an id and a role, a workflow or a gate`);
     for (const key of Object.keys(item)) if (!STEP_KEYS.includes(key)) return fail(`${at}: unknown key "${key}" (allowed: ${STEP_KEYS.join(", ")})`);
     const id = typeof item.id === "number" ? String(item.id) : typeof item.id === "string" ? item.id : ""; // checkSteps says what is wrong with the id
     if (item.title !== undefined && item.title !== null && typeof item.title !== "string") return fail(`${at}.title: must be text`);
@@ -62,15 +64,21 @@ export function parseWorkflow(text: string, roles: ReadonlySet<string>): ParsedW
     const worktreeOf = typeof item.in_worktree_of === "string" ? item.in_worktree_of : null;
     if (item.for_each !== undefined && item.for_each !== null && typeof item.for_each !== "string" && typeof item.for_each !== "number") return fail(`${at}.for_each: must be a step id`);
     const each = item.for_each === undefined || item.for_each === null ? null : String(item.for_each);
+    if (item.workflow !== undefined && item.workflow !== null && typeof item.workflow !== "string") return fail(`${at}.workflow: must be a workflow name`);
+    const child = typeof item.workflow === "string" ? item.workflow.trim() : null;
     if (item.gate !== undefined && item.gate !== null) {
       if (each !== null) return fail(`${at}.for_each: a gate cannot run once per item`);
       if (item.gate !== "approval") return fail(`${at}.gate: only "approval" is known`);
       if (item.role !== undefined && item.role !== null) return fail(`${at}.role: a gate has no role`);
+      if (child !== null) return fail(`${at}.workflow: a gate runs no workflow`);
       if (worktreeOf !== null) return fail(`${at}.in_worktree_of: a gate has no agent`);
-      steps.push({ id, title, kind: "gate", role: null, prompt, needs, inWorktreeOf: null, forEach: null });
+      steps.push({ id, title, kind: "gate", role: null, prompt, needs, inWorktreeOf: null, forEach: null, workflow: null });
+    } else if (child !== null) {
+      if (item.role !== undefined && item.role !== null) return fail(`${at}.role: a step has either a role or a workflow`);
+      steps.push({ id, title, kind: "workflow", role: null, prompt, needs, inWorktreeOf: worktreeOf, forEach: each, workflow: child });
     } else {
       const role = typeof item.role === "string" && item.role.trim() ? item.role.trim() : null;
-      steps.push({ id, title, kind: "agent", role, prompt, needs, inWorktreeOf: worktreeOf, forEach: each });
+      steps.push({ id, title, kind: "agent", role, prompt, needs, inWorktreeOf: worktreeOf, forEach: each, workflow: null });
     }
   }
   const bad = checkSteps(steps, roles, false);
@@ -100,10 +108,17 @@ export function checkSteps(steps: readonly WorkflowStepDef[], roles: ReadonlySet
     seen.add(s.id);
     if (s.kind === "gate") {
       if (s.role !== null) return bad(i, "role", "a gate has no role");
+      if (s.workflow) return bad(i, "workflow", "a gate runs no workflow");
       if (s.inWorktreeOf !== null) return bad(i, "in_worktree_of", "a gate has no agent");
       if (s.forEach) return bad(i, "for_each", "a gate cannot run once per item");
+    } else if (s.kind === "workflow") {
+      if (s.role !== null) return bad(i, "role", "a step has either a role or a workflow");
+      if (!s.workflow) return bad(i, "workflow", "a workflow step needs the name of a workflow");
+      if (!NAME.test(s.workflow)) return bad(i, "workflow", `"${s.workflow}" is not a workflow name`);
+      if (s.inWorktreeOf !== null) return bad(i, "in_worktree_of", "a workflow step has no agent of its own");
     } else {
-      if (!s.role) return bad(i, "role", "an agent step needs a role (or gate: approval)");
+      if (s.workflow) return bad(i, "workflow", "a step has either a role or a workflow");
+      if (!s.role) return bad(i, "role", "an agent step needs a role (or gate: approval, or workflow)");
       if (!roles.has(s.role)) return bad(i, "role", `there is no role "${s.role}"`);
       if (!s.prompt.trim()) return bad(i, "prompt", "an agent step needs a prompt");
     }
@@ -117,6 +132,7 @@ export function checkSteps(steps: readonly WorkflowStepDef[], roles: ReadonlySet
     if (source === s.id) return bad(i, "for_each", `"${s.id}" cannot name itself`);
     const named = byId.get(source);
     if (!named) return bad(i, "for_each", `no step named "${source}"`);
+    if (named.kind === "workflow") return bad(i, "for_each", `${ref(source)} is a workflow step, which reports no items`);
     if (named.kind !== "agent") return bad(i, "for_each", `${ref(source)} is a gate, not an agent step`);
     if (named.forEach) return bad(i, "for_each", `${ref(source)} has for_each itself, so it reports no items`);
     if (s.inWorktreeOf !== null) return bad(i, "for_each", "a for_each step cannot use in_worktree_of");
@@ -135,6 +151,7 @@ export function checkSteps(steps: readonly WorkflowStepDef[], roles: ReadonlySet
     if (target === null) continue;
     const step = byId.get(target);
     if (!step) return bad(i, "in_worktree_of", `no step named "${target}"`);
+    if (step.kind === "workflow") return bad(i, "in_worktree_of", `${ref(target)} is a workflow step, which has no agent of its own`);
     if (step.kind !== "agent") return bad(i, "in_worktree_of", `${ref(target)} is a gate, not an agent step`);
     if (step.forEach) return bad(i, "in_worktree_of", `${ref(target)} is a for_each step, which has one agent per item`);
     if (!ancestors(needsOf, s.id).has(target)) return bad(i, "in_worktree_of", `${byTitle ? "it" : ref(s.id)} does not depend on ${ref(target)} (add it to needs)`);
@@ -199,7 +216,17 @@ const trimmedOrNull = (s: string | null | undefined): string | null => s?.trim()
  * Applies the user's edit to the steps of a run. Pure: the list passed in is not changed; steps the edit does not touch
  * come back as the same objects. `reported` are the ids of the steps whose agents have reported items.
  */
-export function applyEdit(steps: readonly WorkflowRunStep[], edit: WorkflowEdit, ctx: { roles: ReadonlySet<string>; reported: ReadonlySet<string> }): EditResult {
+export function applyEdit(
+  steps: readonly WorkflowRunStep[],
+  edit: WorkflowEdit,
+  ctx: {
+    roles: ReadonlySet<string>;
+    reported: ReadonlySet<string>;
+    /** The names of the valid workflows of the library, and the name of this run's own workflow: a `workflow` step must name another one of them. Not checked when absent. */
+    workflows?: ReadonlySet<string>;
+    own?: string;
+  },
+): EditResult {
   const fail = (error: string): EditResult => ({ ok: false, error });
   const pending = (id: string): WorkflowRunStep | string => {
     const s = steps.find((x) => x.id === id);
@@ -220,17 +247,22 @@ export function applyEdit(steps: readonly WorkflowRunStep[], edit: WorkflowEdit,
       needs: [...new Set(e.needs)],
       inWorktreeOf: trimmedOrNull(e.inWorktreeOf),
       forEach: trimmedOrNull(e.forEach),
+      workflow: trimmedOrNull(e.workflow),
     };
   };
   /** The checks of a workflow file, then the one rule that only a run has. `changed` is the step the edit made or changed. */
   const finish = (next: WorkflowRunStep[], stepId: string, change: string, changed?: WorkflowRunStep): EditResult => {
     const bad = checkSteps(next, ctx.roles, true);
     if (bad) return fail(bad);
+    if (changed?.kind === "workflow" && ctx.workflows) {
+      if (changed.workflow === ctx.own) return fail(`${changed.title}: ${changed.workflow} is this run's own workflow.`);
+      if (!ctx.workflows.has(changed.workflow!)) return fail(`${changed.title}: there is no valid workflow named "${changed.workflow}".`);
+    }
     const source = changed?.forEach ? next.find((s) => s.id === changed.forEach) : undefined;
     if (changed && source && source.status !== "pending" && !ctx.reported.has(source.id)) return fail(`${source.title} has already started without being asked for items.`);
     return { ok: true, steps: next, stepId, change };
   };
-  const blank = (def: WorkflowStepDef): WorkflowRunStep => ({ ...withForEachNeeds([def])[0]!, status: "pending", items: null, agentIds: [], startedAt: null, endedAt: null, result: null, note: null, paused: false });
+  const blank = (def: WorkflowStepDef): WorkflowRunStep => ({ ...withForEachNeeds([def])[0]!, status: "pending", items: null, agentIds: [], childRunIds: [], startedAt: null, endedAt: null, result: null, note: null, paused: false });
 
   switch (edit.op) {
     case "add": {
@@ -244,7 +276,7 @@ export function applyEdit(steps: readonly WorkflowRunStep[], edit: WorkflowEdit,
     case "update": {
       const old = pending(edit.stepId);
       if (typeof old === "string") return fail(old);
-      if (edit.step.kind !== old.kind) return fail(`${old.title} is ${old.kind === "gate" ? "an approval gate" : "an agent step"}; its kind cannot change.`);
+      if (edit.step.kind !== old.kind) return fail(`${old.title} is ${old.kind === "gate" ? "an approval gate" : old.kind === "workflow" ? "a workflow step" : "an agent step"}; its kind cannot change.`);
       const def = fromForm(edit.step, old.id);
       if (typeof def === "string") return fail(def);
       const changed: WorkflowRunStep = { ...old, ...withForEachNeeds([def])[0]! };
@@ -254,7 +286,7 @@ export function applyEdit(steps: readonly WorkflowRunStep[], edit: WorkflowEdit,
       const target = pending(edit.stepId);
       if (typeof target === "string") return fail(target);
       const title = `Approve before ${target.title}`;
-      const gate = blank({ id: slugId(title, taken), title, kind: "gate", role: null, prompt: "", needs: [...target.needs], inWorktreeOf: null, forEach: null });
+      const gate = blank({ id: slugId(title, taken), title, kind: "gate", role: null, prompt: "", needs: [...target.needs], inWorktreeOf: null, forEach: null, workflow: null });
       const held: WorkflowRunStep = { ...target, needs: target.forEach ? [target.forEach, gate.id] : [gate.id] };
       const next = steps.flatMap((s) => (s === target ? [gate, held] : [s]));
       return finish(next, gate.id, `You added an approval gate before ${target.title}`);
@@ -327,6 +359,7 @@ export function workflowFormat(roles: readonly string[]): string {
   return [
     "File format (YAML): `description` (text) and `steps` (1 to 50). Each step has `id` (letters, digits, - and _), optional `title`, and either `role` plus `prompt` (an agent step) or `gate: approval` (waits for the user; `prompt` is then the text shown to them).",
     "Optional per step: `needs` (list of step ids that must be done first; steps with no unmet needs run in parallel), `in_worktree_of` (id of an earlier step whose agent works on its own git branch: this step's agent works in that folder), `for_each` (id of an earlier agent step that reports items: this step then runs once per item, one agent each).",
+    "A step can run another workflow of the library as a child run instead of an agent: `workflow: <name>` in place of `role` (`prompt` is then optional extra input; it may have `needs` and `for_each`, not `in_worktree_of`); the child's results come back as the step's result.",
     "A step's agent gets its prompt, the run's input and the results of the steps it needs. Unknown keys, unknown ids and circular needs are refused.",
     `Roles that exist: ${roles.join(", ") || "none"}.`,
     "Example:",
@@ -387,24 +420,86 @@ export function loadWorkflows(globalDir: string, projectDir: string | null, role
   const byName = new Map<string, Workflow>();
   const layers = [readLayer(globalDir, "global", roles), projectDir ? readLayer(projectWorkflowsDir(projectDir), "project", roles, reviews) : []];
   for (const layer of layers) for (const w of layer) byName.set(w.name, w);
-  return [...byName.values()].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  return checkLibrary([...byName.values()].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)));
+}
+
+/**
+ * The second pass over a loaded library (a file is checked alone, so only now are the names of its workflow steps
+ * known): a workflow that names one that does not exist or is invalid, or that would run itself directly or
+ * through others, is marked invalid with `error`. Pure: the list passed in is not changed.
+ */
+export function checkLibrary(library: readonly Workflow[]): Workflow[] {
+  const list = [...library];
+  const index = (name: string) => list.findIndex((w) => w.name === name);
+  const invalidate = (i: number, error: string) => {
+    list[i] = { ...list[i]!, description: "", steps: [], error };
+  };
+  const stepAt = (w: Workflow, target: string) => w.steps.findIndex((s) => s.kind === "workflow" && s.workflow === target);
+  for (let changed = true; changed; ) {
+    changed = false;
+    // Names of workflows that do not exist or are invalid.
+    const broken: [number, string][] = [];
+    for (const [i, w] of list.entries()) {
+      if (w.error) continue;
+      for (const [k, s] of w.steps.entries()) {
+        if (s.kind !== "workflow") continue;
+        const target = list[index(s.workflow!)];
+        if (!target) broken.push([i, `steps[${k}].workflow: no workflow named "${s.workflow}"`]);
+        else if (target.error) broken.push([i, `steps[${k}].workflow: workflow "${s.workflow}" is not valid`]);
+        else continue;
+        break;
+      }
+    }
+    for (const [i, error] of broken) invalidate(i, error);
+    if (broken.length) {
+      changed = true;
+      continue;
+    }
+    // Loops: a valid workflow that can reach itself.
+    const loops: [number, string][] = [];
+    for (const [i, w] of list.entries()) {
+      if (w.error) continue;
+      const path = pathBack(list, w.name);
+      if (path) loops.push([i, `steps[${stepAt(w, path[1]!)}].workflow: ${w.name} would run itself (${path.join(" > ")})`]);
+    }
+    for (const [i, error] of loops) invalidate(i, error);
+    if (loops.length) changed = true;
+  }
+  return list;
+}
+
+/** The shortest chain of workflow steps from the workflow back to itself ("a", "b", "a"), or null. */
+function pathBack(list: readonly Workflow[], start: string): string[] | null {
+  const next = (name: string) => [...new Set((list.find((w) => w.name === name)?.steps ?? []).filter((s) => s.kind === "workflow").map((s) => s.workflow!))];
+  const queue: string[][] = [[start]];
+  const seen = new Set<string>();
+  while (queue.length) {
+    const path = queue.shift()!;
+    for (const n of next(path[path.length - 1]!)) {
+      if (n === start) return [...path, n];
+      if (seen.has(n)) continue;
+      seen.add(n);
+      queue.push([...path, n]);
+    }
+  }
+  return null;
 }
 
 // ---- engine decisions -------------------------------------------------------
 
 export interface StepView {
   id: string;
-  kind: "agent" | "gate";
+  kind: "agent" | "gate" | "workflow";
   needs: readonly string[];
   status: WorkflowStepStatus;
-  /** The user paused the step: it does not start while set (agent steps only). */
+  /** The user paused the step: it does not start while set (not for gates). */
   paused?: boolean;
 }
 
 export interface Decision {
   /** Pending steps that cannot run because a step they need did not finish. Dependants of those are listed too. */
   skip: string[];
-  /** Agent steps whose needs are all done. */
+  /** Agent and workflow steps whose needs are all done. */
   start: string[];
   /** Gates whose needs are all done. */
   openGates: string[];
@@ -438,7 +533,7 @@ export function decide(steps: readonly StepView[], opts: { runPaused?: boolean }
   const openGates: string[] = [];
   for (const s of steps) {
     if (status.get(s.id) !== "pending" || !s.needs.every((n) => status.get(n) === "done")) continue;
-    if (opts.runPaused || (s.kind === "agent" && s.paused)) continue;
+    if (opts.runPaused || (s.kind !== "gate" && s.paused)) continue;
     (s.kind === "gate" ? openGates : start).push(s.id);
     status.set(s.id, s.kind === "gate" ? "gate" : "running");
   }
@@ -452,7 +547,7 @@ export function decide(steps: readonly StepView[], opts: { runPaused?: boolean }
 /** The agent states that a pause reaches; an agent that is idle, paused or closed is left alone. */
 const PAUSABLE_AGENT: readonly AgentStatus[] = ["running", "needs_approval", "queued", "held", "starting"];
 
-/** Why a step cannot be paused or resumed, or null: only an agent step that has not finished. */
+/** Why a step cannot be paused or resumed, or null: only an agent or workflow step that has not finished. */
 export function stepPauseError(step: Pick<WorkflowRunStep, "title" | "kind" | "status">): string | null {
   const finished = step.status === "done" || step.status === "failed" || step.status === "skipped" || step.status === "stopped";
   if (finished) return `${step.title} has already finished.`;
@@ -460,12 +555,12 @@ export function stepPauseError(step: Pick<WorkflowRunStep, "title" | "kind" | "s
 }
 
 /**
- * The running agent steps whose agents a pause or resume reaches. `stepId` null is the whole run: a run pause reaches
+ * The running agent and workflow steps whose agents and child runs a pause or resume reaches. `stepId` null is the whole run: a run pause reaches
  * every running step, a run resume the running steps that are not paused themselves. A step pause or resume reaches
  * that step when it is running (a pending step has no agents).
  */
 export function pauseScope(steps: readonly Pick<WorkflowRunStep, "id" | "kind" | "status" | "paused">[], stepId: string | null, op: "pause" | "resume"): string[] {
-  const running = steps.filter((s) => s.kind === "agent" && s.status === "running");
+  const running = steps.filter((s) => s.kind !== "gate" && s.status === "running");
   if (stepId !== null) return running.filter((s) => s.id === stepId).map((s) => s.id);
   return running.filter((s) => op === "pause" || !s.paused).map((s) => s.id);
 }
@@ -546,11 +641,57 @@ export function stepMessage(
   const parts = [prompt.trim()];
   if (opts.item) parts.push(`## Item ${opts.item.index} of ${opts.item.total}\n${opts.item.text}`);
   if (input.trim()) parts.push(`## Input for this run\n${input.trim()}`);
-  if (before.length) {
-    parts.push(`## Results of the steps before this one\n${before.map((b) => `### ${b.title}\n${cutWithNote(b.result, MESSAGE_RESULT_CHARS)}`).join("\n\n")}`);
-  }
+  if (before.length) parts.push(resultsSection(before));
   if (opts.reportFor?.length) parts.push(itemsSection(opts.reportFor));
   return parts.join("\n\n");
+}
+
+/** The results of the steps before a step, as a step's agent and a child run get them. */
+export function resultsSection(before: readonly { title: string; result: string }[]): string {
+  return `## Results of the steps before this one\n${before.map((b) => `### ${b.title}\n${cutWithNote(b.result, MESSAGE_RESULT_CHARS)}`).join("\n\n")}`;
+}
+
+/**
+ * The input of a child run: the parent run's input, the workflow step's prompt (when it has one), the item
+ * (a for_each step), and the results of the steps the workflow step needs.
+ */
+export function childRunInput(
+  parentInput: string,
+  prompt: string,
+  before: readonly { title: string; result: string }[],
+  item?: { index: number; total: number; text: string },
+): string {
+  const parts = [parentInput.trim(), prompt.trim()];
+  if (item) parts.push(`## Item ${item.index} of ${item.total}\n${item.text}`);
+  if (before.length) parts.push(resultsSection(before));
+  return parts.filter(Boolean).join("\n\n");
+}
+
+/**
+ * The result of a child run that is done: for each step no other step of the run needs and that is done with a
+ * result, "### <Title>\n<result>", joined by blank lines; one such step gives just its result. `results` are the
+ * full texts by step id; a step without one falls back to the cut copy in the run.
+ */
+export function leafResults(steps: readonly Pick<WorkflowRunStep, "id" | "title" | "needs" | "status" | "result">[], results: ReadonlyMap<string, string>): string {
+  const needed = new Set(steps.flatMap((s) => s.needs));
+  const leaves = steps
+    .filter((s) => !needed.has(s.id) && s.status === "done")
+    .map((s) => ({ title: s.title, text: results.get(s.id) ?? s.result ?? "" }))
+    .filter((l) => l.text.trim() !== "");
+  if (leaves.length === 1) return leaves[0]!.text;
+  return leaves.map((l) => `### ${l.title}\n${l.text}`).join("\n\n");
+}
+
+/** What a workflow step does, for the status texts: "runs fix-one as w4, w5" ("runs fix-one" before a child exists). */
+export const runsText = (step: Pick<WorkflowRunStep, "workflow" | "childRunIds">): string => `runs ${step.workflow}${step.childRunIds?.length ? ` as ${step.childRunIds.join(", ")}` : ""}`;
+
+/** The child workflow a workflow step may start now, or the note for the step that fails. `library` is the library as it is now. */
+export function childWorkflow(library: readonly Workflow[], name: string): { ok: true; workflow: Workflow } | { ok: false; note: string } {
+  const w = library.find((x) => x.name === name);
+  if (!w) return { ok: false, note: `There is no workflow named "${name}".` };
+  if (w.error) return { ok: false, note: `Workflow ${name} is not valid: ${w.error}` };
+  if (w.review) return { ok: false, note: `Workflow ${name} is waiting for your approval.` };
+  return { ok: true, workflow: w };
 }
 
 /** The last part of a source step's first message: report the items with report_items. */
@@ -578,7 +719,7 @@ export const itemCount = (n: number): string => (n === 1 ? "1 item" : `${n} item
 
 /** The items of a for_each step as they start: one per reported text, none running yet. */
 export function newItems(texts: readonly string[]): WorkflowItem[] {
-  return texts.map((text, i) => ({ index: i + 1, text, status: "pending", agentId: null, result: null, note: null }));
+  return texts.map((text, i) => ({ index: i + 1, text, status: "pending", agentId: null, runId: null, result: null, note: null }));
 }
 
 /** What a for_each step becomes when none of its items is open any more, with the note of a failure. */
@@ -614,9 +755,11 @@ export function runReport(run: WorkflowRun, results: ReadonlyMap<string, string>
   const head = `Workflow ${run.name}, run ${run.id}: ${run.status}${run.note ? ` (${run.note})` : ""}.`;
   const lines = [head];
   for (const s of run.steps) {
-    if (s.kind === "agent" && s.status === "done") lines.push(`\n## ${s.title}${withProgress(s, " (", ")")}\n${cutWithNote(results.get(s.id) ?? s.result ?? "", max)}`);
+    if (s.kind !== "gate" && s.status === "done") lines.push(`\n## ${s.title}${s.kind === "workflow" ? ` (${runsText(s)})` : ""}${withProgress(s, " (", ")")}\n${cutWithNote(results.get(s.id) ?? s.result ?? "", max)}`);
   }
-  const notes = run.steps.filter((s) => s.status !== "done" && s.status !== "pending" && s.note).map((s) => `- ${s.title} (${s.status}${withProgress(s, ", ")}): ${s.note}`);
+  const notes = run.steps
+    .filter((s) => s.status !== "done" && s.status !== "pending" && s.note)
+    .map((s) => `- ${s.title} (${s.status}${s.kind === "workflow" ? `, ${runsText(s)}` : ""}${withProgress(s, ", ")}): ${s.note}`);
   if (notes.length) lines.push(`\n## Steps that did not finish\n${notes.join("\n")}`);
   return lines.join("\n");
 }
@@ -625,10 +768,10 @@ export function runReport(run: WorkflowRun, results: ReadonlyMap<string, string>
 export function runStatusText(run: WorkflowRun, results: ReadonlyMap<string, string>, max = WIRE_RESULT_CHARS): string {
   const lines = [`Workflow ${run.name}, run ${run.id}: ${run.status}${run.paused ? ", paused" : ""}${run.note ? ` (${run.note})` : ""}.`];
   for (const s of run.steps) {
-    lines.push(`- ${s.title} (${s.id}, ${s.kind === "gate" ? "gate" : s.role}): ${s.status}${s.paused ? ", paused" : ""}${withProgress(s, ", ")}${s.note ? ` - ${s.note}` : ""}`);
+    lines.push(`- ${s.title} (${s.id}, ${s.kind === "gate" ? "gate" : s.kind === "workflow" ? runsText(s) : s.role}): ${s.status}${s.paused ? ", paused" : ""}${withProgress(s, ", ")}${s.note ? ` - ${s.note}` : ""}`);
   }
   for (const s of run.steps) {
-    if (s.kind === "agent" && s.status === "done") lines.push(`\n## ${s.title}\n${cutWithNote(results.get(s.id) ?? s.result ?? "", max)}`);
+    if (s.kind !== "gate" && s.status === "done") lines.push(`\n## ${s.title}\n${cutWithNote(results.get(s.id) ?? s.result ?? "", max)}`);
   }
   return lines.join("\n");
 }

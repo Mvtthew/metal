@@ -4,7 +4,7 @@ import type { AgentSession, IncomingQuestion, Waitable } from "./agent";
 import { clip } from "./permissions";
 import { localTime, type Event, type Workflow, type WorkflowEdit, type WorkflowItem, type WorkflowRun, type WorkflowRunStep, type WorkflowStepStatus } from "./protocol";
 import type { Store } from "./store";
-import { MAX_CHANGES, agentsToPause, agentsToResume, applyEdit, checkItems, clearEndedPauses, decide, failureNote, interruptRun, itemCount, itemsOutcome, itemsResult, newItems, resultSources, runReport, runStatusText, stepMessage, stepPauseError, pauseScope, wireResult } from "./workflow";
+import { MAX_CHANGES, MAX_RUN_DEPTH, agentsToPause, agentsToResume, applyEdit, checkItems, childRunInput, childWorkflow, clearEndedPauses, decide, failureNote, interruptRun, itemCount, itemsOutcome, itemsResult, leafResults, newItems, resultSources, runReport, runStatusText, stepMessage, stepPauseError, pauseScope, wireResult } from "./workflow";
 
 export interface RunsHost {
   emit(event: Event): void;
@@ -22,6 +22,8 @@ export interface RunsHost {
   resumeAgent(agent: AgentSession): Promise<void>;
   /** The names of the roles that exist. */
   roles(): ReadonlySet<string>;
+  /** The workflow library as it is on disk now. */
+  library(): readonly Workflow[];
 }
 
 interface Live {
@@ -66,12 +68,21 @@ export class WorkflowRuns {
   }
 
   start(workflow: Workflow, input: string, by: { agentId: string | null; name: string }, parent: AgentSession): Run {
+    const live = this.create(workflow, input, by, parent, null);
+    this.save(live);
+    this.advance(live);
+    return { id: live.run.id, waitable: this.waitableOf(live) };
+  }
+
+  /** Makes a run and registers it; the caller saves it and calls `advance`. `from` is the step (and item) of a parent run that starts it as a child. */
+  private create(workflow: Workflow, input: string, by: { agentId: string | null; name: string }, parent: AgentSession, from: { live: Live; step: WorkflowRunStep; item: WorkflowItem | null; paused: boolean } | null): Live {
     const store = this.host.store();
     if (!store) throw new Error("open a project first");
     const number = store.nextWorkflowNumber();
     const time = localTime();
     let finish!: (text: string) => void;
     const done = new Promise<string>((r) => (finish = r));
+    const source = `the ${workflow.source} workflow ${workflow.name}`;
     const run: WorkflowRun = {
       id: `w${number}`,
       number,
@@ -80,18 +91,26 @@ export class WorkflowRuns {
       input,
       startedBy: by,
       parentAgentId: parent.info.id,
+      parentRunId: from?.live.run.id ?? null,
+      parentStepId: from?.step.id ?? null,
+      parentItem: from?.item?.index ?? null,
       startedAt: time,
       endedAt: null,
       note: null,
-      steps: workflow.steps.map((s) => ({ ...structuredClone(s), status: "pending", items: null, agentIds: [], startedAt: null, endedAt: null, result: null, note: null, paused: false })),
-      changes: [{ time, text: `${by.name} started run ${number} from the ${workflow.source} workflow ${workflow.name}` }],
-      paused: false,
+      steps: workflow.steps.map((s) => ({ ...structuredClone(s), workflow: s.workflow ?? null, status: "pending", items: null, agentIds: [], childRunIds: [], startedAt: null, endedAt: null, result: null, note: null, paused: false })),
+      changes: [
+        {
+          time,
+          text: from
+            ? `Run ${from.live.run.id} started run ${number} from ${source} (step ${from.step.title}${from.item ? `, item ${from.item.index}` : ""})`
+            : `${by.name} started run ${number} from ${source}`,
+        },
+      ],
+      paused: from?.paused === true,
     };
     const live: Live = { run, parent, results: new Map(), reported: new Map(), itemAgents: new Map(), agents: new Map(), done, finish };
     this.live.set(run.id, live);
-    this.save(live);
-    this.advance(live);
-    return { id: run.id, waitable: this.waitableOf(live) };
+    return live;
   }
 
   /** What to wait for to see a run end. A run of an earlier process has ended already. */
@@ -125,6 +144,19 @@ export class WorkflowRuns {
     this.log(live, `${step.title} ${approve ? "approved" : "rejected"} by you${extra}`);
     this.save(live);
     this.advance(live);
+  }
+
+  /** The levels of child runs above a run: 0 for a top-level run. */
+  private depth(live: Live): number {
+    let depth = 0;
+    for (let l: Live | undefined = live; l?.run.parentRunId; l = this.live.get(l.run.parentRunId)) depth += 1;
+    return depth;
+  }
+
+  /** The live child runs of a step. */
+  private childrenOf(live: Live, stepId: string): Live[] {
+    const step = live.run.steps.find((s) => s.id === stepId);
+    return (step?.childRunIds ?? []).flatMap((id) => this.live.get(id) ?? []);
   }
 
   /** The user stops a run. One that has ended already is left alone. */
@@ -200,11 +232,30 @@ export class WorkflowRuns {
   }
 
   private async touchAgents(live: Live, stepId: string | null, op: "pause" | "resume") {
-    const sessions = pauseScope(live.run.steps, stepId, op).flatMap((id) => this.openAgentsOf(live, id));
+    const scope = pauseScope(live.run.steps, stepId, op);
+    const sessions = scope.flatMap((id) => this.openAgentsOf(live, id));
     const views = sessions.map((a) => ({ id: a.info.id, status: a.info.status }));
     const byId = new Map(sessions.map((a) => [a.info.id, a]));
     const ids = op === "pause" ? agentsToPause(views) : agentsToResume(views); // in the order they are to be touched
-    await Promise.allSettled(ids.map((id) => (op === "pause" ? this.host.pauseAgent(byId.get(id)!) : this.host.resumeAgent(byId.get(id)!))));
+    const children = scope.flatMap((id) => this.childrenOf(live, id));
+    await Promise.allSettled([
+      ...ids.map((id) => (op === "pause" ? this.host.pauseAgent(byId.get(id)!) : this.host.resumeAgent(byId.get(id)!))),
+      ...children.map((child) => this.cascade(child, op)),
+    ]);
+  }
+
+  /** A pause or resume of a parent run or step reaches its child run, and the child's own children. */
+  private async cascade(child: Live, op: "pause" | "resume") {
+    const run = child.run;
+    if (run.status !== "running") return;
+    const paused = op === "pause";
+    if ((run.paused === true) !== paused) {
+      run.paused = paused;
+      this.log(child, paused ? `Paused with run ${run.parentRunId}` : `Resumed with run ${run.parentRunId}`);
+    }
+    this.save(child);
+    if (!paused) this.advance(child);
+    await this.touchAgents(child, null, op);
   }
 
   /** An agent that starts for a step that is paused (or in a run that is) is paused as soon as it exists. */
@@ -220,7 +271,8 @@ export class WorkflowRuns {
       throw new Error(`Run ${runId} is over.`);
     }
     if (live.run.status !== "running") throw new Error(`Run ${runId} is over.`);
-    const result = applyEdit(live.run.steps, edit, { roles: this.host.roles(), reported: new Set(live.reported.keys()) });
+    const workflows = new Set(this.host.library().filter((w) => !w.error).map((w) => w.name));
+    const result = applyEdit(live.run.steps, edit, { roles: this.host.roles(), reported: new Set(live.reported.keys()), workflows, own: live.run.name });
     if (!result.ok) throw new Error(result.error);
     live.run.steps = result.steps;
     this.log(live, result.change);
@@ -232,7 +284,7 @@ export class WorkflowRuns {
   /** An agent closed: the runs it is the parent of stop, since nobody is left to receive their results. */
   parentClosed(agent: AgentSession) {
     if (this.closed) return;
-    for (const live of [...this.live.values()]) if (live.parent === agent) this.stopRun(live, `${agent.info.name} closed`);
+    for (const live of [...this.live.values()]) if (live.parent === agent && !live.run.parentRunId) this.stopRun(live, `${agent.info.name} closed`); // child runs stop with their parent
   }
 
   /** A source step's agent reports the items for the steps that run once per item; a second call replaces the first. Returns the line for the tool result. */
@@ -289,6 +341,7 @@ export class WorkflowRuns {
     }
     const eachSteps: WorkflowRunStep[] = [];
     let again = false;
+    let ended = false;
     for (const id of d.start) {
       const s = step(id);
       s.status = "running";
@@ -317,14 +370,61 @@ export class WorkflowRuns {
       run.endedAt = time;
       run.note = d.over === "failed" ? failureNote(run.steps) : null;
       live.finish(runReport(run, live.results));
+      ended = true;
     }
     this.save(live);
     for (const id of d.start) {
       const s = step(id);
-      if (!s.forEach) void this.runStep(live, id);
+      if (s.forEach) continue;
+      void (s.kind === "workflow" ? this.runChild(live, s, null) : this.runStep(live, id));
     }
-    for (const s of eachSteps) for (const item of s.items!) void this.runItem(live, s, item);
+    for (const s of eachSteps) for (const item of s.items!) void (s.kind === "workflow" ? this.runChild(live, s, item) : this.runItem(live, s, item));
     if (again) this.advance(live); // a step without items is done: what needs it may go on
+    if (ended) this.runEnded(live);
+  }
+
+  /** The child run of a workflow step (or of one of its items) is started and followed to its end. */
+  private async runChild(live: Live, step: WorkflowRunStep, item: WorkflowItem | null) {
+    await Promise.resolve(); // never act inside the loop of `advance`
+    if (this.closed || live.run.status !== "running" || step.status !== "running" || (item && item.status !== "pending")) return;
+    const fail = (note: string) => (item ? this.settleItem(live, step, item, "failed", note, null) : this.settleStep(live, step, "failed", note, null));
+    if (this.depth(live) + 1 > MAX_RUN_DEPTH) return fail(`Workflows can be nested ${MAX_RUN_DEPTH} levels deep at most.`);
+    const found = childWorkflow(this.host.library(), step.workflow!);
+    if (!found.ok) return fail(found.note);
+    const sources = resultSources(live.run.steps, step.id).filter((id) => live.results.has(id));
+    const before = sources.map((id) => ({ title: live.run.steps.find((s) => s.id === id)!.title, result: live.results.get(id)! }));
+    const input = childRunInput(live.run.input, step.prompt, before, item ? { index: item.index, total: step.items!.length, text: item.text } : undefined);
+    let child: Live;
+    try {
+      child = this.create(found.workflow, input, live.run.startedBy, live.parent, { live, step, item, paused: live.run.paused === true || step.paused === true });
+    } catch (e) {
+      return fail((e as Error).message.split("\n")[0]!);
+    }
+    step.childRunIds = [...(step.childRunIds ?? []), child.run.id];
+    if (item) {
+      item.status = "running";
+      item.runId = child.run.id;
+    }
+    this.log(live, `${step.title} started run ${child.run.number}${item ? ` for item ${item.index}` : ""}`);
+    this.save(live);
+    this.save(child);
+    this.advance(child);
+  }
+
+  /** A run has ended: the step (or item) of its parent run that started it ends with it. */
+  private runEnded(child: Live) {
+    const run = child.run;
+    if (this.closed || !run.parentRunId || !run.parentStepId) return;
+    const parent = this.live.get(run.parentRunId);
+    const step = parent?.run.steps.find((s) => s.id === run.parentStepId);
+    if (!parent || !step) return;
+    const result = run.status === "done" ? leafResults(run.steps, child.results) : null;
+    const note = run.status === "failed" ? `Run ${run.id} failed: ${run.note ?? "a step did not finish"}` : run.status === "stopped" ? `Run ${run.id} was stopped` : null;
+    const status = run.status === "done" ? "done" : run.status === "failed" ? "failed" : "stopped";
+    if (run.parentItem != null) {
+      const item = step.items?.find((i) => i.index === run.parentItem);
+      if (item) this.settleItem(parent, step, item, status, note, result);
+    } else this.settleStep(parent, step, status, note, result);
   }
 
   /** Starts the agent of a step and follows it to its end. */
@@ -372,7 +472,7 @@ export class WorkflowRuns {
     else this.settleStep(live, step, "failed", `${agent.info.name} failed: ${clip(agent.info.now, 200)}`, null);
   }
 
-  private settleStep(live: Live, step: WorkflowRunStep, status: "done" | "failed", note: string | null, result: string | null) {
+  private settleStep(live: Live, step: WorkflowRunStep, status: "done" | "failed" | "stopped", note: string | null, result: string | null) {
     if (this.closed || step.status !== "running" || live.run.status !== "running") return;
     step.status = status;
     step.endedAt = localTime();
@@ -381,7 +481,7 @@ export class WorkflowRuns {
       live.results.set(step.id, result);
       step.result = wireResult(result);
     }
-    if (status === "failed") this.log(live, `${step.title} failed: ${note}`);
+    if (status !== "done") this.log(live, `${step.title} ${status}: ${note}`);
     else if (this.isSource(live, step.id)) this.log(live, `${step.title} reported ${itemCount(live.reported.get(step.id)?.length ?? 0)}`);
     else this.log(live, `${step.title} finished`);
     this.save(live);
@@ -467,8 +567,10 @@ export class WorkflowRuns {
     if (run.status !== "running") return;
     const time = localTime();
     const open: AgentSession[] = [];
+    const children: Live[] = [];
     for (const s of run.steps) {
       if (s.status !== "pending" && s.status !== "running" && s.status !== "gate") continue;
+      if (s.status === "running") children.push(...this.childrenOf(live, s.id));
       const agent = live.agents.get(s.id);
       if (s.status === "running" && agent?.isOpen) open.push(agent);
       for (const item of s.items ?? []) {
@@ -486,17 +588,32 @@ export class WorkflowRuns {
     this.log(live, note);
     this.save(live);
     live.finish(runReport(run, live.results));
+    for (const child of children) this.stopRun(child, `Stopped with run ${run.id}`);
     for (const agent of open) if (agent.isOpen) this.host.stopAgent(agent);
+    this.runEnded(live);
   }
 
   private waitableOf(live: Live): Waitable {
-    const stepOf = (agentId: string) => live.run.steps.find((s) => s.agentIds.includes(agentId));
+    /** The run and its child runs, recursively. */
+    const tree = (): Live[] => {
+      const out = [live];
+      for (const l of out) for (const s of l.run.steps) for (const c of this.childrenOf(l, s.id)) if (!out.includes(c)) out.push(c);
+      return out;
+    };
+    const stepOf = (agentId: string) => {
+      for (const l of tree()) {
+        const step = l.run.steps.find((s) => s.agentIds.includes(agentId));
+        if (step) return { step, in: l };
+      }
+      return undefined;
+    };
     return {
       finished: live.done,
       owns: (askerId) => stepOf(askerId) !== undefined,
       earlyText: (q: IncomingQuestion) => {
-        const step = stepOf(q.askerId);
-        const who = step ? `${q.askerName} (step ${step.title}) asks` : `Meanwhile ${q.askerName} asks`;
+        const found = stepOf(q.askerId);
+        const where = found ? `step ${found.step.title}${found.in === live ? "" : `, run ${found.in.run.id}`}` : "";
+        const who = found ? `${q.askerName} (${where}) asks` : `Meanwhile ${q.askerName} asks`;
         return `Workflow run ${live.run.id} has not ended. ${who} (question ${q.id}): ${q.text}\nAnswer with reply (id "${q.id}"), then call workflow_status with run_id "${live.run.id}" and wait true to wait for the run again.`;
       },
     };

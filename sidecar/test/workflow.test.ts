@@ -12,6 +12,12 @@ import {
   pauseScope,
   stepPauseError,
   checkSteps,
+  checkLibrary,
+  childRunInput,
+  childWorkflow,
+  leafResults,
+  runsText,
+  MAX_RUN_DEPTH,
   slugId,
   checkItems,
   checkWorkflowName,
@@ -101,12 +107,12 @@ describe("parseWorkflow", () => {
     expect(error("description: 1\nsteps: [{id: a, role: explorer, prompt: p}]")).toBe("description: must be text");
     expect(error("steps: 3")).toBe("steps: must be a list of steps");
     expect(error("extra: 1\nsteps: []")).toContain('unknown key "extra"');
-    expect(error(wf(["  - id: a", "    role: explorer", "    prompt: p", "    colour: red"]))).toBe('steps[0]: unknown key "colour" (allowed: id, title, role, prompt, needs, gate, in_worktree_of, for_each)');
+    expect(error(wf(["  - id: a", "    role: explorer", "    prompt: p", "    colour: red"]))).toBe('steps[0]: unknown key "colour" (allowed: id, title, role, prompt, needs, gate, in_worktree_of, for_each, workflow)');
     expect(error(wf(["  - just text"]))).toContain("steps[0]: must be a mapping");
     expect(error(wf(["  - id: a b", "    role: explorer", "    prompt: p"]))).toBe("steps[0].id: needs letters, digits, - and _ only");
     expect(error(wf(["  - role: explorer", "    prompt: p"]))).toBe("steps[0].id: needs letters, digits, - and _ only");
     expect(error(wf(["  - id: a", "    role: explorer", "    prompt: p", "  - id: a", "    role: explorer", "    prompt: p"]))).toBe('steps[1].id: "a" is used twice');
-    expect(error(wf(["  - id: a", "    prompt: p"]))).toBe("steps[0].role: an agent step needs a role (or gate: approval)");
+    expect(error(wf(["  - id: a", "    prompt: p"]))).toBe("steps[0].role: an agent step needs a role (or gate: approval, or workflow)");
     expect(error(wf(["  - id: a", "    role: wizard", "    prompt: p"]))).toBe('steps[0].role: there is no role "wizard"');
     expect(error(wf(["  - id: a", "    role: explorer"]))).toBe("steps[0].prompt: an agent step needs a prompt");
     expect(error(wf(["  - id: a", "    role: explorer", "    prompt: '  '"]))).toBe("steps[0].prompt: an agent step needs a prompt");
@@ -382,8 +388,8 @@ describe("for_each", () => {
 
   test("newItems, itemCount", () => {
     expect(newItems(["a", "b"])).toEqual([
-      { index: 1, text: "a", status: "pending", agentId: null, result: null, note: null },
-      { index: 2, text: "b", status: "pending", agentId: null, result: null, note: null },
+      { index: 1, text: "a", status: "pending", agentId: null, runId: null, result: null, note: null },
+      { index: 2, text: "b", status: "pending", agentId: null, runId: null, result: null, note: null },
     ]);
     expect(itemCount(1)).toBe("1 item");
     expect(itemCount(0)).toBe("0 items");
@@ -740,5 +746,154 @@ describe("pause and resume", () => {
     const out = interruptRun(r, "now");
     expect(out.paused).toBe(false);
     expect(out.steps.map((s) => [s.status, s.paused])).toEqual([["stopped", false], ["done", false]]);
+  });
+});
+
+describe("sub-workflows", () => {
+  const sub = (lines: string[]) => wf(lines);
+  const WF = (id: string, extra = "") => `  - {id: ${id}, workflow: fix-one${extra}}`;
+
+  test("a workflow step: kind workflow, no role, prompt optional, needs and for_each allowed", () => {
+    const r = parse(wf(["  - {id: find, role: explorer, prompt: List the files.}", "  - {id: fix, title: Fix one, workflow: fix-one, needs: [find], for_each: find, prompt: Handle the file.}", "  - {id: after, workflow: fix-two, needs: [fix]}"]));
+    if (!r.ok) throw new Error(r.error);
+    expect(r.steps.map((s) => [s.id, s.kind, s.role, s.workflow, s.forEach ?? null, s.prompt])).toEqual([
+      ["find", "agent", "explorer", null, null, "List the files."],
+      ["fix", "workflow", null, "fix-one", "find", "Handle the file."],
+      ["after", "workflow", null, "fix-two", null, ""],
+    ]);
+    expect(r.steps[1]!.needs).toEqual(["find"]);
+  });
+
+  test("gate, role and workflow exclude each other; no in_worktree_of on or to a workflow step", () => {
+    expect(error(sub(["  - {id: a, workflow: x, role: explorer}"]))).toBe("steps[0].role: a step has either a role or a workflow");
+    expect(error(sub(["  - {id: a, workflow: x, gate: approval}"]))).toBe("steps[0].workflow: a gate runs no workflow");
+    expect(error(sub(["  - {id: a, role: explorer, prompt: p}", "  - {id: b, workflow: x, needs: [a], in_worktree_of: a}"]))).toBe("steps[1].in_worktree_of: a workflow step has no agent of its own");
+    expect(error(sub(["  - {id: a, workflow: x}", "  - {id: b, role: explorer, prompt: p, needs: [a], in_worktree_of: a}"]))).toBe('steps[1].in_worktree_of: "a" is a workflow step, which has no agent of its own');
+    expect(error(sub(["  - {id: a, workflow: x}", "  - {id: b, workflow: y, needs: [a], for_each: a}"]))).toBe('steps[1].for_each: "a" is a workflow step, which reports no items');
+    expect(error(sub(["  - {id: a, workflow: 3x y}"]))).toContain("is not a workflow name");
+    expect(error(sub(["  - {id: a, workflow: [x]}"]))).toBe("steps[0].workflow: must be a workflow name");
+  });
+
+  const lib = (files: Record<string, string>) => {
+    const dir = mkdtempSync(join(tmpdir(), "metal-sub-"));
+    for (const [name, text] of Object.entries(files)) writeFileSync(join(dir, `${name}.yaml`), text);
+    return loadWorkflows(dir, null, ROLES);
+  };
+  const agent = (id = "a") => `  - {id: ${id}, role: explorer, prompt: p}`;
+
+  test("the library pass: missing, invalid and circular names", () => {
+    const list = lib({
+      good: wf([agent()]),
+      uses: wf([agent(), "  - {id: b, workflow: good, needs: [a]}"]),
+      missing: wf([agent(), "  - {id: b, workflow: nope, needs: [a]}"]),
+      broken: "steps: 3",
+      "uses-broken": wf(["  - {id: a, workflow: broken}"]),
+      "uses-missing": wf(["  - {id: a, workflow: missing}"]),
+    });
+    const by = Object.fromEntries(list.map((w) => [w.name, w]));
+    expect(by.uses!.error).toBeNull();
+    expect(by.uses!.steps).toHaveLength(2);
+    expect(by.missing!.error).toBe('steps[1].workflow: no workflow named "nope"');
+    expect(by.missing!.steps).toEqual([]);
+    expect(by["uses-broken"]!.error).toBe('steps[0].workflow: workflow "broken" is not valid');
+    expect(by["uses-missing"]!.error).toBe('steps[0].workflow: workflow "missing" is not valid'); // it follows the one before it
+  });
+
+  test("the library pass: a workflow that would run itself, directly or through others", () => {
+    const list = lib({
+      "fix-all": wf([agent(), "  - {id: b, workflow: fix-one, needs: [a]}"]),
+      "fix-one": wf([agent(), "  - {id: b, workflow: fix-all, needs: [a]}"]),
+      self: wf(["  - {id: a, workflow: self}"]),
+      "uses-loop": wf(["  - {id: a, workflow: fix-all}"]),
+      plain: wf([agent()]),
+    });
+    const by = Object.fromEntries(list.map((w) => [w.name, w.error]));
+    expect(by["fix-all"]).toBe("steps[1].workflow: fix-all would run itself (fix-all > fix-one > fix-all)");
+    expect(by["fix-one"]).toBe("steps[1].workflow: fix-one would run itself (fix-one > fix-all > fix-one)");
+    expect(by.self).toBe("steps[0].workflow: self would run itself (self > self)");
+    expect(by["uses-loop"]).toBe('steps[0].workflow: workflow "fix-all" is not valid');
+    expect(by.plain).toBeNull();
+  });
+
+  test("checkLibrary does not change its argument", () => {
+    const w = (name: string, target: string) => ({ name, source: "project" as const, description: "d", error: null, steps: [{ id: "a", title: "A", kind: "workflow" as const, role: null, prompt: "", needs: [], inWorktreeOf: null, workflow: target }] });
+    const list = [w("one", "nope")];
+    expect(checkLibrary(list)[0]!.error).toBe('steps[0].workflow: no workflow named "nope"');
+    expect(list[0]!.error).toBeNull();
+  });
+
+  test("childWorkflow: missing, invalid, in review", () => {
+    const list = lib({ ok: wf([agent()]), bad: "steps: 3" });
+    expect(childWorkflow(list, "ok")).toMatchObject({ ok: true });
+    expect(childWorkflow(list, "nope")).toEqual({ ok: false, note: 'There is no workflow named "nope".' });
+    expect(childWorkflow(list, "bad")).toMatchObject({ ok: false, note: expect.stringContaining("Workflow bad is not valid") });
+    const review = list.map((w) => (w.name === "ok" ? { ...w, review: { by: "Lead", agentId: "a1", time: "t", isNew: true } } : w));
+    expect(childWorkflow(review, "ok")).toEqual({ ok: false, note: "Workflow ok is waiting for your approval." });
+  });
+
+  test("childRunInput: parent input, prompt, item, results", () => {
+    expect(childRunInput("Fix the lint warnings.", "", [])).toBe("Fix the lint warnings.");
+    expect(childRunInput("Goal.", "Handle the file.", [])).toBe("Goal.\n\nHandle the file.");
+    expect(childRunInput("Goal.", "Handle it.", [{ title: "Find", result: "Two files." }], { index: 2, total: 3, text: "src/a.py" })).toBe(
+      "Goal.\n\nHandle it.\n\n## Item 2 of 3\nsrc/a.py\n\n## Results of the steps before this one\n### Find\nTwo files.",
+    );
+    expect(childRunInput("", "Only the prompt.", [])).toBe("Only the prompt.");
+    // The same results section an agent step gets.
+    const agentMessage = stepMessage("P", "", [{ title: "Find", result: "Two files." }]);
+    expect(childRunInput("", "", [{ title: "Find", result: "Two files." }])).toBe(agentMessage.slice(agentMessage.indexOf("## Results")));
+  });
+
+  test("leafResults: steps no other step needs, done, with a result", () => {
+    const step = (id: string, needs: string[], status: string, result: string | null) => ({ id, title: id.toUpperCase(), needs, status: status as any, result });
+    const full = new Map([["c", "Full C"], ["d", "Full D"]]);
+    expect(leafResults([step("a", [], "done", "A"), step("b", ["a"], "done", "B")], new Map())).toBe("B");
+    expect(leafResults([step("a", [], "done", "A"), step("c", ["a"], "done", "cut C"), step("d", ["a"], "done", "D")], full)).toBe("### C\nFull C\n\n### D\nFull D");
+    expect(leafResults([step("a", [], "done", "A"), step("g", ["a"], "done", null)], new Map())).toBe(""); // a gate is a leaf without a result
+    expect(leafResults([step("a", [], "done", "A"), step("b", ["a"], "failed", null)], new Map())).toBe("");
+  });
+
+  test("status lines: runs <name> as <ids>", () => {
+    expect(runsText({ workflow: "fix-one", childRunIds: [] })).toBe("runs fix-one");
+    expect(runsText({ workflow: "fix-one", childRunIds: ["w4"] })).toBe("runs fix-one as w4");
+    expect(runsText({ workflow: "fix-one", childRunIds: ["w4", "w5"] })).toBe("runs fix-one as w4, w5");
+    const run = {
+      id: "w3", number: 3, name: "fix-all", status: "running", input: "", startedBy: { agentId: null, name: "You" }, parentAgentId: "a1", startedAt: "t", endedAt: null, note: null, changes: [],
+      steps: [
+        { id: "fix", title: "Fix", kind: "workflow", role: null, workflow: "fix-one", prompt: "", needs: [], inWorktreeOf: null, forEach: null, status: "running", agentIds: [], childRunIds: ["w4"], startedAt: null, endedAt: null, result: null, note: null },
+        { id: "done", title: "Done one", kind: "workflow", role: null, workflow: "fix-two", prompt: "", needs: [], inWorktreeOf: null, forEach: null, status: "done", agentIds: [], childRunIds: ["w5"], startedAt: null, endedAt: null, result: "Child result.", note: null },
+      ],
+    } as unknown as WorkflowRun;
+    expect(runStatusText(run, new Map())).toContain("- Fix (fix, runs fix-one as w4): running");
+    expect(runStatusText(run, new Map())).toContain("## Done one\nChild result.");
+    expect(runReport(run, new Map())).toContain("## Done one (runs fix-two as w5)\nChild result.");
+  });
+
+  test("decide: a workflow step starts like an agent step and can be paused", () => {
+    const view = (id: string, kind: "agent" | "workflow", needs: string[], status: any, paused = false) => ({ id, kind, needs, status, paused }) as StepView;
+    expect(decide([view("a", "agent", [], "done"), view("w", "workflow", ["a"], "pending")]).start).toEqual(["w"]);
+    expect(decide([view("a", "agent", [], "done"), view("w", "workflow", ["a"], "pending", true)]).start).toEqual([]);
+    expect(pauseScope([{ id: "w", kind: "workflow", status: "running", paused: false }, { id: "g", kind: "gate", status: "gate", paused: false }], null, "pause")).toEqual(["w"]);
+    expect(MAX_RUN_DEPTH).toBe(3);
+  });
+
+  test("editing: add and change a workflow step; the workflow must exist and not be the run's own", () => {
+    const base = parse(wf(["  - {id: a, role: explorer, prompt: p}"]));
+    if (!base.ok) throw new Error(base.error);
+    const steps = base.steps.map((s) => ({ ...s, status: "pending", items: null, agentIds: [], childRunIds: [], startedAt: null, endedAt: null, result: null, note: null, paused: false })) as WorkflowRunStep[];
+    const ctx = { roles: ROLES, reported: new Set<string>(), workflows: new Set(["fix-one", "fix-all"]), own: "fix-all" };
+    const form = (extra: Partial<WorkflowEditStep>): WorkflowEditStep => ({ title: "Child", kind: "workflow", role: null, prompt: "", needs: ["a"], workflow: "fix-one", ...extra });
+    const added = applyEdit(steps, { op: "add", step: form({}) }, ctx);
+    if (!added.ok) throw new Error(added.error);
+    expect(added.steps[1]).toMatchObject({ id: "child", kind: "workflow", role: null, workflow: "fix-one", childRunIds: [], needs: ["a"] });
+    const changed = applyEdit(added.steps, { op: "update", stepId: "child", step: form({ title: "Child two", workflow: "fix-all", prompt: "x" }) }, { ...ctx, own: "other" });
+    expect(changed.ok && changed.steps[1]).toMatchObject({ title: "Child two", workflow: "fix-all", prompt: "x" });
+    expect(applyEdit(steps, { op: "add", step: form({ workflow: "nope" }) }, ctx)).toEqual({ ok: false, error: 'Child: there is no valid workflow named "nope".' });
+    expect(applyEdit(steps, { op: "add", step: form({ workflow: "fix-all" }) }, ctx)).toEqual({ ok: false, error: "Child: fix-all is this run's own workflow." });
+    expect(applyEdit(steps, { op: "add", step: form({ workflow: null }) }, ctx)).toMatchObject({ ok: false });
+    expect(applyEdit(steps, { op: "add", step: form({ role: "explorer" }) }, ctx)).toEqual({ ok: false, error: "Child: a step has either a role or a workflow" });
+    expect(applyEdit(steps, { op: "add", step: form({ inWorktreeOf: "a" }) }, ctx)).toMatchObject({ ok: false });
+    expect(applyEdit(steps, { op: "add", step: form({ forEach: "a" }) }, ctx)).toMatchObject({ ok: true });
+    expect(applyEdit(added.steps, { op: "update", stepId: "child", step: form({ kind: "agent", role: "explorer", workflow: null, prompt: "p" }) }, ctx)).toEqual({ ok: false, error: "Child is a workflow step; its kind cannot change." });
+    expect(applyEdit(steps, { op: "add", step: form({ kind: "agent", workflow: "fix-one", role: "explorer", prompt: "p" }) }, ctx)).toMatchObject({ ok: false });
   });
 });

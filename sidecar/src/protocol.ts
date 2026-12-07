@@ -335,7 +335,7 @@ export type Worktree = z.infer<typeof Worktree>;
 export const WorkflowSource = z.enum(["project", "global"]);
 export type WorkflowSource = z.infer<typeof WorkflowSource>;
 
-export const WorkflowStepKind = z.enum(["agent", "gate"]);
+export const WorkflowStepKind = z.enum(["agent", "gate", "workflow"]);
 
 /** One step of a workflow file, with defaults filled in. */
 export const WorkflowStepDef = z.object({
@@ -352,6 +352,8 @@ export const WorkflowStepDef = z.object({
   inWorktreeOf: z.string().nullable(),
   /** Id of the step whose reported items this step runs once for; null when none. Always sent; optional when parsing. */
   forEach: z.string().nullable().optional(),
+  /** Name of the workflow a `workflow` step runs as a child run; null for any other kind. Always sent; optional when parsing. */
+  workflow: z.string().nullable().optional(),
 });
 export type WorkflowStepDef = z.infer<typeof WorkflowStepDef>;
 
@@ -396,7 +398,9 @@ export const WorkflowItem = z.object({
   text: z.string(),
   status: WorkflowItemStatus,
   agentId: z.string().nullable(),
-  /** What the item's agent reported, cut to 2000 characters. */
+  /** The child run of an item of a `workflow` step; null for an item of an agent step. Always sent; optional when parsing. */
+  runId: z.string().nullable().optional(),
+  /** What the item's agent (or child run) reported, cut to 2000 characters. */
   result: z.string().nullable(),
   note: z.string().nullable(),
 });
@@ -408,6 +412,8 @@ export const WorkflowRunStep = WorkflowStepDef.extend({
   status: WorkflowStepStatus,
   /** Agents started for the step (ids of the sidecar process that ran it). */
   agentIds: z.array(z.string()),
+  /** The child runs of a `workflow` step (one per item for a for_each step); empty for any other step. Always sent; optional when parsing. */
+  childRunIds: z.array(z.string()).optional(),
   startedAt: z.string().nullable(),
   endedAt: z.string().nullable(),
   /** What the step's agent reported, cut to 2000 characters. */
@@ -429,6 +435,8 @@ export const WorkflowEditStep = z.object({
   needs: z.array(z.string()),
   inWorktreeOf: z.string().nullish(),
   forEach: z.string().nullish(),
+  /** The workflow a `workflow` step runs; absent is null. */
+  workflow: z.string().nullish(),
 });
 export type WorkflowEditStep = z.infer<typeof WorkflowEditStep>;
 
@@ -456,6 +464,10 @@ export const WorkflowRun = z.object({
   startedBy: z.object({ agentId: z.string().nullable(), name: z.string() }),
   /** The agent the step agents are children of. */
   parentAgentId: z.string(),
+  /** For a child run: the run, step and (for a for_each step) item number that started it; null for a top-level run. Always sent; optional when parsing. */
+  parentRunId: z.string().nullable().optional(),
+  parentStepId: z.string().nullable().optional(),
+  parentItem: z.number().int().nullable().optional(),
   startedAt: z.string(),
   endedAt: z.string().nullable(),
   note: z.string().nullable(),

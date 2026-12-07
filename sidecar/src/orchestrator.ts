@@ -194,6 +194,7 @@ export class Orchestrator implements AgentHost {
       pauseAgent: (agent) => this.pauseSession(agent),
       resumeAgent: (agent) => this.resumeSession(agent, false),
       roles: () => new Set(this.roles.keys()),
+      library: () => this.reloadWorkflows(),
     });
     this.mcp = new McpManager({
       accounts: () => [...this.accounts.values()],

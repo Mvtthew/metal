@@ -6,8 +6,9 @@
 //     [--mcp-only]                      do not message Master (use "-" as the message); exit once no server is being checked
 //     [--workflow <name>]               start that workflow as the user, with the message as its input. The sidecar makes an idle Master
 //                                       for it when none is open; the driver exits when the run ends
-//     [--gate approve|reject]           answer every gate of the run (default approve)
-// Also prints note, task, worktree and workflow changes (lines starting with #).
+//     [--gate approve|reject]           answer every gate of the run and of its child runs (default approve)
+// Also prints note, task, worktree and workflow changes (lines starting with #). A child run (a workflow step that runs
+// another workflow) is printed indented, two spaces per level, under the step that started it.
 // Prints one line per event and exits when Master is idle again.
 import { resolve } from "node:path";
 
@@ -64,6 +65,7 @@ const printedChanges = new Set<string>();
 const answeredGates = new Set<string>();
 const printedItems = new Map<string, string>();
 const printedPaused = new Map<string, boolean>();
+const depths = new Map<string, number>(); // levels of child runs above each run seen
 let finish!: () => void;
 const finished = new Promise<void>((r) => (finish = r));
 
@@ -182,17 +184,23 @@ async function startWorkflow() {
 
 /** Prints the log lines of a run that are new, answers its gates and, when it has ended, prints the results. */
 function onRun(run: any) {
+  const depth = run.parentRunId ? (depths.get(run.parentRunId) ?? 0) + 1 : 0;
+  const first = !depths.has(run.id);
+  depths.set(run.id, depth);
+  const pad = "  ".repeat(depth);
+  const out = (text: string) => console.log(`${stamp()} ${pad}# ${text}`);
+  if (first && run.parentRunId) out(`${run.id} ${run.name}: child of ${run.parentRunId} step ${run.parentStepId}${run.parentItem != null ? ` item ${run.parentItem}` : ""}`);
   for (const c of run.changes) {
     const key = `${run.id}|${c.time}|${c.text}`;
     if (printedChanges.has(key)) continue;
     printedChanges.add(key);
-    console.log(`${stamp()} # ${run.id} ${c.text}`);
+    out(`${run.id} ${c.text}`);
   }
   // Pause flags of the run and its steps: one line when one changes.
   for (const [key, paused, what] of [[`${run.id}`, run.paused === true, "run"], ...run.steps.map((st: any) => [`${run.id}/${st.id}`, st.paused === true, `step ${st.id}`])] as [string, boolean, string][]) {
     if ((printedPaused.get(key) ?? false) === paused) continue;
     printedPaused.set(key, paused);
-    console.log(`${stamp()} # ${run.id} ${what}: ${paused ? "paused" : "resumed"}`);
+    out(`${run.id} ${what}: ${paused ? "paused" : "resumed"}`);
   }
   // Items of for_each steps: one line per item, printed again when its status changes.
   for (const step of run.steps) {
@@ -201,7 +209,7 @@ function onRun(run: any) {
       if (printedItems.get(key) === item.status) continue;
       printedItems.set(key, item.status);
       const text = item.text.replace(/\s+/g, " ");
-      console.log(`${stamp()} # ${run.id} ${step.id} item ${item.index} [${item.status}] ${text.length > 60 ? `${text.slice(0, 59)}…` : text}`);
+      out(`${run.id} ${step.id} item ${item.index} [${item.status}]${item.runId ? ` run ${item.runId}` : ""} ${text.length > 60 ? `${text.slice(0, 59)}…` : text}`);
     }
   }
   for (const step of run.steps) {
@@ -209,15 +217,15 @@ function onRun(run: any) {
     if (step.status !== "gate" || answeredGates.has(key)) continue;
     answeredGates.add(key);
     void call("workflow.gate", { runId: run.id, stepId: step.id, approve: gateAnswer === "approve", note: "answered by the driver" }).then((r) =>
-      console.log(`${stamp()} # ${run.id} gate ${step.id}: ${gateAnswer === "approve" ? "approved" : "rejected"} (${r.ok ? "sent" : r.error})`),
+      out(`${run.id} gate ${step.id}: ${gateAnswer === "approve" ? "approved" : "rejected"} (${r.ok ? "sent" : r.error})`),
     );
   }
   if (run.status === "running") return;
-  console.log(`${stamp()} # ${run.id} ${run.status}${run.note ? `: ${run.note}` : ""}`);
+  out(`${run.id} ${run.status}${run.note ? `: ${run.note}` : ""}`);
   for (const step of run.steps) {
-    console.log(`${stamp()} #   ${step.id} [${step.status}${step.paused ? ", paused" : ""}]${step.note ? ` ${step.note}` : ""}${step.result ? `\n${step.result}` : ""}`);
+    out(`  ${step.id} [${step.status}${step.paused ? ", paused" : ""}]${step.workflow ? ` runs ${step.workflow}${step.childRunIds?.length ? ` as ${step.childRunIds.join(", ")}` : ""}` : ""}${step.note ? ` ${step.note}` : ""}${step.result ? `\n${step.result}` : ""}`);
   }
-  if (workflowName) finish();
+  if (workflowName && !run.parentRunId) finish(); // the run that was started, not one of its children
 }
 
 /** mcp.connect, then the browser's part: GET the sign-in address and follow the redirects to the local callback. */

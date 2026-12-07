@@ -1,0 +1,69 @@
+{
+  "event": "workflow.updated",
+  "run": {
+    "id": "w5",
+    "number": 5,
+    "name": "fix-one",
+    "status": "running",
+    "paused": false,
+    "input": "Fix the lint warnings.",
+    "startedBy": {
+      "agentId": null,
+      "name": "You"
+    },
+    "parentAgentId": "a1",
+    "parentRunId": "w3",
+    "parentStepId": "fix",
+    "parentItem": 2,
+    "startedAt": "2026-12-07T16:01:00.000+01:00",
+    "endedAt": null,
+    "note": null,
+    "steps": [
+      {
+        "id": "build",
+        "title": "Fix",
+        "kind": "agent",
+        "role": "developer",
+        "prompt": "Fix the lint warnings in the file.",
+        "needs": [],
+        "inWorktreeOf": null,
+        "forEach": null,
+        "workflow": null,
+        "items": null,
+        "childRunIds": [],
+        "paused": false,
+        "status": "running",
+        "agentIds": [
+          "a6"
+        ],
+        "startedAt": "2026-12-07T16:01:00.000+01:00",
+        "endedAt": null,
+        "result": null,
+        "note": null
+      },
+      {
+        "id": "test",
+        "title": "Test",
+        "kind": "agent",
+        "role": "tester",
+        "prompt": "Run the tests.",
+        "needs": [
+          "build"
+        ],
+        "inWorktreeOf": "build",
+        "forEach": null,
+        "workflow": null,
+        "items": null,
+        "childRunIds": [],
+        "paused": false,
+        "status": "pending",
+        "agentIds": [],
+        "startedAt": null,
+        "endedAt": null,
+        "result": null,
+        "note": null
+      }
+    ],
+    "changes": []
+  }
+}

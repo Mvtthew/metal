@@ -2,7 +2,7 @@
 
 A Mac app (Rust, GPUI) that shows and drives a tree of Claude Code agents. A master session is always visible, agents have role-based tool lists, and their messages, shared memory and workflows are visible. Single-developer use only, never shared. All usage runs on flat-fee subscriptions, never on per-token API billing.
 
-Last updated: 2026-12-07. M2, M3 and M4 are done; of M5 the engine, gates, run tracker, `for_each`, workflows written by agents, editing of steps that have not started, and pause and resume are built.
+Last updated: 2026-12-07. M2, M3 and M4 are done; of M5 the engine, gates, run tracker, `for_each`, workflows written by agents, editing of steps that have not started, pause and resume, and sub-workflows are built; only the window check of sub-workflows is open.
 
 ## Status
 
@@ -15,7 +15,7 @@ Last updated: 2026-12-07. M2, M3 and M4 are done; of M5 the engine, gates, run t
 | M2 thin slice | Done on 2026-12-07. Acceptance passed through the app on the personal account; one Master turn ran on the work account (Claude Team, no API key) |
 | M3 messaging and guardrails | Done on 2026-12-07. Questions, guardrails, the timeline, the settings screen, MCP and all nine roles. The new roles were run through the driver only, not through the window |
 | M4 memory | Done on 2026-12-07. Notes with History, role memory, task board, worktree isolation and artifacts (see "M4 progress"); small gaps listed there |
-| M5 workflows | In progress. First slice done on 2026-12-07 (see "M5 progress"): files, engine, gates, tools, Workflows screen. Second slice, same day: `for_each`, workflows written by agents, editing of steps that have not started, pause and resume. Left: sub-workflows |
+| M5 workflows | In progress. First slice done on 2026-12-07 (see "M5 progress"): files, engine, gates, tools, Workflows screen. Second slice, same day: `for_each`, workflows written by agents, editing of steps that have not started, pause and resume, sub-workflows. Left: the window check of sub-workflows |
 | M6 editors and resume | Not started |
 
 The repository holds:
@@ -27,9 +27,9 @@ The repository holds:
 
 ## Next session: start here
 
-State at the end of the ninth session on 2026-12-07: four items of the second M5 slice are built, checked live and committed: `for_each` steps, workflows written by agents, editing of steps that have not started, and pause and resume of an agent, a step and a run (see "Second slice" in "M5 progress"). The allowance of live runs up to 95% of the session window was for the eighth session only; the ninth stayed under the default 85% (it used about 10%). Typing "continue" means: the rest of M5, in the order under "Left" in "M5 progress".
+State at the end of the ninth session on 2026-12-07: the whole second M5 slice is built and committed. Four items were checked live through the driver and the window: `for_each` steps, workflows written by agents, editing of steps that have not started, and pause and resume of an agent, a step and a run. The fifth, sub-workflows, passed the four checks and the driver, and the user paused the session before its window check (see "Second slice" in "M5 progress"). The allowance of live runs up to 95% of the session window was for the eighth session only; the ninth stayed under the default 85% (it reached 17%). Typing "continue" means: the rest of M5, in the order under "Left" in "M5 progress".
 
-1. **Rest of M5 next:** sub-workflows shown under their parent run (a step that runs another workflow; with `for_each` this gives a chain of steps per item). After that M5 is done and M6 (editors and resume) follows.
+1. **Next: the window check of sub-workflows**, on the scratch layout described under "part 5" in "M5 progress" (make a new scratch project; the scratchpad does not survive). Points to look at are listed there. Then M5 is done and M6 (editors and resume) follows.
    - Working method (user's request, 2026-12-07): design and spec on the main thread, implementation by Sonnet subagents, to save session usage. What worked: write the new protocol shapes as fixtures first, then one agent for `sidecar/` and one for `crates/` in parallel, then the four checks through the runner, then Haiku agents that drive the driver and the real window on scratch projects whose `.metal/roles/` copies set the cheapest model (copy the roles again after a role file changes). Two specs written to the scratchpad, one per feature, kept both implementers on the same shapes. Do not start the live agents while implementers are still editing `sidecar/`. Live runs use the personal account's session window, so keep them few.
 2. Accounts need no file: without `~/.config/metal/accounts.toml` the sidecar uses `~/.claude` as "personal" and `~/.claude-work` as "work". A project picks one with `account = "work"` in `.metal/project.toml`.
 3. **Known gaps, in order:**
@@ -236,7 +236,14 @@ Checks: `cargo build -p metal-app`, `cargo test -p metal-app -p metal-protocol`,
   - Fixed after that look, not seen again: the agent's log showed the SDK's text for the stopped tool call as an `error` line after "paused by you"; it is now a plain line "stopped by the pause".
   - Open: while a run is paused, a step's detail still offers "Pause step" (it sets the step's own flag, which then survives the run's resume); the wording could say so. Not seen: pause of a queued or held agent, a resume that queues under a full cap, a kept child result delivered on resume, pause of a `for_each` step's item agents (unit tests only).
   - Learned on the way: the agent tool refuses a standalone `sleep 60`, so slow test steps use `python3 -c "import time; time.sleep(60)"`. A step whose agent ends its turn saying it could not do the task is still Done: a step's outcome is the agent's turn ending, not what it says.
-- Left for M5: sub-workflows shown under their parent run (they would also allow a chain of steps per item).
+- Second slice, part 5, built on 2026-12-07 (ninth session), window check open: sub-workflows.
+  - File: a step with `workflow: <name>` in place of `role` (kind `workflow`) runs that workflow as a child run; `prompt` is optional. It may have `needs` and `for_each`, not `in_worktree_of`; it cannot be a `for_each` source. After the library is loaded a second pass marks a workflow invalid when it names a missing or invalid one, or would run itself ("loop-a would run itself (loop-a > loop-b > loop-a)"). At most 3 levels of child runs.
+  - Running: the child is a normal run with `parentRunId`, `parentStepId`, `parentItem`, the same parent agent. Its input is the parent's input, the step's prompt, the item, and the results of the steps the step needs. A `for_each` workflow step starts one child run per item (items carry `runId`); this gives a chain of steps per item, with `in_worktree_of` inside the child. The step's result is the child's leaf results (steps no other step needs; this does not look through gates). A failed child fails the step ("Run w5 failed: …"); a child in review, missing or invalid fails the step without starting. Stop and pause go down to children; a child can be stopped or paused alone. `workflow.edit` takes `workflow` on a step. The snapshot holds the 20 newest top-level runs with all their children, parents first.
+  - App (built, not seen): child runs indented under their parent's row; "Runs workflow <name>" on the card with the child's progress; "Runs" with "Open run" in the step's detail; "Part of <parent> · run n · step <Title>" with "Open parent run" in a child; "Workflow" as a third kind in the step form.
+  - Seen through the driver (scratch project: `count-all` running `count-one` per file): 2 items, two child runs side by side, each with Count then Parity, Sum getting the children's results and reporting 5, the driver ending with the top run; `loop-a` and `loop-b` listed as invalid and a start of `loop-a` refused with no agent.
+  - To look at in the window: the list with children under the parent (Running and Recent), the workflow step's card and detail, Items showing "Run n", "Open run" and "Open parent run", the Library showing an invalid circular workflow with its error, the step form with kind Workflow, a gate inside a child reaching the Inbox, Stop and Pause of a parent with a running child.
+  - Not exercised at all: a child created while its parent step is paused; the nesting limit live.
+- Left for M5: the window check above shown under their parent run (they would also allow a chain of steps per item).
 
 ## Decisions from the survey
 

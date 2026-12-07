@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { buildEnv, isBillingVariable, loadAccounts } from "../src/env";
-import { AgentInfo, Event, NoteVersion, Request, Response, Snapshot } from "../src/protocol";
+import { AgentInfo, Event, NoteVersion, Request, Response, Snapshot, WorkflowEdit } from "../src/protocol";
 import { builtinRolesDir, loadRoles, parseRole } from "../src/roles";
 
 describe("buildEnv", () => {
@@ -138,7 +138,7 @@ test("every protocol fixture parses", () => {
   const snapshot = JSON.parse(readFileSync(join(dir, "response.snapshot.json"), "utf8"));
   expect(Snapshot.parse(snapshot.result).artifacts.length).toBeGreaterThan(0);
   // The workflow fixtures are checked against the types, not just parsed: the run in the snapshot, its event and the library agree.
-  for (const f of ["event.workflows_updated.json", "event.workflow_updated.json", "request.workflow_start.json", "response.workflow_start.json", "request.workflow_stop.json", "request.workflow_gate.json", "request.workflows_refresh.json"]) expect(files, f).toContain(f);
+  for (const f of ["event.workflows_updated.json", "event.workflow_updated.json", "request.workflow_start.json", "response.workflow_start.json", "request.workflow_stop.json", "request.workflow_gate.json", "request.workflows_refresh.json", "event.workflow_updated.sub_parent.json", "event.workflow_updated.sub_child.json"]) expect(files, f).toContain(f);
   const parsed = Snapshot.parse(snapshot.result);
   expect(parsed.workflows.map((w) => [w.name, w.error === null, w.steps.length])).toEqual([["feature-build", true, 4]]);
   expect(parsed.workflowRuns).toHaveLength(1);
@@ -201,6 +201,22 @@ test("every protocol fixture parses", () => {
   expect(paused.run.steps.map((s) => s.paused)).toEqual([false, false, true, false]);
   expect(updated.run.paused).toBeUndefined(); // older fixtures omit the flags
   expect(AgentInfo.parse({ ...read("event.agent_created.json").agent, status: "paused" }).status).toBe("paused");
+  // Sub-workflows: a parent with a for_each workflow step, and one of its child runs.
+  const parent = Event.parse(read("event.workflow_updated.sub_parent.json"));
+  const sub = Event.parse(read("event.workflow_updated.sub_child.json"));
+  if (parent.event !== "workflow.updated" || sub.event !== "workflow.updated") throw new Error("wrong event");
+  expect([parent.run.parentRunId, parent.run.parentStepId, parent.run.parentItem]).toEqual([null, null, null]);
+  expect([sub.run.id, sub.run.parentRunId, sub.run.parentStepId, sub.run.parentItem]).toEqual(["w5", "w3", "fix", 2]);
+  const fix = parent.run.steps[1]!;
+  expect([fix.kind, fix.role, fix.workflow, fix.forEach, fix.childRunIds, fix.agentIds]).toEqual(["workflow", null, "fix-one", "find", ["w4", "w5"], []]);
+  expect(fix.items!.map((i) => [i.index, i.status, i.agentId, i.runId])).toEqual([[1, "done", null, "w4"], [2, "running", null, "w5"]]);
+  expect(parent.run.steps[0]!.items).toBeNull();
+  expect(parent.run.steps[0]!.childRunIds).toEqual([]);
+  expect(sub.run.steps.map((s) => [s.kind, s.workflow, s.childRunIds])).toEqual([["agent", null, []], ["agent", null, []]]);
+  expect(updated.run.parentRunId).toBeUndefined(); // older fixtures omit them
+  expect(updated.run.steps[0]!.childRunIds).toBeUndefined();
+  expect(WorkflowEdit.parse({ op: "add", step: { title: "T", kind: "workflow", role: null, prompt: "", needs: [], workflow: "fix-one" } })).toMatchObject({ step: { workflow: "fix-one" } });
+  expect(WorkflowEdit.parse({ op: "add", step: { title: "T", kind: "agent", role: "x", prompt: "p", needs: [] } })).toMatchObject({ step: { title: "T" } }); // workflow absent is null
   // The agent events carry no workflow fields: they are optional when parsing.
   expect(Event.parse(read("event.agent_created.json"))).toMatchObject({ event: "agent.created" });
 });
