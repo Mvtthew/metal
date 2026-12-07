@@ -182,6 +182,8 @@ export class Orchestrator implements AgentHost {
   private workflowsWatcher: FSWatcher | null = null;
   private workflowsDebounce: ReturnType<typeof setTimeout> | null = null;
   private readonly runs: WorkflowRuns;
+  /** The pending send of `mcp.updated`: changes within the quiet time go out as one event. */
+  private mcpDebounce: ReturnType<typeof setTimeout> | null = null;
   private closed = false;
   private initialCheck: ReturnType<typeof setTimeout> | null = null;
 
@@ -193,8 +195,8 @@ export class Orchestrator implements AgentHost {
       /** Replaces the billing probe of an account (tests). It must set `state.ok`. */
       probe?: (account: Account, state: AccountState) => Promise<void>;
       mcp?: { secrets?: SecretStore; sessions?: McpSessions; timing?: Partial<McpTiming> };
-      /** Milliseconds between worktree polls (default 5000) and the quiet time before a note change is read (default 300). Tests only. */
-      watch?: { worktreePollMs?: number; notesDebounceMs?: number };
+      /** Milliseconds between worktree polls (default 5000), the quiet time before a note change is read (default 300), and the time over which changes of MCP server states go out as one `mcp.updated` (default 200; 0 sends each at once). Tests only. */
+      watch?: { worktreePollMs?: number; notesDebounceMs?: number; mcpDebounceMs?: number };
     } = {},
   ) {
     this.router = new Router({
@@ -740,6 +742,8 @@ export class Orchestrator implements AgentHost {
     this.stopWatchingArtifacts();
     this.stopWatchingWorkflows();
     this.runs.shutdown(); // before the agents are stopped: a run that is still going stays "running" in the store
+    if (this.mcpDebounce) clearTimeout(this.mcpDebounce);
+    this.mcpDebounce = null;
     this.mcp.shutdown();
     this.router.dispose();
     // Nothing starts or is resumed from here on; every open agent is kept as interrupted, without a stop result for its spawner.
@@ -2261,8 +2265,22 @@ export class Orchestrator implements AgentHost {
 
   /** Called after every change of a server state. */
   private mcpChanged() {
-    this.emit({ event: "mcp.updated", servers: this.mcp.list() });
+    this.sendMcp();
     this.releaseHolds();
+  }
+
+  /** Sends `mcp.updated` at once, or, with a delay, once after it with the state at that moment (a check of every server sends many changes). */
+  private sendMcp() {
+    const delay = this.opts.watch?.mcpDebounceMs ?? 200;
+    if (delay <= 0) {
+      this.emit({ event: "mcp.updated", servers: this.mcp.list() });
+      return;
+    }
+    if (this.mcpDebounce) return;
+    this.mcpDebounce = setTimeout(() => {
+      this.mcpDebounce = null;
+      if (!this.closed) this.emit({ event: "mcp.updated", servers: this.mcp.list() });
+    }, delay);
   }
 
   /**

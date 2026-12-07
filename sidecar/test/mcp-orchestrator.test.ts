@@ -58,6 +58,7 @@ beforeEach(() => {
       state.checked = true;
     },
     mcp: { secrets, sessions, timing: { pollMs: 1, checkTimeoutMs: 50, connectPollMs: 5, connectTimeoutMs: 5000 } },
+    watch: { mcpDebounceMs: 0 },
   });
 });
 
@@ -290,4 +291,31 @@ test("reconnect and the automatic reconnect after a sign-in reach the open sessi
   (o as any).reconnectAgents("github", "me");
   await tick();
   expect(calls).toEqual(["github", "github"]);
+});
+
+test("mcp.updated: quick changes with a delay give one event with the last state; none after shutdown", async () => {
+  o.shutdown();
+  events = [];
+  o = new Orchestrator((e) => events.push(e), {
+    probe: async (_a, state) => {
+      state.ok = true;
+      state.checked = true;
+    },
+    mcp: { secrets, sessions, timing: { pollMs: 1, checkTimeoutMs: 50, connectPollMs: 5, connectTimeoutMs: 5000 } },
+    watch: { mcpDebounceMs: 40 },
+  });
+  const changed = () => (o as unknown as { mcpChanged(): void }).mcpChanged();
+  const updates = () => events.filter((e) => e.event === "mcp.updated");
+  changed();
+  changed();
+  changed();
+  expect(updates()).toHaveLength(0);
+  await Bun.sleep(80);
+  expect(updates()).toHaveLength(1);
+  const e = updates()[0]!;
+  expect(e.event === "mcp.updated" && e.servers).toEqual(o.mcp.list());
+  changed();
+  o.shutdown();
+  await Bun.sleep(80);
+  expect(updates()).toHaveLength(1);
 });

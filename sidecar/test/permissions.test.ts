@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadRoles } from "../src/roles";
-import { hasNoLiveOperator, isPreApproved, matchesRule, ruleForAlways, summarizeCall, withoutOwnC } from "../src/permissions";
+import { hasNoLiveOperator, isPreApproved, matchesRule, ruleForAlways, splitSegments, summarizeCall, withoutOwnC } from "../src/permissions";
 
 const cwd = "/work/project";
 
@@ -180,6 +180,35 @@ describe("read-only rules of the default roles", () => {
       expect(isPreApproved(rules, "Bash", { command: "git -C /work/project branch --show-current" }, cwd), name).toBe(true);
     }
   });
+
+  test("every role can run git ls-files, pwd, stat and file in the folder, but not outside it", () => {
+    for (const name of ["developer", "tester", "reviewer", "explorer"]) {
+      const rules = roles.get(name)!.allowedTools;
+      for (const command of ["git ls-files", "git ls-files src", "pwd", "stat a.txt", "stat -c %s a.txt", "file a.txt", "file -b a.txt"]) {
+        expect(isPreApproved(rules, "Bash", { command }, cwd), `${name}: ${command}`).toBe(true);
+      }
+      for (const command of ["stat /etc/hosts", "stat ../x", "stat ~/x", "file /etc/hosts", "file ../x", "file -f list.txt", "grep foo a.txt", "rg foo", "find . -name a"]) {
+        expect(isPreApproved(rules, "Bash", { command }, cwd), `${name}: ${command}`).toBe(false);
+      }
+    }
+  });
+
+  test("explorer reads files and shows commits; reviewer and explorer have git blame", () => {
+    const explorer = roles.get("explorer")!.allowedTools;
+    for (const command of ["cat a.txt", "head -n 5 a.txt", "tail a.txt", "git show", "git show HEAD~1", "git blame src/a.ts"]) expect(isPreApproved(explorer, "Bash", { command }, cwd), command).toBe(true);
+    expect(isPreApproved(explorer, "Bash", { command: "cat /etc/hosts" }, cwd)).toBe(false);
+    expect(isPreApproved(roles.get("reviewer")!.allowedTools, "Bash", { command: "git blame src/a.ts" }, cwd)).toBe(true);
+  });
+
+  test("developer and tester run the project's own build tools; reviewer and explorer do not", () => {
+    const commands = ["make", "make test", "uv run pytest", "node x.js", "bun run build", "bunx tsc --noEmit", "npm run lint", "pnpm test", "pnpm test --watch=false", "pnpm run build", "yarn test", "yarn run build", "swift build", "swift test --filter A", "git blame a.ts", "which node"];
+    for (const name of ["developer", "tester"]) {
+      for (const command of commands) expect(isPreApproved(roles.get(name)!.allowedTools, "Bash", { command }, cwd), `${name}: ${command}`).toBe(true);
+    }
+    for (const name of ["reviewer", "explorer"]) {
+      for (const command of ["make", "node x.js", "bun run build", "swift test"]) expect(isPreApproved(roles.get(name)!.allowedTools, "Bash", { command }, cwd), `${name}: ${command}`).toBe(false);
+    }
+  });
 });
 
 describe("python is pre-approved for developer and tester only", () => {
@@ -200,7 +229,7 @@ describe("python is pre-approved for developer and tester only", () => {
     expect(hasNoLiveOperator("python3 -c import app; rm x")).toBe(false);
   });
 
-  test("compound commands and rm still go to the inbox", () => {
+  test("compound commands with an unapproved segment, and rm, still go to the inbox", () => {
     for (const role of ["developer", "tester"]) {
       for (const command of ["python3 x.py && rm -rf /", "python3 x.py; rm -rf /", "python3 x.py | tee out", "python3 x.py > out.txt", "python3 -c \"$(whoami)\"", "rm -rf __pycache__", "pythonx evil"]) {
         expect(ok(role, command), `${role}: ${command}`).toBe(false);
@@ -215,7 +244,7 @@ describe("python is pre-approved for developer and tester only", () => {
 });
 
 describe("file readers stay inside the working folder", () => {
-  const rules = ["Bash(cat *)", "Bash(head *)", "Bash(tail *)", "Bash(od *)", "Bash(wc *)", "Bash(ls)", "Bash(ls *)", "Bash(git status)"];
+  const rules = ["Bash(cat *)", "Bash(head *)", "Bash(tail *)", "Bash(od *)", "Bash(wc *)", "Bash(ls)", "Bash(ls *)", "Bash(git status)", "Bash(stat *)", "Bash(file *)"];
   const ok = (command: string, dir = cwd) => isPreApproved(rules, "Bash", { command }, dir);
 
   test("paths in the folder are approved", () => {
@@ -234,6 +263,14 @@ describe("file readers stay inside the working folder", () => {
       "wc -l a.txt b.txt",
       "cat -",
       "cat -- notes.txt",
+      "stat notes.txt",
+      "stat -c %s notes.txt",
+      "stat -f %z notes.txt",
+      "stat /work/project/a.txt",
+      "file notes.txt",
+      "file -b --mime-type notes.txt",
+      "file -e soft notes.txt",
+      "file /work/project/a.txt",
     ]) {
       expect(ok(command), command).toBe(true);
     }
@@ -260,6 +297,25 @@ describe("file readers stay inside the working folder", () => {
       "wc --files0-from=list.txt",
       "od -c /etc/hosts",
       "cat /work/project-two/a",
+      "stat /etc/hosts",
+      "stat ../x",
+      "stat ~/x",
+      "stat -c %s /etc/hosts",
+      "stat -f %z /etc/hosts",
+      "stat -f /etc/hosts",
+      "stat $HOME/x",
+      "stat *.pem",
+      "file /etc/hosts",
+      "file ../x",
+      "file ~/x",
+      "file -b /etc/hosts",
+      "file -f list.txt",
+      "file -bf list.txt",
+      "file --files-from=list.txt",
+      "file --files-from list.txt",
+      "file -m magic.mgc a.txt",
+      "file -mmagic.mgc a.txt",
+      "file --magic-file=magic a.txt",
     ]) {
       expect(ok(command), command).toBe(false);
     }
@@ -294,5 +350,100 @@ describe("file readers stay inside the working folder", () => {
     expect(ok("ls link", own)).toBe(false);
     expect(ok("cat file-link", own)).toBe(false);
     expect(ok("cat link/../fine.txt", own)).toBe(false);
+  });
+});
+
+describe("compound commands of pre-approved segments", () => {
+  const rules = ["Bash(git status)", "Bash(git status *)", "Bash(git log *)", "Bash(git commit *)", "Bash(cat *)", "Bash(ls)", "Bash(ls *)", "Bash(cargo test)", "Bash(cargo test *)", "Bash(python3 *)"];
+  const ok = (command: string, dir = cwd) => isPreApproved(rules, "Bash", { command }, dir);
+
+  test("splitSegments cuts at ; and && outside quotes only", () => {
+    expect(splitSegments("ls")).toEqual(["ls"]);
+    expect(splitSegments("  ls -la  ")).toEqual(["ls -la"]);
+    expect(splitSegments("ls; git status")).toEqual(["ls", "git status"]);
+    expect(splitSegments("ls&&git status &&  cat a")).toEqual(["ls", "git status", "cat a"]);
+    expect(splitSegments("a ; b && c")).toEqual(["a", "b", "c"]);
+    expect(splitSegments('git commit -m "a; b"')).toEqual(['git commit -m "a; b"']);
+    expect(splitSegments("git commit -m 'a && b'; ls")).toEqual(["git commit -m 'a && b'", "ls"]);
+    expect(splitSegments('echo "a \\" ; b" && ls')).toEqual(['echo "a \\" ; b"', "ls"]);
+  });
+
+  test("splitSegments is null for anything else that is live, and for empty segments", () => {
+    for (const command of ["a | b", "a || b", "a & b", "a &", "a &&& b", "a > f", "a < f", "a\nb", "a `b`", "a $(b)", "a ${b}", "a $'b'", 'a "$(b)"', 'a "`b`"', "a 'b", 'a "b', "a;", "a;;b", "; a", "&& a", "a &&", "a && ; b", "a \\; b", "", "  ", "a 2>&1"]) {
+      expect(splitSegments(command), command).toBeNull();
+    }
+  });
+
+  test("segments that are each pre-approved pass, each by its own rule", () => {
+    for (const command of ["git status && cargo test", "git status; ls -la", "ls && git log --oneline -3 && cat a.txt", "git status;git log -1", "cat a.txt && python3 x.py; cargo test --all"]) {
+      expect(ok(command), command).toBe(true);
+    }
+  });
+
+  test("a segment that is not pre-approved fails the whole command", () => {
+    for (const command of ["git status && rm -rf x", "rm x; git status", "git status; git push", "ls && cargo build", "git status && git log -1 && curl x"]) {
+      expect(ok(command), command).toBe(false);
+    }
+  });
+
+  test("pipes, ||, &, redirects, newlines, substitution and empty segments never pass", () => {
+    for (const command of [
+      "git status | cat",
+      "git status || ls",
+      "git status & ls",
+      "git status &",
+      "git status && ls > out.txt",
+      "git status; ls 2>&1",
+      "git status\nls",
+      "git status && cat $(whoami)",
+      "git status && cat `whoami`",
+      "git status && cat ${HOME}",
+      "git status;",
+      "git status;; ls",
+      "git status && ",
+      "git status && ls <<< x",
+    ]) {
+      expect(ok(command), command).toBe(false);
+    }
+  });
+
+  test("a segment that changes what the others mean never passes, even with a matching rule", () => {
+    const wide = [...rules, "Bash(cd *)", "Bash(export *)", "Bash(source *)", "Bash(eval *)", "Bash(exec *)", "Bash(. *)", "Bash(FOO=* *)", "Bash(pushd *)", "Bash(popd)"];
+    for (const command of ["cd /tmp && ls", "ls && cd /tmp", "cd sub; ls", "export PATH=/x; ls", "ls; source env.sh", "eval ls && ls", "exec ls; ls", ". ./env.sh; ls", "FOO=1 ls && ls", "ls; FOO=1 git status", "pushd x && ls", "ls && popd"]) {
+      expect(isPreApproved(wide, "Bash", { command }, cwd), command).toBe(false);
+    }
+  });
+
+  test("quotes: a ; or && inside quotes is not a separator", () => {
+    expect(ok('git commit -m "a; b"')).toBe(true);
+    expect(ok("git commit -m 'a && b'")).toBe(true);
+    expect(ok('git commit -m "fix a; b" && git status')).toBe(true);
+    expect(ok('git commit -m "a; rm -rf x"')).toBe(true); // one segment: the rule covers the message
+    expect(ok('git status && git commit -m "a" ; rm x')).toBe(false);
+    expect(ok('git commit -m "a && b')).toBe(false); // unterminated
+    expect(ok('python3 -c "import app; print(1)" && ls')).toBe(true);
+  });
+
+  test("a single command behaves as before", () => {
+    expect(ok("git status")).toBe(true);
+    expect(ok("git status | cat")).toBe(false);
+    expect(ok("git status;")).toBe(false);
+    expect(isPreApproved(rules, "Read", { file_path: "a" }, cwd)).toBe(false);
+    expect(isPreApproved(["Read"], "Read", { file_path: "a" }, cwd)).toBe(true);
+    expect(isPreApproved(["Bash"], "Bash", { command: "ls && ls" }, cwd)).toBe(false);
+  });
+
+  test("path-checked readers are checked in every segment", () => {
+    expect(ok("cat a.txt && cat b.txt")).toBe(true);
+    expect(ok("git status && cat /etc/hosts")).toBe(false);
+    expect(ok("cat a.txt; cat ../secret")).toBe(false);
+    expect(ok("ls && cat ~/.ssh/id_rsa")).toBe(false);
+    expect(ok("cat /etc/hosts; git status")).toBe(false);
+  });
+
+  test("git -C into the own folder works in a segment, another folder does not", () => {
+    expect(ok("git -C /work/project status && git -C sub log -1")).toBe(true);
+    expect(ok("ls; git -C /work/project log -1")).toBe(true);
+    expect(ok("git status && git -C /work/other log -1")).toBe(false);
   });
 });

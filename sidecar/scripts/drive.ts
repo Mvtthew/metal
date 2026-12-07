@@ -238,7 +238,7 @@ function onRun(run: any) {
     if (step.status !== "gate" || answeredGates.has(key)) continue;
     answeredGates.add(key);
     void call("workflow.gate", { runId: run.id, stepId: step.id, approve: gateAnswer === "approve", note: "answered by the driver" }).then((r) =>
-      out(`${run.id} gate ${step.id}: ${gateAnswer === "approve" ? "approved" : "rejected"} (${r.ok ? "sent" : r.error})`),
+      out(`${run.id} gate ${gateAnswer === "approve" ? "approved" : "rejected"}: step "${step.id}" (${r.ok ? "sent" : r.error})`),
     );
   }
   if (run.status === "running" || run.status === "interrupted") return;

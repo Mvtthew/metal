@@ -214,6 +214,14 @@ export type EditResult = { ok: true; steps: WorkflowRunStep[]; stepId: string; c
 
 const trimmedOrNull = (s: string | null | undefined): string | null => s?.trim() || null;
 
+/** What an edit says about a step that is not pending; running and gate steps get "has already started". */
+const NOT_PENDING: Partial<Record<WorkflowRunStep["status"], string>> = {
+  skipped: "was skipped",
+  failed: "has failed",
+  stopped: "was stopped",
+  done: "is already done",
+};
+
 /**
  * Applies the user's edit to the steps of a run. Pure: the list passed in is not changed; steps the edit does not touch
  * come back as the same objects. `reported` are the ids of the steps whose agents have reported items.
@@ -233,7 +241,7 @@ export function applyEdit(
   const pending = (id: string): WorkflowRunStep | string => {
     const s = steps.find((x) => x.id === id);
     if (!s) return `This run has no step "${id}".`;
-    return s.status === "pending" ? s : `${s.title} has already started.`;
+    return s.status === "pending" ? s : `${s.title} ${NOT_PENDING[s.status] ?? "has already started"}.`;
   };
   const taken = new Set(steps.map((s) => s.id));
   /** The def a form describes, or one line saying what is missing. */
@@ -261,7 +269,14 @@ export function applyEdit(
       if (!ctx.workflows.has(changed.workflow!)) return fail(`${changed.title}: there is no valid workflow named "${changed.workflow}".`);
     }
     const source = changed?.forEach ? next.find((s) => s.id === changed.forEach) : undefined;
-    if (changed && source && source.status !== "pending" && !ctx.reported.has(source.id)) return fail(`${source.title} has already started without being asked for items.`);
+    if (changed && source && source.status !== "pending" && !ctx.reported.has(source.id)) {
+      const why: Partial<Record<WorkflowRunStep["status"], string>> = {
+        skipped: `${source.title} was skipped, so it reports no items.`,
+        failed: `${source.title} failed without reporting items.`,
+        stopped: `${source.title} was stopped without reporting items.`,
+      };
+      return fail(why[source.status] ?? `${source.title} has already started without being asked for items.`);
+    }
     return { ok: true, steps: next, stepId, change };
   };
   const blank = (def: WorkflowStepDef): WorkflowRunStep => ({ ...withForEachNeeds([def])[0]!, status: "pending", items: null, agentIds: [], childRunIds: [], startedAt: null, endedAt: null, result: null, note: null, paused: false });

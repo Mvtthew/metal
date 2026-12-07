@@ -629,7 +629,7 @@ describe("editing the steps of a run", () => {
     expect(r.steps[1]).toMatchObject({ id: "b", title: "Bee", role: "tester", prompt: "new", status: "pending" });
     expect(r.steps[0]).toBe(steps[0]!);
     expect(r.steps[2]).toBe(steps[2]!);
-    expect(bad(applyEdit(steps, { op: "update", stepId: "a", step: form() }, ctx))).toBe("A has already started.");
+    expect(bad(applyEdit(steps, { op: "update", stepId: "a", step: form() }, ctx))).toBe("A is already done.");
     expect(bad(applyEdit(steps, { op: "update", stepId: "b", step: form({ kind: "gate", role: null }) }, ctx))).toBe("B is an agent step; its kind cannot change.");
     expect(bad(applyEdit(steps, { op: "update", stepId: "b", step: form({ needs: ["c"] }) }, ctx))).toBe("Steps need each other in a circle: New -> C -> New");
     expect(bad(applyEdit(steps, { op: "update", stepId: "b", step: form({ needs: ["b"] }) }, ctx))).toBe("New: New cannot need itself");
@@ -647,13 +647,28 @@ describe("editing the steps of a run", () => {
     expect(bad(applyEdit(run, { op: "add", step: form({ forEach: "ghost" }) }, ctx))).toBe('New: no step named "ghost"');
   });
 
+  test("reasons: a source that was skipped, failed or stopped says so; a step in another state says what happened", () => {
+    const run = [rs("sk", { status: "skipped" }), rs("fa", { status: "failed" }), rs("st", { status: "stopped" }), rs("ru", { status: "running" }), rs("ga", { status: "gate", kind: "gate", role: null })];
+    const each = (source: string) => bad(applyEdit(run, { op: "add", step: form({ title: "Each", forEach: source }) }, ctx));
+    expect(each("sk")).toBe("Sk was skipped, so it reports no items.");
+    expect(each("fa")).toBe("Fa failed without reporting items.");
+    expect(each("st")).toBe("St was stopped without reporting items.");
+    expect(each("ru")).toBe("Ru has already started without being asked for items.");
+    const upd = (id: string) => bad(applyEdit(run, { op: "update", stepId: id, step: form() }, ctx));
+    expect(upd("sk")).toBe("Sk was skipped.");
+    expect(upd("fa")).toBe("Fa has failed.");
+    expect(upd("st")).toBe("St was stopped.");
+    expect(upd("ru")).toBe("Ru has already started.");
+    expect(bad(applyEdit(run, { op: "update", stepId: "ga", step: form({ kind: "gate", role: null }) }, ctx))).toBe("Ga has already started.");
+  });
+
   test("gate_before: the gate is before the step with the step's needs; the step needs the gate", () => {
     const r = ok(applyEdit(steps, { op: "gate_before", stepId: "c" }, ctx));
     expect(r).toMatchObject({ stepId: "approve-before-c", change: "You added an approval gate before C" });
     expect(r.steps.map((s) => s.id)).toEqual(["a", "b", "approve-before-c", "c"]);
     expect(r.steps[2]).toMatchObject({ title: "Approve before C", kind: "gate", role: null, prompt: "", needs: ["b"], status: "pending" });
     expect(r.steps[3]!.needs).toEqual(["approve-before-c"]);
-    expect(bad(applyEdit(steps, { op: "gate_before", stepId: "a" }, ctx))).toBe("A has already started.");
+    expect(bad(applyEdit(steps, { op: "gate_before", stepId: "a" }, ctx))).toBe("A is already done.");
     // A second gate gets another id; a for_each step keeps its source.
     const twice = ok(applyEdit(r.steps, { op: "gate_before", stepId: "c" }, ctx));
     expect(twice.stepId).toBe("approve-before-c-2");
@@ -667,7 +682,7 @@ describe("editing the steps of a run", () => {
     const r = ok(applyEdit([...steps, rs("d", { needs: ["a", "b"] })], { op: "remove", stepId: "b" }, ctx));
     expect(r).toMatchObject({ stepId: "b", change: "You removed step B" });
     expect(r.steps.map((s) => [s.id, s.needs])).toEqual([["a", []], ["c", ["a"]], ["d", ["a"]]]);
-    expect(bad(applyEdit(steps, { op: "remove", stepId: "a" }, ctx))).toBe("A has already started.");
+    expect(bad(applyEdit(steps, { op: "remove", stepId: "a" }, ctx))).toBe("A is already done.");
     const each = [rs("src"), rs("each", { forEach: "src", needs: ["src"] })];
     expect(bad(applyEdit(each, { op: "remove", stepId: "src" }, ctx))).toBe("Each repeats over it");
     const tree = [rs("build"), rs("test", { needs: ["build"], inWorktreeOf: "build" })];

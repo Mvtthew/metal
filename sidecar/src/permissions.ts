@@ -44,6 +44,51 @@ export function hasNoLiveOperator(command: string): boolean {
 }
 
 /**
+ * The segments of a command joined only by `;` or `&&` outside quotes, trimmed (one segment when
+ * there is no separator). Null when anything else is live, as in `hasNoLiveOperator` (a pipe, `||`,
+ * a single `&`, a redirect, a newline, a substitution, `$'`, an escaped quote, an unterminated
+ * quote), and for an empty segment (`a;`, `a;;b`, `&& a`).
+ */
+export function splitSegments(command: string): string[] | null {
+  const segments: string[] = [];
+  let start = 0;
+  let quote: "'" | '"' | null = null;
+  const cut = (end: number): boolean => {
+    const seg = command.slice(start, end).trim();
+    if (!seg) return false;
+    segments.push(seg);
+    return true;
+  };
+  for (let i = 0; i < command.length; i++) {
+    const c = command[i]!;
+    const next = command[i + 1];
+    if (quote === "'") {
+      if (c === "'") quote = null;
+    } else if (quote === '"') {
+      if (c === '"') quote = null;
+      else if (c === "\\") i++; // an escaped character is literal (\" \$ \` \\)
+      else if (c === "`" || (c === "$" && (next === "(" || next === "{"))) return null;
+    } else if (c === "'" || c === '"') {
+      quote = c;
+    } else if (c === "\\" && (next === "'" || next === '"' || (next !== undefined && OPERATOR_CHARS.has(next)))) {
+      return null; // an escaped quote or operator outside quotes: too easy to misread
+    } else if (c === ";") {
+      if (!cut(i)) return null;
+      start = i + 1;
+    } else if (c === "&") {
+      if (next !== "&" || command[i + 2] === "&") return null; // a single & (background), or &&&
+      if (!cut(i)) return null;
+      i++;
+      start = i + 1;
+    } else if (OPERATOR_CHARS.has(c) || (c === "$" && (next === "(" || next === "{" || next === "'"))) {
+      return null;
+    }
+  }
+  if (quote !== null || !cut(command.length)) return null;
+  return segments;
+}
+
+/**
  * `git -C <path> <rest>` where <path> is the working folder or a folder inside it: the command as
  * `git <rest>`. Anything else (another folder, a variable, a glob, a second -C) is null.
  */
@@ -97,6 +142,9 @@ const VALUE_OPTIONS: Record<string, Set<string>> = {
   tail: new Set(["-n", "-c", "-s", "--lines", "--bytes", "--sleep-interval", "--pid", "--max-unchanged-stats"]),
   od: new Set(["-N", "-j", "-A", "-t", "-w", "-S", "--read-bytes", "--skip-bytes", "--address-radix", "--format", "--width", "--strings"]),
   wc: new Set(),
+  // On macOS `stat -f` and `-t` take a format; elsewhere they are flags. Not declared, so the word after them is checked as a path too: safe either way.
+  stat: new Set(["-c", "--format", "--printf"]),
+  file: new Set(["-e", "--exclude", "-P", "--parameter", "-F", "--separator"]),
   ls: new Set(["-I", "-w", "-T", "--ignore", "--hide", "--width", "--tabsize", "--block-size", "--format", "--sort", "--time", "--time-style", "--indicator-style", "--quoting-style"]),
 };
 
@@ -114,8 +162,11 @@ function realTarget(path: string, cwd: string): string | null {
   return resolve(realpathSync(probe), relative(probe, resolve(abs)));
 }
 
+/** `file` options that name a file to read (a list of files, a magic file), also clustered (`-bf`) or joined (`-mfoo`, `--magic-file=x`). */
+const fileReadsNamedFile = (w: string): boolean => /^-[A-Za-z]*[fm]/.test(w) || w.startsWith("--files-from") || w.startsWith("--magic-file");
+
 /**
- * For cat, head, tail, od, wc and ls: every argument that is not an option must lead to the working
+ * For cat, head, tail, od, wc, ls, stat and file: every argument that is not an option must lead to the working
  * folder or inside it (symlinks followed). Variables, `~`, globs and braces are never approved.
  * Other commands are not looked at.
  */
@@ -135,6 +186,7 @@ export function readersStayInside(command: string, cwd: string): boolean {
       optionsDone = true;
     } else if (!optionsDone && w.startsWith("-") && w !== "-") {
       if (name === "wc" && w.startsWith("--files0-from")) return false; // reads file names from a file
+      if (name === "file" && fileReadsNamedFile(w)) return false; // reads file names or magic from a file
       if (valued.has(w)) i++; // its value is not a path
     } else if (w === "-" || /^\d+$/.test(w)) {
       continue; // standard input, or a bare number: not a path
@@ -203,7 +255,23 @@ export function matchesRule(rule: string, tool: string, input: Record<string, un
   return pattern === null;
 }
 
+/** First words that change what the later segments of a compound command mean (`NAME=value` is checked apart). */
+const STATE_CHANGERS = new Set(["cd", "pushd", "popd", "export", "eval", "exec", "source", "."]);
+
+/** A compound command (segments joined by `;` or `&&`): every segment is pre-approved on its own, by any rule. */
+function compoundPreApproved(rules: readonly string[], segments: readonly string[], input: Record<string, unknown>, cwd: string): boolean {
+  return segments.every((segment) => {
+    const first = shellWords(segment)?.[0];
+    if (first === undefined || STATE_CHANGERS.has(first) || /^[A-Za-z_][A-Za-z0-9_]*[=+]/.test(first)) return false;
+    return rules.some((rule) => matchesRule(rule, "Bash", { ...input, command: segment }, cwd));
+  });
+}
+
 export function isPreApproved(rules: readonly string[], tool: string, input: Record<string, unknown>, cwd: string): boolean {
+  if (tool === "Bash" && typeof input.command === "string") {
+    const segments = splitSegments(input.command.trim());
+    if (segments && segments.length > 1) return compoundPreApproved(rules, segments, input, cwd);
+  }
   return rules.some((rule) => matchesRule(rule, tool, input, cwd));
 }
 
