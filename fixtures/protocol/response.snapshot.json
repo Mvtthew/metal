@@ -154,21 +154,68 @@
           "explorer"
         ],
         "description": "The one agent the user talks to. Coordinates the work and starts other agents.",
-        "tools": ["Read", "Grep", "Glob"],
-        "allowedTools": ["Read", "Grep", "Glob"],
-        "metalTools": ["spawn_agent", "agent_status", "ask_agent", "reply", "wait_agent", "ask_user", "memory_read", "memory_write"],
+        "tools": [
+          "Read",
+          "Grep",
+          "Glob"
+        ],
+        "allowedTools": [
+          "Read",
+          "Grep",
+          "Glob"
+        ],
+        "metalTools": [
+          "spawn_agent",
+          "agent_status",
+          "ask_agent",
+          "reply",
+          "wait_agent",
+          "ask_user",
+          "memory_read",
+          "memory_write"
+        ],
         "mcpServers": [],
         "settingSources": [],
         "isolation": "shared",
         "promptMode": "append",
         "path": "~/Github/metal/roles/master.md",
-        "layers": ["builtin"]
+        "layers": [
+          "builtin"
+        ]
       }
     ],
     "roleOptions": {
-      "models": ["claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"],
-      "tools": ["Read", "Grep", "Glob", "Edit", "Write", "Bash", "WebSearch", "WebFetch", "NotebookEdit", "TodoWrite"],
-      "metalTools": ["spawn_agent", "agent_status", "report_result", "ask_user", "ask_parent", "ask_agent", "reply", "wait_agent", "memory_read", "memory_write", "memory_search"]
+      "models": [
+        "claude-fable-5-2",
+        "claude-opus-5-5",
+        "claude-sonnet-5-5",
+        "claude-haiku-5-5"
+      ],
+      "tools": [
+        "Read",
+        "Grep",
+        "Glob",
+        "Edit",
+        "Write",
+        "Bash",
+        "WebSearch",
+        "WebFetch",
+        "NotebookEdit",
+        "TodoWrite"
+      ],
+      "metalTools": [
+        "spawn_agent",
+        "agent_status",
+        "report_result",
+        "ask_user",
+        "ask_parent",
+        "ask_agent",
+        "reply",
+        "wait_agent",
+        "memory_read",
+        "memory_write",
+        "memory_search"
+      ]
     },
     "roleErrors": [],
     "limits": {
@@ -256,7 +303,11 @@
             "checkedAt": "2026-12-07T14:10:00.000+01:00",
             "missingSecrets": []
           }
-        ]
+        ],
+        "layers": [
+          "global"
+        ],
+        "path": "/Users/example/.config/metal/registry/mcp.toml"
       },
       {
         "name": "issue-tracker",
@@ -286,7 +337,11 @@
             "checkedAt": null,
             "missingSecrets": []
           }
-        ]
+        ],
+        "layers": [
+          "project"
+        ],
+        "path": "/work/project/.metal/mcp.toml"
       },
       {
         "name": "postgres-dev",
@@ -320,7 +375,11 @@
             "checkedAt": null,
             "missingSecrets": []
           }
-        ]
+        ],
+        "layers": [
+          "global"
+        ],
+        "path": "/Users/example/.config/metal/registry/mcp.toml"
       }
     ],
     "holds": [
@@ -331,7 +390,9 @@
         "server": "github",
         "account": "work",
         "reason": "Developer #1 needs github, which has no sign-in for the work account.",
-        "time": "2026-12-07T14:11:00.000+01:00"
+        "time": "2026-12-07T14:11:00.000+01:00",
+        "status": "open",
+        "resolvedAt": null
       }
     ],
     "notes": [

@@ -82,11 +82,12 @@ async function open() {
   await o.mcp.settled();
 }
 
-const holds = () => o.snapshot().holds;
+/** The open holds; resolved ones are kept too, see mcp-edit.test.ts. */
+const holds = () => o.snapshot().holds.filter((h) => h.status === "open");
 const lastHolds = (): Hold[] => {
   const e = events.filter((x) => x.event === "holds.updated").at(-1);
   if (e?.event !== "holds.updated") throw new Error("no holds.updated");
-  return e.holds;
+  return e.holds.filter((h) => h.status === "open");
 };
 const tick = () => Bun.sleep(15);
 

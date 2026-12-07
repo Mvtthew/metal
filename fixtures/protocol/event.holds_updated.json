@@ -8,7 +8,20 @@
       "server": "github",
       "account": "work",
       "reason": "Developer #1 needs github, which has no sign-in for the work account.",
-      "time": "2026-12-07T14:11:00.000+01:00"
+      "time": "2026-12-07T14:11:00.000+01:00",
+      "status": "open",
+      "resolvedAt": null
+    },
+    {
+      "id": "h2",
+      "agentId": "a4",
+      "agentName": "WebChrome #1",
+      "server": "chrome-devtools",
+      "account": "work",
+      "reason": "WebChrome #1 needs chrome-devtools, which is not connected for the work account.",
+      "time": "2026-12-07T14:05:00.000+01:00",
+      "status": "skipped",
+      "resolvedAt": "2026-12-07T14:06:10.000+01:00"
     }
   ]
 }

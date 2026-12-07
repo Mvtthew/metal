@@ -1,0 +1,19 @@
+{
+  "id": 60,
+  "ok": true,
+  "result": {
+    "server": {
+      "type": "http",
+      "url": "https://tracker.example.dev/mcp",
+      "auth": "token",
+      "header": "Authorization",
+      "headerPrefix": "Bearer ",
+      "command": null,
+      "args": [],
+      "env": {},
+      "secretEnv": []
+    },
+    "scope": "project",
+    "updatedAt": "2026-12-07T14:11:00.000+01:00"
+  }
+}

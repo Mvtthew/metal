@@ -54,6 +54,18 @@ async function dispatch(req: Request): Promise<unknown> {
       return orchestrator.mcpSignOut(req.params.server, req.params.account);
     case "mcp.reconnect":
       return orchestrator.mcpReconnect(req.params.server);
+    case "mcp.read":
+      return orchestrator.mcpReadRequest(req.params.name);
+    case "mcp.write":
+      return orchestrator.mcpWriteRequest(req.params.name, req.params.scope, req.params.server, req.params.baseUpdatedAt);
+    case "mcp.delete":
+      return orchestrator.mcpDeleteRequest(req.params.name, req.params.scope);
+    case "mcp.import.list":
+      return orchestrator.mcpImportListRequest();
+    case "mcp.import":
+      return orchestrator.mcpImportRequest(req.params.account, req.params.names, req.params.scope);
+    case "hold.skip":
+      return orchestrator.holdSkipRequest(req.params.agentId);
     case "memory.read":
       return orchestrator.memoryReadRequest(req.params.scope, req.params.role, req.params.path);
     case "memory.history":

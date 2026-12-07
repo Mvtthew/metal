@@ -1,0 +1,7 @@
+{
+  "id": 60,
+  "method": "mcp.read",
+  "params": {
+    "name": "issue-tracker"
+  }
+}

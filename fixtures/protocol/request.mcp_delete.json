@@ -1,0 +1,8 @@
+{
+  "id": 63,
+  "method": "mcp.delete",
+  "params": {
+    "name": "issue-tracker",
+    "scope": "project"
+  }
+}

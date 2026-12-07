@@ -649,11 +649,11 @@ impl State {
 }
 
 /// A control in a box as tall as an input, centred, so controls of different heights share one line.
-fn control(content: impl IntoElement) -> Div {
+pub(super) fn control(content: impl IntoElement) -> Div {
     div().h(px(32.)).flex().items_center().child(content)
 }
 
-fn field(label: &'static str, muted: Hsla, content: impl IntoElement) -> Div {
+pub(super) fn field(label: &'static str, muted: Hsla, content: impl IntoElement) -> Div {
     v_flex().gap_1().min_w_0().child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(muted).child(label)).child(content)
 }
 
@@ -677,7 +677,7 @@ fn chip(id: impl Into<ElementId>, label: String, on: bool, mono: Option<SharedSt
         .child(label)
 }
 
-fn text_input_sub(entity: &Entity<InputState>, cx: &mut Context<AppView>) -> Subscription {
+pub(super) fn text_input_sub(entity: &Entity<InputState>, cx: &mut Context<AppView>) -> Subscription {
     cx.subscribe(entity, |_, _, ev: &InputEvent, cx| {
         if matches!(ev, InputEvent::Change) {
             cx.notify();
@@ -685,7 +685,7 @@ fn text_input_sub(entity: &Entity<InputState>, cx: &mut Context<AppView>) -> Sub
     })
 }
 
-fn textarea_sub(entity: &Entity<TextareaState>, cx: &mut Context<AppView>) -> Subscription {
+pub(super) fn textarea_sub(entity: &Entity<TextareaState>, cx: &mut Context<AppView>) -> Subscription {
     cx.subscribe(entity, |_, _, ev: &InputEvent, cx| {
         if matches!(ev, InputEvent::Change) {
             cx.notify();

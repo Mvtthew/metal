@@ -23,6 +23,7 @@ use crate::sidecar::Sidecar;
 
 mod memory;
 mod registry;
+mod registry_edit;
 mod roles;
 pub(crate) mod settings;
 mod timeline;
@@ -145,7 +146,9 @@ pub struct AppView {
     roles: roles::State,
     /// MCP servers of the registry, with their state per account.
     mcp: Vec<proto::McpServer>,
-    /// Agents that wait for an MCP server; open holds only.
+    /// The server form, the profile import and the hold buttons of the Registry.
+    registry: registry_edit::State,
+    /// Agents that wait for an MCP server, open holds first, then the newest resolved ones.
     holds: Vec<proto::Hold>,
     /// The server shown in the Registry detail pane; the first one when `None` or gone.
     mcp_selected: Option<String>,
@@ -263,6 +266,7 @@ impl AppView {
             workflows: workflows::State::default(),
             roles: roles::State::default(),
             mcp: Vec::new(),
+            registry: registry_edit::State::default(),
             holds: Vec::new(),
             mcp_selected: None,
             mcp_pending: HashMap::new(),
@@ -311,7 +315,8 @@ impl AppView {
                 let memory_call = self.take_memory_call(response.id);
                 let workflow_call = if memory_call.is_some() { None } else { self.take_workflow_call(response.id) };
                 let roles_call = if memory_call.is_some() || workflow_call.is_some() { None } else { self.take_roles_call(response.id) };
-                let call = if memory_call.is_some() || workflow_call.is_some() || roles_call.is_some() {
+                let registry_call = if memory_call.is_some() || workflow_call.is_some() || roles_call.is_some() { None } else { self.take_registry_call(response.id) };
+                let call = if memory_call.is_some() || workflow_call.is_some() || roles_call.is_some() || registry_call.is_some() {
                     None
                 } else {
                     u64::try_from(response.id).ok().and_then(|id| self.mcp_pending.remove(&id))
@@ -322,6 +327,8 @@ impl AppView {
                     self.finish_workflow_call(call, response);
                 } else if let Some(call) = roles_call {
                     self.finish_roles_call(call, response);
+                } else if let Some(call) = registry_call {
+                    self.finish_registry_call(call, response);
                 } else if let Some(call) = call {
                     self.finish_mcp_call(call, response, cx);
                 } else if !response.ok {
@@ -354,6 +361,7 @@ impl AppView {
         self.messages = snapshot.messages;
         self.mcp = snapshot.mcp;
         self.holds = snapshot.holds;
+        self.registry.retain_holds(&self.holds);
         self.limits = snapshot.limits;
         self.limit_layers = snapshot.limit_layers;
         self.notifications = snapshot.notifications;
@@ -491,7 +499,10 @@ impl AppView {
                     !connected
                 });
             }
-            proto::Event::HoldsUpdated { holds } => self.holds = holds,
+            proto::Event::HoldsUpdated { holds } => {
+                self.registry.retain_holds(&holds);
+                self.holds = holds;
+            }
             proto::Event::MemoryUpdated { notes } => self.set_notes(notes),
             proto::Event::ArtifactsUpdated { artifacts } => self.set_artifacts(artifacts),
             proto::Event::TaskUpdated { task } => self.upsert_task(task),
@@ -532,13 +543,18 @@ impl AppView {
         self.approvals.iter().filter(|a| a.status == ApprovalStatus::Pending)
     }
 
+    /// The holds whose agent still waits; the resolved ones are history.
+    fn open_holds(&self) -> impl Iterator<Item = &proto::Hold> {
+        self.holds.iter().filter(|h| registry::hold_is_open(h))
+    }
+
     fn pending_questions(&self) -> impl Iterator<Item = &proto::Question> {
         self.questions.iter().filter(|q| q.status == QuestionStatus::Pending)
     }
 
     /// Everything that waits for the user: approvals, questions, held spawns and workflow gates.
     fn pending_count(&self) -> usize {
-        registry::waiting_count(self.pending_approvals().count(), self.pending_questions().count(), self.holds.len() + self.workflows.gates_waiting())
+        registry::waiting_count(self.pending_approvals().count(), self.pending_questions().count(), self.open_holds().count() + self.workflows.gates_waiting())
     }
 
     /// Creates the answer box of every pending question that has none and drops the boxes of the others.
@@ -684,7 +700,7 @@ impl AppView {
 
     /// Shows a screen from the source list. Roles asks first when its editor holds unsaved changes.
     fn open_screen(&mut self, screen: Screen, cx: &mut Context<Self>) {
-        if !self.roles_may_leave_for(screen, cx) || !self.workflows_may_leave_for(screen, cx) {
+        if !self.roles_may_leave_for(screen, cx) || !self.workflows_may_leave_for(screen, cx) || !self.registry_may_leave_for(screen, cx) {
             cx.notify();
             return;
         }
@@ -940,26 +956,41 @@ impl AppView {
             )
     }
 
-    /// The buttons of a hold: Connect when the sign-in is missing, and a way to the Registry.
+    /// The buttons of a hold: connect now when the sign-in is missing, start the agent without the
+    /// server, stop the spawn, and a way to the Registry.
     fn render_hold_actions(&self, hold: &proto::Hold, prefix: &str, cx: &mut Context<Self>) -> impl IntoElement {
         let (server, account) = (hold.server.clone(), hold.account.clone());
         let can_connect = registry::hold_can_connect(hold, &self.mcp);
+        let (skip_hold, skip_agent) = (hold.id.clone(), hold.agent_id.clone());
+        let (cancel_hold, cancel_agent) = (hold.id.clone(), hold.agent_id.clone());
         h_flex()
             .gap_2()
+            .flex_wrap()
             .when(can_connect, |row| {
                 row.child(
                     Button::new(SharedString::from(format!("{prefix}-hold-connect-{}", hold.id)))
                         .primary()
                         .small()
-                        .label("Connect")
+                        .label("Connect now")
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.connect_mcp(&server, &account, cx))),
                 )
             })
+            .child(
+                Button::new(SharedString::from(format!("{prefix}-hold-skip-{}", hold.id)))
+                    .small()
+                    .label("Start without it")
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.skip_hold(&skip_hold, &skip_agent, cx))),
+            )
+            .child(
+                Button::new(SharedString::from(format!("{prefix}-hold-cancel-{}", hold.id)))
+                    .small()
+                    .label("Cancel spawn")
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.cancel_hold(&cancel_hold, &cancel_agent, cx))),
+            )
             .child({
                 let server = hold.server.clone();
                 Button::new(SharedString::from(format!("{prefix}-hold-registry-{}", hold.id)))
                     .small()
-                    .when(!can_connect, |b| b.primary())
                     .label("Open Registry")
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.mcp_selected = Some(server.clone());
@@ -967,6 +998,11 @@ impl AppView {
                         cx.notify();
                     }))
             })
+    }
+
+    /// The error of a hold button, under the card.
+    fn render_hold_error(&self, hold: &proto::Hold, cx: &App) -> Option<Div> {
+        self.hold_error(hold).map(|error| div().text_xs().text_color(cx.theme().danger).child(error))
     }
 
     fn render_detail(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -993,7 +1029,7 @@ impl AppView {
             .unwrap_or_default();
         let approval = self.pending_approvals().find(|a| a.agent_id == agent.id).cloned();
         let question = self.pending_questions().find(|q| q.agent_id == agent.id).cloned();
-        let hold = self.holds.iter().find(|h| h.agent_id == agent.id).cloned();
+        let hold = self.open_holds().find(|h| h.agent_id == agent.id).cloned();
         let interrupted = agent.status == AgentStatus::Interrupted;
         let (interrupt_id, stop_id, pause_id, resume_id) = (agent.id.clone(), agent.id.clone(), agent.id.clone(), agent.id.clone());
         let (pause_label, pause_enabled) = pause_button(agent.status);
@@ -1162,7 +1198,8 @@ impl AppView {
                         .border_color(warning)
                         .child(div().font_weight(FontWeight::SEMIBOLD).text_color(warning).child("Held until an MCP server connects"))
                         .child(div().text_sm().text_color(muted).child(hold.reason.clone()))
-                        .child(self.render_hold_actions(&hold, "detail", cx)),
+                        .child(self.render_hold_actions(&hold, "detail", cx))
+                        .when_some(self.render_hold_error(&hold, cx), |col, error| col.child(error)),
                 )
             })
             .child(
@@ -1193,7 +1230,7 @@ impl AppView {
             .pending_approvals()
             .map(|a| (a.time.as_str(), Waiting::Approval(a)))
             .chain(self.pending_questions().map(|q| (q.time.as_str(), Waiting::Question(q))))
-            .chain(self.holds.iter().map(|h| (h.time.as_str(), Waiting::Hold(h))))
+            .chain(self.open_holds().map(|h| (h.time.as_str(), Waiting::Hold(h))))
             .chain(workflows::waiting_gates(self.workflows.runs()).into_iter().map(|(r, s)| (s.started_at.as_deref().unwrap_or(r.started_at.as_str()), Waiting::Gate(r, s))))
             .collect();
         pending.sort_by(|a, b| a.0.cmp(b.0));
@@ -1270,10 +1307,13 @@ impl AppView {
                     .child(
                         h_flex()
                             .gap_2()
+                            .flex_wrap()
+                            .items_start()
                             .child(self.render_hold_actions(hold, "inbox", cx))
                             .child(div().flex_1())
                             .child(open_agent(hold.id.clone(), hold.agent_id.clone(), cx)),
                     )
+                    .when_some(self.render_hold_error(hold, cx), |col, error| col.child(error))
                     .into_any_element(),
             })
             .collect();
@@ -1290,6 +1330,9 @@ impl AppView {
                 _ => format!("Expired {}: {}", q.agent_name, q.text),
             };
             resolved.push((q.time.as_str(), line, None));
+        }
+        for h in self.holds.iter().filter(|h| !registry::hold_is_open(h)) {
+            resolved.push((h.resolved_at.as_deref().unwrap_or(h.time.as_str()), registry::resolved_hold_line(h), None));
         }
         resolved.reverse();
         resolved.sort_by(|a, b| b.0.cmp(a.0));
@@ -1517,6 +1560,7 @@ impl Render for AppView {
         self.sync_secret_inputs(window, cx);
         self.sync_workflow_inputs(window, cx);
         self.sync_roles(window, cx);
+        self.sync_registry(window, cx);
         let background = cx.theme().background;
         let foreground = cx.theme().foreground;
         let center = match self.screen {

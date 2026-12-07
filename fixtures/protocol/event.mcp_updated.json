@@ -35,7 +35,12 @@
           "checkedAt": "2026-12-07T14:10:00.000+01:00",
           "missingSecrets": []
         }
-      ]
+      ],
+      "layers": [
+        "builtin",
+        "global"
+      ],
+      "path": "/Users/example/.config/metal/registry/mcp.toml"
     },
     {
       "name": "issue-tracker",
@@ -65,7 +70,11 @@
           "checkedAt": null,
           "missingSecrets": []
         }
-      ]
+      ],
+      "layers": [
+        "project"
+      ],
+      "path": "/Users/example/acme-api/.metal/mcp.toml"
     },
     {
       "name": "postgres-dev",
@@ -99,7 +108,11 @@
           "checkedAt": null,
           "missingSecrets": []
         }
-      ]
+      ],
+      "layers": [
+        "global"
+      ],
+      "path": "/Users/example/.config/metal/registry/mcp.toml"
     },
     {
       "name": "chrome-devtools",
@@ -124,7 +137,11 @@
           "checkedAt": null,
           "missingSecrets": []
         }
-      ]
+      ],
+      "layers": [
+        "builtin"
+      ],
+      "path": "/Users/example/metal/registry/mcp.toml"
     }
   ]
 }

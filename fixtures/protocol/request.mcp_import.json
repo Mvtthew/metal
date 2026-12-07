@@ -1,0 +1,11 @@
+{
+  "id": 65,
+  "method": "mcp.import",
+  "params": {
+    "account": "personal",
+    "names": [
+      "example-local"
+    ],
+    "scope": "global"
+  }
+}

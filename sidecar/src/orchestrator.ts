@@ -1,9 +1,9 @@
-import { localTime, type RoleError, type RoleInput, type RoleOptions, type RoleScope, type NoteVersion, type Artifact, type ArtifactKind, type Hold, type LimitKey, type LimitLayers, type Limits, type Message, type MessageKind, type NotificationKey, type Notifications, type Note, type NoteScope, type Task, type TaskStatus, type Workflow, type WorkflowEdit, type WorkflowInput, type WorkflowSource, type Worktree } from "./protocol";
+import { localTime, type RoleError, type RoleInput, type RoleOptions, type RoleScope, type NoteVersion, type Artifact, type ArtifactKind, type Hold, type McpImportServer, type McpScope, type McpServerInput, type LimitKey, type LimitLayers, type Limits, type Message, type MessageKind, type NotificationKey, type Notifications, type Note, type NoteScope, type Task, type TaskStatus, type Workflow, type WorkflowEdit, type WorkflowInput, type WorkflowSource, type Worktree } from "./protocol";
 // Owns one project's run: accounts, roles, the agent tree and the approvals inbox.
 import { query } from "@anthropic-ai/claude-agent-sdk";
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, watch, writeFileSync, type FSWatcher } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { AgentSession, InputQueue, type AgentHost, type AskTarget, type IncomingQuestion, type Waitable } from "./agent";
 import { buildEnv, configRoot, loadAccounts, type Account } from "./env";
 import {
@@ -27,7 +27,7 @@ import {
 } from "./guard";
 import { DEFAULT_NOTIFICATIONS, applyNotification, globalNotificationsFile, readNotificationsFile, writeNotificationsFile } from "./notifications";
 import { McpManager, SdkMcpSessions, type McpSessions, type McpTiming } from "./mcp-manager";
-import { missingRequired, type Missing } from "./mcp";
+import { builtinRegistryFile, checkServerName, globalRegistryFile, inputProblem, inputToServer, loadRegistry, missingRequired, parseRegistry, profileFile, profileImport, projectRegistryFile, readProfileServers, readRegistryFile, registryToml, serverToInput, type Missing, type RegistrySource } from "./mcp";
 import { KeychainSecretStore, MemorySecretStore, type SecretStore } from "./secrets";
 import { clip, ruleForAlways, summarizeCall } from "./permissions";
 import type { AccountState, AgentEvent, AgentInfo, AgentStatus, Approval, ApprovalDecision, Event, Question, RoleSummary, Snapshot, UsageWindow } from "./protocol";
@@ -71,6 +71,8 @@ type ParkedStart =
 
 /** An agent created but held back by a required MCP server that is not connected for its account. */
 interface HeldStart {
+  /** Servers the user chose to start without (`hold.skip`): the first message names them even when the role requires them. */
+  skipped?: string[];
   agent: AgentSession;
   account: string;
   first: FirstMessage;
@@ -154,8 +156,10 @@ export class Orchestrator implements AgentHost {
   /** Spawns past the guard but not yet created, per spawner, so parallel calls are counted. */
   private reservedSpawns = new Map<AgentSession, number>();
   readonly mcp: McpManager;
-  /** Open holds, oldest first; a released hold is removed. */
+  /** Open holds, oldest first. */
   private holds: Hold[] = [];
+  /** The newest resolved holds (at most MAX_RESOLVED_HOLDS), newest first. Kept for this run only. */
+  private resolvedHolds: Hold[] = [];
   private heldStarts: HeldStart[] = [];
   private nextHold = 1;
   private masterStarting: Promise<AgentSession> | null = null;
@@ -405,7 +409,7 @@ export class Orchestrator implements AgentHost {
       notifications: { ...this.notifications },
       messages: this.messages.map((m) => ({ ...m })),
       mcp: this.mcp.list(),
-      holds: this.holds.map((h) => ({ ...h })),
+      holds: this.allHolds(),
       notes: this.project ? this.notes() : [],
       artifacts: this.project ? this.artifacts() : [],
       tasks: this.board?.list() ?? [],
@@ -976,7 +980,7 @@ export class Orchestrator implements AgentHost {
     this.suspended.delete(agent);
     this.queue = this.queue.filter((q) => q.agent !== agent);
     this.heldStarts = this.heldStarts.filter((h) => h.agent !== agent);
-    this.dropHolds((h) => h.agentId === agent.info.id);
+    this.resolveHolds((h) => h.agentId === agent.info.id, "cancelled");
     this.refresh();
     if (agent.info.branch) return this.worktreeClosed(agent);
   }
@@ -1221,7 +1225,7 @@ export class Orchestrator implements AgentHost {
   private registerHolds(agent: AgentSession, missing: Missing[], first: FirstMessage, parent: AgentSession | null) {
     const time = localTime();
     for (const m of missing) {
-      this.holds.push({ id: `h${this.runNo}.${this.nextHold++}`, agentId: agent.info.id, agentName: agent.info.name, server: m.server, account: agent.account.name, reason: m.reason, time });
+      this.holds.push({ id: `h${this.runNo}.${this.nextHold++}`, agentId: agent.info.id, agentName: agent.info.name, server: m.server, account: agent.account.name, reason: m.reason, time, status: "open", resolvedAt: null });
     }
     this.heldStarts.push({ agent, account: agent.account.name, first, parent });
     this.emitHolds();
@@ -2234,8 +2238,30 @@ export class Orchestrator implements AgentHost {
 
   // ---- MCP -----------------------------------------------------------------
 
-  private optionalOnly(role: Role, names: string[]): string[] {
-    return names.filter((n) => role.mcpServers.find((m) => m.name === n)?.optional);
+  /** The unavailable servers the first message names: the optional ones, and the ones the user chose to start without. */
+  private optionalOnly(role: Role, names: string[], skipped: readonly string[] = []): string[] {
+    return names.filter((n) => role.mcpServers.find((m) => m.name === n)?.optional || skipped.includes(n));
+  }
+
+  /** The user starts a held agent without the servers it waits for. */
+  holdSkipRequest(agentId: string): Record<string, never> {
+    const open = this.holds.filter((h) => h.agentId === agentId);
+    if (!open.length) throw new Error(`${this.agents.get(agentId)?.info.name ?? agentId} is not waiting for an MCP server`);
+    const skipped = [...new Set(open.map((h) => h.server))];
+    this.resolveHolds((h) => open.includes(h), "skipped");
+    const entry = this.heldStarts.find((h) => h.agent.info.id === agentId);
+    if (entry) {
+      entry.skipped = skipped;
+      this.heldStarts = this.heldStarts.filter((h) => h !== entry);
+      void this.proceed(entry).catch((e) => {
+        this.emit({ event: "log", level: "error", message: `could not start ${entry.agent.info.name}: ${(e as Error).message}` });
+        entry.agent.stop(`could not start: ${(e as Error).message}`);
+      });
+      return {};
+    }
+    // Paused while held: its entry waits in `parked`, and the resume (which sees no hold left) starts it.
+    for (const p of this.parked.values()) if (p.kind === "held" && p.entry.agent.info.id === agentId) p.entry.skipped = skipped;
+    return {};
   }
 
   /** The required servers of the role that are not connected for the account, after refreshing stale states. */
@@ -2252,8 +2278,23 @@ export class Orchestrator implements AgentHost {
     return missingRequired(agentName, account.name, role.mcpServers, this.mcp.registered(), (n) => this.mcp.view(n, account.name));
   }
 
+  /** Open holds first, then the resolved ones, newest first. */
+  private allHolds(): Hold[] {
+    return [...this.holds, ...this.resolvedHolds].map((h) => ({ ...h }));
+  }
+
   private emitHolds() {
-    this.emit({ event: "holds.updated", holds: this.holds.map((h) => ({ ...h })) });
+    this.emit({ event: "holds.updated", holds: this.allHolds() });
+  }
+
+  /** Ends the open holds that match: they move to the resolved list with their outcome. */
+  private resolveHolds(match: (h: Hold) => boolean, status: "connected" | "skipped" | "cancelled") {
+    const ended = this.holds.filter(match);
+    if (!ended.length) return;
+    const at = localTime();
+    this.holds = this.holds.filter((h) => !ended.includes(h));
+    this.resolvedHolds = [...ended.map((h): Hold => ({ ...h, status, resolvedAt: at })).reverse(), ...this.resolvedHolds].slice(0, MAX_RESOLVED_HOLDS);
+    this.emitHolds();
   }
 
   private dropHolds(match: (h: Hold) => boolean) {
@@ -2291,7 +2332,7 @@ export class Orchestrator implements AgentHost {
     if (!this.holds.length) return;
     const released = this.holds.filter((h) => this.mcp.view(h.server, h.account)?.state === "connected");
     if (!released.length) return;
-    this.dropHolds((h) => released.includes(h));
+    this.resolveHolds((h) => released.includes(h), "connected");
     for (const entry of [...this.heldStarts]) {
       const id = entry.agent.info.id;
       const left = this.holds.filter((h) => h.agentId === id);
@@ -2313,7 +2354,7 @@ export class Orchestrator implements AgentHost {
     if (!agent.isOpen) return;
     const r = await this.mcp.resolveForRole(agent.role, entry.account).catch(() => ({ servers: {}, unavailable: agent.role.mcpServers.map((m) => m.name) }));
     if (!agent.isOpen) return;
-    agent.setMcp(r.servers, this.optionalOnly(agent.role, r.unavailable));
+    agent.setMcp(r.servers, this.optionalOnly(agent.role, r.unavailable, entry.skipped));
     if (first.restart) {
       this.continueRestart(agent, first.restart);
       return;
@@ -2368,6 +2409,155 @@ export class Orchestrator implements AgentHost {
     const failed = results.find((r) => r.status === "rejected") as PromiseRejectedResult | undefined;
     if (failed) throw new Error(`could not reconnect ${server} in every session: ${(failed.reason as Error).message}`);
     return null;
+  }
+
+  // ---- registry files -----------------------------------------------------------
+
+  private mcpScopeFile(scope: McpScope): string {
+    const file = scope === "global" ? globalRegistryFile() : projectRegistryFile(this.requireProject());
+    if (resolve(file) === resolve(builtinRegistryFile())) throw new Error("the built-in registry is never written to");
+    return this.guardRegistryFile(file);
+  }
+
+  /** The file must stay inside its folder, also through symbolic links. */
+  private guardRegistryFile(file: string): string {
+    try {
+      return guardRoleFile(dirname(file), file, "registry");
+    } catch {
+      throw new Error(`the registry file ${displayPath(file, this.project)} would be outside its folder (a symbolic link leads away)`);
+    }
+  }
+
+  /** Writes a whole registry file after the checks, then reads the registry again, which sends `mcp.updated` and re-evaluates the holds. */
+  private writeRegistryFile(file: string, scope: RegistrySource, text: string) {
+    try {
+      parseRegistry(text, file, scope);
+    } catch (e) {
+      throw new Error(withoutFile((e as Error).message, file));
+    }
+    mkdirSync(dirname(file), { recursive: true });
+    this.guardRegistryFile(file); // the folder exists now: check again, so a symlink made meanwhile cannot lead out
+    writeRoleFile(file, text);
+    try {
+      this.mcp.reload();
+    } catch (e) {
+      throw new Error(`${displayPath(file, this.project)} was written, but the registry could not be read again: ${(e as Error).message}`);
+    }
+  }
+
+  private reloadMcpQuietly() {
+    try {
+      this.mcp.reload();
+    } catch (e) {
+      this.emit({ event: "log", level: "warn", message: `MCP registry not reloaded: ${(e as Error).message}` });
+    }
+  }
+
+  /** The user opens a server: its entry in the layer that is in effect, and that file's version (null for the built-in file). */
+  mcpReadRequest(name: string): { server: McpServerInput; scope: RegistrySource; updatedAt: string | null } {
+    this.reloadMcpQuietly();
+    const s = this.mcp.server(name);
+    if (!s) throw new Error(`unknown MCP server "${name}"`);
+    return { server: serverToInput(s), scope: s.source, updatedAt: s.source === "builtin" ? null : roleVersion(s.file) };
+  }
+
+  /**
+   * The user saves one entry in the registry file of a scope. The whole file is read, the entry replaced or added and the
+   * file written again (comments are lost). An invalid entry is an error and nothing is written. With a `baseUpdatedAt`
+   * the file must still have that version, otherwise the answer carries the version on disk.
+   */
+  mcpWriteRequest(name: string, scope: McpScope, input: McpServerInput, baseUpdatedAt: string | null): { conflict: { updatedAt: string } | null } {
+    checkServerName(name);
+    const file = this.mcpScopeFile(scope);
+    const missing = inputProblem(input);
+    if (missing) throw new Error(missing);
+    const entry = inputToServer(name, input, scope, file);
+    try {
+      parseRegistry(registryToml([entry]), file, scope);
+    } catch (e) {
+      throw new Error(withoutFile((e as Error).message, file));
+    }
+    if (baseUpdatedAt !== null && existsSync(file)) {
+      const updatedAt = roleVersion(file);
+      if (updatedAt !== baseUpdatedAt) return { conflict: { updatedAt } };
+    }
+    const existing = readRegistryFile(file, scope);
+    const at = existing.findIndex((s) => s.name === name);
+    if (baseUpdatedAt === null && at >= 0) throw new Error(`${name} is already in ${displayPath(file, this.project)}: open it to change it`);
+    const next = existing.slice();
+    if (at >= 0) next[at] = entry;
+    else next.push(entry);
+    this.writeRegistryFile(file, scope, registryToml(next));
+    return { conflict: null };
+  }
+
+  /** The user removes the entry from the registry file of a scope; a lower layer's entry, if any, is in effect again. */
+  mcpDeleteRequest(name: string, scope: McpScope): Record<string, never> {
+    const file = this.mcpScopeFile(scope);
+    const existing = readRegistryFile(file, scope);
+    if (!existing.some((s) => s.name === name)) throw new Error(`there is no ${scope} entry for the server "${name}"`);
+    const layers = loadRegistry(this.project).find((s) => s.name === name)?.layers ?? [];
+    if (!layers.some((l) => l !== scope)) {
+      const users = [...this.roles.values()].filter((r) => r.mcpServers.some((m) => m.name === name && !m.optional)).map((r) => r.title);
+      if (users.length) throw new Error(`${name} would no longer exist, and ${users.join(", ")} ${users.length === 1 ? "requires" : "require"} it. Change that first.`);
+    }
+    this.writeRegistryFile(file, scope, registryToml(existing.filter((s) => s.name !== name)));
+    return {};
+  }
+
+  /** The servers in each account's Claude profile (user scope). Never carries a value of env or headers. */
+  mcpImportListRequest(): { profiles: { account: string; servers: McpImportServer[] }[] } {
+    this.reloadMcpQuietly();
+    const registered = this.mcp.registered();
+    const profiles = [...this.accounts.values()].map((a) => ({
+      account: a.name,
+      servers: Object.entries(readProfileServers(profileFile(a.configDir))).map(([name, raw]): McpImportServer => {
+        const p = profileImport(name, raw);
+        return { name, kind: p.kind, address: p.address, secretKeys: p.secretKeys, exists: registered.has(name), problem: p.problem };
+      }),
+    }));
+    return { profiles };
+  }
+
+  /**
+   * Adds servers of one account's profile to the registry file of a scope, then stores their env values and Authorization header in the
+   * Keychain for that account. A name that is in the file already, or has a problem, is skipped with the reason. No value is written to a file.
+   */
+  async mcpImportRequest(account: string, names: string[], scope: McpScope): Promise<{ imported: string[]; skipped: { name: string; reason: string }[] }> {
+    const acct = this.accounts.get(account);
+    if (!acct) throw new Error(`unknown account "${account}"`);
+    const file = this.mcpScopeFile(scope);
+    const profile = readProfileServers(profileFile(acct.configDir));
+    const existing = readRegistryFile(file, scope);
+    const skipped: { name: string; reason: string }[] = [];
+    const added: { entry: ReturnType<typeof inputToServer>; secrets: Record<string, string> }[] = [];
+    for (const name of new Set(names)) {
+      if (!Object.hasOwn(profile, name)) {
+        skipped.push({ name, reason: `not in the ${account} profile` });
+        continue;
+      }
+      const p = profileImport(name, profile[name]);
+      if (p.problem !== null || p.input === null) {
+        skipped.push({ name, reason: p.problem ?? "cannot be imported" });
+      } else if (existing.some((s) => s.name === name)) {
+        skipped.push({ name, reason: `already in ${displayPath(file, this.project)}` });
+      } else {
+        added.push({ entry: inputToServer(name, p.input, scope, file), secrets: p.secrets });
+      }
+    }
+    const imported: string[] = [];
+    if (added.length) {
+      this.writeRegistryFile(file, scope, registryToml([...existing, ...added.map((a) => a.entry)]));
+      for (const a of added) {
+        try {
+          if (Object.keys(a.secrets).length) await this.mcp.setSecrets(a.entry.name, account, a.secrets);
+          imported.push(a.entry.name);
+        } catch (e) {
+          skipped.push({ name: a.entry.name, reason: `added to the registry, but its secrets were not stored (${(e as Error).message}): set them in the server's details` });
+        }
+      }
+    }
+    return { imported, skipped };
   }
 
   /** A question left the pending state. Only the user's questions are visible to the app. */
@@ -2570,6 +2760,9 @@ function stubRole(info: AgentInfo): Role {
     file: "",
   };
 }
+
+/** How many resolved holds the sidecar keeps in memory. */
+const MAX_RESOLVED_HOLDS = 20;
 
 const CLOSED: readonly AgentStatus[] = ["done", "error", "stopped"];
 

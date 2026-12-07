@@ -285,6 +285,10 @@ export const McpServer = z.object({
   usedBy: z.array(z.object({ role: z.string(), title: z.string(), optional: z.boolean() })),
   /** One per account, in account order. */
   connections: z.array(McpConnection),
+  /** Every layer that defines the name, lowest first; `source` is the last. */
+  layers: z.array(z.enum(["builtin", "global", "project"])),
+  /** The file of the effective layer. */
+  path: z.string(),
 });
 export type McpServer = z.infer<typeof McpServer>;
 
@@ -298,8 +302,43 @@ export const Hold = z.object({
   /** One sentence for the inbox card. */
   reason: z.string(),
   time: z.string(),
+  /** open: the agent waits. connected: released because the server connected. skipped: the user started it without the server. cancelled: the agent was stopped or closed while held. */
+  status: z.enum(["open", "connected", "skipped", "cancelled"]),
+  /** Local ISO time the hold ended; null while open. */
+  resolvedAt: z.string().nullable(),
 });
 export type Hold = z.infer<typeof Hold>;
+
+/** A registry entry as the editor shows it. A remote server has no command, args, env or secretEnv; a stdio server has no url, header or headerPrefix and `auth` is "none". */
+export const McpServerInput = z.object({
+  type: z.enum(["http", "sse", "stdio"]),
+  url: z.string().nullable(),
+  auth: z.enum(["none", "browser", "token"]),
+  header: z.string().nullable(),
+  headerPrefix: z.string().nullable(),
+  command: z.string().nullable(),
+  args: z.array(z.string()),
+  env: z.record(z.string(), z.string()),
+  secretEnv: z.array(z.string()),
+});
+export type McpServerInput = z.infer<typeof McpServerInput>;
+
+export const McpScope = z.enum(["global", "project"]);
+export type McpScope = z.infer<typeof McpScope>;
+
+/** One server of a Claude profile, as the import list shows it. Never carries a value of env or headers. */
+export const McpImportServer = z.object({
+  name: z.string(),
+  kind: z.string(),
+  address: z.string(),
+  /** Names of the environment variables or the header whose values would go to the Keychain. */
+  secretKeys: z.array(z.string()),
+  /** The merged registry has the name already. */
+  exists: z.boolean(),
+  /** Why the entry cannot be imported; null when it can. */
+  problem: z.string().nullable(),
+});
+export type McpImportServer = z.infer<typeof McpImportServer>;
 
 export const NoteScope = z.enum(["shared", "role"]);
 export type NoteScope = z.infer<typeof NoteScope>;
@@ -630,6 +669,26 @@ export const Request = z.discriminatedUnion("method", [
   req("mcp.signout", z.object({ server: z.string(), account: z.string() })),
   /** Reconnects the server in every running agent that uses it. */
   req("mcp.reconnect", z.object({ server: z.string() })),
+  /** The entry that is in effect for a server. Result: `{ server: McpServerInput, scope, updatedAt }`; `updatedAt` is the version of the file of that scope (null for the built-in file). Reads the registry again first. */
+  req("mcp.read", z.object({ name: z.string() })),
+  /**
+   * Writes one entry into the registry file of a scope (all servers of a scope share one file; the built-in file is never written),
+   * then reloads the registry. `baseUpdatedAt` is the version of that file the editor started from; null when the entry is new
+   * (refused when the file has the name). Result: `{ conflict: null }` when saved, or `{ conflict: { updatedAt } }` when the file has another
+   * version (nothing is written). An invalid entry is an error and nothing is written. Comments of a hand-written file are lost.
+   */
+  req("mcp.write", z.object({ name: z.string(), scope: McpScope, server: McpServerInput, baseUpdatedAt: z.string().nullable() })),
+  /** Removes the entry from the file of a scope. Refused when no lower layer defines the name and a role requires the server. Keychain entries stay. Result: `{}`. */
+  req("mcp.delete", z.object({ name: z.string(), scope: McpScope })),
+  /** The servers in the user-scope `mcpServers` of every account's Claude profile. Result: `{ profiles: [{ account, servers: McpImportServer[] }] }`. */
+  req("mcp.import.list", z.object({})),
+  /**
+   * Imports servers of one account's profile into the registry file of a scope; their env values and Authorization header go to the
+   * Keychain for that account. Result: `{ imported: string[], skipped: [{ name, reason }] }`.
+   */
+  req("mcp.import", z.object({ account: z.string(), names: z.array(z.string()), scope: McpScope })),
+  /** Starts a held agent without the servers it waits for; its first message says they are unavailable. Errors when the agent has no open hold. Result: `{}`. */
+  req("hold.skip", z.object({ agentId: z.string() })),
   /** The user opens a note. Result: `{ body }`. Does not count as a read by an agent. */
   req("memory.read", z.object({ scope: NoteScope, role: z.string().nullable(), path: z.string() })),
   /**

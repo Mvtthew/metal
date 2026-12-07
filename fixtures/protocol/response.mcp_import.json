@@ -1,0 +1,10 @@
+{
+  "id": 65,
+  "ok": true,
+  "result": {
+    "imported": [
+      "example-local"
+    ],
+    "skipped": []
+  }
+}

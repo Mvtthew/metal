@@ -732,7 +732,9 @@ test("the poll and the refresh show work done outside the app, and never remove 
   await g(wt, "commit", "-m", "by hand");
   await Bun.sleep(400);
   expect(o.snapshot().worktrees[0]).toMatchObject({ state: "unmerged", ahead: 1, dirty: false });
-  expect(sent()).toBe(before + 1);
+  // One event, or two when a poll lands between the add and the commit.
+  expect(sent()).toBeGreaterThan(before);
+  expect(sent()).toBeLessThanOrEqual(before + 2);
 
   // Another file by hand: refresh notices it at once.
   writeFileSync(join(wt, "more.txt"), "more");

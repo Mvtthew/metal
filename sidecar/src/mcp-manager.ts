@@ -174,7 +174,7 @@ export class McpManager {
     this.registry = loadRegistry(this.deps.project());
     const next = new Map<string, string>();
     for (const s of this.registry) {
-      const { file: _file, source: _source, ...definition } = s;
+      const { file: _file, source: _source, layers: _layers, ...definition } = s;
       const fp = JSON.stringify(definition);
       next.set(s.name, fp);
       if (this.fingerprints.has(s.name) && this.fingerprints.get(s.name) !== fp) this.forget(s.name);
@@ -264,6 +264,8 @@ export class McpManager {
         tools: [...(this.tools.get(s.name) ?? [])],
         usedBy,
         connections,
+        layers: [...s.layers],
+        path: s.file,
       };
     });
   }
@@ -498,6 +500,18 @@ export class McpManager {
       checkSecretValue(value);
       await this.deps.secrets.set(entry, value);
     }
+    this.recheck(server, account);
+  }
+
+  /** Stores several secrets of one server for one account, then checks once. Used by the import. */
+  async setSecrets(server: string, account: string, values: Record<string, string>): Promise<void> {
+    const s = this.need(server);
+    this.needAccount(account);
+    for (const key of Object.keys(values)) {
+      if (!secretKeys(s).includes(key)) throw new Error(`"${key}" is not a secret of ${server}. Its secrets: ${secretKeys(s).join(", ") || "none"}.`);
+      checkSecretValue(values[key]!);
+    }
+    for (const [key, value] of Object.entries(values)) await this.deps.secrets.set(secretAccount(account, server, key), value);
     this.recheck(server, account);
   }
 

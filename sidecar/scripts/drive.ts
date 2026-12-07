@@ -2,6 +2,7 @@
 //   bun scripts/drive.ts <project-dir> "<message to Master>" [--approve allow|deny|allow_always] [--say "<agent role>=<text>"] [--answer "<text>"]
 //     [--connect <server>[:<account>]]  send mcp.connect when an agent is first held for that server (account from the hold unless given),
 //                                       then fetch the returned sign-in address, following redirects: this plays the browser against a fake OAuth server
+//     [--skip-holds]                    answer every open hold with hold.skip (the agent starts without the server)
 //     [--secret <server>:<account>:<key>=<value>]  send mcp.secret.set right after the project is open
 //     [--mcp-only]                      do not message Master (use "-" as the message); exit once no server is being checked
 //     [--workflow <name>]               start that workflow as the user, with the message as its input. The sidecar makes an idle Master
@@ -34,6 +35,8 @@ const answer = flag("--answer"); // answers every question addressed to the user
 const say = flag("--say"); // e.g. "explorer=Also count the lines."
 const connect = flag("--connect"); // e.g. "fake-oauth" or "fake-oauth:personal"
 const secret = flag("--secret"); // e.g. "pg:personal:DATABASE_URL=postgres://x"
+const skipHolds = rest.includes("--skip-holds");
+const skippedAgents = new Set<string>();
 const mcpOnly = rest.includes("--mcp-only");
 const resumeId = flag("--resume"); // an interrupted agent of an earlier run
 if (rest.includes("--resume") && !resumeId) {
@@ -147,8 +150,15 @@ function onEvent(e: any) {
       break;
     }
     case "holds.updated":
-      console.log(`${stamp()} # holds ${e.holds.length ? e.holds.map((h: any) => `${h.id}:${h.agentName}->${h.server}@${h.account} "${h.reason}"`).join("; ") : "none"}`);
+      console.log(`${stamp()} # holds ${e.holds.length ? e.holds.map((h: any) => `${h.id}:${h.agentName}->${h.server}@${h.account}${h.status === "open" ? "" : ` [${h.status}]`} "${h.reason}"`).join("; ") : "none"}`);
       for (const h of e.holds) {
+        if (h.status !== "open") continue;
+        if (skipHolds) {
+          if (skippedAgents.has(h.agentId)) continue;
+          skippedAgents.add(h.agentId);
+          void call("hold.skip", { agentId: h.agentId }).then((r) => console.log(`${stamp()}   (hold.skip ${h.agentName}: ${r.ok ? "ok" : r.error})`));
+          continue;
+        }
         if (!connect || connected) continue;
         const [server, account] = connect.split(":");
         if (h.server !== server) continue;

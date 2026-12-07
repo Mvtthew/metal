@@ -1,0 +1,27 @@
+{
+  "id": 61,
+  "method": "mcp.write",
+  "params": {
+    "name": "example-local",
+    "scope": "global",
+    "server": {
+      "type": "stdio",
+      "url": null,
+      "auth": "none",
+      "header": null,
+      "headerPrefix": null,
+      "command": "npx",
+      "args": [
+        "-y",
+        "example-mcp@1.2.3"
+      ],
+      "env": {
+        "LOG_LEVEL": "warn"
+      },
+      "secretEnv": [
+        "EXAMPLE_TOKEN"
+      ]
+    },
+    "baseUpdatedAt": null
+  }
+}

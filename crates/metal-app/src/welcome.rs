@@ -3,7 +3,7 @@
 use gpui_kit::component::{
     ActiveTheme as _, TitleBar,
     button::{Button, ButtonVariants as _},
-    v_flex,
+    h_flex, v_flex,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -52,7 +52,9 @@ impl Render for Welcome {
             .size_full()
             .bg(background)
             .text_color(foreground)
-            .child(TitleBar::new())
+            .child(TitleBar::new().child(
+                h_flex().flex_1().min_w_0().justify_center().child(div().font_weight(FontWeight::SEMIBOLD).child("Metal")),
+            ))
             .child(
                 v_flex()
                     .flex_1()

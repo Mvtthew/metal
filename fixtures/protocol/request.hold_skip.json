@@ -1,0 +1,7 @@
+{
+  "id": 66,
+  "method": "hold.skip",
+  "params": {
+    "agentId": "a7.3"
+  }
+}

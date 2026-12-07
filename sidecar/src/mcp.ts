@@ -4,10 +4,11 @@
 // Secrets are never in these files; they come from the Keychain (secrets.ts) per account.
 import type { McpServerConfig } from "@anthropic-ai/claude-agent-sdk";
 import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { z } from "zod";
 import { configRoot, isBillingVariable } from "./env";
-import type { McpConnState } from "./protocol";
+import type { McpConnState, McpServerInput } from "./protocol";
 import { secretAccount, type SecretStore } from "./secrets";
 
 export type RegistrySource = "builtin" | "global" | "project";
@@ -30,7 +31,10 @@ export interface RegistryServer {
   /** Header and prefix for `auth = "token"`. */
   header: string;
   headerPrefix: string;
+  /** The file this definition came from (the effective layer). */
   file: string;
+  /** Every layer that defines the name, lowest first; `source` is the last. A parsed file alone gives just its own layer. */
+  layers: RegistrySource[];
 }
 
 const Entry = z
@@ -104,6 +108,7 @@ export function parseRegistry(text: string, file: string, source: RegistrySource
         header: "",
         headerPrefix: "",
         file,
+        layers: [source],
       });
       continue;
     }
@@ -132,6 +137,7 @@ export function parseRegistry(text: string, file: string, source: RegistrySource
       header: auth === "token" ? header : "",
       headerPrefix: auth === "token" ? (e.header_prefix ?? "Bearer ") : "",
       file,
+      layers: [source],
     });
   }
   return out;
@@ -150,17 +156,246 @@ export function projectRegistryFile(projectDir: string): string {
   return join(projectDir, ".metal", "mcp.toml");
 }
 
-function readRegistryFile(file: string, source: RegistrySource): RegistryServer[] {
+/** The servers of one file alone (a missing file is empty). Throws like `parseRegistry`, naming the file. */
+export function readRegistryFile(file: string, source: RegistrySource): RegistryServer[] {
   return existsSync(file) ? parseRegistry(readFileSync(file, "utf8"), file, source) : [];
 }
 
 /** The three layers, a later one replacing a server of the same name. Missing files are an empty layer. */
 export function loadRegistry(projectDir: string | null, root = configRoot(), builtinFile = builtinRegistryFile()): RegistryServer[] {
   const byName = new Map<string, RegistryServer>();
-  for (const s of readRegistryFile(builtinFile, "builtin")) byName.set(s.name, s);
-  for (const s of readRegistryFile(globalRegistryFile(root), "global")) byName.set(s.name, s);
-  if (projectDir) for (const s of readRegistryFile(projectRegistryFile(projectDir), "project")) byName.set(s.name, s);
+  const add = (list: RegistryServer[]) => {
+    for (const s of list) byName.set(s.name, { ...s, layers: [...(byName.get(s.name)?.layers ?? []), s.source] });
+  };
+  add(readRegistryFile(builtinFile, "builtin"));
+  add(readRegistryFile(globalRegistryFile(root), "global"));
+  if (projectDir) add(readRegistryFile(projectRegistryFile(projectDir), "project"));
   return [...byName.values()];
+}
+
+// ---- writing ----------------------------------------------------------------------
+
+/** Throws for a name the registry would not accept (the rule of `parseRegistry`). */
+export function checkServerName(name: string): string {
+  if (typeof name !== "string" || !NAME.test(name)) throw new Error(`"${name}" is not a valid server name: use letters, digits and hyphens, starting with a letter`);
+  if (name === RESERVED_SERVER) throw new Error(`the name "${RESERVED_SERVER}" is reserved for Metal's own tools`);
+  return name;
+}
+
+/** A TOML basic string; control characters are escaped, so any text round-trips. */
+function tomlString(v: string): string {
+  let out = '"';
+  for (const ch of v) {
+    const c = ch.codePointAt(0)!;
+    if (ch === '"') out += '\\"';
+    else if (ch === "\\") out += "\\\\";
+    else if (ch === "\n") out += "\\n";
+    else if (ch === "\t") out += "\\t";
+    else if (ch === "\r") out += "\\r";
+    else if (c < 0x20 || c === 0x7f) out += `\\u${c.toString(16).padStart(4, "0")}`;
+    else out += ch;
+  }
+  return out + '"';
+}
+
+const tomlList = (l: readonly string[]) => `[${l.map(tomlString).join(", ")}]`;
+
+/**
+ * A whole registry file: one `[servers.<name>]` table per server, keys in the order type, url, auth, header, header_prefix,
+ * command, args, env, secret_env. Defaults (auth "none", header "Authorization", prefix "Bearer ", empty lists) are left out.
+ * Comments and formatting of a hand-written file are not kept.
+ */
+export function registryToml(servers: readonly RegistryServer[]): string {
+  const blocks = servers.map((s) => {
+    const lines = [`[servers.${s.name}]`, `type = ${tomlString(s.kind)}`];
+    if (s.kind === "stdio") {
+      lines.push(`command = ${tomlString(s.command ?? "")}`);
+      if (s.args.length) lines.push(`args = ${tomlList(s.args)}`);
+      const env = Object.entries(s.env);
+      if (env.length) lines.push(`env = { ${env.map(([k, v]) => `${k} = ${tomlString(v)}`).join(", ")} }`);
+      if (s.secretEnv.length) lines.push(`secret_env = ${tomlList(s.secretEnv)}`);
+    } else {
+      lines.splice(2, 0, `url = ${tomlString(s.url ?? "")}`);
+      if (s.auth !== "none") lines.push(`auth = ${tomlString(s.auth)}`);
+      if (s.auth === "token") {
+        if (s.header !== "Authorization") lines.push(`header = ${tomlString(s.header)}`);
+        if (s.headerPrefix !== "Bearer ") lines.push(`header_prefix = ${tomlString(s.headerPrefix)}`);
+      }
+    }
+    return lines.join("\n");
+  });
+  return blocks.length ? blocks.join("\n\n") + "\n" : "";
+}
+
+/** What is missing from an editor's input before the registry's own checks, in one sentence; null when nothing is. */
+export function inputProblem(input: McpServerInput): string | null {
+  if (input.type === "stdio") return input.command?.trim() ? null : 'a stdio server needs "command"';
+  return input.url?.trim() ? null : `a ${input.type} server needs "url"`;
+}
+
+/** The registry entry for an editor's input; whether it is valid is for `parseRegistry` to say. */
+export function inputToServer(name: string, input: McpServerInput, source: RegistrySource, file: string): RegistryServer {
+  if (input.type === "stdio") {
+    return {
+      name,
+      source,
+      kind: "stdio",
+      url: null,
+      command: input.command ?? "",
+      args: [...input.args],
+      env: { ...input.env },
+      secretEnv: [...input.secretEnv],
+      auth: input.secretEnv.length ? "secret" : "none",
+      header: "",
+      headerPrefix: "",
+      file,
+      layers: [source],
+    };
+  }
+  const token = input.auth === "token";
+  return {
+    name,
+    source,
+    kind: input.type,
+    url: input.url ?? "",
+    command: null,
+    args: [],
+    env: {},
+    secretEnv: [],
+    auth: input.auth,
+    header: token ? (input.header ?? "Authorization") : "",
+    headerPrefix: token ? (input.headerPrefix ?? "Bearer ") : "",
+    file,
+    layers: [source],
+  };
+}
+
+/** The editor's view of an entry. */
+export function serverToInput(s: RegistryServer): McpServerInput {
+  if (s.kind === "stdio") {
+    return { type: "stdio", url: null, auth: "none", header: null, headerPrefix: null, command: s.command, args: [...s.args], env: { ...s.env }, secretEnv: [...s.secretEnv] };
+  }
+  const token = s.auth === "token";
+  return {
+    type: s.kind,
+    url: s.url,
+    auth: s.auth === "secret" ? "none" : s.auth,
+    header: token ? s.header : null,
+    headerPrefix: token ? s.headerPrefix : null,
+    command: null,
+    args: [],
+    env: {},
+    secretEnv: [],
+  };
+}
+
+// ---- import from a Claude profile ---------------------------------------------------
+
+/** The file with a profile's user-scope `mcpServers`: `<configDir>/.claude.json`, or `~/.claude.json` for the default `~/.claude`. */
+export function profileFile(configDir: string, home = homedir()): string {
+  return resolve(configDir) === join(home, ".claude") ? join(home, ".claude.json") : join(configDir, ".claude.json");
+}
+
+/** The top-level `mcpServers` object of a profile's file; empty for a missing, unreadable or odd file. Per-project entries are ignored. */
+export function readProfileServers(file: string): Record<string, unknown> {
+  try {
+    const raw: unknown = JSON.parse(readFileSync(file, "utf8"));
+    const servers = (raw as { mcpServers?: unknown } | null)?.mcpServers;
+    return servers && typeof servers === "object" && !Array.isArray(servers) ? (servers as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+}
+
+export interface ProfileImport {
+  name: string;
+  kind: string;
+  address: string;
+  /** Names only. */
+  secretKeys: string[];
+  /** The registry entry to write; null when there is a problem. */
+  input: McpServerInput | null;
+  /** Secret values by key. Never put in a file, a log line, an event or an error. */
+  secrets: Record<string, string>;
+  problem: string | null;
+}
+
+const isRecord = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
+
+/** Maps one `mcpServers` entry of a profile to a registry entry, or says why that is not possible. */
+export function profileImport(name: string, raw: unknown): ProfileImport {
+  const out: ProfileImport = { name, kind: "unknown", address: "", secretKeys: [], input: null, secrets: {}, problem: null };
+  const fail = (problem: string): ProfileImport => ({ ...out, input: null, secrets: {}, problem });
+  // The kind and the address come first, so an entry that is refused later (its name, say) still shows what it is. Never an env or header value.
+  if (isRecord(raw)) {
+    if (raw.type === undefined || raw.type === "stdio") {
+      out.kind = "stdio";
+      if (typeof raw.command === "string" && raw.command !== "") {
+        const args = Array.isArray(raw.args) ? raw.args.filter((a): a is string => typeof a === "string") : [];
+        out.address = [raw.command, ...args].join(" ");
+      }
+    } else if (raw.type === "http" || raw.type === "sse") {
+      out.kind = raw.type;
+      if (typeof raw.url === "string") out.address = raw.url;
+    }
+  }
+  try {
+    checkServerName(name);
+  } catch (e) {
+    return fail(/reserved/.test((e as Error).message) ? (e as Error).message : `"${name}" is not a valid server name`);
+  }
+  if (!isRecord(raw)) return fail("is not a valid entry");
+  const type = raw.type;
+  if (type !== undefined && type !== "stdio" && type !== "http" && type !== "sse") return fail(`has the type "${String(type).slice(0, 40)}", which Metal does not support`);
+  const storable = (key: string, value: unknown) => {
+    if (typeof value !== "string" || !/^[\x20-\x7e]+$/.test(value)) return `the value of ${key} cannot be stored in the Keychain (it must be one line of printable ASCII characters)`;
+    return null;
+  };
+  if (type === undefined || type === "stdio") {
+    out.kind = "stdio";
+    if (typeof raw.command !== "string" || raw.command === "") return fail('has no "command"');
+    const args = raw.args ?? [];
+    if (!Array.isArray(args) || args.some((a) => typeof a !== "string")) return fail('"args" is not a list of text');
+    const env = raw.env ?? {};
+    if (!isRecord(env)) return fail('"env" is not a table of text');
+    for (const [k, v] of Object.entries(env)) {
+      const bad = storable(k, v);
+      if (bad) return fail(bad);
+      out.secrets[k] = v as string;
+    }
+    out.address = [raw.command, ...(args as string[])].join(" ");
+    out.secretKeys = Object.keys(env);
+    out.input = { type: "stdio", url: null, auth: "none", header: null, headerPrefix: null, command: raw.command, args: [...(args as string[])], env: {}, secretEnv: [...out.secretKeys] };
+  } else {
+    out.kind = type;
+    if (typeof raw.url !== "string" || raw.url === "") return fail('has no "url"');
+    out.address = raw.url;
+    const headers = raw.headers ?? {};
+    if (!isRecord(headers)) return fail('"headers" is not a table of text');
+    const names = Object.keys(headers);
+    const authName = names.find((n) => n.toLowerCase() === "authorization");
+    const others = names.filter((n) => n !== authName);
+    if (others.length) return fail(`has headers Metal cannot store: ${others.join(", ")}`);
+    if (authName === undefined) {
+      out.input = { type, url: raw.url, auth: "browser", header: null, headerPrefix: null, command: null, args: [], env: {}, secretEnv: [] };
+    } else {
+      const value = headers[authName];
+      const bearer = typeof value === "string" && value.startsWith("Bearer ");
+      const secret = bearer ? (value as string).slice("Bearer ".length) : value;
+      const bad = storable("Authorization", secret);
+      if (bad) return fail(bad);
+      out.secrets.Authorization = secret as string;
+      out.secretKeys = ["Authorization"];
+      out.input = { type, url: raw.url, auth: "token", header: "Authorization", headerPrefix: bearer ? "Bearer " : "", command: null, args: [], env: {}, secretEnv: [] };
+    }
+  }
+  // Whatever the registry would refuse is a problem too.
+  try {
+    parseRegistry(registryToml([inputToServer(name, out.input!, "global", "x")]), "x", "global");
+  } catch (e) {
+    return fail(((e as Error).message.replace(/^x: /, "").replace(/^servers\.[^:]*: /, "")).slice(0, 200));
+  }
+  return out;
 }
 
 /** Names of the Keychain entries the server needs per account: the header name, or environment names. */

@@ -492,6 +492,12 @@ pub enum McpKind {
     Stdio,
 }
 
+/// A kind that is `None` for anything but "http", "sse" and "stdio" (and for null), so one odd entry never fails a whole answer.
+fn lenient_mcp_kind<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<McpKind>, D::Error> {
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|v| serde_json::from_value::<McpKind>(v).ok()))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum McpAuth {
@@ -531,6 +537,95 @@ pub struct McpServer {
     pub used_by: Vec<McpUse>,
     /// One per account, in account order.
     pub connections: Vec<McpConnection>,
+    /// Every layer that defines the name, lowest first; `source` is the last.
+    #[serde(default)]
+    pub layers: Vec<McpSource>,
+    /// The file of the effective layer.
+    #[serde(default)]
+    pub path: String,
+}
+
+/// How a server is reached, as the editor writes it with `mcp.write`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpServerInput {
+    #[serde(rename = "type")]
+    pub kind: McpKind,
+    pub url: Option<String>,
+    /// `Browser` or `Token` for a remote server; `None` for a local command.
+    pub auth: McpAuth,
+    pub header: Option<String>,
+    pub header_prefix: Option<String>,
+    pub command: Option<String>,
+    pub args: Vec<String>,
+    /// Plain environment values. Not for secrets.
+    pub env: std::collections::BTreeMap<String, String>,
+    /// Environment names whose values live in the Keychain.
+    pub secret_env: Vec<String>,
+}
+
+/// The answer to `mcp.read`: the entry of the effective layer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpRead {
+    pub server: McpServerInput,
+    pub scope: McpSource,
+    /// Version of the file, as for roles; `None` for the built-in file.
+    pub updated_at: Option<String>,
+}
+
+/// One entry of a profile that `mcp.import` could take.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpImportServer {
+    pub name: String,
+    /// `None` when the entry's type cannot be told (the sidecar says "unknown"); any unrecognised text reads as `None`.
+    #[serde(default, deserialize_with = "lenient_mcp_kind")]
+    pub kind: Option<McpKind>,
+    pub address: String,
+    /// Names of the secrets the entry carries (environment or header names). Never values.
+    pub secret_keys: Vec<String>,
+    /// The merged registry already has the name.
+    pub exists: bool,
+    /// Why the entry cannot be imported.
+    pub problem: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct McpImportProfile {
+    pub account: String,
+    pub servers: Vec<McpImportServer>,
+}
+
+/// The answer to `mcp.import.list`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct McpImportList {
+    pub profiles: Vec<McpImportProfile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct McpImportSkipped {
+    pub name: String,
+    pub reason: String,
+}
+
+/// The answer to `mcp.import`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct McpImportResult {
+    pub imported: Vec<String>,
+    pub skipped: Vec<McpImportSkipped>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HoldStatus {
+    Open,
+    /// Released because the server connected.
+    Connected,
+    /// The user started the agent without the server.
+    Skipped,
+    /// The agent was stopped or closed while held.
+    Cancelled,
 }
 
 /// An agent that cannot start because a server its role requires is not connected for its account.
@@ -545,6 +640,9 @@ pub struct Hold {
     /// One sentence for the inbox card.
     pub reason: String,
     pub time: String,
+    pub status: HoldStatus,
+    /// Local ISO time the hold ended; `None` while open.
+    pub resolved_at: Option<String>,
 }
 
 /// The result of `mcp.connect`.
@@ -1039,7 +1137,7 @@ pub struct Snapshot {
     pub notifications: Notifications,
     pub messages: Vec<Message>,
     pub mcp: Vec<McpServer>,
-    /// Open holds only; a released hold disappears.
+    /// Open holds first, then the newest resolved ones.
     pub holds: Vec<Hold>,
     pub notes: Vec<Note>,
     pub tasks: Vec<Task>,
@@ -1126,6 +1224,25 @@ pub enum Command {
     /// Reconnects the server in every running agent that uses it.
     #[serde(rename = "mcp.reconnect")]
     McpReconnect { server: String },
+    /// Reads the entry of the effective layer; the answer is an [`McpRead`].
+    #[serde(rename = "mcp.read")]
+    McpRead { name: String },
+    /// Writes one entry in the global or project registry file; the answer is a [`RoleWriteResult`].
+    /// `base_updated_at` is the version of the file the edit started from; `None` means a new entry.
+    #[serde(rename = "mcp.write", rename_all = "camelCase")]
+    McpWrite { name: String, scope: RoleScope, server: McpServerInput, base_updated_at: Option<String> },
+    /// Removes one entry from the global or project registry file. The answer is `{}`.
+    #[serde(rename = "mcp.delete")]
+    McpDelete { name: String, scope: RoleScope },
+    /// Lists the MCP servers in each account's profile; the answer is an [`McpImportList`].
+    #[serde(rename = "mcp.import.list")]
+    McpImportList {},
+    /// Copies servers of one account's profile into a registry file; the answer is an [`McpImportResult`].
+    #[serde(rename = "mcp.import")]
+    McpImport { account: String, names: Vec<String>, scope: RoleScope },
+    /// Starts a held agent without the servers it waits for. The answer is `{}`.
+    #[serde(rename = "hold.skip", rename_all = "camelCase")]
+    HoldSkip { agent_id: String },
     /// Reads one note; the answer is a [`MemoryBody`].
     #[serde(rename = "memory.read")]
     MemoryRead { scope: NoteScope, role: Option<String>, path: String },
@@ -2309,5 +2426,89 @@ mod tests {
         let snapshot: Snapshot = serde_json::from_value(r.result).unwrap();
         assert!(!snapshot.role_options.models.is_empty() && !snapshot.role_options.metal_tools.is_empty());
         assert!(snapshot.roles.iter().all(|r| !r.path.is_empty() && !r.layers.is_empty()));
+    }
+
+    #[test]
+    fn mcp_registry_fixtures_decode() {
+        let Request { command: Command::McpWrite { name, scope, server, base_updated_at }, .. } =
+            serde_json::from_str(&by_name("request.mcp_write.json")).unwrap()
+        else {
+            panic!("not mcp.write");
+        };
+        assert_eq!((name.as_str(), scope, base_updated_at), ("example-local", RoleScope::Global, None));
+        assert_eq!((server.kind, server.auth, server.command.as_deref()), (McpKind::Stdio, McpAuth::None, Some("npx")));
+        assert_eq!((server.args.len(), server.env["LOG_LEVEL"].as_str(), server.secret_env.as_slice()), (2, "warn", ["EXAMPLE_TOKEN".to_string()].as_slice()));
+        let Request { command: Command::McpWrite { server, base_updated_at, .. }, .. } = serde_json::from_str(&by_name("request.mcp_write_edit.json")).unwrap()
+        else {
+            panic!("not mcp.write");
+        };
+        assert_eq!((server.auth, server.header.as_deref(), server.header_prefix.as_deref()), (McpAuth::Token, Some("Authorization"), Some("Bearer ")));
+        assert!(base_updated_at.is_some());
+        let cases: [(&str, fn(&Command) -> bool); 5] = [
+            ("request.mcp_read.json", |c: &Command| matches!(c, Command::McpRead { .. })),
+            ("request.mcp_delete.json", |c: &Command| matches!(c, Command::McpDelete { scope: RoleScope::Project, .. })),
+            ("request.mcp_import_list.json", |c: &Command| *c == Command::McpImportList {}),
+            ("request.mcp_import.json", |c: &Command| matches!(c, Command::McpImport { scope: RoleScope::Global, names, .. } if names.len() == 1)),
+            ("request.hold_skip.json", |c: &Command| matches!(c, Command::HoldSkip { agent_id } if agent_id == "a7.3")),
+        ];
+        for (file, ok) in cases {
+            let Request { command, .. } = serde_json::from_str(&by_name(file)).unwrap();
+            assert!(ok(&command), "{file}");
+        }
+    }
+
+    #[test]
+    fn mcp_registry_responses_decode() {
+        let Ok(Incoming::Response(r)) = parse_line(&by_name("response.mcp_read.json")) else { panic!("not a response") };
+        let read: McpRead = serde_json::from_value(r.result).unwrap();
+        assert_eq!((read.scope, read.server.kind, read.updated_at.is_some()), (McpSource::Project, McpKind::Http, true));
+        let Ok(Incoming::Response(r)) = parse_line(&by_name("response.mcp_write.json")) else { panic!("not a response") };
+        assert_eq!(serde_json::from_value::<RoleWriteResult>(r.result).unwrap().conflict, None);
+        let Ok(Incoming::Response(r)) = parse_line(&by_name("response.mcp_write_conflict.json")) else { panic!("not a response") };
+        assert!(serde_json::from_value::<RoleWriteResult>(r.result).unwrap().conflict.is_some());
+        let Ok(Incoming::Response(r)) = parse_line(&by_name("response.mcp_import_list.json")) else { panic!("not a response") };
+        let list: McpImportList = serde_json::from_value(r.result).unwrap();
+        assert_eq!(list.profiles.len(), 2);
+        let first = &list.profiles[0].servers;
+        assert_eq!((first[0].kind, first[0].secret_keys.as_slice(), first[1].exists), (Some(McpKind::Stdio), ["EXAMPLE_TOKEN".to_string()].as_slice(), true));
+        assert!(first[2].problem.is_some() && list.profiles[1].servers.is_empty());
+        let Ok(Incoming::Response(r)) = parse_line(&by_name("response.mcp_import.json")) else { panic!("not a response") };
+        let done: McpImportResult = serde_json::from_value(r.result).unwrap();
+        assert_eq!((done.imported, done.skipped.len()), (vec!["example-local".to_string()], 0));
+    }
+
+    #[test]
+    fn import_list_with_an_unknown_kind_still_decodes() {
+        let text = r#"{"profiles":[{"account":"me","servers":[
+            {"name":"my server","kind":"unknown","address":"","secretKeys":[],"exists":false,"problem":"\"my server\" is not a valid server name"},
+            {"name":"a","kind":"ws","address":"x","secretKeys":[],"exists":false,"problem":null},
+            {"name":"b","address":"x","secretKeys":[],"exists":false,"problem":null},
+            {"name":"c","kind":null,"address":"x","secretKeys":[],"exists":false,"problem":null},
+            {"name":"d","kind":"sse","address":"https://x","secretKeys":[],"exists":true,"problem":null}]}]}"#;
+        let list: McpImportList = serde_json::from_str(text).unwrap();
+        let kinds: Vec<_> = list.profiles[0].servers.iter().map(|s| s.kind).collect();
+        assert_eq!(kinds, [None, None, None, None, Some(McpKind::Sse)]);
+    }
+
+    /// The real answer of `mcpImportListRequest` (printed by sidecar/test/mcp-edit.test.ts): a stdio entry with env, an http entry
+    /// without headers, and an account whose profile file is missing.
+    #[test]
+    fn import_list_as_the_sidecar_sends_it_decodes() {
+        let text = r#"{"profiles":[{"account":"me","servers":[{"name":"example-local","kind":"stdio","address":"npx -y example-mcp@1.2.3","secretKeys":["EXAMPLE_TOKEN"],"exists":false,"problem":null},{"name":"github","kind":"http","address":"https://example/mcp","secretKeys":[],"exists":true,"problem":null}]},{"account":"gone","servers":[]}]}"#;
+        let list: McpImportList = serde_json::from_str(text).unwrap();
+        assert_eq!(list.profiles.len(), 2);
+        assert_eq!(list.profiles[0].servers[0].kind, Some(McpKind::Stdio));
+        assert_eq!(list.profiles[0].servers[1].kind, Some(McpKind::Http));
+        assert!(list.profiles[1].servers.is_empty());
+    }
+
+    #[test]
+    fn mcp_layers_and_resolved_holds_decode() {
+        let Ok(Incoming::Event(Event::McpUpdated { servers })) = parse_line(&by_name("event.mcp_updated.json")) else { panic!("not mcp.updated") };
+        assert_eq!(servers[0].layers, [McpSource::Builtin, McpSource::Global]);
+        assert!(servers[1].path.ends_with(".metal/mcp.toml"));
+        let Ok(Incoming::Event(Event::HoldsUpdated { holds })) = parse_line(&by_name("event.holds_updated.json")) else { panic!("not holds.updated") };
+        assert_eq!((holds[0].status, holds[0].resolved_at.as_deref()), (HoldStatus::Open, None));
+        assert_eq!((holds[1].status, holds[1].resolved_at.is_some()), (HoldStatus::Skipped, true));
     }
 }

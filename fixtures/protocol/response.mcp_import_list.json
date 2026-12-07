@@ -1,0 +1,43 @@
+{
+  "id": 64,
+  "ok": true,
+  "result": {
+    "profiles": [
+      {
+        "account": "personal",
+        "servers": [
+          {
+            "name": "example-local",
+            "kind": "stdio",
+            "address": "npx -y example-mcp@1.2.3",
+            "secretKeys": [
+              "EXAMPLE_TOKEN"
+            ],
+            "exists": false,
+            "problem": null
+          },
+          {
+            "name": "github",
+            "kind": "http",
+            "address": "https://mcp.example-git.dev/mcp",
+            "secretKeys": [],
+            "exists": true,
+            "problem": null
+          },
+          {
+            "name": "my server",
+            "kind": "http",
+            "address": "https://x.example.dev/mcp",
+            "secretKeys": [],
+            "exists": false,
+            "problem": "\"my server\" is not a valid server name"
+          }
+        ]
+      },
+      {
+        "account": "work",
+        "servers": []
+      }
+    ]
+  }
+}

@@ -2,13 +2,11 @@
 //! about it. The pure parts come first and are unit tested.
 
 use super::*;
-use proto::{Hold, McpAuth, McpConnState, McpConnection, McpConnectResult, McpKind, McpServer, McpSource, McpUse};
+use super::registry_edit::{builtin_note, overrides_text, remove_prompt, remove_scope};
+use proto::{Hold, HoldStatus, McpAuth, McpConnState, McpConnection, McpConnectResult, McpKind, McpServer, McpSource, McpUse};
 
 /// How many tool names the detail pane lists before it says "N more".
 const MAX_TOOLS: usize = 8;
-
-/// The example in the empty state.
-const EXAMPLE: &str = "[servers.github]\ntype = \"http\"\nurl =\"https://mcp.example-git.dev/mcp\"\nauth = \"browser\"";
 
 // ---- pure logic ---------------------------------------------------------------
 
@@ -136,7 +134,9 @@ pub fn account_actions(server: &McpServer, connection: &McpConnection) -> Vec<Ac
     if server.auth == McpAuth::Browser && connection.state == McpConnState::NeedsLogin {
         out.push(Action::Connect);
     }
-    if matches!(server.auth, McpAuth::Token | McpAuth::Secret) {
+    // A masked field for every secret the account lacks, whatever the state; only while a check or a sign-in runs the list is not final.
+    let settled = !matches!(connection.state, McpConnState::Checking | McpConnState::Connecting);
+    if settled && matches!(server.auth, McpAuth::Token | McpAuth::Secret) {
         out.extend(connection.missing_secrets.iter().cloned().map(Action::SetSecret));
     }
     // Something is stored when the browser sign-in works, or when a secret is not among the missing ones.
@@ -181,6 +181,25 @@ pub fn hold_can_connect(hold: &Hold, servers: &[McpServer]) -> bool {
         .find(|s| s.name == hold.server)
         .and_then(|s| connection_for(s, &hold.account))
         .is_some_and(|c| c.state == McpConnState::NeedsLogin)
+}
+
+/// True while the agent still waits; a resolved hold stays in the list as history.
+pub fn hold_is_open(hold: &Hold) -> bool {
+    hold.status == HoldStatus::Open
+}
+
+/// The history line of a resolved hold, with the local clock time it ended at.
+pub fn resolved_hold_line(hold: &Hold) -> String {
+    let text = match hold.status {
+        HoldStatus::Connected => format!("Connected: {} for {}", hold.server, hold.agent_name),
+        HoldStatus::Skipped => format!("Started without {}: {}", hold.server, hold.agent_name),
+        HoldStatus::Cancelled => format!("Cancelled: {} was stopped while waiting for {}", hold.agent_name, hold.server),
+        HoldStatus::Open => return hold.reason.clone(),
+    };
+    match hold.resolved_at.as_deref().map(resume_time::clock).filter(|c| !c.is_empty()) {
+        Some(clock) => format!("{text} \u{b7} {clock}"),
+        None => text,
+    }
 }
 
 /// Width in pixels a table column needs for its longest text, at about 7.5 px a character.
@@ -400,8 +419,7 @@ impl AppView {
 
     fn render_empty_registry(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
-        let (border, muted, fill) = (theme.border, theme.muted_foreground, theme.secondary);
-        let mono = theme.mono_font_family.clone();
+        let (border, muted) = (theme.border, theme.muted_foreground);
         v_flex()
             .p_4()
             .gap_2()
@@ -409,17 +427,20 @@ impl AppView {
             .border_1()
             .border_color(border)
             .child(div().font_weight(FontWeight::MEDIUM).child("No MCP servers yet"))
-            .child(div().text_sm().text_color(muted).child("Add a server to one of two files. The first is for every project, the second for this project only."))
-            .child(div().text_sm().font_family(mono.clone()).child("~/.config/metal/registry/mcp.toml"))
-            .child(div().text_sm().font_family(mono.clone()).child(".metal/mcp.toml"))
-            .child(div().p_2().rounded_md().bg(fill).text_sm().font_family(mono).child(EXAMPLE))
+            .child(div().text_sm().text_color(muted).child("Add a server here, or import the ones you already use in a Claude profile."))
             .child(
-                h_flex().child(
-                    Button::new("mcp-reread")
-                        .small()
-                        .label("Read the files again")
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.check_mcp(None, cx))),
-                ),
+                h_flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(
+                        Button::new("mcp-empty-add")
+                            .small()
+                            .primary()
+                            .label("Add server")
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_add_form(window, cx))),
+                    )
+                    .child(Button::new("mcp-empty-import").small().label("Import from a profile").on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_import(cx))))
+                    .child(Button::new("mcp-reread").small().label("Read the files again").on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.check_mcp(None, cx)))),
             )
             .into_any_element()
     }
@@ -525,7 +546,30 @@ impl AppView {
             .chain((more > 0).then(|| div().text_xs().text_color(muted).child(format!("{more} more")).into_any_element()))
             .collect();
 
-        let (check_name, reconnect_name) = (server.name.clone(), server.name.clone());
+        let (check_name, reconnect_name, edit_name) = (server.name.clone(), server.name.clone(), server.name.clone());
+        let warning = cx.theme().warning;
+        let remove = remove_scope(server.source).map(|scope| {
+            let name = server.name.clone();
+            if self.confirm_remove_for(&server.name) {
+                let yes_name = name.clone();
+                v_flex()
+                    .gap_1()
+                    .child(div().text_sm().text_color(warning).child(remove_prompt(&name, scope)))
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .child(Button::new("mcp-remove-yes").xsmall().danger().label("Remove").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.remove_server(yes_name.clone(), scope, cx))))
+                            .child(Button::new("mcp-remove-no").xsmall().label("Cancel").on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel_remove_server(cx)))),
+                    )
+                    .into_any_element()
+            } else {
+                Button::new("mcp-remove")
+                    .small()
+                    .label("Remove")
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.ask_remove_server(name.clone(), cx)))
+                    .into_any_element()
+            }
+        });
         let server_error = self.mcp_errors.get(&(server.name.clone(), None)).cloned();
         v_flex()
             .gap_3()
@@ -536,12 +580,23 @@ impl AppView {
                     .flex_wrap()
                     .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(server.name.clone()))
                     .child(Tag::secondary().small().child(kind_label(server.kind)))
-                    .child(Tag::secondary().small().child(source_label(server.source))),
+                    .child(Tag::secondary().small().child(source_label(server.source)))
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("mcp-edit")
+                            .xsmall()
+                            .label("Edit")
+                            .disabled(self.reading_server(&server.name))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.ask_edit(edit_name.clone(), cx))),
+                    ),
             )
+            .when(server.source == McpSource::Builtin, |col| col.child(div().text_xs().text_color(muted).child(builtin_note())))
+            .when_some(overrides_text(&server.layers), |col, text| col.child(div().text_xs().text_color(muted).child(text)))
             .child(
                 v_flex()
                     .child(heading("Address"))
-                    .child(div().text_sm().font_family(mono.clone()).child(server.address.clone())),
+                    .child(div().text_sm().font_family(mono.clone()).child(server.address.clone()))
+                    .when(!server.path.is_empty(), |col| col.child(div().text_xs().text_color(muted).font_family(mono.clone()).child(server.path.clone()))),
             )
             .child(v_flex().child(heading("Sign-in")).child(div().child(auth_sentence(server))))
             .child(
@@ -584,7 +639,8 @@ impl AppView {
                             .small()
                             .label("Reconnect running agents")
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.reconnect_mcp(&reconnect_name, cx))),
-                    ),
+                    )
+                    .when_some(remove, |row, remove| row.child(remove)),
             )
             .when_some(server_error, |col, error| col.child(div().text_xs().text_color(danger).child(error)))
             .child(div().text_xs().text_color(muted).child("Tokens and secrets stay in the macOS Keychain. Role files only hold the server's name."))
@@ -595,37 +651,50 @@ impl AppView {
         let theme = cx.theme();
         let (border, muted) = (theme.border, theme.muted_foreground);
         let selected = selected_server(&self.mcp, self.mcp_selected.as_deref());
-        let main = v_flex()
-            .gap_2()
-            .child(
-                h_flex()
-                    .gap_2()
-                    .items_baseline()
-                    .flex_wrap()
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child("MCP servers"))
-                    .child(div().text_xs().text_color(muted).child("Checked per account, before any agent starts"))
-                    .child(div().flex_1())
-                    .when(!self.mcp.is_empty(), |row| {
-                        row.child(
-                            Button::new("mcp-check-all")
+        // The form or the import panel takes the main part, and the detail pane steps aside.
+        let panel = self.render_registry_form(cx).or_else(|| self.render_registry_import(cx));
+        let panel_open = panel.is_some();
+        let main = match panel {
+            Some(panel) => v_flex().child(panel),
+            None => v_flex()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_baseline()
+                        .flex_wrap()
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child("MCP servers"))
+                        .child(div().text_xs().text_color(muted).child("Checked per account, before any agent starts"))
+                        .child(div().flex_1())
+                        .when(!self.mcp.is_empty(), |row| {
+                            row.child(
+                                Button::new("mcp-check-all")
+                                    .xsmall()
+                                    .label("Check all")
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.check_mcp(None, cx))),
+                            )
+                        })
+                        .child(Button::new("mcp-import").xsmall().label("Import from a profile").on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_import(cx))))
+                        .child(
+                            Button::new("mcp-add")
                                 .xsmall()
-                                .label("Check all")
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.check_mcp(None, cx))),
-                        )
-                    }),
-            )
-            .child(if self.mcp.is_empty() {
-                self.render_empty_registry(cx)
-            } else {
-                self.render_server_table(&self.mcp, selected.map(|s| s.name.as_str()), cx)
-            });
+                                .label("Add server")
+                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_add_form(window, cx))),
+                        ),
+                )
+                .child(if self.mcp.is_empty() {
+                    self.render_empty_registry(cx)
+                } else {
+                    self.render_server_table(&self.mcp, selected.map(|s| s.name.as_str()), cx)
+                }),
+        };
         h_flex()
             .flex_1()
             .min_w_0()
             .h_full()
             .items_start()
             .child(div().id("registry-main").flex_1().min_w_0().h_full().overflow_y_scroll().p_4().child(main))
-            .when_some(selected, |row, server| {
+            .when_some(selected.filter(|_| !panel_open), |row, server| {
                 row.child(
                     div()
                         .id("registry-detail")
@@ -649,9 +718,9 @@ mod tests {
     use super::{
         Action, Tone, account_actions, account_columns, auth_label, auth_sentence, checked_text, clip_tools, hold_can_connect, kind_label,
         source_label,
-        column_width, policy_text, safe_auth_url, selected_server, state_label, state_tone, tool_count_text, used_by_text, waiting_count,
+        column_width, hold_is_open, policy_text, resolved_hold_line, safe_auth_url, selected_server, state_label, state_tone, tool_count_text, used_by_text, waiting_count,
     };
-    use metal_protocol::{Hold, McpAuth, McpConnState, McpConnection, McpKind, McpServer, McpSource, McpUse};
+    use metal_protocol::{Hold, HoldStatus, McpAuth, McpConnState, McpConnection, McpKind, McpServer, McpSource, McpUse};
 
     fn connection(account: &str, state: McpConnState) -> McpConnection {
         McpConnection { account: account.into(), state, detail: None, checked_at: None, missing_secrets: vec![] }
@@ -668,6 +737,8 @@ mod tests {
             tools: vec![],
             used_by: vec![],
             connections,
+            layers: vec![McpSource::Global],
+            path: "/home/me/.config/metal/registry/mcp.toml".into(),
         }
     }
 
@@ -775,6 +846,24 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_secret_gets_a_field_in_every_state_but_checking_and_connecting() {
+        let s = server("local", McpAuth::Secret, &["EXAMPLE_TOKEN"], vec![]);
+        for auth in [McpAuth::Secret, McpAuth::Token] {
+            let s = McpServer { auth, ..s.clone() };
+            for state in [McpConnState::Unknown, McpConnState::Connected, McpConnState::NeedsLogin, McpConnState::NotSetUp, McpConnState::Failing] {
+                let mut c = connection("work", state);
+                c.missing_secrets = vec!["EXAMPLE_TOKEN".into()];
+                assert!(account_actions(&s, &c).contains(&Action::SetSecret("EXAMPLE_TOKEN".into())), "{auth:?} {state:?}");
+            }
+            for state in [McpConnState::Checking, McpConnState::Connecting] {
+                let mut c = connection("work", state);
+                c.missing_secrets = vec!["EXAMPLE_TOKEN".into()];
+                assert!(!account_actions(&s, &c).iter().any(|a| matches!(a, Action::SetSecret(_))), "{state:?}");
+            }
+        }
+    }
+
+    #[test]
     fn servers_without_sign_in_offer_nothing() {
         let s = server("local", McpAuth::None, &[], vec![]);
         assert_eq!(account_actions(&s, &connection("work", McpConnState::Connected)), []);
@@ -808,7 +897,26 @@ mod tests {
             account: "work".into(),
             reason: "no sign-in".into(),
             time: "2026-12-07T14:11:00.000+01:00".into(),
+            status: HoldStatus::Open,
+            resolved_at: None,
         }
+    }
+
+    #[test]
+    fn resolved_holds_read_as_history_lines_with_the_clock() {
+        let mut h = hold();
+        assert!(hold_is_open(&h));
+        assert_eq!(resolved_hold_line(&h), "no sign-in");
+        h.status = HoldStatus::Connected;
+        h.resolved_at = Some("2026-12-07T14:06:10.000+01:00".into());
+        assert!(!hold_is_open(&h));
+        assert_eq!(resolved_hold_line(&h), "Connected: github for Developer #1 \u{b7} 14:06");
+        h.status = HoldStatus::Skipped;
+        assert_eq!(resolved_hold_line(&h), "Started without github: Developer #1 \u{b7} 14:06");
+        h.status = HoldStatus::Cancelled;
+        assert_eq!(resolved_hold_line(&h), "Cancelled: Developer #1 was stopped while waiting for github \u{b7} 14:06");
+        h.resolved_at = None;
+        assert_eq!(resolved_hold_line(&h), "Cancelled: Developer #1 was stopped while waiting for github");
     }
 
     #[test]
