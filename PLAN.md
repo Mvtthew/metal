@@ -2,7 +2,7 @@
 
 A Mac app (Rust, GPUI) that shows and drives a tree of Claude Code agents. A master session is always visible, agents have role-based tool lists, and their messages, shared memory and workflows are visible. Single-developer use only, never shared. All usage runs on flat-fee subscriptions, never on per-token API billing.
 
-Last updated: 2026-12-07. M2, M3, M4 and M5 are done and M6 is started (restart and resume of agents); of M5 the engine, gates, run tracker, `for_each`, workflows written by agents, editing of steps that have not started, pause and resume, and sub-workflows are built and were checked live.
+Last updated: 2026-12-07. M2 to M5 are done and M6 is built (the bundle-only parts were not seen); of M5 the engine, gates, run tracker, `for_each`, workflows written by agents, editing of steps that have not started, pause and resume, and sub-workflows are built and were checked live.
 
 ## Status
 
@@ -16,7 +16,7 @@ Last updated: 2026-12-07. M2, M3, M4 and M5 are done and M6 is started (restart 
 | M3 messaging and guardrails | Done on 2026-12-07. Questions, guardrails, the timeline, the settings screen, MCP and all nine roles. The new roles were run through the driver only, not through the window |
 | M4 memory | Done on 2026-12-07. Notes with History, role memory, task board, worktree isolation and artifacts (see "M4 progress"); small gaps listed there |
 | M5 workflows | Done on 2026-12-07. First slice: files, engine, gates, tools, Workflows screen. Second slice: `for_each`, workflows written by agents, editing of steps that have not started, pause and resume, sub-workflows (see "M5 progress"; small gaps listed there) |
-| M6 editors and resume | Started on 2026-12-07. Parts 1 to 5 done: restart and resume of agents and of workflow runs, role catalogue and editor, workflow editor, Mac notifications (see "M6 progress"; a real notification was not seen yet). Open: multiple project windows |
+| M6 editors and resume | Built on 2026-12-07, all six parts: restart and resume of agents and of workflow runs, role catalogue and editor, workflow editor, Mac notifications, multiple project windows (see "M6 progress"). Not seen yet: a real notification, the welcome window and anything else that needs the app bundle |
 
 The repository holds:
 
@@ -27,10 +27,9 @@ The repository holds:
 
 ## Next session: start here
 
-State at the end of the tenth session on 2026-12-07: M6 is started. Built and committed: restart and resume of agents (part 1) and of workflow runs (part 2), the role catalogue and editor (part 3), the workflow editor (part 4), Mac notifications (part 5); see "M6 progress". Parts 1 to 4 were checked in the window; of part 5 only the Settings card was, a real notification was never posted. The order of the M6 parts was chosen by Claude, not by the user. Typing "continue" means: go on with the last M6 part, multiple project windows. It is not designed.
+State at the end of the tenth session on 2026-12-07: all six parts of M6 are built and committed: restart and resume of agents (part 1) and of workflow runs (part 2), the role catalogue and editor (part 3), the workflow editor (part 4), Mac notifications (part 5), multiple project windows (part 6); see "M6 progress". Parts 1 to 4 and 6 were checked in the window with `cargo run`; what needs the app bundle was never seen: a real notification, its click, the welcome window. M6 was the last milestone of the plan. Typing "continue" means: ask the user what comes next, offering (a) the bundle checks below done together with the user, (b) the "Known gaps" list, (c) the "Not exercised" lists in "M6 progress".
 
-1. **Next: M6 part 6, multiple project windows.** Today: one process, one window, one sidecar, one project from `argv[1]` or the working folder; the sidecar refuses a second project. Design on the main thread first: a way to open a project (a folder picker; "Open project…" and a recent list), one sidecar per window or one sidecar for all, what the bundle does when started without a folder (today it silently opens `/`, because `open` starts it with the working folder `/`), and that notifications name the project and their click goes to the right window.
-   - Still for the user to do for part 5: run `scripts/bundle.sh`, start `open target/Metal.app --args <project folder>`, allow notifications when macOS asks, switch to another app and trigger an approval. Claude must not answer that permission dialog.
+1. **For the user to do (Claude must not answer the macOS permission dialog):** run `scripts/bundle.sh`, start `open target/Metal.app` with no folder (the welcome window should appear), open a project, allow notifications when macOS asks, switch to another app and trigger an approval; then two projects, to see the "<project>: " title and that a click reaches the right window.
    - The Roles screen is not usable at a window about 1000 wide (see part 3 in "M6 progress"); the user said on 2026-12-07 that this is fine for now, so do not work on it unless asked.
    - Working method (user's request, 2026-12-07): design and spec on the main thread, implementation by Sonnet subagents, to save session usage. What worked: write the new protocol shapes as fixtures first, then one agent for `sidecar/` and one for `crates/` in parallel, then the four checks through the runner, then Haiku agents that drive the driver and the real window on scratch projects whose `.metal/roles/` copies set the cheapest model (copy the roles again after a role file changes). Two specs written to the scratchpad, one per feature, kept both implementers on the same shapes. Do not start the live agents while implementers are still editing `sidecar/`. Live runs use the personal account's session window, so keep them few.
 2. Accounts need no file: without `~/.config/metal/accounts.toml` the sidecar uses `~/.claude` as "personal" and `~/.claude-work` as "work". A project picks one with `account = "work"` in `.metal/project.toml`.
@@ -296,6 +295,15 @@ Checks: `cargo build -p metal-app`, `cargo test -p metal-app -p metal-protocol`,
   - Settings: the card "Mac notifications" with the prototype's five labels and, outside a bundle, a note with the bundle command.
   - Seen in the window (dark, `cargo run`, scratch config): the card, a switch turned off and on with `settings.toml` following. `scripts/bundle.sh` was run once; the bundle's signature and Info.plist verify.
   - Not seen: any real notification, the permission prompt, a click on one, dismissal. The decision logic has 13 unit tests; the platform layer has none.
+
+- Part 6, done on 2026-12-07 (tenth session): multiple project windows.
+  - One sidecar per window; the sidecar still refuses a second project. So `max_concurrent` and the account pause are per window: two windows on one account each have their own cap and pause state.
+  - `crates/metal-app/src/windows.rs`: the global list of open project windows, the actions and menus ("Metal" with Quit; "File" with "Open Project…" Cmd-O, "Open Recent", "Close Window" Cmd-W), the folder picker, start-up planning. Every folder argument opens a window; a bad one is skipped with a line on stderr; a folder already open comes to the front. With no argument the bundle shows the welcome window (`welcome.rs`: "Open Project…" and the recent list); from a terminal the working folder opens as before. The window title is the folder's name.
+  - `recent.rs`: `recent.json` in the config folder (`METAL_CONFIG_DIR` respected), newest first, at most 10; the first file the app writes itself.
+  - Closing a window ends its sidecar (the notification click handler now holds only a weak handle to the view; `Sidecar` reaps its child on drop).
+  - Notifications: tags carry a key of the project path so a click finds its window; with more than one project window the title starts with the project's name.
+  - Seen in the window (dark, `cargo run`, scratch config): two windows from two arguments with two sidecars, a third through Cmd-O and the picker, Open Recent on an open project bringing it forward, Cmd-W ending that window's sidecar within 5 s with a clean store, a cancelled picker, a skipped bad argument, no processes left after Cmd-Q.
+  - Not seen (bundle only): the welcome window, notification routing between two windows. With `cargo run` the first menu is titled "metal-app", not "Metal". Not exercised: agents running in two windows at once, a project reopened while its earlier sidecar is still shutting down.
 
 ## Decisions from the survey
 

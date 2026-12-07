@@ -8,8 +8,9 @@ use std::sync::mpsc;
 use metal_protocol as proto;
 
 pub struct Sidecar {
-    // Kept so the process is not reaped early; it exits by itself when its stdin closes.
-    _child: Child,
+    // The process exits by itself when its stdin closes, which happens when this is dropped (the
+    // sender below goes, then the writer thread, which owns stdin). `Drop` reaps it.
+    child: Option<Child>,
     tx: mpsc::Sender<String>,
     next_id: u64,
 }
@@ -52,7 +53,7 @@ impl Sidecar {
             }
         });
 
-        Ok((Self { _child: child, tx, next_id: 1 }, line_rx))
+        Ok((Self { child: Some(child), tx, next_id: 1 }, line_rx))
     }
 
     pub fn send(&mut self, command: proto::Command) -> u64 {
@@ -60,6 +61,19 @@ impl Sidecar {
         self.next_id += 1;
         let _ = self.tx.send(proto::request_line(id, command));
         id
+    }
+}
+
+impl Drop for Sidecar {
+    fn drop(&mut self) {
+        // Closing the window drops this. The sidecar sees its stdin close once `tx` goes (right after
+        // this runs), saves its agents as interrupted and exits; wait for it off the UI thread so it
+        // does not stay a zombie for the life of the app.
+        if let Some(mut child) = self.child.take() {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
     }
 }
 

@@ -24,7 +24,7 @@ use crate::sidecar::Sidecar;
 mod memory;
 mod registry;
 mod roles;
-mod settings;
+pub(crate) mod settings;
 mod timeline;
 mod workflows;
 
@@ -233,6 +233,7 @@ impl AppView {
         })
         .detach();
 
+        let notifier = notify::Notifier::new(window.is_window_active(), notify::project_key(&project), crate::windows::folder_name(&project));
         Self {
             sidecar,
             project,
@@ -273,7 +274,7 @@ impl AppView {
             events_requested: HashSet::new(),
             events_pending: HashMap::new(),
             notifications: proto::Notifications::default(),
-            notifier: notify::Notifier::new(window.is_window_active()),
+            notifier,
             _subs: subs,
         }
     }

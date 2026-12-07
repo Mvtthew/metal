@@ -224,17 +224,53 @@ pub fn target_of(tag: &str) -> Option<Target> {
     }
 }
 
-/// Posts and retracts notifications and remembers which are showing. Does nothing outside an app bundle.
+/// Length of the project key in a tag.
+const KEY_LEN: usize = 10;
+
+/// A short, stable key of a project's canonical path (FNV-1a, 40 bits, hex). It names the window
+/// in the tags of its notifications, so a click reaches the right window.
+pub fn project_key(path: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in path.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{:0KEY_LEN$x}", hash & 0xff_ffff_ffff)
+}
+
+/// The tag the system sees: the project key in front of a tag made by [`decide`].
+pub fn prefixed_tag(key: &str, tag: &str) -> String {
+    format!("{key}:{tag}")
+}
+
+/// Splits a tag made by [`prefixed_tag`] into the project key and the tag of [`decide`].
+pub fn split_tag(tag: &str) -> Option<(&str, &str)> {
+    let (key, rest) = tag.split_once(':')?;
+    let is_key = key.len() == KEY_LEN && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    (is_key && !rest.is_empty()).then_some((key, rest))
+}
+
+/// The title as shown: with several project windows open it starts with the project's name.
+pub fn titled(project: &str, title: &str, several_windows: bool) -> String {
+    if several_windows { clip(&format!("{project}: {title}"), OTHER_MAX) } else { title.to_string() }
+}
+
+/// Posts and retracts the notifications of one window and remembers which are showing. Does nothing
+/// outside an app bundle.
 pub struct Notifier {
-    /// True while the Metal window is in front.
+    /// True while the window is in front.
     pub active: bool,
     enabled: bool,
+    /// Key and name of the window's project.
+    key: String,
+    project: String,
+    /// The tags as the system sees them.
     posted: BTreeSet<String>,
 }
 
 impl Notifier {
-    pub fn new(active: bool) -> Self {
-        Self { active, enabled: in_bundle(), posted: BTreeSet::new() }
+    pub fn new(active: bool, key: String, project: String) -> Self {
+        Self { active, enabled: in_bundle(), key, project, posted: BTreeSet::new() }
     }
 
     /// Posts and retracts what `plan` says.
@@ -242,16 +278,18 @@ impl Notifier {
         if !self.enabled {
             return;
         }
+        let several = cx.try_global::<crate::windows::OpenProjects>().is_some_and(|open| open.project_count() > 1);
         for tag in plan.dismiss {
-            if self.posted.remove(&tag) {
-                cx.dismiss_system_notification(&tag).detach();
+            if self.posted.remove(&prefixed_tag(&self.key, &tag)) {
+                cx.dismiss_system_notification(&prefixed_tag(&self.key, &tag)).detach();
             }
         }
         for note in plan.post {
-            self.posted.insert(note.tag.clone());
+            let tag = prefixed_tag(&self.key, &note.tag);
+            self.posted.insert(tag.clone());
             cx.show_system_notification(SystemNotification {
-                tag: note.tag.into(),
-                title: note.title.into(),
+                tag: tag.into(),
+                title: titled(&self.project, &note.title, several).into(),
                 body: note.body.into(),
                 actions: Vec::new(),
             });
@@ -274,7 +312,7 @@ impl Notifier {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: that would bring GPUI's `test` macro in and shadow the built-in attribute.
-    use super::{Known, Note, Plan, Target, clip, decide, path_in_bundle, target_of};
+    use super::{Known, Note, Plan, Target, clip, decide, path_in_bundle, prefixed_tag, project_key, split_tag, target_of, titled};
     use metal_protocol::{
         AccountState, AgentInfo, AgentStatus, Approval, ApprovalStatus, Event, Notifications, Question, QuestionStatus, RunStatus, StartedBy, StepKind,
         StepRun, StepStatus, WorkflowRun,
@@ -582,6 +620,39 @@ mod tests {
         for bad in ["", "gate", "gate:", "run:", "approval:", "other:1", "masters"] {
             assert_eq!(target_of(bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn project_keys_are_short_stable_and_differ_by_path() {
+        let a = project_key("/Users/me/a");
+        assert_eq!(a.len(), 10);
+        assert!(a.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(a, project_key("/Users/me/a"));
+        assert_ne!(a, project_key("/Users/me/b"));
+        // The FNV-1a offset basis, cut to 40 bits.
+        assert_eq!(project_key(""), "e484222325");
+    }
+
+    #[test]
+    fn prefixed_tags_parse_back_into_key_and_tag() {
+        let key = project_key("/Users/me/a");
+        for tag in ["approval:p1", "question:q1", "gate:w1:g1", "run:w2", "account:work", "master"] {
+            let prefixed = prefixed_tag(&key, tag);
+            assert_eq!(split_tag(&prefixed), Some((key.as_str(), tag)), "{tag}");
+            assert!(target_of(split_tag(&prefixed).unwrap().1).is_some(), "{tag}");
+        }
+        // A tag without a key is not taken for one, whatever its kind.
+        for bare in ["approval:p1", "master", "gate:w1:g1", "", "run:", ":x", "0cbf29ce4:x", "0cbf29ce48zz:x", "ZZZZZZZZZZ:x"] {
+            assert_eq!(split_tag(bare), None, "{bare:?}");
+        }
+        assert_eq!(split_tag(&format!("{key}:")), None);
+    }
+
+    #[test]
+    fn titles_name_the_project_only_with_several_windows() {
+        assert_eq!(titled("api", "Explorer asks you", false), "Explorer asks you");
+        assert_eq!(titled("api", "Explorer asks you", true), "api: Explorer asks you");
+        assert_eq!(titled("api", &"x".repeat(400), true).chars().count(), 160);
     }
 
     #[test]
