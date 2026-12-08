@@ -6,7 +6,7 @@ model: claude-opus-5-5
 effort: high
 account: inherit
 tools: [Read, Grep, Glob, Bash]
-allowed_tools: [Read, Grep, Glob, "Bash(git log)", "Bash(git log *)", "Bash(git status)", "Bash(git status *)", "Bash(git diff)", "Bash(git diff *)", "Bash(git show *)", "Bash(ls)", "Bash(ls *)", "Bash(wc *)"]
+allowed_tools: [Read, Grep, Glob, "Bash(git log)", "Bash(git log *)", "Bash(git status)", "Bash(git status *)", "Bash(git diff)", "Bash(git diff *)", "Bash(git show *)", "Bash(ls)", "Bash(ls *)", "Bash(wc *)", "Bash(git show)", "Bash(git blame *)", "Bash(git ls-files)", "Bash(git ls-files *)", "Bash(git branch --show-current)", "Bash(git rev-parse *)", "Bash(git rev-list *)", "Bash(git merge-base *)", "Bash(wc)", "Bash(cat *)", "Bash(head)", "Bash(head *)", "Bash(tail)", "Bash(tail *)", "Bash(grep *)", "Bash(sed -n *)", "Bash(sort)", "Bash(sort *)", "Bash(uniq)", "Bash(uniq *)", "Bash(cut *)", "Bash(tr *)", "Bash(echo)", "Bash(echo *)", "Bash(pwd)", "Bash(stat *)", "Bash(file *)"]
 metal_tools: [report_result, ask_parent, ask_user, memory_read, memory_write, memory_search, artifact_put, artifact_get, artifact_list, task_list, task_update, task_create]
 setting_sources: [project]
 can_spawn: []

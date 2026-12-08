@@ -650,7 +650,9 @@ export class AgentSession {
     const options: Options = {
       model: this.info.model,
       cwd: this.info.cwd,
-      env: buildEnv(this.account.configDir),
+      // The shell returns to the agent's folder after every command, so the permission check reads
+      // relative paths from the folder the command really runs in.
+      env: buildEnv(this.account.configDir, { CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR: "1" }),
       settingSources: role.settingSources,
       // Commits and pull requests made by an agent carry no Claude attribution trailer: the roles
       // say "no co-author line" and Metal attributes commits to the agent itself (lines.ts).
@@ -725,6 +727,23 @@ export class AgentSession {
     }
   }
 
+  /** Tells an agent with a shell which commands run without waiting, so it does not make the user approve routine reads. */
+  private shellGuidance(): string {
+    if (!this.role.tools.includes("Bash")) return "";
+    const commands = this.host
+      .rulesFor(this.role)
+      .map((rule) => rule.match(/^Bash\((.*)\)$/s)?.[1])
+      .filter((c): c is string => c !== undefined);
+    if (commands.includes("**")) return ""; // the user allowed every shell command for this role
+    const names = [...new Set(commands.map((c) => c.replace(/ \*$/, "")))];
+    return [
+      "Every wait costs the user's attention, so stay inside what is pre-approved whenever it gets the job done.",
+      "Read, Grep and Glob inside your folder never wait: use them to read and search files instead of cat, grep, sed or find in the shell.",
+      names.length ? `Shell commands that run without waiting: ${names.join(", ")}.` : "No shell command is pre-approved for your role.",
+      "You may join them with pipes, &&, || and ;, start with cd to a folder inside yours, and add 2>/dev/null or 2>&1. Paths must be inside your folder, with no ~, variables, [..] or {..}; * and ? are fine. Loops, $(...), xargs, find, other redirects and anything not listed wait for the user. The shell returns to your folder after every command.",
+    ].join(" ");
+  }
+
   private prompt(): string {
     const has = (t: string) => (this.role.metalTools as string[]).includes(t);
     const lines = [
@@ -746,6 +765,7 @@ export class AgentSession {
         ? 'Questions from other agents reach you as "[Question qN from <name>]". Answer each with the reply tool, using its id, as soon as you can; the asker is waiting.'
         : "",
       "A tool call that your role does not pre-approve waits for the user's decision. If one is denied, do not retry it.",
+      this.shellGuidance(),
     ];
     return lines.filter((l) => l !== "").join("\n");
   }

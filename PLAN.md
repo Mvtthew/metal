@@ -79,6 +79,13 @@ Checks: `cargo build -p metal-app`, `cargo test -p metal-app -p metal-protocol`,
 - **"New session"** as a header button, palette entry and Agent menu item, without a shortcut.
 - **A run belongs to a session**, not to an app launch.
 - **Usage history** is kept forever and mirrored to `~/.config/metal/usage.db`.
+- **Fewer approval prompts** (the user's complaint after run 7 in MonoAlpha: 39 prompts, all read-only shell commands of the Planner). Changes in `sidecar/src/permissions.ts`, replacing the earlier rule that pipes and `cd` always go to the Inbox:
+  - A shell command is pre-approved when every stage of every part is: parts are joined by `;`, `&&` or `||`, stages by a pipe (`splitPipelines`). `2>/dev/null`, `2>&1` and `>/dev/null` as their own word are ignored. A part that is only `cd <existing folder inside the agent's folder>` needs no rule and moves the parts after it. Still to the Inbox: loops, `$(...)`, `NAME=value`, other redirects, `xargs`, `find`.
+  - New argument checks: `grep` (paths inside the folder, no pattern file), `sed` (only `sed -n 10,20p file`), `sort`, `uniq`, `cut`, `tr` (only as filters of standard input), `git … --output` refused. A path with `*` or `?` is expanded and every match must lead inside the folder.
+  - Planner, Explorer, Reviewer, Developer and Tester got the same read-only list (git read commands, `ls`, `wc`, `cat`, `head`, `tail`, `grep`, `sed -n`, the filters, `echo`, `pwd`, `stat`, `file`). The user's global `planner.md` and `developer.md` in `~/.config/metal/roles` were given the same list; a bare `cat, find` there never worked (a rule needs the form `Bash(cat *)`).
+  - **"Always for this role" allows the whole tool** (the user's choice: "tool use", not the exact command): the rule `Tool(**)`, for Bash every command. It lasts as long as the sidecar runs. Before, it stored the exact command and nothing at all for a compound one.
+  - Agents run with `CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR=1`, so the shell returns to the agent's folder after every command and the check reads relative paths from the right place. The agent prompt lists the commands that run without waiting and tells it to use Read, Grep and Glob first (`shellGuidance` in `agent.ts`).
+  - Shipped as 1.0.1. Not seen live yet. Replay of run 7's Planner transcript: 73 of 81 shell calls pre-approved.
 
 ## M2 progress
 

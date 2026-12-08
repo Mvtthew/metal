@@ -1,7 +1,8 @@
 // Decides whether a tool call is pre-approved by a role's rules. Everything else goes to the inbox.
+// A shell command may join pre-approved commands with `;`, `&&`, `||` and pipes; see `isPreApproved`.
 // Rules look like Claude Code's: "Read", "Bash(cargo test *)", "mcp__github__*".
 // The matcher is deliberately conservative: when in doubt it says "not pre-approved".
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync, realpathSync, statSync } from "node:fs";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 
 const FILE_TOOLS: Record<string, string[]> = {
@@ -89,10 +90,10 @@ export function splitSegments(command: string): string[] | null {
 }
 
 /**
- * `git -C <path> <rest>` where <path> is the working folder or a folder inside it: the command as
- * `git <rest>`. Anything else (another folder, a variable, a glob, a second -C) is null.
+ * `git -C <path> <rest>` where <path> (read from `cwd`) is the folder `root` or a folder inside it:
+ * the command as `git <rest>`. Anything else (another folder, a variable, a glob, a second -C) is null.
  */
-export function withoutOwnC(command: string, cwd: string): string | null {
+export function withoutOwnC(command: string, cwd: string, root: string = cwd): string | null {
   const m = command.match(/^git\s+-C\s+(?:"([^"$`\\]*)"|'([^']*)'|([^\s'"$`\\*?[\]{}~]+))\s+(\S.*)$/s);
   if (!m) return null;
   const path = m[1] ?? m[2] ?? m[3]!;
@@ -100,39 +101,59 @@ export function withoutOwnC(command: string, cwd: string): string | null {
   if (path === "" || rest.startsWith("-C")) return null;
   const real = (p: string) => (existsSync(p) ? realpathSync(p) : p);
   const target = real(isAbsolute(path) ? resolve(path) : resolve(cwd, path));
-  return isInside(real(resolve(cwd)), target) ? `git ${rest}` : null;
+  return isInside(real(resolve(root)), target) ? `git ${rest}` : null;
 }
 
-/** Shell words of a command that passed `hasNoLiveOperator`, unquoted. Null for anything it cannot read with certainty. */
-function shellWords(command: string): string[] | null {
-  const words: string[] = [];
-  let word: string | null = null;
+interface ShellToken {
+  word: string;
+  /** An unquoted `~`, `*`, `?`, `[` or `{`: the shell may expand the word into file names. */
+  glob: boolean;
+  /** A `$` that expands: unquoted, or inside double quotes in front of a name (`"$HOME"`; `"foo$"` is literal). */
+  variable: boolean;
+}
+
+/** Shell words of a command that passed `hasNoLiveOperator`, unquoted, with what the shell could expand in each. Null for anything it cannot read with certainty. */
+function shellTokens(command: string): ShellToken[] | null {
+  const tokens: ShellToken[] = [];
+  let token = null as ShellToken | null; // the cast keeps the type wide: `open` assigns it
+  const open = (): ShellToken => (token ??= { word: "", glob: false, variable: false });
   let quote: "'" | '"' | null = null;
   for (let i = 0; i < command.length; i++) {
     const c = command[i]!;
     if (quote === "'") {
       if (c === "'") quote = null;
-      else word += c;
+      else open().word += c;
     } else if (quote === '"') {
       if (c === '"') quote = null;
       else if (c === "\\") {
         const next = command[++i];
         if (next === undefined) return null;
-        word += next === '"' || next === "\\" || next === "$" || next === "`" ? next : "\\" + next;
-      } else word += c;
+        open().word += next === '"' || next === "\\" || next === "$" || next === "`" ? next : "\\" + next;
+      } else {
+        if (c === "$" && /[A-Za-z0-9_@*#?!$-]/.test(command[i + 1] ?? "")) open().variable = true;
+        open().word += c;
+      }
     } else if (c === "'" || c === '"') {
       quote = c;
-      word ??= "";
+      open();
     } else if (c === "\\") {
       return null; // an escape outside quotes (a\ b): not read
     } else if (/\s/.test(c)) {
-      if (word !== null) words.push(word);
-      word = null;
-    } else word = (word ?? "") + c;
+      if (token !== null) tokens.push(token);
+      token = null;
+    } else {
+      if (c === "$") open().variable = true;
+      else if (c === "~" || c === "*" || c === "?" || c === "[" || c === "{") open().glob = true;
+      open().word += c;
+    }
   }
   if (quote !== null) return null;
-  if (word !== null) words.push(word);
-  return words;
+  if (token !== null) tokens.push(token);
+  return tokens;
+}
+
+function shellWords(command: string): string[] | null {
+  return shellTokens(command)?.map((t) => t.word) ?? null;
 }
 
 /** Options that take the next word as their value, per command. */
@@ -165,34 +186,152 @@ function realTarget(path: string, cwd: string): string | null {
 /** `file` options that name a file to read (a list of files, a magic file), also clustered (`-bf`) or joined (`-mfoo`, `--magic-file=x`). */
 const fileReadsNamedFile = (w: string): boolean => /^-[A-Za-z]*[fm]/.test(w) || w.startsWith("--files-from") || w.startsWith("--magic-file");
 
+/** True when `path`, read from `cwd`, leads to `base` (a real path) or inside it, symlinks followed. */
+function leadsInside(path: string, cwd: string, base: string): boolean {
+  const real = realTarget(path, cwd);
+  return real !== null && (real === base || real.startsWith(base + sep));
+}
+
+/** More matches than this and a wildcard path is not pre-approved. */
+const MAX_GLOB_MATCHES = 2000;
+
 /**
- * For cat, head, tail, od, wc, ls, stat and file: every argument that is not an option must lead to the working
- * folder or inside it (symlinks followed). Variables, `~`, globs and braces are never approved.
+ * A path argument stays inside `base`. A plain path must lead there (symlinks followed). A path with
+ * `*` or `?` is expanded the way the shell would, and its folder and every match must lead there, so
+ * a link that points out of the folder is caught. `~`, `$`, `[` and `{` are never approved.
+ */
+function pathStaysInside(word: string, cwd: string, base: string): boolean {
+  if (/[~$[{]/.test(word)) return false;
+  if (!/[*?]/.test(word)) return leadsInside(word, cwd, base);
+  const segments = word.split("/");
+  const firstWild = segments.findIndex((seg) => /[*?]/.test(seg));
+  const literal = segments.slice(0, firstWild).join("/");
+  const folder = firstWild === 0 ? cwd : realTarget(literal === "" ? "/" : literal, cwd);
+  if (folder === null || !existsSync(folder) || !leadsInside(folder, cwd, base)) return false;
+  try {
+    let count = 0;
+    for (const match of new Bun.Glob(segments.slice(firstWild).join("/")).scanSync({ cwd: folder, onlyFiles: false, dot: true, followSymlinks: false })) {
+      if (++count > MAX_GLOB_MATCHES || !leadsInside(match, folder, base)) return false;
+    }
+    return true; // no match: the shell passes the word as it is or fails, and its folder is inside
+  } catch {
+    return false;
+  }
+}
+
+/** grep options whose value is the next word when nothing is joined to them. */
+const GREP_SHORT_VALUED = "eABCmdD";
+const GREP_LONG_VALUED = new Set(["--regexp", "--include", "--exclude", "--exclude-dir", "--max-count", "--context", "--after-context", "--before-context", "--label", "--binary-files", "--devices", "--directories"]);
+
+/** `grep [options] pattern [path…]`: no pattern file, nothing the shell could expand, every path inside `base`. */
+function grepStaysInside(tokens: readonly ShellToken[], cwd: string, base: string): boolean {
+  let optionsDone = false;
+  let patternSeen = false;
+  for (let i = 1; i < tokens.length; i++) {
+    const { word: w, glob, variable } = tokens[i]!;
+    if (variable) return false;
+    if (!optionsDone && w === "--") {
+      optionsDone = true;
+    } else if (!optionsDone && w.startsWith("--")) {
+      if (glob && !/^--(include|exclude|exclude-dir)=/.test(w)) return false;
+      const name = w.split("=", 1)[0]!;
+      if (name === "--file" || name === "--exclude-from" || name === "--include-from") return false; // reads patterns or names from a file
+      if (name === "--regexp") patternSeen = true;
+      if (GREP_LONG_VALUED.has(w)) i++; // no "=": its value is the next word
+    } else if (!optionsDone && w.startsWith("-") && w !== "-") {
+      if (glob) return false;
+      for (let k = 1; k < w.length; k++) {
+        const o = w[k]!;
+        if (o === "f") return false; // reads patterns from a file
+        if (GREP_SHORT_VALUED.includes(o)) {
+          if (o === "e") patternSeen = true;
+          if (k === w.length - 1) i++; // its value is the next word
+          break; // the rest of the word is its value
+        }
+      }
+    } else if (!patternSeen) {
+      if (glob) return false; // an unquoted pattern could expand into file names
+      patternSeen = true;
+    } else if (w !== "-") {
+      if (!pathStaysInside(w, cwd, base)) return false;
+    }
+  }
+  return patternSeen;
+}
+
+/** `sed -n <N>p|<N>,<M>p [path…]` only: printing a line range. Every other form (scripts, -i, w, e) is not pre-approved. */
+function sedPrintsRange(tokens: readonly ShellToken[], cwd: string, base: string): boolean {
+  if (tokens.length < 3 || tokens[1]!.word !== "-n" || !/^\d+(,\d+)?p$/.test(tokens[2]!.word)) return false;
+  return tokens.slice(3).every((t) => !t.variable && !t.word.startsWith("-") && pathStaysInside(t.word, cwd, base));
+}
+
+/**
+ * sort, uniq, cut and tr as filters of standard input: options that only shape the output and no file
+ * operand, so nothing is read from disk or written to it (`sort -o`, `uniq in out`, `sort --compress-program`).
+ */
+function isPureFilter(name: string, tokens: readonly ShellToken[]): boolean {
+  const args = tokens.slice(1);
+  if (args.some((t) => t.glob || t.variable)) return false;
+  const words = args.map((t) => t.word);
+  if (name === "tr") return words.every((w) => !w.startsWith("--"));
+  if (name === "uniq") return words.every((w) => /^-[cdiu]+$/.test(w));
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i]!;
+    if (name === "sort") {
+      if (/^-[bdfghinrRuVMs]+$/.test(w) || /^-k[\d.,a-zA-Z]+$/.test(w) || /^-t.$/s.test(w)) continue;
+      if ((w === "-k" || w === "-t") && i + 1 < words.length) i++;
+      else return false;
+    } else {
+      // cut
+      if (w === "-s" || w === "--complement" || /^-[dfcb]./s.test(w)) continue;
+      if (/^-[dfcb]$/.test(w) && i + 1 < words.length) i++;
+      else return false;
+    }
+  }
+  return true;
+}
+
+const PURE_FILTERS = new Set(["sort", "uniq", "cut", "tr"]);
+
+/**
+ * The argument check behind the glob rules. `cwd` is where the command runs, `root` the agent's folder.
+ * - cat, head, tail, od, wc, ls, stat and file: every argument that is not an option must lead to `root`
+ *   or inside it (symlinks followed). `*` and `?` are expanded and every match is checked; variables,
+ *   `~`, `[` and braces are never approved.
+ * - grep: the same for its paths; see `grepStaysInside`.
+ * - sed: only `sed -n 10,20p file`; see `sedPrintsRange`.
+ * - sort, uniq, cut, tr: only as filters of standard input; see `isPureFilter`.
+ * - git: no `--output`, which writes a file from `git diff`, `git log` and `git show`.
  * Other commands are not looked at.
  */
-export function readersStayInside(command: string, cwd: string): boolean {
-  const words = shellWords(command);
-  if (!words || words.length === 0) return false;
+export function readersStayInside(command: string, cwd: string, root: string = cwd): boolean {
+  const tokens = shellTokens(command);
+  if (!tokens || tokens.length === 0) return false;
+  const words = tokens.map((t) => t.word);
   const name = words[0]!;
+  if (name === "git") return !words.some((w) => w.startsWith("--output"));
+  if (PURE_FILTERS.has(name)) return isPureFilter(name, tokens);
   const valued = VALUE_OPTIONS[name];
-  if (!valued) return true;
-  const base = realTarget(resolve(cwd), cwd);
+  if (!valued && name !== "grep" && name !== "sed") return true;
+  const base = realTarget(resolve(root), root);
   if (!base) return false;
+  if (name === "grep") return grepStaysInside(tokens, cwd, base);
+  if (name === "sed") return sedPrintsRange(tokens, cwd, base);
   let optionsDone = false;
   for (let i = 1; i < words.length; i++) {
     const w = words[i]!;
-    if (/[~$*?[{]/.test(w)) return false;
+    if (/[~$[{]/.test(w)) return false;
     if (!optionsDone && w === "--") {
       optionsDone = true;
     } else if (!optionsDone && w.startsWith("-") && w !== "-") {
+      if (/[*?]/.test(w)) return false;
       if (name === "wc" && w.startsWith("--files0-from")) return false; // reads file names from a file
       if (name === "file" && fileReadsNamedFile(w)) return false; // reads file names or magic from a file
-      if (valued.has(w)) i++; // its value is not a path
+      if (valued!.has(w)) i++; // its value is not a path
     } else if (w === "-" || /^\d+$/.test(w)) {
       continue; // standard input, or a bare number: not a path
-    } else {
-      const real = realTarget(w, cwd);
-      if (real === null || !(real === base || real.startsWith(base + sep))) return false;
+    } else if (!pathStaysInside(w, cwd, base)) {
+      return false;
     }
   }
   return true;
@@ -219,7 +358,8 @@ function fileTarget(tool: string, input: Record<string, unknown>): string | null
   return null; // file tool without a path: it works on the agent's own folder
 }
 
-export function matchesRule(rule: string, tool: string, input: Record<string, unknown>, cwd: string): boolean {
+/** `cwd` is where a shell command runs; `root` is the agent's folder (they differ after a pre-approved `cd` in the same command). */
+export function matchesRule(rule: string, tool: string, input: Record<string, unknown>, cwd: string, root: string = cwd): boolean {
   const m = rule.match(/^([^()]+)\((.*)\)$/s);
   const ruleTool = m ? m[1]! : rule;
   const pattern = m ? m[2]! : null;
@@ -234,10 +374,10 @@ export function matchesRule(rule: string, tool: string, input: Record<string, un
     const command = typeof input.command === "string" ? input.command.trim() : "";
     if (!command || pattern === null) return false; // a bare "Bash" rule never pre-approves
     if (!hasNoLiveOperator(command)) return false;
-    if (!readersStayInside(command, cwd)) return false;
+    if (!readersStayInside(command, cwd, root)) return false;
     const re = globToRegExp(pattern);
     if (re.test(command)) return true;
-    const own = withoutOwnC(command, cwd);
+    const own = withoutOwnC(command, cwd, root);
     return own !== null && re.test(own);
   }
 
@@ -255,34 +395,142 @@ export function matchesRule(rule: string, tool: string, input: Record<string, un
   return pattern === null;
 }
 
-/** First words that change what the later segments of a compound command mean (`NAME=value` is checked apart). */
+/** First words that change what the later parts of a compound command mean (`NAME=value` is checked apart; `cd` has its own check). */
 const STATE_CHANGERS = new Set(["cd", "pushd", "popd", "export", "eval", "exec", "source", "."]);
 
-/** A compound command (segments joined by `;` or `&&`): every segment is pre-approved on its own, by any rule. */
-function compoundPreApproved(rules: readonly string[], segments: readonly string[], input: Record<string, unknown>, cwd: string): boolean {
-  return segments.every((segment) => {
-    const first = shellWords(segment)?.[0];
-    if (first === undefined || STATE_CHANGERS.has(first) || /^[A-Za-z_][A-Za-z0-9_]*[=+]/.test(first)) return false;
-    return rules.some((rule) => matchesRule(rule, "Bash", { ...input, command: segment }, cwd));
-  });
+/** Redirects that write no file: dropped before the command is read. */
+const HARMLESS_REDIRECTS = ["2>/dev/null", "2>&1", ">/dev/null"];
+
+/**
+ * A command as parts joined by `;`, `&&` or `||`, each part a pipeline of one or more stages, trimmed.
+ * `2>/dev/null`, `2>&1` and `>/dev/null` standing as their own word are dropped. Null when anything
+ * else is live, as in `hasNoLiveOperator` (a single `&`, `|&`, another redirect, a newline, a
+ * substitution, `$'`, an escaped quote or operator, an unterminated quote), and for an empty stage.
+ */
+export function splitPipelines(command: string): string[][] | null {
+  const parts: string[][] = [];
+  let stages: string[] = [];
+  let text = "";
+  let quote: "'" | '"' | null = null;
+  const endStage = (): boolean => {
+    const stage = text.trim();
+    text = "";
+    if (!stage) return false;
+    stages.push(stage);
+    return true;
+  };
+  const endPart = (): boolean => {
+    if (!endStage()) return false;
+    parts.push(stages);
+    stages = [];
+    return true;
+  };
+  for (let i = 0; i < command.length; i++) {
+    const c = command[i]!;
+    const next = command[i + 1];
+    if (quote === "'") {
+      if (c === "'") quote = null;
+    } else if (quote === '"') {
+      if (c === '"') quote = null;
+      else if (c === "\\") {
+        text += c + (next ?? ""); // an escaped character is literal (\" \$ \` \\)
+        i++;
+        continue;
+      } else if (c === "`" || (c === "$" && (next === "(" || next === "{"))) return null;
+    } else if (c === "'" || c === '"') {
+      quote = c;
+    } else if (c === "\\" && (next === "'" || next === '"' || (next !== undefined && OPERATOR_CHARS.has(next)))) {
+      return null; // an escaped quote or operator outside quotes: too easy to misread
+    } else if (c === ";") {
+      if (!endPart()) return null;
+      continue;
+    } else if (c === "&") {
+      if (next !== "&" || command[i + 2] === "&") return null; // a single & (background), or &&&
+      if (!endPart()) return null;
+      i++;
+      continue;
+    } else if (c === "|") {
+      if (next === "&") return null; // |& also pipes the errors
+      if (next === "|") {
+        if (command[i + 2] === "|" || !endPart()) return null;
+        i++;
+      } else if (!endStage()) return null;
+      continue;
+    } else if (c === ">" || (c === "2" && next === ">")) {
+      const redirect = HARMLESS_REDIRECTS.find((r) => command.startsWith(r, i));
+      const before = text.at(-1);
+      const after = redirect ? command[i + redirect.length] : undefined;
+      const wordStart = before === undefined || /\s/.test(before);
+      const wordEnd = after === undefined || /[\s;|&]/.test(after);
+      if (redirect && wordStart && wordEnd) {
+        i += redirect.length - 1;
+        text += " ";
+        continue;
+      }
+      if (c === ">") return null;
+    } else if (OPERATOR_CHARS.has(c) || (c === "$" && (next === "(" || next === "{" || next === "'"))) {
+      return null;
+    }
+    text += c;
+  }
+  if (quote !== null || !endPart()) return null;
+  return parts;
 }
 
+/** `cd <path>` with one literal path to an existing folder inside `base`: that folder. Null for anything else. */
+function cdTarget(stage: string, cwd: string, base: string): string | null {
+  const tokens = shellTokens(stage);
+  if (!tokens || tokens.length !== 2) return null;
+  const { word, glob, variable } = tokens[1]!;
+  if (glob || variable || word === "-" || word === "") return null;
+  const real = realTarget(word, cwd);
+  if (real === null || !(real === base || real.startsWith(base + sep))) return null;
+  try {
+    return statSync(real).isDirectory() ? real : null; // it must exist: a failed cd would leave the later parts in the old folder
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * A shell command is pre-approved when every stage of every part is pre-approved on its own, by any
+ * rule (argument checks included). A part that is only `cd <folder inside the agent's folder>` needs
+ * no rule; the parts after it are checked from that folder.
+ */
+function shellPreApproved(rules: readonly string[], parts: readonly string[][], input: Record<string, unknown>, root: string): boolean {
+  const base = realTarget(resolve(root), root);
+  let cwd = root;
+  for (const stages of parts) {
+    if (stages.length === 1 && shellWords(stages[0]!)?.[0] === "cd") {
+      const target = base === null ? null : cdTarget(stages[0]!, cwd, base);
+      if (target === null) return false;
+      cwd = target;
+      continue;
+    }
+    for (const stage of stages) {
+      const first = shellWords(stage)?.[0];
+      if (first === undefined || STATE_CHANGERS.has(first) || /^[A-Za-z_][A-Za-z0-9_]*[=+]/.test(first)) return false;
+      if (!rules.some((rule) => matchesRule(rule, "Bash", { ...input, command: stage }, cwd, root))) return false;
+    }
+  }
+  return true;
+}
+
+/** The rule for every call of a tool, whatever its input: what "always for this role" adds. For Bash it covers every command. */
+export const wholeToolRule = (tool: string): string => `${tool}(**)`;
+
 export function isPreApproved(rules: readonly string[], tool: string, input: Record<string, unknown>, cwd: string): boolean {
+  if (rules.includes(wholeToolRule(tool))) return true;
   if (tool === "Bash" && typeof input.command === "string") {
-    const segments = splitSegments(input.command.trim());
-    if (segments && segments.length > 1) return compoundPreApproved(rules, segments, input, cwd);
+    const parts = splitPipelines(input.command.trim());
+    if (parts) return shellPreApproved(rules, parts, input, cwd);
   }
   return rules.some((rule) => matchesRule(rule, tool, input, cwd));
 }
 
-/** The rule added when the user answers "always for this role". Exact for shell commands. */
-export function ruleForAlways(tool: string, input: Record<string, unknown>): string | null {
-  if (tool === "Bash") {
-    const command = typeof input.command === "string" ? input.command.trim() : "";
-    if (!command || !hasNoLiveOperator(command) || /[*()]/.test(command)) return null;
-    return `Bash(${command})`;
-  }
-  return tool;
+/** The rule added when the user answers "always for this role": the whole tool, not this one call. */
+export function ruleForAlways(tool: string, _input: Record<string, unknown>): string {
+  return wholeToolRule(tool);
 }
 
 /** One line describing a tool call, for the tree, the transcript and the inbox. */

@@ -6,7 +6,7 @@ model: claude-opus-5-5
 effort: high
 account: inherit
 tools: [Read, Grep, Glob, Bash]
-allowed_tools: [Read, Grep, Glob, "Bash(git log)", "Bash(git log *)", "Bash(git status)", "Bash(git status *)", "Bash(git diff)", "Bash(git diff *)", "Bash(git show *)", "Bash(git blame *)", "Bash(ls)", "Bash(ls *)", "Bash(wc *)", "Bash(git branch --show-current)", "Bash(git rev-parse *)", "Bash(git show)", "Bash(cat *)", "Bash(head *)", "Bash(tail *)", "Bash(od *)", "Bash(git rev-list *)", "Bash(git worktree list)", "Bash(git ls-files)", "Bash(git ls-files *)", "Bash(pwd)", "Bash(stat *)", "Bash(file *)"]
+allowed_tools: [Read, Grep, Glob, "Bash(git log)", "Bash(git log *)", "Bash(git status)", "Bash(git status *)", "Bash(git diff)", "Bash(git diff *)", "Bash(git show *)", "Bash(git blame *)", "Bash(ls)", "Bash(ls *)", "Bash(wc *)", "Bash(git branch --show-current)", "Bash(git rev-parse *)", "Bash(git show)", "Bash(cat *)", "Bash(head *)", "Bash(tail *)", "Bash(od *)", "Bash(git rev-list *)", "Bash(git worktree list)", "Bash(git ls-files)", "Bash(git ls-files *)", "Bash(pwd)", "Bash(stat *)", "Bash(file *)", "Bash(git merge-base *)", "Bash(wc)", "Bash(head)", "Bash(tail)", "Bash(grep *)", "Bash(sed -n *)", "Bash(sort)", "Bash(sort *)", "Bash(uniq)", "Bash(uniq *)", "Bash(cut *)", "Bash(tr *)", "Bash(echo)", "Bash(echo *)"]
 metal_tools: [report_result, ask_parent, memory_read, memory_write, memory_search, artifact_put, artifact_get, artifact_list, task_list, task_update]
 setting_sources: [project]
 can_spawn: []

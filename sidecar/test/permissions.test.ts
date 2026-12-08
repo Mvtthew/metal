@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadRoles } from "../src/roles";
-import { hasNoLiveOperator, isPreApproved, matchesRule, ruleForAlways, splitSegments, summarizeCall, withoutOwnC } from "../src/permissions";
+import { hasNoLiveOperator, isPreApproved, matchesRule, ruleForAlways, splitPipelines, splitSegments, summarizeCall, withoutOwnC } from "../src/permissions";
 
 const cwd = "/work/project";
 
@@ -66,14 +66,15 @@ test("isPreApproved checks every rule", () => {
   expect(isPreApproved([], "Read", { file_path: "a" }, cwd)).toBe(false);
 });
 
-test("ruleForAlways is exact for shell commands and refuses risky ones", () => {
-  expect(ruleForAlways("Bash", { command: "cargo add oauth2" })).toBe("Bash(cargo add oauth2)");
-  expect(ruleForAlways("Bash", { command: "a && b" })).toBeNull();
-  expect(ruleForAlways("Bash", { command: "rm *" })).toBeNull();
-  expect(ruleForAlways("Edit", { file_path: "a" })).toBe("Edit");
-  const rule = ruleForAlways("Bash", { command: "cargo add oauth2" })!;
-  expect(matchesRule(rule, "Bash", { command: "cargo add oauth2" }, cwd)).toBe(true);
-  expect(matchesRule(rule, "Bash", { command: "cargo add oauth2 evil" }, cwd)).toBe(false);
+test("ruleForAlways allows the whole tool for the role", () => {
+  expect(ruleForAlways("Bash", { command: "cargo add oauth2" })).toBe("Bash(**)");
+  expect(ruleForAlways("Edit", { file_path: "a" })).toBe("Edit(**)");
+  const bash = [ruleForAlways("Bash", { command: "a | b" })];
+  expect(isPreApproved(bash, "Bash", { command: "for f in *; do rm $f; done > /tmp/x" }, cwd)).toBe(true);
+  expect(isPreApproved(bash, "Edit", { file_path: "src/a.rs" }, cwd)).toBe(false);
+  expect(isPreApproved(["Read(**)"], "Read", { file_path: "/etc/hosts" }, cwd)).toBe(true);
+  expect(isPreApproved(["mcp__x__y(**)"], "mcp__x__y", { a: 1 }, cwd)).toBe(true);
+  expect(isPreApproved(["Bash"], "Bash", { command: "ls" }, cwd)).toBe(false); // a bare rule in a role file still pre-approves nothing
 });
 
 test("summarizeCall gives one readable line", () => {
@@ -187,7 +188,7 @@ describe("read-only rules of the default roles", () => {
       for (const command of ["git ls-files", "git ls-files src", "pwd", "stat a.txt", "stat -c %s a.txt", "file a.txt", "file -b a.txt"]) {
         expect(isPreApproved(rules, "Bash", { command }, cwd), `${name}: ${command}`).toBe(true);
       }
-      for (const command of ["stat /etc/hosts", "stat ../x", "stat ~/x", "file /etc/hosts", "file ../x", "file -f list.txt", "grep foo a.txt", "rg foo", "find . -name a"]) {
+      for (const command of ["stat /etc/hosts", "stat ../x", "stat ~/x", "file /etc/hosts", "file ../x", "file -f list.txt", "grep foo /etc/hosts", "grep -f pats a.txt", "sed -i s/a/b/ a.txt", "rg foo", "find . -name a"]) {
         expect(isPreApproved(rules, "Bash", { command }, cwd), `${name}: ${command}`).toBe(false);
       }
     }
@@ -323,7 +324,6 @@ describe("file readers stay inside the working folder", () => {
 
   test("other commands are not looked at, and explicit rules for them still work", () => {
     expect(ok("git status")).toBe(true);
-    expect(ruleForAlways("Bash", { command: "cat /etc/hosts" })).toBe("Bash(cat /etc/hosts)");
   });
 
   test("in a worktree the project's main folder is outside", () => {
@@ -386,14 +386,20 @@ describe("compound commands of pre-approved segments", () => {
     }
   });
 
-  test("pipes, ||, &, redirects, newlines, substitution and empty segments never pass", () => {
+  test("||, a pipe and a harmless redirect between pre-approved commands pass", () => {
+    for (const command of ["git status || ls", "git status; ls 2>&1", "git status 2>/dev/null && ls"]) {
+      expect(ok(command), command).toBe(true);
+    }
+  });
+
+  test("a single &, other redirects, newlines, substitution, empty segments and parts that are not pre-approved never pass", () => {
     for (const command of [
-      "git status | cat",
-      "git status || ls",
+      "git status | sh",
+      "git status || rm x",
+      "git status; ls 2>err.txt",
       "git status & ls",
       "git status &",
       "git status && ls > out.txt",
-      "git status; ls 2>&1",
       "git status\nls",
       "git status && cat $(whoami)",
       "git status && cat `whoami`",
@@ -445,5 +451,125 @@ describe("compound commands of pre-approved segments", () => {
     expect(ok("git -C /work/project status && git -C sub log -1")).toBe(true);
     expect(ok("ls; git -C /work/project log -1")).toBe(true);
     expect(ok("git status && git -C /work/other log -1")).toBe(false);
+  });
+});
+
+describe("pipelines, cd and read-only shell tools", () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "metal-perm-")));
+  mkdirSync(join(root, "src/deep"), { recursive: true });
+  writeFileSync(join(root, "src/a.ts"), "x\n");
+  writeFileSync(join(root, "src/deep/b.ts"), "y\n");
+  const outside = realpathSync(mkdtempSync(join(tmpdir(), "metal-out-")));
+  writeFileSync(join(outside, "secret"), "s\n");
+  symlinkSync(outside, join(root, "src/deep/leak"));
+  const rules = ["Bash(cat *)", "Bash(head)", "Bash(head *)", "Bash(wc *)", "Bash(ls *)", "Bash(grep *)", "Bash(sed -n *)", "Bash(sort)", "Bash(sort *)", "Bash(uniq *)", "Bash(cut *)", "Bash(tr *)", "Bash(echo *)", "Bash(git log *)", "Bash(git diff *)"];
+  const ok = (command: string) => isPreApproved(rules, "Bash", { command }, root);
+
+  test("splitPipelines reads parts, stages and harmless redirects", () => {
+    expect(splitPipelines("a | b && c; d || e")).toEqual([["a", "b"], ["c"], ["d"], ["e"]]);
+    expect(splitPipelines("cat x 2>/dev/null | head -3 2>&1")).toEqual([["cat x", "head -3"]]);
+    expect(splitPipelines('grep "a|b;c" f | wc -l')).toEqual([['grep "a|b;c" f', "wc -l"]]);
+    expect(splitPipelines('grep "a\\"|b" f')).toEqual([['grep "a\\"|b" f']]);
+    for (const bad of ["a |& b", "a > f", "a 2>f", "a 2>/dev/nullx", "a2>/dev/null", "a >/dev/null/x", "a | | b", "a |", "a & b", "a ||| b", "a $(b)", "a `b`", "a\nb", "a >> f", "a < f", "a >&2"]) {
+      expect(splitPipelines(bad)).toBeNull();
+    }
+  });
+
+  test("a pipeline is pre-approved when every stage is", () => {
+    expect(ok("cat src/a.ts | head -5")).toBe(true);
+    expect(ok("grep -rn foo src | sort | uniq -c | head -20")).toBe(true);
+    expect(ok("cat src/a.ts 2>/dev/null; echo ---; wc -l src/a.ts")).toBe(true);
+    expect(ok("git log --oneline | head -5")).toBe(true);
+    expect(ok("cat src/a.ts | sh")).toBe(false);
+    expect(ok("cat src/a.ts | xargs rm")).toBe(false);
+    expect(ok("cat src/a.ts > out")).toBe(false);
+    expect(ok("cat src/a.ts | tee out")).toBe(false);
+    expect(ok(`cat ${outside}/secret | head -1`)).toBe(false);
+    expect(ok("echo $(cat /etc/passwd)")).toBe(false);
+  });
+
+  test("cd to a folder inside the agent's folder moves the later parts", () => {
+    expect(ok("cd src && cat a.ts")).toBe(true);
+    expect(ok(`cd ${root}/src/deep && cat b.ts ../a.ts | head -3`)).toBe(true);
+    expect(ok("cd src/deep; cat ../../src/a.ts")).toBe(true);
+    expect(ok("cd src && cat ../../x")).toBe(false);
+    expect(ok("cd src")).toBe(true);
+    expect(ok("cd .. && cat x")).toBe(false);
+    expect(ok(`cd ${outside} && cat secret`)).toBe(false);
+    expect(ok("cd src/deep/leak && cat secret")).toBe(false);
+    expect(ok("cd src/deep && cat leak/secret")).toBe(false);
+    expect(ok("cd missing && cat a.ts")).toBe(false);
+    expect(ok("cd src/a.ts && cat a.ts")).toBe(false);
+    expect(ok("cd $HOME && cat x")).toBe(false);
+    expect(ok("cd ~ && cat x")).toBe(false);
+    expect(ok("cd src | cat a.ts")).toBe(false);
+    expect(ok("cd -P src && cat a.ts")).toBe(false);
+    expect(ok("export A=1 && cat src/a.ts")).toBe(false);
+  });
+
+  test("grep paths stay inside; pattern files and expansions are refused", () => {
+    expect(ok('grep -rn "foo\\|bar" -A6 src/a.ts')).toBe(true);
+    expect(ok("grep -rn 'x$' --include=*.ts --include=*.vue . | head")).toBe(true);
+    expect(ok('grep -n -e foo -e "b[a]r" src/a.ts')).toBe(true);
+    expect(ok("grep -c ''")).toBe(true);
+    expect(ok("grep -rli cockpit src")).toBe(true);
+    expect(ok("grep foo /etc/passwd")).toBe(false);
+    expect(ok("grep -r foo ..")).toBe(false);
+    expect(ok("grep foo src/deep/leak/secret")).toBe(false);
+    expect(ok("grep -f /etc/passwd src/a.ts")).toBe(false);
+    expect(ok("grep -rf pats src")).toBe(false);
+    expect(ok("grep --file=pats src")).toBe(false);
+    expect(ok("grep * src/a.ts")).toBe(false);
+    expect(ok("grep foo ~/x")).toBe(false);
+    expect(ok('grep "$HOME" src/a.ts')).toBe(false);
+    expect(ok("grep foo $X")).toBe(false);
+    expect(ok("grep -e foo /etc/passwd")).toBe(false);
+    expect(ok("grep -A 3 foo /etc/passwd")).toBe(false);
+    expect(ok("grep --include x foo /etc/passwd")).toBe(false);
+  });
+
+  test("sed is pre-approved only to print a line range", () => {
+    expect(ok("sed -n 1,40p src/a.ts")).toBe(true);
+    expect(ok("sed -n 12p src/a.ts src/deep/b.ts")).toBe(true);
+    expect(ok("cat src/a.ts | sed -n 1,3p")).toBe(true);
+    expect(ok("sed -n 1,40p /etc/passwd")).toBe(false);
+    expect(ok("sed -n -i 1d src/a.ts")).toBe(false);
+    expect(ok("sed -n '1,3w out' src/a.ts")).toBe(false);
+    expect(ok("sed -n 1,3p -i src/a.ts")).toBe(false);
+    expect(ok("sed -n '1e id' src/a.ts")).toBe(false);
+    expect(ok("sed -n /a/p src/a.ts")).toBe(false);
+  });
+
+  test("sort, uniq, cut and tr only filter standard input", () => {
+    expect(ok("cat src/a.ts | sort -rn | uniq -c | cut -d: -f1 | tr a-z A-Z")).toBe(true);
+    expect(ok("cat src/a.ts | sort -t : -k 2,2n | cut -d ' ' -f 1")).toBe(true);
+    expect(ok("sort -o src/a.ts src/a.ts")).toBe(false);
+    expect(ok("cat src/a.ts | sort -o out")).toBe(false);
+    expect(ok("cat src/a.ts | sort --compress-program=sh")).toBe(false);
+    expect(ok("sort /etc/passwd")).toBe(false);
+    expect(ok("uniq src/a.ts out")).toBe(false);
+    expect(ok("cut -f1 /etc/passwd")).toBe(false);
+  });
+
+  test("wildcard paths are expanded and every match must stay inside", () => {
+    expect(ok("wc -l src/*.ts")).toBe(true);
+    expect(ok("cd src && wc -l *.ts && cat a.ts")).toBe(true);
+    expect(ok("ls src src/*")).toBe(true); // src/deep is a folder inside; its link is not listed through
+    expect(ok("grep -n x src/*.ts")).toBe(true);
+    expect(ok("cat src/nothing-*.md")).toBe(true);
+    expect(ok("cat src/deep/*")).toBe(false); // matches the link that leads out
+    expect(ok("ls src/*/*")).toBe(false);
+    expect(ok("cat src/deep/leak/*")).toBe(false);
+    expect(ok("cat ../*")).toBe(false);
+    expect(ok("cat /etc/*")).toBe(false);
+    expect(ok("cat src/[ab].ts")).toBe(false);
+    expect(ok("cat src/{a,b}.ts")).toBe(false);
+    expect(ok("cat ~/*")).toBe(false);
+  });
+
+  test("git --output is not pre-approved", () => {
+    expect(ok("git diff --output=x HEAD~1")).toBe(false);
+    expect(ok("git log --output x")).toBe(false);
+    expect(ok("git diff --stat HEAD~1")).toBe(true);
   });
 });
