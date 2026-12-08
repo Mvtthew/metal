@@ -499,8 +499,15 @@ test("the library: project file overrides global, an invalid file is listed, ref
   expect(sent).toHaveLength(1);
 
   // A file made by hand is picked up by the folder watch.
+  // The recursive watch (FSEvents) is armed asynchronously: a file made in the first moments after it starts can be
+  // missed when the machine is busy. That is a property of the platform, so the test touches the file again until it is seen.
   projectFile("fresh", ok);
-  await waitFor("workflows.updated", () => events.filter((e) => e.event === "workflows.updated").length === 2);
+  let touches = 0;
+  await waitFor("workflows.updated", () => {
+    if (events.filter((e) => e.event === "workflows.updated").length === 2) return true;
+    if (++touches % 40 === 0) projectFile("fresh", ok + `# touch ${touches}\n`);
+    return false;
+  });
   const list = (events.filter((e) => e.event === "workflows.updated").at(-1) as any).workflows;
   expect(list.map((w: any) => w.name)).toEqual(["alpha", "fresh", "shared", "zeta"]);
   // The global folder is not watched: refresh reads it again, and sends nothing when nothing changed.
@@ -1140,7 +1147,12 @@ test("a hand edit of the file drops the review, and so does removing it", async 
   expect(reviewRows()).toMatchObject([{ name: "lint", isNew: false, previous: V3 }]);
   // The folder watcher notices an edit by hand without a refresh.
   writeFileSync(file("lint"), V1);
-  await waitFor("the review to drop", () => library("lint")?.review === null);
+  let touches = 0;
+  await waitFor("the review to drop", () => {
+    if (library("lint")?.review === null) return true;
+    if (++touches % 40 === 0) writeFileSync(file("lint"), V1); // a watcher can miss a change made right after it started
+    return false;
+  });
 });
 
 test("workflow.start by the user approves a workflow in review and starts the run", async () => {

@@ -632,7 +632,7 @@ impl AppView {
         }
     }
 
-    fn workflow_unsaved(&self, cx: &App) -> bool {
+    pub(in crate::view) fn workflow_unsaved(&self, cx: &App) -> bool {
         self.workflows.ed.editor.as_ref().is_some_and(|e| e.unsaved(cx))
     }
 

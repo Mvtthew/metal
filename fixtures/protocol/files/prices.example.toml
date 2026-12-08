@@ -1,0 +1,32 @@
+# registry/prices.toml (built-in layer); the same format in ~/.config/metal/prices.toml and .metal/prices.toml.
+# USD per million tokens at the API list price. Metal never bills anything: these rows only turn token
+# counts into an ESTIMATE of what the same tokens would cost at API prices. The values below are
+# examples for the fixtures and the tests, not the real price list: the developer fills the shipped file from the
+# current Anthropic price list and the owner checks it (see "Open questions" in round3.md).
+#
+# A row needs `input` and `output`. The others default to multiples of `input`:
+#   cache_read     = input x 0.1
+#   cache_write_5m = input x 1.25
+#   cache_write_1h = input x 2
+web_search_per_1k = 10.0      # USD per 1000 web search requests
+
+[models."claude-opus-5-5"]
+input = 5.0
+output = 25.0
+
+[models."claude-sonnet-5-5"]
+input = 3.0
+output = 15.0
+
+[models."claude-haiku-5-5"]
+input = 1.0
+output = 5.0
+cache_read = 0.1              # written out here only to show the key
+
+# A model id the SDK reports with a date or a suffix, such as "claude-sonnet-5-5-20261101" or
+# "claude-sonnet-5-5[1m]", is matched by the longest row name that is a prefix of it.
+# Short names used in role files:
+[aliases]
+opus = "claude-opus-5-5"
+sonnet = "claude-sonnet-5-5"
+haiku = "claude-haiku-5-5"

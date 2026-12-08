@@ -1,0 +1,1 @@
+{"id": 97, "method": "search.query", "params": {"query": "redis", "kinds": ["activity", "message", "note", "artifact"], "limit": 30, "searchId": 12}}

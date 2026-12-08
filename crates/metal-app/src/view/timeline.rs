@@ -51,11 +51,16 @@ impl Filter {
     }
 }
 
-/// True when what the user typed appears in the message's sender, receiver or text (case does not
-/// matter); an empty query matches everything.
+/// True when every word the user typed appears, in any order, in the message's sender, receiver or
+/// text (case and accents do not matter, as in the sidecar's search); an empty query matches
+/// everything.
 pub fn matches_query(message: &Message, query: &str) -> bool {
-    let query = query.trim().to_lowercase();
-    query.is_empty() || [&message.from, &message.to, &message.text].iter().any(|field| field.to_lowercase().contains(&query))
+    let words = super::palette::rank::words(query);
+    if words.is_empty() {
+        return true;
+    }
+    let fields = [super::palette::rank::fold(&message.from), super::palette::rank::fold(&message.to), super::palette::rank::fold(&message.text)];
+    words.iter().all(|w| fields.iter().any(|f| f.contains(w.as_str())))
 }
 
 /// How many messages each filter shows, in the order of [`Filter::ALL`].
@@ -199,7 +204,7 @@ impl AppView {
     }
 
     /// The "Filter by agent or text" box; it is made the first time the timeline is drawn.
-    fn timeline_query_box(&self, cx: &mut Context<Self>) -> Entity<FilterBox> {
+    pub(super) fn timeline_query_box(&self, cx: &mut Context<Self>) -> Entity<FilterBox> {
         if let Some(existing) = super::screen_state::with(cx, |s| s.timeline_query.clone()) {
             return existing;
         }
@@ -331,7 +336,7 @@ impl AppView {
             .child(if talk.is_empty() {
                 div().text_size(px(12.)).text_color(t.mu).child("No pairs yet. Counts appear as agents write to each other.").into_any_element()
             } else {
-                HBars::new(talk).label_width(158.).into_any_element()
+                HBars::new(talk).label_width(158.).id("timeline-talk").into_any_element()
             })
             .child(
                 div()
@@ -477,6 +482,18 @@ mod tests {
         assert!(matches_query(&m, "GOVERNOR"));
         assert!(matches_query(&m, "agent a2"));
         assert!(!matches_query(&m, "redis"));
+    }
+
+    #[test]
+    fn several_words_match_in_any_order_and_all_must_occur() {
+        let mut m = msg(1, Some("a1"), Some("a2"), MessageKind::Ask);
+        m.text = "Using one MULTI so the counter can't drift".into();
+        assert!(matches_query(&m, "counter multi"));
+        assert!(matches_query(&m, "  DRIFT   one "));
+        assert!(matches_query(&m, "agent a1 drift"));
+        assert!(!matches_query(&m, "counter redis"));
+        m.text = "Zażółć gęślą".into();
+        assert!(matches_query(&m, "zazolc gesla"));
     }
 
     fn msg(seq: i64, from: Option<&str>, to: Option<&str>, kind: MessageKind) -> Message {

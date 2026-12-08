@@ -22,6 +22,8 @@ async function dispatch(req: Request): Promise<unknown> {
       return orchestrator.snapshot();
     case "master.send":
       return orchestrator.sendToMaster(req.params.text);
+    case "session.new":
+      return orchestrator.newSession();
     case "agent.send":
       return orchestrator.sendToAgent(req.params.agentId, req.params.text);
     case "agent.events":
@@ -120,6 +122,48 @@ async function dispatch(req: Request): Promise<unknown> {
       return orchestrator.roleDeleteRequest(req.params.name, req.params.scope);
     case "roles.reload":
       return orchestrator.rolesReloadRequest();
+    case "usage.report":
+      return orchestrator.usageReportRequest(req.params);
+    case "usage.export":
+      return orchestrator.usageExportRequest(req.params);
+    case "usage.prices":
+      return orchestrator.usagePricesRequest();
+    case "lines.report":
+      return orchestrator.linesReportRequest(req.params);
+    case "git.status":
+      return orchestrator.git().status(req.params.branch);
+    case "git.diff":
+      return orchestrator.git().diff(req.params.branch, req.params.path, req.params.side, req.params.commit, req.params.context);
+    case "git.show":
+      return orchestrator.git().show(req.params.branch, req.params.hash);
+    case "git.stage":
+      return orchestrator.git().stage(req.params.branch, req.params.items);
+    case "git.unstage":
+      return orchestrator.git().unstage(req.params.branch, req.params.items);
+    case "git.commit":
+      return orchestrator.git().commit(req.params.branch, req.params.message);
+    case "git.discard":
+      return orchestrator.git().discard(req.params.branch, req.params.items);
+    case "git.log":
+      return orchestrator.git().log(req.params.ref, req.params.base, req.params.limit, req.params.cursor);
+    case "git.branches":
+      return orchestrator.git().branches();
+    case "git.switch":
+      return orchestrator.git().switchTo(req.params.name);
+    case "git.branch.create":
+      return orchestrator.git().createBranch(req.params.name, req.params.from);
+    case "git.fetch":
+      return orchestrator.git().fetch();
+    case "git.pull":
+      return orchestrator.git().pull();
+    case "git.push":
+      return orchestrator.git().push(req.params.branch);
+    case "git.pr":
+      return orchestrator.git().pr(req.params.branch, req.params.base, req.params.title, req.params.body, req.params.draft);
+    case "git.refresh":
+      return orchestrator.git().refresh();
+    case "search.query":
+      return orchestrator.searchRequest(req.params);
   }
 }
 

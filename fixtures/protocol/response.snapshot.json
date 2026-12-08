@@ -456,24 +456,54 @@
     ],
     "worktrees": [
       {
-        "branch": "metal/run-3/developer-1",
-        "path": "/Users/me/acme/.metal/worktrees/run-3-developer-1",
+        "branch": "metal/run-7/developer-2",
+        "path": "/Users/me/harbor/.metal/worktrees/run-7-developer-2",
         "base": "main",
-        "agentId": "a4",
-        "agent": "Developer #1",
+        "agentId": "a7.6",
+        "agent": "Developer #2",
         "state": "active",
-        "ahead": 1,
-        "dirty": true
+        "ahead": 5,
+        "dirty": true,
+        "files": 4,
+        "added": 214,
+        "removed": 38,
+        "unmergedCommits": [
+          {
+            "hash": "a41c9e2d8b0f4c1e9a77d3b5c6e1f20a98b7c6d5",
+            "short": "a41c9e2",
+            "subject": "Add TTL jitter to keep keys from expiring together"
+          },
+          {
+            "hash": "7fd03b1c2a9e4d5f6a7b8c9d0e1f2a3b4c5d6e7f",
+            "short": "7fd03b1",
+            "subject": "RedisStore: INCR + EXPIRE in one MULTI"
+          }
+        ]
       },
       {
-        "branch": "metal/run-2/developer-1",
-        "path": "/Users/me/acme/.metal/worktrees/run-2-developer-1",
+        "branch": "metal/run-6/developer-3",
+        "path": "/Users/me/harbor/.metal/worktrees/run-6-developer-3",
         "base": "main",
-        "agentId": null,
-        "agent": "Developer #1",
-        "state": "unmerged",
+        "agentId": "a6.3",
+        "agent": "Developer #3",
+        "state": "dirty",
         "ahead": 2,
-        "dirty": false
+        "dirty": true,
+        "files": 1,
+        "added": 40,
+        "removed": 0,
+        "unmergedCommits": [
+          {
+            "hash": "c0ffee11d8b0f4c1e9a77d3b5c6e1f20a98b7c6d",
+            "short": "c0ffee1",
+            "subject": "Document 429 responses"
+          },
+          {
+            "hash": "b1d2e3f4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0",
+            "short": "b1d2e3f",
+            "subject": "Add limits table"
+          }
+        ]
       }
     ],
     "artifacts": [
@@ -678,6 +708,161 @@
         ]
       }
     ],
-    "waitCyclesRefused": 0
+    "waitCyclesRefused": 0,
+    "usage": {
+      "asOf": "2026-12-07T09:05:00.000+01:00",
+      "run": {
+        "id": "run-3",
+        "number": 3,
+        "startedAt": "2026-12-07T09:00:00.000+01:00",
+        "totals": {
+          "input": 9855,
+          "output": 4745,
+          "cacheRead": 52560,
+          "cacheWrite": 5840,
+          "turns": 5,
+          "costUsd": 0.0462,
+          "unpricedTokens": 0
+        }
+      },
+      "agents": [
+        {
+          "agentId": "a1",
+          "totals": {
+            "input": 7020,
+            "output": 3380,
+            "cacheRead": 37440,
+            "cacheWrite": 4160,
+            "costUsd": 0.0329,
+            "unpricedTokens": 0,
+            "turns": 3
+          },
+          "live": false,
+          "limitShare": {
+            "account": "personal",
+            "window": "session",
+            "percent": 3
+          }
+        },
+        {
+          "agentId": "a2",
+          "totals": {
+            "input": 2835,
+            "output": 1365,
+            "cacheRead": 15120,
+            "cacheWrite": 1680,
+            "costUsd": 0.0133,
+            "unpricedTokens": 0,
+            "turns": 2
+          },
+          "live": true,
+          "limitShare": null
+        }
+      ],
+      "byRole": [
+        {
+          "key": "master",
+          "totals": {
+            "input": 7020,
+            "output": 3380,
+            "cacheRead": 37440,
+            "cacheWrite": 4160,
+            "costUsd": 0.0329,
+            "unpricedTokens": 0,
+            "turns": 3
+          }
+        },
+        {
+          "key": "explorer",
+          "totals": {
+            "input": 2835,
+            "output": 1365,
+            "cacheRead": 15120,
+            "cacheWrite": 1680,
+            "costUsd": 0.0133,
+            "unpricedTokens": 0,
+            "turns": 2
+          }
+        }
+      ],
+      "byModel": [
+        {
+          "key": "claude-haiku-5-5",
+          "totals": {
+            "input": 9855,
+            "output": 4745,
+            "cacheRead": 52560,
+            "cacheWrite": 5840,
+            "turns": 5,
+            "costUsd": 0.0462,
+            "unpricedTokens": 0
+          }
+        }
+      ],
+      "byAccount": [
+        {
+          "key": "personal",
+          "totals": {
+            "input": 9855,
+            "output": 4745,
+            "cacheRead": 52560,
+            "cacheWrite": 5840,
+            "turns": 5,
+            "costUsd": 0.0462,
+            "unpricedTokens": 0
+          }
+        }
+      ],
+      "workflows": [],
+      "perMinute": [
+        {
+          "minute": "2026-12-07T09:03:00.000+01:00",
+          "tokens": 20000
+        },
+        {
+          "minute": "2026-12-07T09:04:00.000+01:00",
+          "tokens": 53000
+        }
+      ]
+    },
+    "lines": {
+      "asOf": "2026-12-07T09:05:00.000+01:00",
+      "run": {
+        "added": 0,
+        "removed": 0,
+        "files": 0,
+        "commits": 0,
+        "branches": 0,
+        "source": "git"
+      },
+      "agents": [],
+      "branches": [],
+      "projectFolder": {
+        "branch": "main",
+        "figure": {
+          "added": 0,
+          "removed": 0,
+          "files": 0,
+          "commits": 0,
+          "source": "git"
+        }
+      }
+    },
+    "git": {
+      "repo": true,
+      "reason": null,
+      "branch": "main",
+      "detached": false,
+      "head": "88d0e41",
+      "upstream": "origin/main",
+      "ahead": 0,
+      "behind": 0,
+      "remote": "origin",
+      "dirty": 0,
+      "staged": 0,
+      "operation": null,
+      "fetchedAt": "2026-12-07T21:40:12.000+01:00",
+      "ghInstalled": true
+    }
   }
 }

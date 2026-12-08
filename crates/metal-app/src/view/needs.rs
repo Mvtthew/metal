@@ -15,7 +15,35 @@ use crate::ui::components::{Btn, BtnKind, BtnSize, TagKind, empty_state, mono_fo
 use crate::ui::layout::{AreaScreen, HeaderSpec, HeaderTab, declare_header, is_narrow};
 use crate::ui::glyph::{Status, glyph};
 use crate::ui::icons::icon;
+use crate::ui::motion::{self, Arrivals, spec};
 use crate::ui::theme::tokens;
+
+/// A waiting item that was just resolved: it stays on screen while its card collapses and fades.
+#[derive(Clone, Debug)]
+pub struct Leaving {
+    pub item: NeedItem,
+    /// Where it was in the list of the frame before (oldest first), and how long that list was.
+    pub index: usize,
+    pub prev_len: usize,
+    pub start_ms: f64,
+}
+
+impl Leaving {
+    /// How far it has gone, 0 to 1, on the "item resolved" curve.
+    pub fn progress(&self, now_ms: f64) -> f32 {
+        spec::RESOLVE.curve.sample(((now_ms - self.start_ms) / f64::from(spec::RESOLVE.ms)).clamp(0., 1.) as f32)
+    }
+
+    pub fn over(&self, now_ms: f64) -> bool {
+        now_ms - self.start_ms >= f64::from(spec::RESOLVE.ms)
+    }
+}
+
+/// The items of `prev` that are not in `now`: what was answered, allowed, denied or expired since the
+/// last frame, with their place in `prev`.
+pub fn resolved_since(prev: &[NeedItem], now: &[NeedItem]) -> Vec<(usize, NeedItem)> {
+    prev.iter().enumerate().filter(|(_, p)| !now.iter().any(|n| n.id == p.id && n.kind == p.kind)).map(|(i, p)| (i, p.clone())).collect()
+}
 
 /// The four things that can wait.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -215,6 +243,70 @@ pub fn needs_subtitle(count: usize) -> String {
 }
 
 impl AppView {
+    /// Works out the motion of the waiting items for this frame: which cards are new (they slide in),
+    /// which were resolved since the last frame (they collapse out), and whether the count grew (it
+    /// pops). Nothing animates on the first frame or while Reduce motion is on (a new card then
+    /// only fades).
+    pub(super) fn update_needs_motion(&mut self, needs: &[NeedItem], window: &mut Window, cx: &mut Context<Self>) {
+        let now = motion::now_ms(cx);
+        let reduced = motion::reduced(cx);
+        if self.shell.needs_seen.is_some_and(|seen| needs.len() > seen) {
+            self.shell.needs_gen += 1;
+        }
+        self.shell.needs_seen = Some(needs.len());
+        self.shell.pop = motion::entering(window, cx, ("needs-pop", self.shell.needs_gen), self.shell.needs_gen > 0, spec::COUNT_POP);
+
+        let arrivals = Arrivals::begin(window, cx, "needs-cards");
+        self.shell.card_phases = needs.iter().map(|i| (format!("{:?}:{}", i.kind, i.id), arrivals.phase(window, cx, &format!("{:?}:{}", i.kind, i.id), spec::CARD_IN))).collect();
+
+        // Items that were there last frame and are gone now collapse out; the list is empty on the first frame.
+        if !reduced && !arrivals.is_baseline() {
+            let prev_len = self.shell.needs_prev.len();
+            for (index, item) in resolved_since(&self.shell.needs_prev, needs) {
+                if !self.shell.leaving.iter().any(|l| l.item.id == item.id && l.item.kind == item.kind) {
+                    self.shell.leaving.push(Leaving { item, index, prev_len, start_ms: now });
+                }
+            }
+        }
+        self.shell.leaving.retain(|l| !l.over(now) && !needs.iter().any(|n| n.id == l.item.id && n.kind == l.item.kind));
+        self.shell.needs_prev = needs.to_vec();
+        motion::Frames::while_moving(!self.shell.leaving.is_empty(), window);
+    }
+
+    /// The items with the leaving ones put back where they were, each with how far it has gone (None
+    /// for an item that is still waiting). `reversed` is for the sidebar, which lists newest first.
+    pub(super) fn needs_with_leaving(&self, items: &[&NeedItem], reversed: bool, now_ms: f64) -> Vec<(NeedItem, Option<f32>)> {
+        let mut list: Vec<(NeedItem, Option<f32>)> = items.iter().map(|i| ((*i).clone(), None)).collect();
+        for g in &self.shell.leaving {
+            let at = if reversed { g.prev_len.saturating_sub(g.index + 1) } else { g.index };
+            list.insert(at.min(list.len()), (g.item.clone(), Some(g.progress(now_ms))));
+        }
+        list
+    }
+
+    /// A card in its list: new ones slide down 8 pt and fade in, a leaving one collapses its height
+    /// and fades (the height it had when last drawn), and the height is remembered for next time.
+    pub(super) fn card_slot(&self, item: &NeedItem, place: &str, leaving: Option<f32>, card: AnyElement) -> Div {
+        let key = format!("{place}:{:?}:{}", item.kind, item.id);
+        let heights = self.shell.heights.clone();
+        let measure_key = key.clone();
+        let measure = canvas(move |bounds, _, _| { heights.borrow_mut().insert(measure_key.clone(), f32::from(bounds.size.height)); }, |_, _, _, _| {}).absolute().top_0().left_0().size_full();
+        match leaving {
+            Some(p) => {
+                let height = self.shell.heights.borrow().get(&key).copied();
+                let slot = div().min_w_0().overflow_hidden().opacity(1. - p).child(card);
+                match height {
+                    Some(h) => slot.h(px((h * (1. - p)).max(0.))),
+                    None => slot,
+                }
+            }
+            None => {
+                let phase = self.shell.card_phases.get(&format!("{:?}:{}", item.kind, item.id)).copied().unwrap_or(motion::Phase::DONE);
+                motion::enter(div().relative().min_w_0().child(card).child(measure), phase, motion::CARD_SLIDE)
+            }
+        }
+    }
+
     /// Everything that waits, longest waiting first.
     pub(super) fn needs(&self) -> Vec<NeedItem> {
         let gates = waiting_gates(self.workflows.runs());
@@ -509,11 +601,23 @@ impl AppView {
                                 ),
                         )
                     })
-                    .child(self.render_need_card(&items[ix], "tray", cx))
+                    .child({
+                        let card = self.render_need_card(&items[ix], "tray", cx);
+                        self.card_slot(&items[ix], "tray", None, card)
+                    })
                     .into_any_element(),
             );
         }
-        let cards: Vec<AnyElement> = items.iter().map(|item| div().min_w_0().child(self.render_need_card(item, "tray", cx)).into_any_element()).collect();
+        let now = motion::now_ms(cx);
+        let refs: Vec<&NeedItem> = items.iter().collect();
+        let cards: Vec<AnyElement> = self
+            .needs_with_leaving(&refs, false, now)
+            .into_iter()
+            .map(|(item, leaving)| {
+                let card = self.render_need_card(&item, "tray", cx);
+                self.card_slot(&item, "tray", leaving, card).into_any_element()
+            })
+            .collect();
         Some(
             div()
                 .id("tray")
@@ -614,7 +718,16 @@ impl AppView {
                 .detail(div().flex().flex_col().px(px(18.)).py(px(16.)).max_w(px(760.)).child(aside_head).child(history))
                 .into_any_element();
         }
-        let cards: Vec<AnyElement> = items.iter().map(|item| self.render_need_card(item, "needs", cx)).collect();
+        let now = motion::now_ms(cx);
+        let refs: Vec<&NeedItem> = items.iter().collect();
+        let cards: Vec<AnyElement> = self
+            .needs_with_leaving(&refs, false, now)
+            .into_iter()
+            .map(|(item, leaving)| {
+                let card = self.render_need_card(&item, "needs", cx);
+                self.card_slot(&item, "needs", leaving, card).into_any_element()
+            })
+            .collect();
         let detail = if cards.is_empty() {
             div()
                 .flex()

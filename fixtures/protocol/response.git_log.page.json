@@ -1,0 +1,57 @@
+{
+  "id": 83,
+  "ok": true,
+  "result": {
+    "ref": "main",
+    "head": "3b1f6c0000000000000000000000000000000000",
+    "base": null,
+    "commits": [
+      {
+        "hash": "3b1f6c0000000000000000000000000000000000",
+        "short": "3b1f6c0",
+        "subject": "Merge pagination for /v1/events",
+        "author": "Mat",
+        "authorKind": "user",
+        "agentId": null,
+        "agentName": null,
+        "runId": null,
+        "time": "2026-12-04T17:52:00.000+01:00",
+        "added": 212,
+        "removed": 40,
+        "files": 9,
+        "merge": true
+      },
+      {
+        "hash": "88d0e41000000000000000000000000000000000",
+        "short": "88d0e41",
+        "subject": "Cursor pagination for /v1/events",
+        "author": "Mat",
+        "authorKind": "agent",
+        "agentId": "a6.5",
+        "agentName": "Developer #1",
+        "runId": "run-6",
+        "time": "2026-12-04T17:30:00.000+01:00",
+        "added": 198,
+        "removed": 36,
+        "files": 7,
+        "merge": false
+      },
+      {
+        "hash": "5e10ab2000000000000000000000000000000000",
+        "short": "5e10ab2",
+        "subject": "Bump tower to 0.5",
+        "author": "Mat",
+        "authorKind": "user",
+        "agentId": null,
+        "agentName": null,
+        "runId": null,
+        "time": "2026-12-04T11:02:00.000+01:00",
+        "added": 3,
+        "removed": 3,
+        "files": 2,
+        "merge": false
+      }
+    ],
+    "nextCursor": "3b1f6c0000000000000000000000000000000000:3"
+  }
+}

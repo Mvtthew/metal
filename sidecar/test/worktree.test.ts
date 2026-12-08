@@ -83,7 +83,7 @@ test("state: active while open, then dirty, unmerged, clean", async () => {
   const row = await mgr.create("developer", { id: "a4", name: "Developer #1" });
   open.add(row.branch);
   let list = await mgr.list();
-  expect(list).toEqual([{ branch: row.branch, path: row.path, base: "main", agentId: "a4", agent: "Developer #1", state: "active", ahead: 0, dirty: false }]);
+  expect(list).toEqual([{ branch: row.branch, path: row.path, base: "main", agentId: "a4", agent: "Developer #1", state: "active", ahead: 0, dirty: false, files: 0, added: 0, removed: 0, unmergedCommits: [] }]);
   expect(list[0]!.path).toBe(row.path);
 
   // Commits and an untracked file: still active while the agent is open.

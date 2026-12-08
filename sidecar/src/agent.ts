@@ -8,6 +8,7 @@ import type { AgentEvent, AgentInfo, AgentStatus, ArtifactKind, EventKind, NoteS
 import type { Role } from "./roles";
 import { unavailableNote } from "./mcp";
 import { MAX_ITEM_CHARS, MAX_ITEMS, workflowFormat } from "./workflow";
+import { durationShort, tokensShort } from "./usage";
 
 /** Push-style async iterable used as the session's prompt. */
 export class InputQueue implements AsyncIterable<SDKUserMessage> {
@@ -115,6 +116,15 @@ export interface AgentHost {
    * limit: the agent then stays open and idle, and the host sends it a message when the limit resets.
    */
   suspendOnLimit(agent: AgentSession): boolean;
+  /** An assistant message of the main loop: its `usage` is what the turn in progress has used so far (see UsageTracker.seen). */
+  usageSeen?(agent: AgentSession, messageId: string, usage: unknown, model: string | null): void;
+  /** A result message arrived: records the turn's usage and returns what the activity line says. */
+  turnResult?(agent: AgentSession, result: any): { turn: number; tokens: number } | void;
+  /** The agent ended (finished, failed or stopped): what a turn in progress had used is kept. */
+  agentSettled?(agent: AgentSession): void;
+  /** A top-level tool call of the agent, and the result of one, for counting the lines of Edit and Write calls. */
+  toolUse?(agent: AgentSession, block: { id?: string; name?: string; input?: Record<string, unknown> }): void;
+  toolResult?(agent: AgentSession, toolUseId: string, isError: boolean): void;
 }
 
 export type AskTarget = { kind: "user" } | { kind: "parent" } | { kind: "agent"; name: string };
@@ -642,6 +652,9 @@ export class AgentSession {
       cwd: this.info.cwd,
       env: buildEnv(this.account.configDir),
       settingSources: role.settingSources,
+      // Commits and pull requests made by an agent carry no Claude attribution trailer: the roles
+      // say "no co-author line" and Metal attributes commits to the agent itself (lines.ts).
+      settings: { attribution: { commit: "", pr: "" } },
       strictMcpConfig: true,
       tools: role.tools,
       // Only the orchestration tools are allowed by the SDK itself. Every other call passes
@@ -1045,7 +1058,7 @@ export class AgentSession {
         ),
       );
     }
-    return createSdkMcpServer({ name: "metal", version: "0.1.0", tools });
+    return createSdkMcpServer({ name: "metal", version: process.env.METAL_VERSION ?? "0.0.0", tools });
   }
 
   // ---- questions and waiting -----------------------------------------------
@@ -1145,6 +1158,7 @@ export class AgentSession {
         if (m.parent_tool_use_id) return;
         this.repliesSincePush += 1;
         this.clearGrace();
+        this.host.usageSeen?.(this, String(m.message?.id ?? m.uuid ?? ""), m.message?.usage, typeof m.message?.model === "string" ? m.message.model : null);
         for (const block of m.message?.content ?? []) {
           if (block.type === "text" && block.text?.trim()) {
             this.lastText = block.text;
@@ -1152,6 +1166,7 @@ export class AgentSession {
             this.setNow("writing");
           } else if (block.type === "tool_use") {
             const line = summarizeCall(block.name, block.input ?? {});
+            this.host.toolUse?.(this, block);
             this.record("tool", line, { tool: block.name });
             this.setNow(line);
           }
@@ -1163,6 +1178,7 @@ export class AgentSession {
         if (!Array.isArray(content)) return;
         for (const block of content) {
           if (block.type !== "tool_result") continue;
+          if (typeof block.tool_use_id === "string") this.host.toolResult?.(this, block.tool_use_id, block.is_error === true);
           const body = Array.isArray(block.content)
             ? block.content.map((c: any) => (c.type === "text" ? c.text : `<${c.type}>`)).join("\n")
             : String(block.content ?? "");
@@ -1175,10 +1191,16 @@ export class AgentSession {
         this.interruptResult?.(); // a pause waits for the result of the turn it interrupted
         const pausedTurn = this.pausing;
         this.pausing = false;
+        // Every result is recorded, also the one a pause stopped; the activity line carries the turn's number, tokens and time.
+        const turn = this.host.turnResult?.(this, m);
         if (pausedTurn) {
           // The turn the pause stopped: nothing to show, the log already says "paused by you".
         } else if (m.subtype !== "success" && !this.interrupted) {
           this.record("error", `turn ended: ${m.subtype}`);
+        } else if (turn) {
+          const tokens = `${tokensShort(turn.tokens)} tokens`;
+          const took = typeof m.duration_ms === "number" ? ` · ${durationShort(m.duration_ms)}` : "";
+          this.record("result", this.interrupted ? `Turn ${turn.turn} interrupted · ${tokens}` : `Turn ${turn.turn} · ${tokens}${took}`);
         } else {
           this.record("result", this.interrupted ? "interrupted" : "turn finished");
         }
@@ -1241,6 +1263,7 @@ export class AgentSession {
     } catch {
       // already closed
     }
+    this.host.agentSettled?.(this);
     this.setStatus(status, now);
     const text = result || `${this.info.name} finished without a result.`;
     const extra = this.host.agentClosed(this, text);

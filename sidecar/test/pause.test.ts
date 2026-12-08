@@ -155,7 +155,7 @@ test("while an agent is being paused, a stopped tool call is a plain line and th
   expect(c.events.at(-1)).toMatchObject({ kind: "error", text: "The user doesn't want to proceed with this tool use." });
   a.q.interrupt = async () => a.handle({ type: "result", subtype: "error_during_execution" });
   await c.interrupt();
-  expect(c.events.at(-1)).toMatchObject({ kind: "result", text: "interrupted" });
+  expect(c.events.at(-1)).toMatchObject({ kind: "result", text: "Turn 2 interrupted · 0 tokens" });
 });
 
 test("agents that cannot be paused or resumed give an error", async () => {

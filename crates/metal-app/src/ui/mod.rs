@@ -25,6 +25,7 @@ pub mod gallery;
 pub mod glyph;
 pub mod icons;
 pub mod layout;
+pub mod motion;
 pub mod theme;
 
 pub use charts::*;

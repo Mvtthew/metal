@@ -1,0 +1,19 @@
+{
+  "id": 75,
+  "ok": true,
+  "result": {
+    "branch": "metal/run-7/developer-2",
+    "path": "assets/limits.png",
+    "oldPath": null,
+    "side": "unstaged",
+    "commit": null,
+    "binary": true,
+    "added": 0,
+    "removed": 0,
+    "truncated": false,
+    "tooLarge": false,
+    "hash": "0a0a0a0a0a0a",
+    "notice": "Binary file: not shown.",
+    "hunks": []
+  }
+}

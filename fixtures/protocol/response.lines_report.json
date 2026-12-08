@@ -1,0 +1,133 @@
+{
+  "id": 63,
+  "ok": true,
+  "result": {
+    "from": "2026-12-01",
+    "to": "2026-12-07",
+    "bucket": "day",
+    "scope": "project",
+    "totals": {
+      "added": 2722,
+      "removed": 840,
+      "commits": 43
+    },
+    "buckets": [
+      {
+        "start": "2026-12-01",
+        "added": 420,
+        "removed": 130,
+        "commits": 6
+      },
+      {
+        "start": "2026-12-02",
+        "added": 610,
+        "removed": 220,
+        "commits": 9
+      },
+      {
+        "start": "2026-12-03",
+        "added": 280,
+        "removed": 90,
+        "commits": 4
+      },
+      {
+        "start": "2026-12-04",
+        "added": 940,
+        "removed": 310,
+        "commits": 14
+      },
+      {
+        "start": "2026-12-05",
+        "added": 1,
+        "removed": 0,
+        "commits": 1
+      },
+      {
+        "start": "2026-12-06",
+        "added": 120,
+        "removed": 40,
+        "commits": 2
+      },
+      {
+        "start": "2026-12-07",
+        "added": 351,
+        "removed": 50,
+        "commits": 7
+      }
+    ],
+    "groups": [
+      {
+        "key": "developer",
+        "label": "Developer",
+        "added": 2210,
+        "removed": 640,
+        "commits": 30
+      },
+      {
+        "key": "tester",
+        "label": "Tester",
+        "added": 320,
+        "removed": 90,
+        "commits": 6
+      },
+      {
+        "key": "you",
+        "label": "You",
+        "added": 151,
+        "removed": 84,
+        "commits": 5
+      },
+      {
+        "key": "reviewer",
+        "label": "Reviewer",
+        "added": 40,
+        "removed": 26,
+        "commits": 2
+      }
+    ],
+    "runs": [
+      {
+        "project": "/Users/me/harbor",
+        "projectName": "harbor",
+        "runId": "run-7",
+        "number": 7,
+        "title": "Rate limiting",
+        "startedAt": "2026-12-07T21:52:00.000+01:00",
+        "commits": 4,
+        "added": 351,
+        "removed": 50,
+        "merged": 0
+      },
+      {
+        "project": "/Users/me/harbor",
+        "runId": "run-6",
+        "projectName": "harbor",
+        "number": 6,
+        "title": "Cursor pagination",
+        "startedAt": "2026-12-04T16:05:00.000+01:00",
+        "commits": 6,
+        "added": 1140,
+        "removed": 402,
+        "merged": 6
+      },
+      {
+        "project": "/Users/me/harbor",
+        "runId": "run-5",
+        "projectName": "harbor",
+        "number": 5,
+        "title": "CORS preflight fix",
+        "startedAt": "2026-12-03T10:10:00.000+01:00",
+        "commits": 2,
+        "added": 96,
+        "removed": 21,
+        "merged": 0
+      }
+    ],
+    "projects": [
+      {
+        "path": "/Users/me/harbor",
+        "name": "harbor"
+      }
+    ]
+  }
+}

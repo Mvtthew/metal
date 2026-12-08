@@ -23,6 +23,18 @@ use crate::welcome::Welcome;
 
 actions!(metal, [Quit, OpenProject, CloseWindow, HideApp, MinimizeWindow, ZoomWindow, ToggleFullScreen]);
 
+/// The keys the app itself binds (not the shell of a project window), as GPUI writes them, with what
+/// they do. The list of shortcuts (⌘/) and the palette read them from here.
+pub const APP_KEYS: [(&str, &str); 5] = [
+    ("cmd-o", "Open Project\u{2026}"),
+    ("cmd-w", "Close window"),
+    ("cmd-q", "Quit (agents are interrupted and can resume)"),
+    ("cmd-m", "Minimise"),
+    ("ctrl-cmd-f", "Full screen"),
+];
+pub const OPEN_PROJECT_KEY: &str = "cmd-o";
+pub const CLOSE_WINDOW_KEY: &str = "cmd-w";
+
 /// A command of the project window: going somewhere, panels, agents, editing. Bound to the keys of
 /// `shell::bindings` and offered in the menus.
 #[derive(Clone, PartialEq, Action)]
@@ -134,6 +146,8 @@ pub fn build_menus(recent_projects: &[String], open_windows: &[String]) -> Vec<M
     go.push(MenuItem::separator());
     go.push(command_item("Back", ShellCmd::Back));
     go.push(command_item("Forward", ShellCmd::Forward));
+    go.push(MenuItem::separator());
+    go.push(command_item("Search", ShellCmd::Palette));
     let mut window_items = vec![MenuItem::action("Minimize", MinimizeWindow), MenuItem::action("Zoom", ZoomWindow)];
     if !open_windows.is_empty() {
         window_items.push(MenuItem::separator());
@@ -182,8 +196,10 @@ pub fn build_menus(recent_projects: &[String], open_windows: &[String]) -> Vec<M
             command_item("Stop\u{2026}", ShellCmd::Stop),
             MenuItem::separator(),
             command_item("Message Master\u{2026}", ShellCmd::FocusMaster),
+            command_item("New Session", ShellCmd::NewSession),
         ]),
         Menu::new("Window").items(window_items),
+        Menu::new("Help").items([command_item("Keyboard Shortcuts", ShellCmd::Shortcuts)]),
     ]
 }
 
@@ -200,8 +216,8 @@ pub fn init(cx: &mut App) {
     cx.on_action(|_: &ToggleFullScreen, cx| with_active_window(cx, |window| window.toggle_fullscreen()));
     cx.bind_keys([
         KeyBinding::new("cmd-q", Quit, None),
-        KeyBinding::new("cmd-o", OpenProject, None),
-        KeyBinding::new("cmd-w", CloseWindow, None),
+        KeyBinding::new(OPEN_PROJECT_KEY, OpenProject, None),
+        KeyBinding::new(CLOSE_WINDOW_KEY, CloseWindow, None),
         KeyBinding::new("cmd-m", MinimizeWindow, None),
         KeyBinding::new("ctrl-cmd-f", ToggleFullScreen, None),
     ]);
@@ -291,7 +307,7 @@ pub fn welcome_preview() -> bool {
 }
 
 /// The recent projects the preview shows.
-const PREVIEW_RECENT: [&str; 5] = ["/Users/demo/code/harbor", "/Users/demo/code/tidepool", "/Users/demo/code/metal", "/Users/demo/dotfiles", "/Users/demo/notes/rfc-limits"];
+pub(crate) const PREVIEW_RECENT: [&str; 5] = ["/Users/demo/code/harbor", "/Users/demo/code/tidepool", "/Users/demo/code/metal", "/Users/demo/dotfiles", "/Users/demo/notes/rfc-limits"];
 
 /// `METAL_DEMO=1`: a project window on the sample project, without a sidecar and without a folder.
 pub fn open_demo(cx: &mut App) {
@@ -346,7 +362,8 @@ pub fn open_welcome(cx: &mut App) {
     }
     let options = WindowOptions { titlebar, window_bounds: Some(WindowBounds::Windowed(bounds)), ..TitleBar::window_options() };
     let list = if welcome_preview() { PREVIEW_RECENT.iter().map(|p| p.to_string()).collect() } else { recent::config_dir().map(|dir| recent::load(&dir)).unwrap_or_default() };
-    match open_window(options, cx, move |window, cx| cx.new(|cx| Welcome::new(list, window, cx))) {
+    let sample = welcome_preview().then(|| crate::demo::welcome_statuses(crate::resume_time::now_epoch()));
+    match open_window(options, cx, move |window, cx| cx.new(|cx| Welcome::new(list, sample, window, cx))) {
         Ok((window, _)) => {
             cx.update_global::<OpenProjects, _>(|open, _| open.welcome = Some(window));
             cx.activate(true);
@@ -435,7 +452,7 @@ mod tests {
     fn the_menus_follow_the_menu_bar_of_the_design() {
         let menus = build_menus(&[], &[]);
         let names: Vec<&str> = menus.iter().map(|m| &*m.name).collect();
-        assert_eq!(names, ["Metal", "File", "Edit", "View", "Go", "Agent", "Window"]);
+        assert_eq!(names, ["Metal", "File", "Edit", "View", "Go", "Agent", "Window", "Help"]);
         let item_names = |menu: &gpui_kit::Menu| -> Vec<String> {
             menu.items
                 .iter()
@@ -448,9 +465,10 @@ mod tests {
         // Go lists every place in order, then Back and Forward.
         assert_eq!(
             item_names(&menus[4]),
-            ["Master", "Needs you", "Tasks", "Notes & artifacts", "Code", "Workflows", "Usage", "Roles", "Tool servers", "Settings", "Back", "Forward"]
+            ["Master", "Needs you", "Tasks", "Notes & artifacts", "Code", "Workflows", "Usage", "Roles", "Tool servers", "Settings", "Back", "Forward", "Search"]
         );
-        assert_eq!(item_names(&menus[5]), ["Pause or Resume", "Interrupt", "Stop\u{2026}", "Message Master\u{2026}"]);
+        assert_eq!(item_names(&menus[7]), ["Keyboard Shortcuts"]);
+        assert_eq!(item_names(&menus[5]), ["Pause or Resume", "Interrupt", "Stop\u{2026}", "Message Master\u{2026}", "New Session"]);
         assert_eq!(item_names(&menus[3]), ["Sidebar", "Run Panel", "Graph", "Timeline", "Zoom In", "Zoom Out", "Zoom to Fit", "Enter Full Screen"]);
     }
 
@@ -464,9 +482,9 @@ mod tests {
         });
         assert_eq!(recent.map(|m| m.items.len()), Some(2));
         // The Window menu has one item per open project after Minimize and Zoom.
-        let window = menus.last().unwrap();
+        let window = menus.iter().find(|m| &*m.name == "Window").unwrap();
         assert_eq!(&*window.name, "Window");
         assert_eq!(window.items.len(), 2 + 1 + 1);
-        assert_eq!(build_menus(&[], &[]).last().unwrap().items.len(), 2);
+        assert_eq!(build_menus(&[], &[]).iter().find(|m| &*m.name == "Window").unwrap().items.len(), 2);
     }
 }

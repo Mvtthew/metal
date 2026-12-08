@@ -1,0 +1,5 @@
+date,project,account,role,model,workflow,turns,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,cost_usd_estimate,priced
+2026-12-07,harbor,personal,developer,claude-sonnet-5-5,feature-build,20,19844,18720,207360,23040,2.4170,yes
+2026-12-07,harbor,personal,leader,claude-sonnet-5-5,,22,30740,26780,296640,32960,3.6320,yes
+2026-12-07,harbor,work,tester,claude-sonnet-5-5,,4,5398,4810,53280,5920,0.6140,yes
+2026-12-06,tidepool,personal,master,claude-fable-5-2,,9,41200,9100,380000,40000,,no

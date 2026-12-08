@@ -9,6 +9,8 @@ use proto::{AgentInfo, AgentStatus, ApprovalDecision, ApprovalStatus, Command, E
 use serde_json::{Value, json};
 
 use crate::demo::{self, Demo};
+use crate::demo_git::DemoGit;
+use crate::demo_usage;
 
 /// What a request that does nothing in demo mode is answered with.
 pub const NOTHING_SENT: &str = "Demo mode: nothing was sent.";
@@ -29,6 +31,12 @@ pub struct DemoServer {
     demo: Demo,
     now: i64,
     next_seq: u32,
+    /// How many times the clock has ticked (`Hello`, once per 30 seconds of the window).
+    ticks: usize,
+    /// The files, logs and branches of the Code area.
+    git: DemoGit,
+    /// A New session ended the live run: nothing runs, so the figures stop growing.
+    quiet: bool,
 }
 
 fn line(value: Value) -> String {
@@ -37,6 +45,19 @@ fn line(value: Value) -> String {
 
 fn ok(id: u64, result: Value) -> String {
     line(json!({ "id": id, "ok": true, "result": result }))
+}
+
+/// An error answer with the sentence the real sidecar would give.
+fn failed(id: u64, error: &str) -> String {
+    line(json!({ "id": id, "ok": false, "error": error }))
+}
+
+/// An answer that is the result or the error sentence.
+fn answer<T: serde::Serialize>(id: u64, result: Result<T, String>) -> String {
+    match result {
+        Ok(value) => ok(id, serde_json::to_value(value).expect("a git answer serializes")),
+        Err(error) => failed(id, &error),
+    }
 }
 
 fn refused(id: u64) -> String {
@@ -50,7 +71,25 @@ fn event(event: &Event) -> String {
 impl DemoServer {
     pub fn new(demo: Demo, now: i64) -> Self {
         let next_seq = demo.events.values().flatten().map(|e| e.seq).max().unwrap_or(0) + 1;
-        Self { demo, now, next_seq }
+        let git = DemoGit::new(now, demo::local_offset_of(&demo));
+        Self { demo, now, next_seq, ticks: 0, git, quiet: false }
+    }
+
+    /// After a change to the project folder or a worktree: the summary and the folder's lines move,
+    /// and the app is told what changed (`git.updated`, `lines.updated`), as the sidecar would.
+    fn git_changed(&mut self, place: &Option<String>, out: &mut Vec<String>) {
+        let (dirty, staged) = self.git.folder_counts();
+        let (added, removed, files) = self.git.folder_lines();
+        let (ahead, head) = (self.git.folder_ahead(), self.git.folder_head());
+        if let Some(summary) = self.demo.snapshot.git.as_mut() {
+            (summary.dirty, summary.staged, summary.ahead, summary.head) = (dirty, staged, ahead, Some(head));
+            out.push(event(&Event::GitUpdated { summary: summary.clone(), changed: vec![place.clone()] }));
+        }
+        if let Some(lines) = self.demo.snapshot.lines.as_mut() {
+            let figure = &mut lines.project_folder.figure;
+            (figure.added, figure.removed, figure.files) = (added as u64, removed as u64, files as u64);
+            out.push(event(&Event::LinesUpdated { lines: lines.clone() }));
+        }
     }
 
     /// The time of a change, now, as the sample writes times.
@@ -84,15 +123,206 @@ impl DemoServer {
         self.demo.note_versions.iter().find(|(k, _)| *k == key).map(|(_, v)| v)
     }
 
+    /// One tick of the demo clock: the live usage grows a little and is sent as `usage.updated`.
+    pub fn tick(&mut self, now: i64) -> Vec<String> {
+        let offset = demo::local_offset_of(&self.demo);
+        let Some(usage) = self.demo.snapshot.usage.as_mut().filter(|_| !self.quiet) else { return Vec::new() };
+        let event_usage = demo_usage::tick(usage, now, offset, self.ticks);
+        self.ticks += 1;
+        vec![event(&Event::UsageUpdated { usage: event_usage })]
+    }
+
+    /// `search.query` over the sample: every word of the query must occur (case folded) in a line of a
+    /// transcript, a message, a note or an artifact, newest first. A plain substring scan; the real
+    /// sidecar folds accents as well.
+    fn search(&self, query: &str, kinds: &[proto::SearchKind], limit: u32, search_id: u32) -> proto::SearchResult {
+        use proto::{SearchHit, SearchKind};
+        let words: Vec<String> = query.to_lowercase().split_whitespace().map(str::to_string).collect();
+        let matches = |text: &str| -> bool {
+            let folded = text.to_lowercase();
+            !words.is_empty() && words.iter().all(|w| folded.contains(w.as_str()))
+        };
+        let count = |text: &str| -> u32 {
+            let folded = text.to_lowercase();
+            words.first().map_or(0, |w| folded.matches(w.as_str()).count() as u32)
+        };
+        // At most 160 characters around the first match, with an ellipsis where the text goes on.
+        let snippet = |text: &str| -> String {
+            let chars: Vec<char> = text.chars().collect();
+            if chars.len() <= 160 {
+                return text.to_string();
+            }
+            let lower: String = text.to_lowercase();
+            let first = words.iter().filter_map(|w| lower.find(w.as_str())).min().unwrap_or(0);
+            let at = text[..first.min(text.len())].chars().count();
+            let from = at.saturating_sub(60);
+            let to = (from + 160).min(chars.len());
+            format!("{}{}{}", if from > 0 { "\u{2026}" } else { "" }, chars[from..to].iter().collect::<String>(), if to < chars.len() { "\u{2026}" } else { "" })
+        };
+        let name_of = |agent_id: &str| self.demo.snapshot.agents.iter().find(|a| a.id == agent_id).map(|a| a.name.clone());
+        let cap = limit as usize;
+        let mut truncated = false;
+        let mut hits: Vec<SearchHit> = Vec::new();
+        let mut push = |hit: SearchHit, hits: &mut Vec<SearchHit>, kind_count: &mut usize| {
+            if *kind_count >= cap {
+                truncated = true;
+            } else {
+                *kind_count += 1;
+                hits.push(hit);
+            }
+        };
+        if kinds.contains(&SearchKind::Activity) {
+            let mut lines: Vec<&proto::AgentEvent> = self.demo.events.values().flatten().filter(|e| matches(&e.text)).collect();
+            lines.sort_by_key(|e| std::cmp::Reverse(e.seq));
+            let mut n = 0;
+            for e in lines {
+                let who = name_of(&e.agent_id);
+                let title = format!("{} says", who.clone().unwrap_or_else(|| e.agent_id.clone()));
+                push(SearchHit { kind: SearchKind::Activity, agent_id: Some(e.agent_id.clone()), agent_name: who, seq: Some(i64::from(e.seq)), time: Some(e.time.clone()), title, snippet: snippet(&e.text), count: 1, scope: None, role: None, path: None }, &mut hits, &mut n);
+            }
+        }
+        if kinds.contains(&SearchKind::Message) {
+            let mut list: Vec<&proto::Message> = self.demo.snapshot.messages.iter().filter(|m| matches(&m.text)).collect();
+            list.sort_by_key(|m| std::cmp::Reverse(m.seq));
+            let mut n = 0;
+            for m in list {
+                let title = format!("{} to {} ({})", m.from, m.to, format!("{:?}", m.kind).to_lowercase());
+                push(SearchHit { kind: SearchKind::Message, agent_id: m.from_id.clone(), agent_name: Some(m.from.clone()), seq: Some(m.seq), time: Some(m.time.clone()), title, snippet: snippet(&m.text), count: 1, scope: None, role: None, path: None }, &mut hits, &mut n);
+            }
+        }
+        if kinds.contains(&SearchKind::Note) {
+            let mut found: Vec<(u32, SearchHit)> = Vec::new();
+            for note in &self.demo.snapshot.notes {
+                let key = (note.scope, note.role.clone(), note.path.clone());
+                let Some(body) = self.demo.note_versions.iter().find(|(k, _)| *k == key).and_then(|(_, v)| v.first()).map(|v| v.body.as_str()) else { continue };
+                if matches(body) {
+                    let writer = note.writers.last();
+                    found.push((count(body), SearchHit { kind: SearchKind::Note, agent_id: writer.and_then(|w| w.agent_id.clone()), agent_name: writer.map(|w| w.name.clone()), seq: None, time: Some(note.updated_at.clone()), title: note.path.clone(), snippet: snippet(body), count: count(body), scope: Some(note.scope), role: note.role.clone(), path: Some(note.path.clone()) }));
+                }
+            }
+            found.sort_by_key(|(n, _)| std::cmp::Reverse(*n));
+            let mut n = 0;
+            for (_, hit) in found {
+                push(hit, &mut hits, &mut n);
+            }
+        }
+        if kinds.contains(&SearchKind::Artifact) {
+            let mut found: Vec<(u32, SearchHit)> = Vec::new();
+            for artifact in &self.demo.snapshot.artifacts {
+                let Some(body) = self.demo.artifact_bodies.get(&artifact.name) else { continue };
+                if matches(body) {
+                    let writer = artifact.writers.last();
+                    found.push((count(body), SearchHit { kind: SearchKind::Artifact, agent_id: writer.and_then(|w| w.agent_id.clone()), agent_name: writer.map(|w| w.name.clone()), seq: None, time: Some(artifact.updated_at.clone()), title: artifact.name.clone(), snippet: snippet(body), count: count(body), scope: None, role: None, path: Some(artifact.name.clone()) }));
+                }
+            }
+            found.sort_by_key(|(n, _)| std::cmp::Reverse(*n));
+            let mut n = 0;
+            for (_, hit) in found {
+                push(hit, &mut hits, &mut n);
+            }
+        }
+        proto::SearchResult { query: query.to_string(), search_id, took_ms: 2, partial: false, truncated, hits }
+    }
+
     fn master_id(&self) -> Option<String> {
         self.demo.snapshot.agents.iter().rev().find(|a| a.parent_id.is_none()).map(|a| a.id.clone())
+    }
+
+    /// "New session" on the sample, as the sidecar does it: the open agents of the run stop, children first, what waits
+    /// on them ends, the workflow runs they started stop, and the next run starts with its figures at zero. The agents
+    /// move to Past (the app splits the Crew by status), the centre empties.
+    fn new_session(&mut self, out: &mut Vec<String>) -> proto::SessionReset {
+        let snapshot = &self.demo.snapshot;
+        let mut open: Vec<(u32, String)> =
+            crate::view::shell::crew_split(&snapshot.agents).live.iter().filter(|a| a.status.is_open()).map(|a| (a.depth, a.id.clone())).collect();
+        open.sort_by(|a, b| b.0.cmp(&a.0));
+        let ids: Vec<String> = open.into_iter().map(|(_, id)| id).collect();
+        let now = self.time();
+        for id in &ids {
+            if let Some(agent) = self.agent_mut(id) {
+                agent.status = AgentStatus::Stopped;
+                agent.now = "stopped by the user".into();
+                out.push(event(&Event::AgentUpdated { agent: agent.clone() }));
+            }
+        }
+        let mine = |id: &str| ids.iter().any(|i| i == id);
+        for approval in self.demo.snapshot.approvals.iter_mut().filter(|a| a.status == ApprovalStatus::Pending && mine(&a.agent_id)) {
+            approval.status = ApprovalStatus::Cancelled;
+            out.push(event(&Event::ApprovalResolved { approval: approval.clone() }));
+        }
+        for question in self.demo.snapshot.questions.iter_mut().filter(|q| q.status == QuestionStatus::Pending && mine(&q.agent_id)) {
+            question.status = QuestionStatus::Expired;
+            out.push(event(&Event::QuestionAnswered { question: question.clone() }));
+        }
+        let mut held = false;
+        for hold in self.demo.snapshot.holds.iter_mut().filter(|h| h.status == proto::HoldStatus::Open && mine(&h.agent_id)) {
+            hold.status = proto::HoldStatus::Cancelled;
+            hold.resolved_at = Some(now.clone());
+            held = true;
+        }
+        if held {
+            out.push(event(&Event::HoldsUpdated { holds: self.demo.snapshot.holds.clone() }));
+        }
+        let mut stopped_runs = Vec::new();
+        for run in self.demo.snapshot.workflow_runs.iter_mut().filter(|r| matches!(r.status, proto::RunStatus::Running | proto::RunStatus::Interrupted)) {
+            if !run.parent_agent_id.as_deref().is_some_and(mine) {
+                continue;
+            }
+            for step in run.steps.iter_mut().filter(|s| matches!(s.status, proto::StepStatus::Pending | proto::StepStatus::Running | proto::StepStatus::Gate)) {
+                step.status = proto::StepStatus::Stopped;
+            }
+            run.status = proto::RunStatus::Stopped;
+            run.ended_at = Some(now.clone());
+            run.note = Some("Master closed".into());
+            stopped_runs.push(run.id.clone());
+            out.push(event(&Event::WorkflowUpdated { run: run.clone() }));
+        }
+        // No agent holds a slot or waits for one any more.
+        for account in self.demo.snapshot.accounts.iter_mut() {
+            (account.active, account.queued) = (0, 0);
+            out.push(event(&Event::AccountUpdated { account: account.clone() }));
+        }
+        // The run is over: the next one starts with nothing counted in it.
+        self.quiet = true;
+        if let Some(usage) = self.demo.snapshot.usage.as_mut() {
+            usage.run = proto::RunUsage { id: format!("run-{}", usage.run.number + 1), number: usage.run.number + 1, started_at: Some(now.clone()), totals: proto::UsageTotals::default() };
+            (usage.by_role, usage.by_model, usage.by_account, usage.per_minute) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            // The figures of the agents stay (they are in Past now); the event carries only what changed.
+            out.push(event(&Event::UsageUpdated { usage: proto::UsageLive { agents: Vec::new(), ..usage.clone() } }));
+        }
+        if let Some(lines) = self.demo.snapshot.lines.as_mut() {
+            lines.run = proto::RunLines { added: 0, removed: 0, files: 0, commits: 0, branches: 0, source: proto::LinesSource::Git };
+            out.push(event(&Event::LinesUpdated { lines: lines.clone() }));
+        }
+        let run = self.demo.snapshot.usage.as_ref().map(|u| u.run.id.clone()).unwrap_or_default();
+        proto::SessionReset { run, agents: ids, workflow_runs: stopped_runs }
     }
 
     /// The lines the sidecar would print for one request.
     pub fn handle(&mut self, id: u64, command: Command) -> Vec<String> {
         let mut out = Vec::new();
         match command {
-            Command::Hello {} => out.push(ok(id, json!({}))),
+            // The window's heartbeat in demo mode: the busiest agent's turn grows, so the live figures move.
+            Command::Hello {} => {
+                out.push(ok(id, json!({})));
+                out.extend(self.tick(crate::resume_time::now_epoch()));
+            }
+            Command::UsageReport { from, to, bucket, scope, account, breakdown, limit_kind, .. } => {
+                let (Some(usage), params) = (self.demo.snapshot.usage.clone(), demo_usage::ReportParams { from, to, bucket, scope, account, breakdown, limit_kind }) else {
+                    return vec![refused(id)];
+                };
+                let report = demo_usage::report(self.now, demo::local_offset_of(&self.demo), &params, &usage, &self.demo.snapshot.accounts);
+                out.push(ok(id, serde_json::to_value(report).expect("a report serializes")));
+            }
+            Command::SearchQuery { query, kinds, limit, search_id } => {
+                let result = self.search(&query, &kinds, limit, search_id);
+                out.push(ok(id, serde_json::to_value(result).expect("a search result serializes")));
+            }
+            Command::UsagePrices {} => out.push(ok(id, serde_json::to_value(demo_usage::prices()).expect("prices serialize"))),
+            Command::LinesReport { from, to, bucket, scope, .. } => {
+                let report = demo_usage::lines_report(self.now, demo::local_offset_of(&self.demo), &from, &to, bucket, scope);
+                out.push(ok(id, serde_json::to_value(report).expect("a report serializes")));
+            }
             Command::ProjectOpen { .. } | Command::Snapshot {} => {
                 out.push(ok(id, serde_json::to_value(&self.demo.snapshot).expect("the sample serializes")));
             }
@@ -100,8 +330,13 @@ impl DemoServer {
                 let events = self.demo.events.get(&agent_id).cloned().unwrap_or_default();
                 out.push(ok(id, serde_json::to_value(events).expect("events serialize")));
             }
+            Command::SessionNew {} => {
+                let reset = self.new_session(&mut out);
+                out.push(ok(id, serde_json::to_value(reset).expect("a reset serializes")));
+            }
             Command::MasterSend { text } => {
-                if let Some(master) = self.master_id() {
+                // Only an open Master takes a message; after a New session the next real one would start a new Master.
+                if let Some(master) = self.master_id().filter(|m| self.demo.snapshot.agents.iter().any(|a| &a.id == m && a.status.is_open())) {
                     self.say(&master, proto::EventKind::User, text, &mut out);
                 }
                 out.push(ok(id, json!({})));
@@ -159,6 +394,45 @@ impl DemoServer {
             }
             // Looking at the worktrees again changes nothing in the sample.
             Command::WorktreesRefresh {} => out.push(ok(id, Value::Null)),
+            // The Code area: reads come from the sample; stage, unstage, commit and discard change it.
+            Command::GitRefresh {} => out.push(ok(id, Value::Null)),
+            Command::GitStatus { branch } => out.push(answer(id, self.git.status(&branch))),
+            Command::GitDiff { branch, path, side, .. } => out.push(answer(id, self.git.diff(&branch, &path, side))),
+            Command::GitShow { hash, .. } => out.push(answer(id, self.git.show(&hash))),
+            Command::GitLog { reference, base, limit, cursor } => out.push(answer(id, Ok::<_, String>(self.git.log(&reference, base.as_deref(), limit, cursor.as_deref())))),
+            Command::GitBranches {} => out.push(answer(id, Ok::<_, String>(self.git.branches()))),
+            Command::GitStage { branch, items } => {
+                let result = self.git.stage(&branch, &items);
+                out.push(answer(id, result.clone()));
+                if result.is_ok() {
+                    self.git_changed(&branch, &mut out);
+                }
+            }
+            Command::GitUnstage { branch, items } => {
+                let result = self.git.unstage(&branch, &items);
+                out.push(answer(id, result.clone()));
+                if result.is_ok() {
+                    self.git_changed(&branch, &mut out);
+                }
+            }
+            Command::GitDiscard { branch, items } => {
+                let result = self.git.discard(&branch, &items);
+                let good = result.is_ok();
+                out.push(answer(id, result));
+                if good {
+                    self.git_changed(&branch, &mut out);
+                }
+            }
+            Command::GitCommit { branch, message } => {
+                let result = self.git.commit(&branch, &message, crate::resume_time::now_epoch(), demo::local_offset_of(&self.demo));
+                let good = result.is_ok();
+                out.push(answer(id, result));
+                if good {
+                    self.git_changed(&branch, &mut out);
+                }
+            }
+            // Everything that leaves the machine, and moving HEAD, is refused with the demo notice.
+            Command::GitSwitch { .. } | Command::GitBranchCreate { .. } | Command::GitFetch {} | Command::GitPull {} | Command::GitPush { .. } | Command::GitPr { .. } => out.push(refused(id)),
             Command::AccountResume { account } => {
                 if let Some(state) = self.demo.snapshot.accounts.iter_mut().find(|a| a.name == account) {
                     state.paused = false;
@@ -309,6 +583,35 @@ mod tests {
         DemoServer::new(demo::build_with_offset(1_796_656_800, 3600), 1_796_656_800)
     }
 
+    fn search(server: &mut DemoServer, query: &str) -> metal_protocol::SearchResult {
+        use metal_protocol::SearchKind::{Activity, Artifact, Message, Note};
+        let lines = server.handle(40, Command::SearchQuery { query: query.into(), kinds: vec![Activity, Message, Note, Artifact], limit: 30, search_id: 9 });
+        let Ok(Incoming::Response(response)) = parse_line(&lines[0]) else { panic!("a response") };
+        assert!(response.ok);
+        serde_json::from_value(response.result).expect("a search result")
+    }
+
+    #[test]
+    fn the_demo_answers_search_query_from_the_sample() {
+        use metal_protocol::SearchKind;
+        let mut server = server();
+        let found = search(&mut server, "redis");
+        assert_eq!((found.search_id, found.query.as_str(), found.partial), (9, "redis", false));
+        let kinds: std::collections::HashSet<SearchKind> = found.hits.iter().map(|h| h.kind).collect();
+        assert!(kinds.contains(&SearchKind::Activity), "the transcripts mention redis: {kinds:?}");
+        assert!(kinds.contains(&SearchKind::Message) || kinds.contains(&SearchKind::Note) || kinds.contains(&SearchKind::Artifact));
+        for hit in &found.hits {
+            assert!(hit.snippet.chars().count() <= 162 && !hit.title.is_empty());
+            if hit.kind == SearchKind::Activity {
+                assert!(hit.agent_id.is_some() && hit.seq.is_some());
+            }
+        }
+        // Every word must occur, in any order, in any case.
+        assert!(search(&mut server, "REDIS store").hits.len() <= found.hits.len());
+        assert!(search(&mut server, "zzzzzz-nothing").hits.is_empty());
+        assert!(search(&mut server, "   ").hits.is_empty());
+    }
+
     #[test]
     fn the_snapshot_arrives_as_the_response_to_project_open() {
         let mut server = server();
@@ -330,6 +633,102 @@ mod tests {
     }
 
     #[test]
+    fn a_new_session_stops_the_live_run_children_first_and_starts_the_next_one() {
+        use crate::view::shell::{crew_split, current_master};
+        use metal_protocol::{AgentStatus, ApprovalStatus, Event, RunStatus};
+        let mut server = server();
+        let before = server.demo.snapshot.clone();
+        let run = before.usage.as_ref().unwrap().run.id.clone();
+        let live: Vec<String> = crew_split(&before.agents).live.iter().filter(|a| a.status.is_open()).map(|a| a.id.clone()).collect();
+        assert!(live.len() > 3, "the sample has a live run");
+        let lines = server.handle(50, Command::SessionNew {});
+        let reset: metal_protocol::SessionReset = serde_json::from_value(git_answer(&lines.iter().rev().take(1).cloned().collect::<Vec<_>>()).result).expect("a reset");
+        assert_eq!(reset.run, "run-8");
+        assert_eq!(reset.agents.last().map(String::as_str), Some("a14"), "Master goes last");
+        let mut sorted = reset.agents.clone();
+        sorted.sort();
+        let mut want = live.clone();
+        want.sort();
+        assert_eq!(sorted, want);
+        // The events tell the app so, and the usage event starts the next run at zero.
+        assert!(lines.iter().filter(|l| l.contains("agent.updated")).count() >= live.len());
+        let usage = lines.iter().find_map(|l| match parse_line(l) {
+            Ok(Incoming::Event(Event::UsageUpdated { usage })) => Some(usage),
+            _ => None,
+        });
+        let usage = usage.expect("a usage.updated");
+        assert_eq!((usage.run.id.as_str(), usage.run.totals.input, usage.run.totals.cache_write), ("run-8", 0, 0));
+        assert!(usage.per_minute.is_empty());
+        let after = &server.demo.snapshot;
+        // The old run's agents are stopped and stay listed; the window now shows no Master.
+        assert!(live.iter().all(|id| after.agents.iter().any(|a| &a.id == id && a.status == AgentStatus::Stopped)));
+        assert_eq!(after.agents.len(), before.agents.len());
+        assert!(current_master(&after.agents, Some("run-8")).is_none());
+        assert!(crew_split(&after.agents).live.is_empty());
+        assert_ne!(run, "run-8");
+        // What waited for the user from those agents ended, and the running workflow run stopped.
+        assert!(after.approvals.iter().all(|a| a.status != ApprovalStatus::Pending));
+        assert!(after.questions.iter().all(|q| q.status != QuestionStatus::Pending));
+        assert!(after.workflow_runs.iter().all(|r| !matches!(r.status, RunStatus::Running)));
+        // A message to Master is no longer added to the old one, and the figures stay at zero.
+        let events_before = server.demo.events.values().map(Vec::len).sum::<usize>();
+        server.handle(51, Command::MasterSend { text: "hello".into() });
+        assert_eq!(server.demo.events.values().map(Vec::len).sum::<usize>(), events_before);
+        assert!(server.tick(server.now).is_empty());
+        // Asking again changes nothing.
+        let again = server.handle(52, Command::SessionNew {});
+        let again: metal_protocol::SessionReset = serde_json::from_value(git_answer(&again.iter().rev().take(1).cloned().collect::<Vec<_>>()).result).expect("a reset");
+        assert!(again.agents.is_empty());
+    }
+
+    fn git_answer(lines: &[String]) -> metal_protocol::Response {
+        let Ok(Incoming::Response(response)) = parse_line(&lines[0]) else { panic!("a response comes first") };
+        response
+    }
+
+    #[test]
+    fn the_git_requests_read_from_and_change_the_sample() {
+        use metal_protocol::{GitCommitted, GitDiff, GitDiffSide, GitItem, GitLog, GitStatus};
+        let mut server = server();
+        let status: GitStatus = serde_json::from_value(git_answer(&server.handle(20, Command::GitStatus { branch: None })).result).expect("a status");
+        assert_eq!((status.files.len(), status.ahead, status.can_write), (4, 2, true));
+        let item = |path: &str| GitItem { path: path.into(), hunk: None, diff_hash: None };
+        // Staging moves the summary and tells the window what changed.
+        let lines = server.handle(21, Command::GitStage { branch: None, items: vec![item("docs/api.md")] });
+        assert!(git_answer(&lines).ok);
+        let updated = lines.iter().find(|l| l.contains("git.updated")).expect("git.updated follows a write");
+        let Ok(Incoming::Event(metal_protocol::Event::GitUpdated { summary, changed })) = parse_line(updated) else { panic!("an event") };
+        assert_eq!((summary.staged, summary.dirty, changed), (3, 3, vec![None]));
+        assert!(lines.iter().any(|l| l.contains("lines.updated")));
+        // The diff the app asks for has the hash a hunk request needs.
+        let diff: GitDiff = serde_json::from_value(git_answer(&server.handle(22, Command::GitDiff { branch: None, path: "src/http/mod.rs".into(), side: GitDiffSide::Unstaged, commit: None, context: 3 })).result).expect("a diff");
+        assert_eq!(diff.hunks.len(), 1);
+        // Commit: the log grows and ahead with it.
+        let done: GitCommitted = serde_json::from_value(git_answer(&server.handle(23, Command::GitCommit { branch: None, message: "Wire it".into() })).result).expect("a commit");
+        assert_eq!(done.status.ahead, 3);
+        let log: GitLog = serde_json::from_value(git_answer(&server.handle(24, Command::GitLog { reference: "main".into(), base: None, limit: 50, cursor: None })).result).expect("a log");
+        assert_eq!(log.commits[0].subject, "Wire it");
+        assert_eq!(server.demo.snapshot.git.as_ref().map(|g| (g.ahead, g.staged)), Some((3, 0)));
+        // A write in the worktree an agent works in is refused with the sentence of the sidecar.
+        let blocked = git_answer(&server.handle(25, Command::GitStage { branch: Some("metal/run-7/developer-2".into()), items: vec![item("src/limits/store.rs")] }));
+        assert!(!blocked.ok);
+        assert!(blocked.error.unwrap().ends_with("Metal changes nothing there while an agent works in it."));
+        // Remote actions and moving HEAD answer with the demo notice.
+        for command in [
+            Command::GitPush { branch: None },
+            Command::GitPull {},
+            Command::GitFetch {},
+            Command::GitSwitch { name: "release/0.13".into() },
+            Command::GitBranchCreate { name: "x".into(), from: None },
+            Command::GitPr { branch: "b".into(), base: "main".into(), title: "t".into(), body: String::new(), draft: false },
+        ] {
+            let lines = server.handle(30, command);
+            assert!(lines[0].contains(NOTHING_SENT) && lines[0].contains("\"ok\":false"));
+        }
+        assert!(git_answer(&server.handle(31, Command::GitRefresh {})).ok);
+    }
+
+    #[test]
     fn moving_a_task_works_and_other_requests_are_refused() {
         let mut server = server();
         let todo = server.demo.snapshot.tasks.iter().find(|t| t.status == TaskStatus::Todo).map(|t| t.id).unwrap();
@@ -337,5 +736,57 @@ mod tests {
         assert!(lines.iter().any(|l| l.contains("task.updated")));
         let lines = server.handle(5, Command::RolesReload {});
         assert!(lines[0].contains(NOTHING_SENT) && lines[0].contains("\"ok\":false"));
+    }
+
+    fn result_of(lines: &[String]) -> metal_protocol::Response {
+        let Ok(Incoming::Response(response)) = parse_line(&lines[0]) else { panic!("a response comes first") };
+        response
+    }
+
+    #[test]
+    fn the_server_answers_the_usage_requests_and_refuses_the_export() {
+        use metal_protocol::{ExportGranularity, LimitKind, LinesReport, ReportBucket, ReportScope, UsageBreakdown, UsagePrices, UsageReport, UsageStack};
+        let mut server = server();
+        let report = server.handle(
+            6,
+            Command::UsageReport {
+                from: "2026-11-24".into(),
+                to: "2026-12-07".into(),
+                bucket: ReportBucket::Day,
+                scope: ReportScope::All,
+                account: None,
+                stack: UsageStack::Account,
+                breakdown: UsageBreakdown::Model,
+                limit_kind: LimitKind::Session,
+                limit_hours: 12,
+            },
+        );
+        let response = result_of(&report);
+        assert!(response.ok);
+        let parsed: UsageReport = serde_json::from_value(response.result).expect("a usage report");
+        assert_eq!(parsed.series.len(), 28);
+        assert!(!parsed.breakdown.is_empty());
+        let prices: UsagePrices = serde_json::from_value(result_of(&server.handle(7, Command::UsagePrices {})).result).expect("prices");
+        assert!(!prices.unpriced.is_empty());
+        let lines: LinesReport = serde_json::from_value(
+            result_of(&server.handle(8, Command::LinesReport { from: "2026-12-01".into(), to: "2026-12-07".into(), bucket: ReportBucket::Day, scope: ReportScope::Project, group_by: metal_protocol::LinesGroup::Role })).result,
+        )
+        .expect("a lines report");
+        assert_eq!(lines.buckets.len(), 7);
+        let export = server.handle(9, Command::UsageExport { from: "a".into(), to: "b".into(), scope: ReportScope::All, account: None, granularity: ExportGranularity::Day, path: "/tmp/x.csv".into(), overwrite: true });
+        assert!(export[0].contains(NOTHING_SENT) && export[0].contains("\"ok\":false"));
+    }
+
+    #[test]
+    fn the_heartbeat_moves_the_live_figures_and_sends_only_the_changed_agent() {
+        let mut server = server();
+        let before = server.demo.snapshot.usage.as_ref().map(|u| crate::view::figures::tokens_all(&u.run.totals)).unwrap();
+        let lines = server.handle(10, Command::Hello {});
+        let update = lines.iter().find(|l| l.contains("usage.updated")).expect("a usage.updated follows the answer");
+        let Ok(Incoming::Event(metal_protocol::Event::UsageUpdated { usage })) = parse_line(update) else { panic!("an event") };
+        assert_eq!(usage.agents.len(), 1);
+        let after = server.demo.snapshot.usage.as_ref().map(|u| crate::view::figures::tokens_all(&u.run.totals)).unwrap();
+        assert!(after > before);
+        assert_eq!(crate::view::figures::tokens_all(&usage.run.totals), after);
     }
 }

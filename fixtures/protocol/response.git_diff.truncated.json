@@ -1,0 +1,61 @@
+{
+  "id": 76,
+  "ok": true,
+  "result": {
+    "branch": null,
+    "path": "data/fixtures.json",
+    "oldPath": null,
+    "side": "unstaged",
+    "commit": null,
+    "binary": false,
+    "added": 48210,
+    "removed": 0,
+    "truncated": true,
+    "tooLarge": true,
+    "hash": "5555aaaa5555",
+    "notice": "Showing the first 2000 of 48210 changed lines. Open the file in an editor to see the rest.",
+    "hunks": [
+      {
+        "index": 0,
+        "header": "@@ -0,0 +1,2000 @@",
+        "oldStart": 0,
+        "oldLines": 0,
+        "newStart": 1,
+        "newLines": 2000,
+        "section": "",
+        "lines": [
+          {
+            "kind": "add",
+            "old": null,
+            "new": 1,
+            "text": "    row 0: generated data"
+          },
+          {
+            "kind": "add",
+            "old": null,
+            "new": 2,
+            "text": "    row 1: generated data"
+          },
+          {
+            "kind": "add",
+            "old": null,
+            "new": 3,
+            "text": "    row 2: generated data"
+          },
+          {
+            "kind": "add",
+            "old": null,
+            "new": 4,
+            "text": "    row 3: generated data"
+          },
+          {
+            "kind": "add",
+            "old": null,
+            "new": 5,
+            "text": "    row 4: generated data"
+          }
+        ]
+      }
+    ]
+  }
+}

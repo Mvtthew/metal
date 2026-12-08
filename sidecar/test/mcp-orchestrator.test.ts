@@ -320,3 +320,9 @@ test("mcp.updated: quick changes with a delay give one event with the last state
   await Bun.sleep(80);
   expect(updates()).toHaveLength(1);
 });
+
+test("agents write commits and pull requests without a Claude attribution trailer", async () => {
+  await open();
+  const soft = await o.spawnChild(parent(), "soft", "task");
+  expect((soft as any).buildOptions().settings).toEqual({ attribution: { commit: "", pr: "" } });
+});

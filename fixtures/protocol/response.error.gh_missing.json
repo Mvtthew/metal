@@ -1,0 +1,5 @@
+{
+  "id": 93,
+  "ok": false,
+  "error": "The GitHub CLI (gh) is not installed. Install it from https://cli.github.com, or push the branch and open the pull request on the website."
+}

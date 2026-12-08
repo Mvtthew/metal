@@ -1,5 +1,5 @@
 //! The run panel of the Master screen (screens.md 1.6, 3.4) and the run strip of the other screens
-//! (1.8). Figures the backend does not provide yet show "—".
+//! (1.8). A figure the sidecar does not send (an older one) shows "—".
 
 use gpui_kit::component::input::Textarea;
 use gpui_kit::prelude::*;
@@ -8,12 +8,14 @@ use metal_protocol as proto;
 use proto::{AccountState, AgentInfo, AgentStatus, EventKind};
 
 use super::needs::{NeedItem, NeedKind};
-use super::shell::{HEADER_HEIGHT, PastGroup, Route, RunTab, STRIP_HEIGHT, agents_breakdown, crew_split, current_run_info, duration_label, guard, names_list, reset_short, time_label, window_label, Guard};
+use super::shell::{HEADER_HEIGHT, PastGroup, Route, RunTab, STRIP_HEIGHT, agents_breakdown, crew_split, duration_label, guard, names_list, reset_short, time_label, window_label, Guard};
+use super::figure_views::{count_cost, count_number, count_tokens, lines_span, lines_span_counting, with_tip};
+use super::figures;
 use super::{AppView, markdown, resume_time, settings, workflows};
 use crate::ui::layout::{AreaScreen, HeaderSpec, HeaderTab, declare_header, is_narrow};
-use crate::ui::KvList;
-use crate::ui::components::{Btn, BtnKind, BtnSize, IconBtn, Notice, NoticeKind, TagKind, bar, card, empty_state, live_figure, mono_font, progress, seg_group, seg_item, section_label, tab, tab_row, tag};
-use crate::ui::glyph::{Status, glyph};
+use crate::ui::{HBarRow, HBars, KvList};
+use crate::ui::components::{Btn, BtnKind, BtnSize, IconBtn, Notice, NoticeKind, TagKind, bar_id, card, empty_state, live_figure, mono_font, progress_id, seg_group, seg_item, section_label, tab, tab_row, tag};
+use crate::ui::glyph::{Status, glyph, glyph_for};
 use crate::ui::icons::icon;
 use crate::ui::theme::tokens;
 
@@ -29,6 +31,24 @@ pub fn usage_value(percent: f64, resets_at: Option<&str>, now: i64) -> String {
 /// The account's share of its 5-hour window, for the run strip.
 pub fn session_percent(account: &AccountState) -> Option<f64> {
     account.usage.iter().find(|u| u.kind == "session").map(|u| u.percent)
+}
+
+/// `1.71M in · 118k out` and the tooltip of the strip's token figure; narrow: `1.71M in` only.
+pub fn strip_tokens_text(totals: Option<&proto::UsageTotals>, narrow: bool) -> (String, String) {
+    match totals {
+        Some(t) if narrow => (format!("{} in", figures::tokens_short(figures::tokens_in(t))), format!("{} out; {} of the tokens in were read from the cache", figures::tokens_short(t.output), figures::tokens_short(t.cache_read))),
+        Some(t) => (
+            format!("{} in \u{b7} {} out", figures::tokens_short(figures::tokens_in(t)), figures::tokens_short(t.output)),
+            format!("Tokens of this run; {} of the tokens in were read from the cache", figures::tokens_short(t.cache_read)),
+        ),
+        None => (if narrow { "\u{2014} in".into() } else { "\u{2014} in \u{b7} \u{2014} out".into() }, "The sidecar sends no token figures yet".into()),
+    }
+}
+
+/// What "Tokens by agent" says when no agent other than Master has tokens: Master's own turns count in the run's figures even
+/// though the list leaves Master out, so a run in which only Master has worked must not read as "no turn yet".
+pub fn by_agent_empty_text(master_tokens: u64) -> &'static str {
+    if master_tokens > 0 { "Only Master has finished turns so far." } else { "No agent has finished a turn yet." }
 }
 
 /// How many tools the Agent tab names before "+N".
@@ -106,16 +126,25 @@ impl AppView {
             .flex_1()
             .min_h_0()
             .child(
-                div().flex().items_center().px(px(14.)).py(px(8.)).child(
-                    Btn::new(("open-wide", route as usize), format!("Open full width"))
-                        .kind(BtnKind::Ghost)
-                        .size(BtnSize::Small)
-                        .icon("maximize-2")
-                        .key(route.key_hint())
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.open_screen(route, cx);
-                        })),
-                ),
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    // The graph's scope, in the compact form of the control the full view has.
+                    .px(px(14.))
+                    .py(px(8.))
+                    .when(route == Route::Graph, |row| row.child(self.render_graph_scope(true, cx)))
+                    .child(
+                        Btn::new(("open-wide", route as usize), format!("Open full width"))
+                            .kind(BtnKind::Ghost)
+                            .size(BtnSize::Small)
+                            .icon("maximize-2")
+                            .key(route.key_hint())
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.open_screen(route, cx);
+                            })),
+                    ),
             )
             // The graph pans and scrolls itself; the timeline list scrolls in the panel.
             .child(div().id(("panel-scroll", route as usize)).flex().flex_1().min_h_0().when(route != Route::Graph, |d| d.overflow_scroll()).child(content))
@@ -128,9 +157,10 @@ impl AppView {
         let t = tokens(cx);
         let now = resume_time::now_epoch();
         let mono = mono_font(cx);
-        let run = current_run_info(&self.agents);
+        let run = self.run_info();
         let crew = crew_split(&self.agents);
         let members: Vec<AgentInfo> = crew.live.iter().filter(|a| a.parent_id.is_some()).map(|a| (*a).clone()).collect();
+        let live_agents: Vec<AgentInfo> = crew.live.iter().map(|a| (*a).clone()).collect();
         let active = self.agents.iter().any(|a| a.status.is_open() && a.status != AgentStatus::Interrupted);
         let started = run.as_ref().and_then(|r| r.started.as_deref());
         let elapsed = started.and_then(resume_time::parse_iso).filter(|_| active).map(|at| duration_label(now - at.epoch));
@@ -149,24 +179,36 @@ impl AppView {
             .child(div().font_family(mono.clone()).text_color(t.mu).child(elapsed.unwrap_or_else(|| "\u{2014}".into())));
 
         let dash = || "\u{2014}".to_string();
+        let run_totals = self.usage.as_ref().map(|u| u.run.totals);
+        let tokens_figure = match &run_totals {
+            Some(t) => live_figure("Tokens in", count_tokens("run-fig-tokens-in", figures::tokens_in(t)), Some(figures::out_and_cached(t).into()), cx),
+            None => live_figure("Tokens in", dash(), None, cx),
+        };
+        let cost_figure = match &run_totals {
+            Some(t) => live_figure("Cost estimate", count_cost("run-fig-cost", *t), Some("API prices \u{b7} you pay flat".into()), cx).id("run-cost").tooltip({
+                let tip: SharedString = figures::cost_tip(t).into();
+                move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+            }),
+            None => live_figure("Cost estimate", dash(), None, cx).id("run-cost"),
+        };
+        let lines_figure = match self.lines.as_ref().map(|l| &l.run) {
+            Some(run) => live_figure("Lines changed", lines_span_counting("run-fig-lines", run.added, run.removed, cx), Some(figures::run_lines_sub(run.added, run.removed, run.files, run.branches).into()), cx),
+            None => live_figure("Lines changed", dash(), None, cx),
+        };
         let grid = div()
             .flex()
             .flex_col()
             .gap(px(8.))
+            .child(div().flex().gap(px(8.)).child(div().flex_1().min_w_0().child(tokens_figure)).child(div().flex_1().min_w_0().child(cost_figure)))
             .child(
                 div()
                     .flex()
                     .gap(px(8.))
-                    .child(div().flex_1().min_w_0().child(live_figure("Tokens in", dash(), Some("not recorded yet".into()), cx)))
-                    .child(div().flex_1().min_w_0().child(live_figure("Cost estimate", dash(), Some("API prices \u{b7} you pay flat".into()), cx))),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap(px(8.))
-                    .child(div().flex_1().min_w_0().child(live_figure("Lines changed", dash(), Some("not recorded yet".into()), cx)))
-                    .child(div().flex_1().min_w_0().child(live_figure("Agents", members.len().to_string(), Some(agents_breakdown(&self.agents).into()), cx))),
+                    .child(div().flex_1().min_w_0().child(lines_figure))
+                    .child(div().flex_1().min_w_0().child(live_figure("Agents", count_number("run-fig-agents", members.len() as u64), Some(agents_breakdown(&live_agents).into()), cx))),
             );
+        let per_minute = self.usage.as_ref().map(|u| self.render_tokens_per_minute(&u.per_minute, now, cx));
+        let by_agent = self.usage.as_ref().map(|_| self.render_tokens_by_agent(cx));
 
         let accounts: Vec<AnyElement> = self.accounts.iter().map(|a| self.render_run_account(a, now, cx)).collect();
         let billing = match guard(&self.accounts) {
@@ -186,6 +228,7 @@ impl AppView {
             .gap(px(14.))
             .child(top)
             .child(grid)
+            .children(per_minute)
             .child(
                 div()
                     .flex()
@@ -195,7 +238,91 @@ impl AppView {
                     .children(accounts)
                     .when(self.accounts.is_empty(), |col| col.child(div().text_size(px(12.)).text_color(t.mu).child("No accounts yet."))),
             )
+            .children(by_agent)
             .children(billing)
+            .into_any_element()
+    }
+
+    /// "Tokens per minute": the last 16 minutes of the run as bars, the last busy minute at the right.
+    fn render_tokens_per_minute(&self, per_minute: &[proto::MinuteTokens], now: i64, cx: &mut Context<Self>) -> AnyElement {
+        let t = tokens(cx);
+        let mono = mono_font(cx);
+        let bars = figures::minute_bars(per_minute, now, 16);
+        let max = bars.iter().map(|b| b.tokens).max().unwrap_or(0);
+        let columns: Vec<AnyElement> = if bars.is_empty() {
+            (0..16usize).map(|i| div().id(("minute", i)).flex_1().h_full().into_any_element()).collect()
+        } else {
+            bars.iter()
+                .enumerate()
+                .map(|(i, b)| {
+                    let tip: SharedString = format!("{} \u{b7} {} tokens", b.clock, figures::tokens_short(b.tokens)).into();
+                    div()
+                        .id(("minute", i))
+                        .flex()
+                        .flex_col()
+                        .justify_end()
+                        .flex_1()
+                        .h_full()
+                        .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
+                        .child(div().w_full().h(relative(figures::bar_height(b.tokens, max))).rounded_t(px(3.)).bg(t.chart[0]))
+                        .into_any_element()
+                })
+                .collect()
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(5.))
+            .child(
+                div()
+                    .flex()
+                    .items_baseline()
+                    .child(div().text_size(px(11.)).font_weight(FontWeight::BOLD).text_color(t.mu).child("Tokens per minute"))
+                    .child(div().flex_1())
+                    .child(div().font_family(mono.clone()).text_size(px(11.5)).text_color(t.tx).child(figures::minute_now(&bars).unwrap_or_else(|| "idle".into()))),
+            )
+            .child(div().flex().items_end().gap(px(2.)).h(px(46.)).pb(px(1.)).border_b_1().border_color(t.line2).children(columns))
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .font_family(mono)
+                    .text_size(px(10.))
+                    .text_color(t.fa)
+                    .child(bars.first().map(|b| b.clock.clone()).unwrap_or_default())
+                    .child(bars.last().map(|b| b.clock.clone()).unwrap_or_default()),
+            )
+            .into_any_element()
+    }
+
+    /// "Tokens by agent": the five agents of the run with the most tokens, Master left out.
+    fn render_tokens_by_agent(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = tokens(cx);
+        let run_id = self.usage.as_ref().map(|u| u.run.id.as_str()).unwrap_or_default();
+        let mut ranked: Vec<(&AgentInfo, u64)> = self
+            .agents
+            .iter()
+            .filter(|a| a.parent_id.is_some() && a.run.as_deref() == Some(run_id))
+            .filter_map(|a| figures::agent_usage(self.usage.as_ref(), &a.id).map(|u| (a, figures::tokens_all(&u.totals))))
+            .filter(|(_, tokens)| *tokens > 0)
+            .collect();
+        ranked.sort_by(|a, b| b.1.cmp(&a.1));
+        ranked.truncate(5);
+        let rows: Vec<HBarRow> = ranked
+            .iter()
+            .map(|(agent, tokens)| HBarRow::new(agent.name.clone(), *tokens as f32, figures::tokens_short(*tokens)).lead(glyph(Status::from(agent.status), 12., cx)))
+            .collect();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(section_label("Tokens by agent", cx))
+            .child(if rows.is_empty() {
+                let master_tokens = self.master().and_then(|m| figures::agent_usage(self.usage.as_ref(), &m.id)).map_or(0, |u| figures::tokens_all(&u.totals));
+                div().text_size(px(12.)).text_color(t.mu).child(by_agent_empty_text(master_tokens)).into_any_element()
+            } else {
+                HBars::new(rows).label_width(80.).id("run-by-agent").into_any_element()
+            })
             .into_any_element()
     }
 
@@ -206,7 +333,7 @@ impl AppView {
         let bars: Vec<AnyElement> = account
             .usage
             .iter()
-            .map(|u| progress(window_label(&u.kind), (u.percent / 100.) as f32, usage_value(u.percent, u.resets_at.as_deref(), now), if account.paused { t.vio } else { t.ac }, cx).into_any_element())
+            .map(|u| progress_id(SharedString::from(format!("meter-{}-{}", account.name, u.kind)), window_label(&u.kind), (u.percent / 100.) as f32, usage_value(u.percent, u.resets_at.as_deref(), now), if account.paused { t.vio } else { t.ac }, cx).into_any_element())
             .collect();
         let name = account.name.clone();
         let countdown = account.resumes_at.as_deref().and_then(|r| resume_time::describe(r, now));
@@ -343,6 +470,51 @@ impl AppView {
         div().flex().flex_1().min_w_0().h_full().justify_center().child(div().flex().flex_col().w_full().max_w(px(900.)).h_full().child(self.render_agent_tab(needs, cx))).into_any_element()
     }
 
+    /// The four figures of the Agent tab: tokens, cost, lines and the share of the account's limit.
+    fn render_agent_figures(&self, agent: &AgentInfo, cx: &mut Context<Self>) -> Div {
+        let dash = || "\u{2014}".to_string();
+        let usage = figures::agent_usage(self.usage.as_ref(), &agent.id);
+        // A recorded turn gives figures; none yet is a true zero, and a missing `usage` key is a dash.
+        let totals = match (&self.usage, usage) {
+            (_, Some(u)) => Some(u.totals),
+            (Some(_), None) => Some(proto::UsageTotals::default()),
+            (None, None) => None,
+        };
+        let tokens_card = match &totals {
+            Some(t) => live_figure("Tokens", count_tokens(SharedString::from(format!("agent-fig-tokens-{}", agent.id)), figures::tokens_all(t)), Some(figures::in_and_out(t).into()), cx),
+            None => live_figure("Tokens", dash(), None, cx),
+        };
+        let cost_card = match &totals {
+            Some(t) => {
+                let tip: SharedString = figures::cost_tip(t).into();
+                live_figure("Cost est.", count_cost(SharedString::from(format!("agent-fig-cost-{}", agent.id)), *t), Some("API prices".into()), cx).id("agent-cost").tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
+            }
+            None => live_figure("Cost est.", dash(), None, cx).id("agent-cost"),
+        };
+        // The lines of an agent in someone else's worktree belong to that agent.
+        let owner = agent.branch.as_deref().and_then(|b| self.lines.as_ref()?.branches.iter().find(|w| w.branch == b)).filter(|w| w.agent_id.as_deref() != Some(agent.id.as_str()));
+        let own = figures::agent_lines(self.lines.as_ref(), &agent.id);
+        let lines_card = match (owner, own, &self.lines) {
+            (Some(w), _, _) => live_figure("Lines", dash(), Some(format!("in {}'s worktree", w.agent_name).into()), cx),
+            (None, Some(f), _) => live_figure("Lines", lines_span_counting(&format!("agent-fig-lines-{}", agent.id), f.added, f.removed, cx).text_size(px(15.)), Some(figures::files_label(f.files).into()), cx),
+            (None, None, Some(_)) if agent.status != AgentStatus::Running => live_figure("Lines", lines_span(0, 0, cx).text_size(px(15.)), Some("no changes".into()), cx),
+            (None, None, _) => live_figure("Lines", dash(), None, cx),
+        };
+        let (share, share_sub) = figures::limit_share_text(usage);
+        let share_tip: SharedString = match &share_sub {
+            Some(sub) => format!("Estimated share of {sub} limit, in proportion to token cost").into(),
+            None => "The sidecar has no estimate for this agent yet".into(),
+        };
+        let share_card = live_figure("Limit share", share, share_sub.map(SharedString::from), cx).id("agent-share").tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(share_tip.clone()).build(window, cx));
+        div()
+            .flex()
+            .gap(px(6.))
+            .child(div().flex_1().min_w_0().child(tokens_card))
+            .child(div().flex_1().min_w_0().child(cost_card))
+            .child(div().flex_1().min_w_0().child(lines_card))
+            .child(div().flex_1().min_w_0().child(share_card))
+    }
+
     fn render_agent_tab(&self, needs: &[NeedItem], cx: &mut Context<Self>) -> AnyElement {
         let t = tokens(cx);
         let mono = mono_font(cx);
@@ -436,7 +608,7 @@ impl AppView {
             .flex()
             .items_center()
             .gap(px(8.))
-            .child(div().flex_none().child(glyph(status, 14., cx)))
+            .child(div().flex_none().child(glyph_for(SharedString::from(format!("head-g-{}", agent.id)), status, 14.)))
             .child(div().min_w_0().truncate().text_size(px(14.)).font_weight(FontWeight::BOLD).text_color(t.tx).child(agent.name.clone()))
             .child(div().flex_none().child(status_label_word(status, cx)))
             .child(div().flex_1())
@@ -460,14 +632,7 @@ impl AppView {
             div().flex().items_start().gap(px(6.)).text_size(px(12.5)).text_color(t.tx2).child(div().pt(px(2.)).child(icon("square-pen", 13., t.mu))).child(div().flex_1().min_w_0().child(agent.now.clone()))
         });
 
-        let dash = || "\u{2014}".to_string();
-        let figures = div()
-            .flex()
-            .gap(px(6.))
-            .child(div().flex_1().min_w_0().child(live_figure("Tokens", dash(), None, cx)))
-            .child(div().flex_1().min_w_0().child(live_figure("Cost est.", dash(), None, cx)))
-            .child(div().flex_1().min_w_0().child(live_figure("Lines", dash(), None, cx)))
-            .child(div().flex_1().min_w_0().child(live_figure("Limit share", dash(), None, cx)));
+        let figures = self.render_agent_figures(agent, cx);
 
         let home = std::env::var("HOME").ok();
         let row = |label: &'static str, value: AnyElement| {
@@ -522,6 +687,14 @@ impl AppView {
             cx,
         );
         let events: Vec<AnyElement> = self.events.get(&agent.id).map(|list| list.iter().enumerate().map(|(ix, e)| self.render_event(e, ix, cx)).collect()).unwrap_or_default();
+        // A line found by the palette: scroll to it once the list holds it.
+        let focus = self.agent_focus_seq.borrow().clone().filter(|(id, _)| *id == agent.id);
+        if let Some((_, seq)) = focus {
+            if let Some(ix) = self.events.get(&agent.id).and_then(|list| list.iter().position(|e| e.seq == seq)) {
+                self.agent_scroll.scroll_to_top_of_item(ix);
+                self.agent_focus_seq.borrow_mut().take();
+            }
+        }
         let log = if task_tab {
             div()
                 .id("agent-task")
@@ -583,6 +756,17 @@ impl AppView {
         let dim = |text: &'static str, tip: &'static str, id: &'static str| {
             div().id(id).text_color(t.mu).tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx)).child(text)
         };
+        let run_totals = self.usage.as_ref().map(|u| u.run.totals);
+        let (tokens_text, tokens_tip) = strip_tokens_text(run_totals.as_ref(), narrow);
+        let strip_tokens = with_tip("strip-tokens", tokens_tip, div().text_color(t.tx).child(tokens_text));
+        let strip_cost = match &run_totals {
+            Some(totals) => with_tip("strip-cost", figures::cost_tip(totals), div().text_color(t.tx).child(format!("{} est.", figures::cost_short(totals)))),
+            None => with_tip("strip-cost", "Estimate at per-token API prices; the sidecar sends none yet", div().text_color(t.mu).child("\u{2248}$\u{2014} est.")),
+        };
+        let strip_lines = match self.lines.as_ref().map(|l| &l.run) {
+            Some(run) => with_tip("strip-lines", "Lines the agents of this run added and removed", lines_span(run.added, run.removed, cx)),
+            None => dim("+\u{2014} \u{2212}\u{2014}", "Lines changed are not reported by this sidecar", "strip-lines"),
+        };
         let accounts: Vec<AnyElement> = self
             .accounts
             .iter()
@@ -609,7 +793,7 @@ impl AppView {
                         .items_center()
                         .gap(px(6.))
                         .child(a.name.clone())
-                        .child(div().w(px(44.)).flex().child(bar(percent.unwrap_or(0.) as f32 / 100., t.ac, 4., cx)))
+                        .child(div().w(px(44.)).flex().child(bar_id(SharedString::from(format!("acct-bar-{}", a.name)), percent.unwrap_or(0.) as f32 / 100., t.ac, 4., cx)))
                         .child(div().font_family(mono.clone()).text_color(t.tx).child(percent.map(|p| format!("{p:.0}%")).unwrap_or_else(|| "\u{2014}".into())))
                         .into_any_element()
                 }
@@ -644,9 +828,9 @@ impl AppView {
                     })),
             )
             .child(div().flex_1())
-            .child(div().font_family(mono.clone()).child(dim(if narrow { "\u{2014} in" } else { "\u{2014} in \u{b7} \u{2014} out" }, "Tokens are not recorded yet", "strip-tokens")))
-            .child(div().font_family(mono.clone()).child(dim("\u{2248}$\u{2014} est.", "Estimate at per-token API prices; not recorded yet", "strip-cost")))
-            .child(div().font_family(mono.clone()).child(dim("+\u{2014} \u{2212}\u{2014}", "Lines changed are not recorded yet", "strip-lines")))
+            .child(div().font_family(mono.clone()).child(strip_tokens))
+            .child(div().font_family(mono.clone()).child(strip_cost))
+            .child(div().font_family(mono.clone()).child(strip_lines))
             .children(accounts)
             .child(IconBtn::new("show-run-panel", "panel-right", "Show run panel (\u{2325}\u{2318}0)").small().on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 if this.open_screen(Route::Master, cx) {
@@ -694,6 +878,16 @@ pub fn aside_agent<'a>(groups: &[PastGroup<'a>], selected: Option<&str>) -> Opti
 }
 
 impl AppView {
+    /// The tokens of one agent as the Crew list and the Past list write them: `412k`, `0` for an agent
+    /// with no turn yet, `\u{2014}` when the sidecar sends no figures at all.
+    pub(super) fn agent_tokens_text(&self, agent_id: &str) -> String {
+        match (&self.usage, figures::agent_usage(self.usage.as_ref(), agent_id)) {
+            (_, Some(u)) => figures::tokens_short(figures::tokens_all(&u.totals)),
+            (Some(_), None) => "0".into(),
+            (None, None) => "\u{2014}".into(),
+        }
+    }
+
     /// The Past list at full width, with the selected agent beside it.
     pub(super) fn render_past_screen(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = tokens(cx);
@@ -739,7 +933,7 @@ impl AppView {
                                     .gap(px(8.))
                                     .flex_none()
                                     .w(px(150.))
-                                    .child(glyph(Status::from(agent.status), 14., cx))
+                                    .child(glyph_for(SharedString::from(format!("row-g-{}", agent.id)), Status::from(agent.status), 14.))
                                     .child(div().truncate().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(t.tx).child(agent.name.clone())),
                             )
                             .child(div().flex_none().w(px(100.)).truncate().text_size(px(12.)).text_color(t.mu).child(agent.role.clone()))
@@ -752,6 +946,11 @@ impl AppView {
                                     .text_color(t.mu)
                                     .child(agent.created_at.as_deref().and_then(|c| time_label(c, now)).unwrap_or_else(|| "\u{2014}".into())),
                             )
+                            .child(div().flex_none().w(px(60.)).text_right().font_family(mono_font(cx)).text_size(px(11.5)).text_color(t.mu).child(self.agent_tokens_text(&agent.id)))
+                            .child(div().flex_none().w(px(76.)).text_right().font_family(mono_font(cx)).text_size(px(11.5)).child(match figures::agent_lines(self.lines.as_ref(), &agent.id) {
+                                Some(f) => lines_span(f.added, f.removed, cx).justify_end().into_any_element(),
+                                None => div().text_color(t.fa).child(if self.lines.is_some() { "" } else { "\u{2014}" }).into_any_element(),
+                            }))
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 this.selected = Some(id.clone());
                                 cx.notify();
@@ -819,7 +1018,15 @@ impl AppView {
         if let Some(branch) = agent.branch.clone() {
             facts = facts.row("Branch", div().font_family(mono_font(cx)).text_size(px(12.)).child(branch));
         }
-        let facts = facts.row("Last turn", last_note(agent)).row("Tokens", "\u{2014}");
+        let tokens_text = match figures::agent_usage(self.usage.as_ref(), &agent.id) {
+            Some(u) => figures::tokens_and_cost(&u.totals),
+            None if self.usage.is_some() => "0".to_string(),
+            None => "\u{2014}".to_string(),
+        };
+        let mut facts = facts.row("Last turn", last_note(agent)).row("Tokens", tokens_text);
+        if let Some(f) = figures::agent_lines(self.lines.as_ref(), &agent.id) {
+            facts = facts.row("Lines", div().child(lines_span(f.added, f.removed, cx)).child(format!("{} \u{b7} {}", figures::files_label(f.files), if f.source == proto::LinesSource::Edits { "counted from its edits" } else { "from git" })));
+        }
         let waiting: Vec<AnyElement> = self.needs().iter().filter(|n| n.agent_id.as_deref() == Some(agent.id.as_str())).map(|n| self.render_need_card(n, "past", cx)).collect();
         div()
             .flex()
@@ -831,7 +1038,7 @@ impl AppView {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .child(glyph(status, 14., cx))
+                    .child(glyph_for(SharedString::from(format!("title-g-{}", agent.id)), status, 14.))
                     .child(div().min_w_0().truncate().text_size(px(14.)).font_weight(FontWeight::BOLD).text_color(t.tx).child(agent.name.clone()))
                     .child(div().flex_none().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(t.status(status)).child(status.label())),
             )
@@ -876,11 +1083,17 @@ impl AppView {
 
 #[cfg(test)]
 mod tests {
-    use super::{session_percent, tools_line, usage_value};
+    use super::{by_agent_empty_text, session_percent, tools_line, usage_value};
     use metal_protocol::{AccountState, UsageWindow};
 
     // 2026-12-07T15:20:00Z
     const NOW: i64 = 1_796_656_800;
+
+    #[test]
+    fn tokens_by_agent_does_not_deny_the_turns_of_a_run_with_only_a_master() {
+        assert_eq!(by_agent_empty_text(0), "No agent has finished a turn yet.");
+        assert_eq!(by_agent_empty_text(70_899), "Only Master has finished turns so far.");
+    }
 
     #[test]
     fn usage_reads_percent_and_reset() {

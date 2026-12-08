@@ -191,16 +191,22 @@ pub struct DraggedTask {
 /// The card that follows the pointer.
 struct TaskPreview {
     task: DraggedTask,
+    /// When the card was picked up (ms on the motion clock): the shadow grows over 120 ms.
+    picked_ms: f64,
 }
 
 impl Render for TaskPreview {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
         let task = &self.task;
+        // The lift: the card gets its large shadow over 120 ms (no tilt: elements cannot be rotated here).
+        let spec = crate::ui::motion::spec::DRAG_LIFT;
+        let lift = if crate::ui::motion::reduced(cx) { 1. } else { spec.curve.sample(((crate::ui::motion::now_ms(cx) - self.picked_ms) / f64::from(spec.ms)).clamp(0., 1.) as f32) };
+        crate::ui::motion::Frames::while_moving(lift < 1., window);
         let shadow = BoxShadow {
-            color: hsla(0., 0., 0., if cx.theme().is_dark() { 0.55 } else { 0.25 }),
-            offset: point(px(0.), px(14.)),
-            blur_radius: px(36.),
+            color: hsla(0., 0., 0., (if cx.theme().is_dark() { 0.55 } else { 0.25 }) * lift),
+            offset: point(px(0.), px(14. * lift)),
+            blur_radius: px(36. * lift),
             spread_radius: px(0.),
             inset: false,
         };
@@ -722,7 +728,7 @@ impl AppView {
                     this.memory.dragging = Some(dragged.id);
                     cx.notify();
                 });
-                cx.new(|_| TaskPreview { task: dragged.clone() })
+                { let picked_ms = crate::ui::motion::now_ms(cx); cx.new(|_| TaskPreview { task: dragged.clone(), picked_ms }) }
             })
             .child(
                 div()

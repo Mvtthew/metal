@@ -1,0 +1,1 @@
+{"id": 81, "method": "git.discard", "params": {"branch": null, "items": [{"path": "docs/api.md", "hunk": null, "diffHash": null}]}}

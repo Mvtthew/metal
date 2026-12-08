@@ -1,0 +1,45 @@
+{
+  "id": 77,
+  "ok": true,
+  "result": {
+    "commit": {
+      "hash": "a41c9e2d8b0f4c1e9a77d3b5c6e1f20a98b7c6d5",
+      "short": "a41c9e2",
+      "subject": "Add TTL jitter to keep keys from expiring together",
+      "author": "Mat",
+      "authorKind": "agent",
+      "agentId": "a7.6",
+      "agentName": "Developer #2",
+      "runId": "run-7",
+      "time": "2026-12-07T22:07:00.000+01:00",
+      "added": 14,
+      "removed": 3,
+      "files": 2,
+      "merge": false
+    },
+    "body": "Keys written in the same second used to expire in the same second.\nAdd up to 10% random jitter to the expiry.\n",
+    "files": [
+      {
+        "path": "src/limits/jitter.rs",
+        "oldPath": null,
+        "index": "A",
+        "worktree": "",
+        "added": 11,
+        "removed": 0,
+        "binary": false,
+        "agents": []
+      },
+      {
+        "path": "src/limits/store.rs",
+        "oldPath": null,
+        "index": "M",
+        "worktree": "",
+        "added": 3,
+        "removed": 3,
+        "binary": false,
+        "agents": []
+      }
+    ],
+    "truncated": false
+  }
+}

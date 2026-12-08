@@ -1,11 +1,12 @@
 // Append-only record of a project's runs in <project>/.metal/state.db.
 // The orchestrator keeps live state in memory; this file is what survives a restart.
 import { Database } from "bun:sqlite";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import type { ArtifactAccessRow, ArtifactRow } from "./artifacts";
 import type { AccessRow, NoteVersionRow } from "./memory";
 import type { AgentEvent, AgentInfo, Approval, Message, Question, WorkflowRun } from "./protocol";
+import { ensureMetalGitignore } from "./status";
 import type { StoredTask } from "./tasks";
 import type { ReviewRow } from "./workflow";
 
@@ -59,16 +60,19 @@ export interface StoredWorkflowRun {
   reported: Record<string, string[]>;
 }
 
+/** Rows read by one query of an iterator. */
+const PAGE_ROWS = 500;
+
 export class Store {
   private db: Database;
-  readonly runId: string;
-  readonly runNumber: number;
+  private run: { id: string; number: number };
+  /** The highest message seq that was stored when the project was opened: the messages above it were written by this sidecar. */
+  private openMessageSeq = -1;
 
   constructor(projectDir: string) {
     const dir = join(projectDir, ".metal");
     mkdirSync(dir, { recursive: true });
-    const ignore = join(dir, ".gitignore");
-    if (!existsSync(ignore)) writeFileSync(ignore, "state.db*\nworktrees/\n");
+    ensureMetalGitignore(dir);
     this.db = new Database(join(dir, "state.db"));
     this.db.exec(`
       PRAGMA journal_mode = WAL;
@@ -90,13 +94,153 @@ export class Store {
       CREATE TABLE IF NOT EXISTS workflow_runs (number INTEGER PRIMARY KEY, id TEXT NOT NULL, status TEXT NOT NULL, data TEXT NOT NULL, results TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS workflow_reviews (name TEXT PRIMARY KEY, hash TEXT NOT NULL, by TEXT NOT NULL, agent_id TEXT NOT NULL, time TEXT NOT NULL, is_new INTEGER NOT NULL, previous TEXT);
       CREATE TABLE IF NOT EXISTS worktrees (branch TEXT PRIMARY KEY, path TEXT NOT NULL, base TEXT NOT NULL, agent TEXT NOT NULL, run_id TEXT NOT NULL, agent_id TEXT NOT NULL);
+      -- Usage (see usage.ts). One row per recorded turn and model; cost is not stored, only the SDK's own cost per row.
+      CREATE TABLE IF NOT EXISTS usage_turns (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        result_uuid TEXT,
+        run_id TEXT NOT NULL,
+        agent_id TEXT NOT NULL,
+        agent_name TEXT NOT NULL,
+        role TEXT NOT NULL,
+        account TEXT NOT NULL,
+        workflow TEXT,
+        workflow_run TEXT,
+        model TEXT NOT NULL,
+        canonical_model TEXT,
+        at INTEGER NOT NULL,
+        day TEXT NOT NULL,
+        input INTEGER NOT NULL, output INTEGER NOT NULL,
+        cache_read INTEGER NOT NULL, cache_write INTEGER NOT NULL,
+        cache_write_1h INTEGER NOT NULL DEFAULT 0,
+        web_search INTEGER NOT NULL DEFAULT 0,
+        sdk_cost_micro INTEGER,
+        sdk_basis TEXT,
+        duration_ms INTEGER,
+        kind TEXT NOT NULL DEFAULT 'turn',
+        turn_n INTEGER NOT NULL DEFAULT 0,
+        UNIQUE (result_uuid, model)
+      );
+      CREATE INDEX IF NOT EXISTS usage_turns_day ON usage_turns (day);
+      CREATE INDEX IF NOT EXISTS usage_turns_agent ON usage_turns (agent_id);
+      CREATE INDEX IF NOT EXISTS usage_turns_run ON usage_turns (run_id);
+      CREATE TABLE IF NOT EXISTS usage_cursor (agent_id TEXT PRIMARY KEY, turns INTEGER NOT NULL, models TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS usage_minutes (run_id TEXT NOT NULL, minute INTEGER NOT NULL, tokens INTEGER NOT NULL, PRIMARY KEY (run_id, minute));
+      -- Lines changed (see lines.ts).
+      CREATE TABLE IF NOT EXISTS line_commits (
+        hash TEXT PRIMARY KEY, kind TEXT NOT NULL,
+        run_id TEXT, agent_id TEXT, agent_name TEXT, role TEXT, branch TEXT,
+        at INTEGER NOT NULL, day TEXT NOT NULL,
+        added INTEGER NOT NULL, removed INTEGER NOT NULL, files INTEGER NOT NULL,
+        subject TEXT NOT NULL, is_merge INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS line_commits_day ON line_commits (day);
+      CREATE TABLE IF NOT EXISTS line_edits (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL, agent_id TEXT NOT NULL, agent_name TEXT NOT NULL, role TEXT NOT NULL,
+        path TEXT NOT NULL, added INTEGER NOT NULL, removed INTEGER NOT NULL, at INTEGER NOT NULL, day TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS line_stats (
+        branch TEXT PRIMARY KEY, run_id TEXT NOT NULL, agent_id TEXT NOT NULL, agent_name TEXT NOT NULL, role TEXT NOT NULL, base TEXT NOT NULL,
+        added INTEGER NOT NULL, removed INTEGER NOT NULL, files INTEGER NOT NULL, commits INTEGER NOT NULL, updated_at INTEGER NOT NULL, final INTEGER NOT NULL DEFAULT 0
+      );
     `);
+    const runColumns = this.db.query("PRAGMA table_info(runs)").all() as { name: string }[];
+    if (!runColumns.some((c) => c.name === "title")) this.db.exec("ALTER TABLE runs ADD COLUMN title TEXT");
     const columns = this.db.query("PRAGMA table_info(workflow_runs)").all() as { name: string }[];
     if (!columns.some((c) => c.name === "reported")) this.db.exec("ALTER TABLE workflow_runs ADD COLUMN reported TEXT NOT NULL DEFAULT '{}'");
-    const n = (this.db.query("SELECT COUNT(*) AS n FROM runs").get() as { n: number }).n;
-    this.runId = `run-${n + 1}`;
-    this.runNumber = n + 1;
-    this.db.query("INSERT INTO runs (id, started_at) VALUES (?, ?)").run(this.runId, new Date().toISOString());
+    repairStrayRuns(this.db);
+    this.run = this.pickRun();
+    this.openMessageSeq = this.maxMessageSeq();
+  }
+
+  /** The run the sidecar is in: the latest run when its Master is still resumable, else a new one (also after each "New session"). */
+  get runId(): string {
+    return this.run.id;
+  }
+
+  get runNumber(): number {
+    return this.run.number;
+  }
+
+  /**
+   * A run belongs to a session, not to an app launch. The latest run is continued when its Master (the newest root agent of
+   * the role `master`) is not closed: it was open when the app quit, so it comes back interrupted and can be resumed. It is also
+   * reused when nothing was ever stored in it (an open that sent nothing). Otherwise (its Master is done, stopped or failed)
+   * a new, empty run starts: opening the project shows no session, and the next message starts a Master in it.
+   */
+  private pickRun(): { id: string; number: number } {
+    // A run without any agent (left by a start that sent nothing) does not count as the session: the run of the newest agent does.
+    const withAgents = this.db.query("SELECT run_id FROM agents").all() as { run_id: string }[];
+    const newest = withAgents.map((r) => r.run_id).sort((a, b) => runNumber(b) - runNumber(a))[0];
+    if (newest && this.hasResumableMaster(newest)) return { id: newest, number: runNumber(newest) };
+    const latest = this.db.query("SELECT id FROM runs ORDER BY CAST(SUBSTR(id, 5) AS INTEGER) DESC LIMIT 1").get() as { id: string } | null;
+    if (latest && this.isUnused(latest.id)) return { id: latest.id, number: runNumber(latest.id) };
+    return this.insertRun();
+  }
+
+  /** The newest root Master stored in the run is neither done, failed nor stopped. */
+  private hasResumableMaster(runId: string): boolean {
+    const rows = this.db.query("SELECT id, data FROM agents WHERE run_id = ?").all(runId) as { id: string; data: string }[];
+    let newest: { order: number; closed: boolean } | null = null;
+    for (const r of rows) {
+      let info: AgentInfo;
+      try {
+        info = JSON.parse(r.data) as AgentInfo;
+      } catch {
+        continue;
+      }
+      if (info.role !== "master" || info.parentId) continue;
+      const order = agentOrder(presentAgentId(info.id, runId));
+      if (!newest || order > newest.order) newest = { order, closed: info.status === "done" || info.status === "error" || info.status === "stopped" };
+    }
+    return newest !== null && !newest.closed;
+  }
+
+  /** Nothing was stored for the run: no agent, no message, no usage. */
+  private isUnused(runId: string): boolean {
+    const has = (table: string) => this.db.query(`SELECT 1 FROM ${table} WHERE run_id = ? LIMIT 1`).get(runId) !== null;
+    return !(has("agents") || has("messages") || has("usage_turns"));
+  }
+
+  /** The highest number after the last dot in the stored ids of a run (`ap2.7` and `q2.7` give 7); 0 without any. */
+  highestId(table: "approvals" | "questions", runId: string): number {
+    const rows = this.db.query(`SELECT id FROM ${table} WHERE run_id = ?`).all(runId) as { id: string }[];
+    return rows.reduce((n, r) => Math.max(n, Number(r.id.slice(r.id.lastIndexOf(".") + 1)) || 0), 0);
+  }
+
+  private insertRun(): { id: string; number: number } {
+    const n = (this.db.query("SELECT MAX(CAST(SUBSTR(id, 5) AS INTEGER)) AS n FROM runs").get() as { n: number | null }).n ?? 0;
+    const run = { id: `run-${n + 1}`, number: n + 1 };
+    this.db.query("INSERT INTO runs (id, started_at) VALUES (?, ?)").run(run.id, new Date().toISOString());
+    return run;
+  }
+
+  /** Ends the current run and starts the next one: what is written from now on belongs to it. The earlier run stays as it was. */
+  startRun(): { id: string; number: number } {
+    this.run = this.insertRun();
+    return this.run;
+  }
+
+  /** The database, for the usage and lines modules that keep their own tables in it. */
+  get database(): Database {
+    return this.db;
+  }
+
+  /** Names the run after the first line of the first message to Master (cut to 60 characters). Only the first call of a run has an effect. */
+  setRunTitleOnce(text: string) {
+    const title = (text.split("\n").find((l) => l.trim() !== "") ?? "").trim().slice(0, 60);
+    if (title) this.db.query("UPDATE runs SET title = ? WHERE id = ? AND title IS NULL").run(title, this.runId);
+  }
+
+  /** The start of a run (UTC ISO text as stored) and its title; null for a run that is not stored. */
+  runRow(runId: string): { startedAt: string; title: string | null } | null {
+    const r = this.db.query("SELECT started_at, title FROM runs WHERE id = ?").get(runId) as { started_at: string; title: string | null } | null;
+    return r ? { startedAt: r.started_at, title: r.title } : null;
+  }
+
+  /** Every run of the project: id, start and title. */
+  allRuns(): { id: string; startedAt: string; title: string | null }[] {
+    const rows = this.db.query("SELECT id, started_at, title FROM runs").all() as { id: string; started_at: string; title: string | null }[];
+    return rows.map((r) => ({ id: r.id, startedAt: r.started_at, title: r.title }));
   }
 
   /** The row stays with the run that created the agent, also when a later run resumes it. */
@@ -117,13 +261,14 @@ export class Store {
     return { info, resume: resume ?? null };
   }
 
-  private earlierRuns(): string[] {
-    const rows = this.db.query("SELECT DISTINCT run_id FROM agents WHERE run_id != ?").all(this.runId) as { run_id: string }[];
+  /** Runs that have stored agents, newest first. The current run is among them when it continues one. */
+  private storedRuns(): string[] {
+    const rows = this.db.query("SELECT DISTINCT run_id FROM agents").all() as { run_id: string }[];
     return rows.map((r) => r.run_id).sort((a, b) => runNumber(b) - runNumber(a));
   }
 
   /**
-   * The agents of the `runs` most recent earlier runs that have any, oldest first, then the ancestors of those that
+   * The agents of the `runs` most recent runs that have any (the current one too, when it continues a run), oldest first, then the ancestors of those that
    * are in older runs. A row stored with an old id and one stored with a new id for the same agent are one agent.
    */
   loadAgents(runs: number): StoredAgent[] {
@@ -134,7 +279,7 @@ export class Store {
       if (!found.has(a.info.id) || id.includes(".")) found.set(a.info.id, a);
     };
     const query = this.db.query("SELECT id, data FROM agents WHERE run_id = ?");
-    for (const run of this.earlierRuns().slice(0, runs)) for (const r of query.all(run) as { id: string; data: string }[]) add(run, r.data, r.id);
+    for (const run of this.storedRuns().slice(0, runs)) for (const r of query.all(run) as { id: string; data: string }[]) add(run, r.data, r.id);
     for (;;) {
       const missing = [...found.values()].map((a) => a.info.parentId).find((p): p is string => p !== null && !found.has(p));
       if (!missing) break;
@@ -162,6 +307,66 @@ export class Store {
         : this.db.query("SELECT data FROM events WHERE agent_id = ? ORDER BY seq").all(agentId)
     ) as { data: string }[];
     return rows.map((r) => ({ ...(JSON.parse(r.data) as AgentEvent), agentId }));
+  }
+
+  /**
+   * Every stored transcript line of every run, newest first (by insertion), read in pages of `PAGE_ROWS` so no statement stays
+   * open between the turns of the event loop. Ids are presented like `eventsOf` does. For the palette search.
+   */
+  *iterateEvents(): Generator<AgentEvent> {
+    const page = this.db.query("SELECT rowid AS rid, run_id, agent_id, data FROM events WHERE rowid < ? ORDER BY rowid DESC LIMIT ?");
+    let before = Number.MAX_SAFE_INTEGER;
+    for (;;) {
+      const rows = page.all(before, PAGE_ROWS) as { rid: number; run_id: string; agent_id: string; data: string }[];
+      for (const r of rows) {
+        let e: AgentEvent;
+        try {
+          e = JSON.parse(r.data) as AgentEvent;
+        } catch {
+          continue; // an unreadable row is not a hit
+        }
+        yield { ...e, agentId: presentAgentId(r.agent_id, r.run_id) };
+      }
+      if (rows.length < PAGE_ROWS) return;
+      before = rows[rows.length - 1]!.rid;
+    }
+  }
+
+  /**
+   * Every stored message, newest first in the order `loadMessages` uses (runs by number, then seq), paged by run and seq.
+   * `stored` is the seq as stored; `earlierRank` counts the messages the app holds as earlier ones from the newest (0, 1, ...):
+   * those stored when the project was opened, also of a run this sidecar continues. -1 for the ones written since.
+   */
+  *iterateMessages(): Generator<{ message: Message; stored: number; earlierRank: number }> {
+    const runs = (this.db.query("SELECT DISTINCT run_id FROM messages").all() as { run_id: string }[]).map((r) => r.run_id).sort((a, b) => runNumber(b) - runNumber(a));
+    const page = this.db.query("SELECT seq, data FROM messages WHERE run_id = ? AND seq < ? ORDER BY seq DESC LIMIT ?");
+    let rank = 0;
+    for (const run of runs) {
+      let before = Number.MAX_SAFE_INTEGER;
+      for (;;) {
+        const rows = page.all(run, before, PAGE_ROWS) as { seq: number; data: string }[];
+        for (const r of rows) {
+          let m: Message;
+          try {
+            m = JSON.parse(r.data) as Message;
+          } catch {
+            continue;
+          }
+          const mine = run === this.runId && r.seq > this.openMessageSeq;
+          yield { message: { ...m, fromId: presentAgentId(m.fromId, run), toId: presentAgentId(m.toId, run) }, stored: r.seq, earlierRank: mine ? -1 : rank++ };
+        }
+        if (rows.length < PAGE_ROWS) break;
+        before = rows[rows.length - 1]!.seq;
+      }
+    }
+  }
+
+  /** The name of every stored agent by its presented id (every run). */
+  agentNames(): Map<string, string> {
+    const rows = this.db.query("SELECT run_id, id, json_extract(data, '$.name') AS name FROM agents").all() as { run_id: string; id: string; name: string | null }[];
+    const names = new Map<string, string>();
+    for (const r of rows) if (r.name) names.set(presentAgentId(r.id, r.run_id), r.name);
+    return names;
   }
 
   /** The highest stored seq of an agent's events; 0 without any. */
@@ -348,6 +553,20 @@ export class Store {
     return rows.map((r) => ({ run: JSON.parse(r.data), results: JSON.parse(r.results), reported: JSON.parse(r.reported) }));
   }
 
+  /** Gates of running workflow runs that wait for the user's answer (a paused gate is not counted). */
+  openGateCount(): number {
+    const rows = this.db.query("SELECT data FROM workflow_runs WHERE status = 'running'").all() as { data: string }[];
+    let n = 0;
+    for (const r of rows) {
+      try {
+        for (const step of (JSON.parse(r.data) as WorkflowRun).steps) if (step.status === "gate" && !step.paused) n++;
+      } catch {
+        // an unreadable row waits for nobody
+      }
+    }
+    return n;
+  }
+
   /** The number of the next run: one more than the highest so far. */
   nextWorkflowNumber(): number {
     return ((this.db.query("SELECT MAX(number) AS n FROM workflow_runs").get() as { n: number | null }).n ?? 0) + 1;
@@ -381,6 +600,32 @@ export class Store {
 
   close() {
     this.db.close();
+  }
+}
+
+/** Tables whose rows carry the run and the agent they were written for. */
+const RUN_ROW_TABLES = ["usage_turns", "line_edits", "line_commits", "line_stats", "note_access", "note_versions", "artifact_access"];
+
+/**
+ * The SQL that gives rows the run their agent was created in (the `3` of `a3.7`) when they are labelled with a run that has no
+ * agent at all. Before a run belonged to a session, a restart opened a run of its own and the resumed Master's rows went into it,
+ * while the Master stayed in the run that created it. Rows of a run that has agents are never touched.
+ */
+export function strayRunFix(table: string, runs: string, scope = ""): string {
+  const own = "'run-' || SUBSTR(agent_id, 2, INSTR(agent_id, '.') - 2)";
+  return `UPDATE ${table} SET run_id = ${own}
+    WHERE ${scope}agent_id GLOB 'a[0-9]*.[0-9]*' AND run_id NOT IN (${runs}) AND ${own} IN (${runs})`;
+}
+
+/** Moves the rows of stray runs to the run of their agent (see `strayRunFix`). Idempotent; a no-op on a project that never had one. */
+export function repairStrayRuns(db: Database) {
+  const runs = "SELECT DISTINCT run_id FROM agents";
+  for (const table of RUN_ROW_TABLES) {
+    try {
+      db.exec(strayRunFix(table, runs));
+    } catch {
+      // a table that does not exist yet (a project from before it was added) has nothing to repair
+    }
   }
 }
 

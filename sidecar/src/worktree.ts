@@ -2,6 +2,7 @@
 // A worktree lives in <project>/.metal/worktrees/<run>-<role>-<n> on the branch metal/<run>/<role>-<n>.
 import { existsSync, realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { GitQueue } from "./git";
 import type { WorktreeRow } from "./store";
 import type { Worktree } from "./protocol";
 
@@ -11,21 +12,41 @@ export interface GitResult {
   stderr: string;
 }
 
-function gitEnv(): Record<string, string> {
+/** The ssh settings a user may have chosen survive the removal of the other GIT_ variables. */
+const KEEP_GIT_VARS = new Set(["GIT_SSH_COMMAND", "GIT_SSH"]);
+
+export function gitEnv(): Record<string, string> {
   const env: Record<string, string> = {};
   for (const [k, v] of Object.entries(process.env)) {
     // A GIT_DIR or index inherited from a hook or an outer git call would point git at the wrong repository.
-    if (v !== undefined && !k.startsWith("GIT_")) env[k] = v;
+    if (v !== undefined && (!k.startsWith("GIT_") || KEEP_GIT_VARS.has(k))) env[k] = v;
   }
   env.GIT_TERMINAL_PROMPT = "0";
   env.LC_ALL = "C";
+  // A missing passphrase must fail, not wait for a terminal that does not exist.
+  if (!env.GIT_SSH_COMMAND && !env.GIT_SSH) env.GIT_SSH_COMMAND = "ssh -o BatchMode=yes";
+  env.GH_PROMPT_DISABLED = "1";
+  env.NO_COLOR = "1";
   return env;
 }
 
-export async function git(cwd: string, args: string[]): Promise<GitResult> {
+/** Runs git with an argument array. With `timeoutMs` the process is killed when it takes longer, and the call rejects with "timed out after N s". */
+export async function git(cwd: string, args: string[], opts: { timeoutMs?: number } = {}): Promise<GitResult> {
   const proc = Bun.spawn(["git", ...args], { cwd, stdout: "pipe", stderr: "pipe", stdin: "ignore", env: gitEnv() });
-  const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
-  return { code, stdout, stderr };
+  let timedOut = false;
+  const timer = opts.timeoutMs
+    ? setTimeout(() => {
+        timedOut = true;
+        proc.kill();
+      }, opts.timeoutMs)
+    : null;
+  try {
+    const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+    if (timedOut) throw new Error(`git ${args[0]} timed out after ${Math.round((opts.timeoutMs ?? 0) / 1000)} s`);
+    return { code, stdout, stderr };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 async function gitOk(cwd: string, args: string[]): Promise<string> {
@@ -141,6 +162,21 @@ async function listedPaths(project: string): Promise<Set<string>> {
   return paths;
 }
 
+/** The commits on `branch` that are not in `base` (the project's HEAD when the base is gone), newest first, at most `limit`. */
+export async function unmergedCommits(project: string, row: Pick<WorktreeRow, "branch" | "base">, limit = 10): Promise<{ hash: string; short: string; subject: string }[]> {
+  const fmt = ["log", "-n", String(limit), "--format=%H%x1f%h%x1f%s"];
+  let r = await git(project, [...fmt, `${row.base}..${row.branch}`]);
+  if (r.code !== 0) r = await git(project, [...fmt, `HEAD..${row.branch}`]);
+  if (r.code !== 0) return [];
+  return r.stdout
+    .split("\n")
+    .filter((l) => l !== "")
+    .map((l) => {
+      const [hash = "", short = "", subject = ""] = l.split("\x1f");
+      return { hash, short, subject };
+    });
+}
+
 export interface WorktreeStore {
   save(row: WorktreeRow): void;
   delete(branch: string): void;
@@ -149,8 +185,8 @@ export interface WorktreeStore {
 
 export class WorktreeManager {
   private rows = new Map<string, WorktreeRow>();
-  /** git changes run one at a time, so two of them never fight over a lock file. */
-  private chain: Promise<unknown> = Promise.resolve();
+  /** git changes run one at a time (per repository, shared with the git service), so two of them never fight over a lock file. */
+  private queue: GitQueue;
 
   constructor(
     readonly project: string,
@@ -161,19 +197,29 @@ export class WorktreeManager {
       inUse: (branch: string) => boolean;
       /** True for an agent id that is known in this run (also one read back from an earlier run). */
       knowsAgent?: (agentId: string) => boolean;
+      /** The queue of the repository; a manager made without one has its own. */
+      queue?: GitQueue;
+      /** The net change of a worktree that is listed (not clean): files, lines added and removed. Reads only. Null when it cannot be measured. */
+      measure?: (row: WorktreeRow, i: Inspection) => Promise<{ files: number; added: number; removed: number } | null>;
+      /** Called before a merge or a remove acts, while the branch still exists: the last chance to measure and record it. Must not throw. */
+      beforeEnd?: (row: WorktreeRow, i: Inspection) => Promise<void>;
     },
   ) {
+    this.queue = deps.queue ?? new GitQueue();
     for (const row of deps.store?.load() ?? []) this.rows.set(row.branch, row);
   }
 
   private serial<T>(fn: () => Promise<T>): Promise<T> {
-    const run = this.chain.then(fn, fn);
-    this.chain = run.catch(() => {});
-    return run;
+    return this.queue.run(fn);
   }
 
   get(branch: string): WorktreeRow | undefined {
     return this.rows.get(branch);
+  }
+
+  /** Every worktree the sidecar made that still has a row, whatever its state. */
+  all(): WorktreeRow[] {
+    return [...this.rows.values()];
   }
 
   /** Creates the branch and the worktree from the project's current HEAD. */
@@ -212,6 +258,12 @@ export class WorktreeManager {
       }
       const state = stateOf(this.deps.inUse(row.branch), i);
       if (state === "clean") continue;
+      let figure: { files: number; added: number; removed: number } | null = null;
+      try {
+        figure = (await this.deps.measure?.(row, i)) ?? null;
+      } catch {
+        // a figure that cannot be measured is left at 0; the list is still right
+      }
       out.push({
         branch: row.branch,
         path: row.path,
@@ -221,6 +273,10 @@ export class WorktreeManager {
         state,
         ahead: i.ahead,
         dirty: i.dirty,
+        files: figure?.files ?? 0,
+        added: figure?.added ?? 0,
+        removed: figure?.removed ?? 0,
+        unmergedCommits: i.ahead > 0 ? await unmergedCommits(this.project, row) : [],
       });
     }
     return out;
@@ -241,6 +297,7 @@ export class WorktreeManager {
         return false;
       }
       if (i.dirty || i.ahead > 0) return false;
+      await this.deps.beforeEnd?.(row, i);
       await this.removeNow(row, i.junk, false);
       return true;
     });
@@ -278,6 +335,7 @@ export class WorktreeManager {
       if (tracked.trim()) throw new Error("the project folder has uncommitted changes to tracked files. Commit or stash them first.");
       const now = await currentBase(this.project);
       if (now !== row.base) throw new Error(`the project folder is on ${now}, but ${branch} was made from ${row.base}. Switch back to ${row.base} first.`);
+      await this.deps.beforeEnd?.(row, i);
       const r = await git(this.project, ["merge", "--no-ff", "--no-edit", branch]);
       if (r.code === 0) return;
       const merging = (await git(this.project, ["rev-parse", "-q", "--verify", "MERGE_HEAD"])).code === 0;
@@ -303,6 +361,7 @@ export class WorktreeManager {
         if (i.ahead > 0) throw new Error(`${branch} has ${i.ahead} commit${i.ahead === 1 ? "" : "s"} that are not merged. Remove it with force to discard them.`);
         junkOnly = i.junk;
       }
+      await this.deps.beforeEnd?.(row, await inspect(this.project, row).catch(() => ({ ahead: 0, dirty: false, junk: false })));
       await this.removeNow(row, force || junkOnly, force);
     });
   }

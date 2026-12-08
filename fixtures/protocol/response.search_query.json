@@ -1,0 +1,65 @@
+{
+  "id": 97,
+  "ok": true,
+  "result": {
+    "query": "redis",
+    "searchId": 12,
+    "tookMs": 41,
+    "partial": false,
+    "truncated": false,
+    "hits": [
+      {
+        "kind": "activity",
+        "agentId": "a7.6",
+        "agentName": "Developer #2",
+        "seq": 41,
+        "time": "2026-12-07T22:03:00.000+01:00",
+        "title": "Developer #2 says",
+        "snippet": "Using one MULTI so the counter and its expiry can't drift apart: INCR then EXPIRE on the Redis key.",
+        "count": 1,
+        "scope": null,
+        "role": null,
+        "path": null
+      },
+      {
+        "kind": "message",
+        "agentId": "a7.2",
+        "agentName": "Leader #1",
+        "seq": 8,
+        "time": "2026-12-07T21:57:00.000+01:00",
+        "title": "Leader #1 to Developer #2 (spawn)",
+        "snippet": "Build the Redis counter store behind trait CounterStore.",
+        "count": 1,
+        "scope": null,
+        "role": null,
+        "path": null
+      },
+      {
+        "kind": "note",
+        "agentId": null,
+        "agentName": "Tester #1",
+        "seq": null,
+        "time": "2026-12-07T21:59:00.000+01:00",
+        "title": "notes/redis-local-setup.md",
+        "snippet": "Run redis-server --port 6380 before the integration tests; flush with redis-cli -p 6380 FLUSHALL.",
+        "count": 6,
+        "scope": "shared",
+        "role": null,
+        "path": "notes/redis-local-setup.md"
+      },
+      {
+        "kind": "artifact",
+        "agentId": null,
+        "agentName": "Developer #2",
+        "seq": null,
+        "time": "2026-12-07T22:07:00.000+01:00",
+        "title": "dev-2-store.diff",
+        "snippet": "+    let key = format!(\"limit:{}\", ip); // Redis key",
+        "count": 14,
+        "scope": null,
+        "role": null,
+        "path": "dev-2-store.diff"
+      }
+    ]
+  }
+}

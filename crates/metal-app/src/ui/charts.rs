@@ -202,13 +202,20 @@ pub struct BarChart {
     height: f32,
     y_max: Option<f32>,
     show_legend: bool,
+    id: Option<ElementId>,
 }
 
 impl BarChart {
     /// A chart with a label per category and up to six series of one value per category.
     pub fn new(labels: Vec<impl Into<SharedString>>, series: Vec<ChartSeries>) -> Self {
         debug_assert!(series.len() <= MAX_SERIES, "a chart has at most {MAX_SERIES} series");
-        Self { labels: labels.into_iter().map(Into::into).collect(), series, stacked: false, height: 110., y_max: None, show_legend: true }
+        Self { labels: labels.into_iter().map(Into::into).collect(), series, stacked: false, height: 110., y_max: None, show_legend: true, id: None }
+    }
+    /// Gives the chart an identity: when its data changes the bars ease to their new heights
+    /// (300 ms) instead of jumping. `id` is the same for the same chart on every frame.
+    pub fn id(mut self, id: impl Into<ElementId>) -> Self {
+        self.id = Some(id.into());
+        self
     }
     /// Piles the series into one bar per category instead of standing them side by side.
     pub fn stacked(mut self, stacked: bool) -> Self {
@@ -233,7 +240,7 @@ impl BarChart {
 }
 
 impl RenderOnce for BarChart {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = tokens(cx);
         let mono = mono_font(cx);
         let values: Vec<Vec<f32>> = self.series.iter().map(|s| s.values.clone()).collect();
@@ -245,6 +252,16 @@ impl RenderOnce for BarChart {
             })
             .fold(0.0, f32::max);
         let y_max = self.y_max.unwrap_or_else(|| nice_max(top));
+        // The heights as fractions of the axis ease to their new values when the data changes.
+        let values: Vec<Vec<f32>> = match &self.id {
+            Some(id) if y_max > 0.0 => {
+                let flat: Vec<f32> = values.iter().flatten().map(|v| v / y_max).collect();
+                let shown = super::motion::morph(window, cx, (id.clone(), "bars"), &flat, super::motion::spec::CHART);
+                let mut at = 0;
+                values.iter().map(|series| { let part: Vec<f32> = shown[at..at + series.len()].iter().map(|v| v * y_max).collect(); at += series.len(); part }).collect()
+            }
+            _ => values,
+        };
         let height = self.height;
         let colors: Vec<Hsla> = self.series.iter().enumerate().map(|(i, s)| s.color(i, t)).collect();
         let tips: Vec<String> = (0..categories)
@@ -435,9 +452,12 @@ impl RenderOnce for LineChart {
         let limit_label = self.limit.as_ref().zip(limit_y).map(|((_, label), y)| {
             div().absolute().right(px(0.)).top(px((y - 14.).max(0.))).text_size(px(10.)).text_color(t.mu).child(label.clone())
         });
+        // The band label sits low in the chart, clear of the limit label at the top right. A band that
+        // starts in the right half gets its label to the left of it, so it never runs out of the chart.
         let band_label = self.band.as_ref().map(|(range, label)| {
-            let frac = range.start as f32 / (n.max(2) - 1) as f32;
-            div().absolute().left(relative(frac.clamp(0.0, 1.0))).top(px(14.)).text_size(px(10.5)).text_color(t.vio).whitespace_nowrap().child(label.clone())
+            let frac = (range.start as f32 / (n.max(2) - 1) as f32).clamp(0.0, 1.0);
+            let el = div().absolute().bottom(px(16.)).text_size(px(10.5)).text_color(t.vio).whitespace_nowrap().child(label.clone());
+            if frac > 0.5 { el.right(relative(1.0 - frac)).pr(px(6.)) } else { el.left(relative(frac)).pl(px(6.)) }
         });
         div()
             .flex()
@@ -499,12 +519,18 @@ pub struct HBars {
     max: Option<f32>,
     label_width: f32,
     axis: bool,
+    id: Option<ElementId>,
 }
 
 impl HBars {
     /// Bars for these rows; the longest value fills its track unless [`HBars::max`] is set.
     pub fn new(rows: Vec<HBarRow>) -> Self {
-        Self { rows, max: None, label_width: 92., axis: false }
+        Self { rows, max: None, label_width: 92., axis: false, id: None }
+    }
+    /// Gives the bars an identity so they ease to new values (300 ms).
+    pub fn id(mut self, id: impl Into<ElementId>) -> Self {
+        self.id = Some(id.into());
+        self
     }
     /// The value that fills a whole track.
     pub fn max(mut self, max: f32) -> Self {
@@ -529,16 +555,21 @@ pub fn bar_fraction(value: f32, max: f32) -> f32 {
 }
 
 impl RenderOnce for HBars {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = tokens(cx);
         let mono = mono_font(cx);
         let max = self.max.unwrap_or_else(|| self.rows.iter().map(|r| r.value).fold(0.0, f32::max));
+        let fractions: Vec<f32> = self.rows.iter().map(|r| bar_fraction(r.value, max)).collect();
+        let fractions = match &self.id {
+            Some(id) => super::motion::morph(window, cx, (id.clone(), "hbars"), &fractions, super::motion::spec::CHART),
+            None => fractions,
+        };
         let label_width = self.label_width;
         let axis = self.axis;
         let axis_max = fmt_value(max);
         let tk = *t;
         let rows = self.rows.into_iter().enumerate().map(|(i, r)| {
-            let fraction = bar_fraction(r.value, max);
+            let fraction = fractions.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0);
             let color = t.chart[r.slot];
             let tip = SharedString::from(format!("{}: {}", r.label, r.text));
             div()

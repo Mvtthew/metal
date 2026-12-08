@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { buildEnv, isBillingVariable, loadAccounts } from "../src/env";
-import { AgentInfo, Event, NoteVersion, Request, Response, Snapshot, WorkflowEdit } from "../src/protocol";
+import { AgentInfo, Event, NoteVersion, Request, Response, SessionReset, Snapshot, WorkflowEdit } from "../src/protocol";
 import { builtinRolesDir, loadRoles, parseRole } from "../src/roles";
 
 describe("buildEnv", () => {
@@ -131,14 +131,18 @@ test("every protocol fixture parses", () => {
     const parsed = schema.safeParse(value);
     if (!parsed.success) throw new Error(`${f}: ${parsed.error.message}`);
   }
-  for (const f of ["event.artifacts_updated.json", "event.message_logged_artifact.json", "request.artifact_read.json", "response.artifact_read.json", "request.memory_history.json", "response.memory_history.json"]) expect(files, f).toContain(f);
+  for (const f of ["event.artifacts_updated.json", "event.message_logged_artifact.json", "request.artifact_read.json", "response.artifact_read.json", "request.memory_history.json", "response.memory_history.json", "event.usage_updated.json", "event.lines_updated.json", "event.git_updated.json", "event.worktrees_updated.lines.json", "request.usage_report.json", "response.usage_report.json", "request.usage_export.json", "response.usage_export.json", "request.usage_prices.json", "response.usage_prices.json", "request.lines_report.json", "response.lines_report.json",
+    // batch 2 (git)
+    "request.git_branch_create.json", "request.git_branches.json", "request.git_commit.json", "request.git_diff.json", "request.git_discard.json", "request.git_fetch.json", "request.git_log.json", "request.git_log.next.json", "request.git_pr.json", "request.git_pull.json", "request.git_push.json", "request.git_refresh.json", "request.git_show.json", "request.git_stage.json", "request.git_status.json", "request.git_status.worktree.json", "request.git_switch.json", "request.git_unstage.json", "response.error.gh_missing.json", "response.error.git_branch_in_use.json", "response.error.git_discard_unlisted.json", "response.error.git_pull_diverged.json", "response.error.git_push_rejected.json", "response.error.json", "response.git_branch_create.json", "response.git_branches.json", "response.git_commit.json", "response.git_diff.binary.json", "response.git_diff.json", "response.git_diff.truncated.json", "response.git_discard.json", "response.git_fetch.json", "response.git_log.json", "response.git_log.page.json", "response.git_pr.json", "response.git_pull.json", "response.git_push.json", "response.git_show.json", "response.git_stage.json", "response.git_status.detached.json", "response.git_status.json", "response.git_status.no_repo.json", "response.git_status.worktree.json", "response.git_switch.json", "response.git_unstage.json",
+    // batch 3 (search)
+    "request.search_query.json", "response.search_query.json"]) expect(files, f).toContain(f);
   const history = JSON.parse(readFileSync(join(dir, "response.memory_history.json"), "utf8"));
   const versions = NoteVersion.array().parse(history.result.versions);
   expect(versions.length).toBeGreaterThan(0);
   const snapshot = JSON.parse(readFileSync(join(dir, "response.snapshot.json"), "utf8"));
   expect(Snapshot.parse(snapshot.result).artifacts.length).toBeGreaterThan(0);
   // The workflow fixtures are checked against the types, not just parsed: the run in the snapshot, its event and the library agree.
-  for (const f of ["event.workflows_updated.json", "event.workflow_updated.json", "request.workflow_start.json", "response.workflow_start.json", "request.workflow_stop.json", "request.workflow_gate.json", "request.workflows_refresh.json", "event.workflow_updated.sub_parent.json", "event.workflow_updated.sub_child.json"]) expect(files, f).toContain(f);
+  for (const f of ["event.workflows_updated.json", "event.workflow_updated.json", "request.workflow_start.json", "response.workflow_start.json", "request.session_new.json", "response.session_new.json", "request.workflow_stop.json", "request.workflow_gate.json", "request.workflows_refresh.json", "event.workflow_updated.sub_parent.json", "event.workflow_updated.sub_child.json"]) expect(files, f).toContain(f);
   const parsed = Snapshot.parse(snapshot.result);
   expect(parsed.workflows.map((w) => [w.name, w.error === null, w.steps.length])).toEqual([["feature-build", true, 4]]);
   expect(parsed.workflowRuns).toHaveLength(1);
@@ -154,6 +158,8 @@ test("every protocol fixture parses", () => {
   const start = Request.parse(read("request.workflow_start.json"));
   if (start.method !== "workflow.start") throw new Error("wrong request");
   expect(start.params).toEqual({ name: "feature-build", input: "Add a --verbose flag." });
+  expect(Request.parse(read("request.session_new.json"))).toMatchObject({ method: "session.new", params: {} });
+  expect(SessionReset.parse(read("response.session_new.json").result)).toEqual({ run: "run-8", agents: ["a7.4", "a7.2", "a7.1"], workflowRuns: ["w3"] });
   const gate = Request.parse(read("request.workflow_gate.json"));
   if (gate.method !== "workflow.gate") throw new Error("wrong request");
   expect(gate.params).toMatchObject({ runId: "w1", stepId: "approve", approve: false });

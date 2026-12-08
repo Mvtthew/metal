@@ -1047,6 +1047,8 @@ pub struct State {
     step: Option<(String, String)>,
     /// The library workflow whose "What should this run work on?" row is open.
     starting: Option<String>,
+    /// The library workflow the palette picked: its card is highlighted until another screen is shown.
+    selected: Option<String>,
     /// A destructive action waits for the user's answer.
     confirm: Option<Confirm>,
     /// A form to open at the next render.
@@ -1149,6 +1151,7 @@ impl State {
 
     /// Drops every error text: what they belong to is no longer in view.
     pub fn clear_errors(&mut self) {
+        self.selected = None;
         self.ed.clear_error();
         self.errors.clear();
     }
@@ -1288,6 +1291,8 @@ impl AppView {
     }
 
     pub(super) fn select_pick(&mut self, pick: Pick, window: &mut Window, cx: &mut Context<Self>) {
+        let Pick::Run(id) = &pick;
+        self.touch_run(id);
         self.wf_request_leave(workflow_editor::Leave::Pick(pick), window, cx);
     }
 
@@ -1327,14 +1332,70 @@ impl AppView {
         cx.open_url(&file_url(&absolute_path(path, &self.project, &home)));
     }
 
+    /// Puts a run in the palette's Recent.
+    fn touch_run(&mut self, id: &str) {
+        let title = self.workflows.runs().iter().find(|r| r.id == id).map(run_title).unwrap_or_else(|| id.to_string());
+        self.touch_recent(super::palette::recent::RUN, id, &title);
+    }
+
     /// Opens the Workflows screen on one step of a run (the Inbox's "Open run").
     pub(super) fn open_run(&mut self, run_id: String, step_id: String, cx: &mut Context<Self>) {
         // The guard of the screen being left runs first; nothing is picked when it refuses.
         if self.open_screen(Route::Workflows, cx) {
+            self.touch_run(&run_id);
             self.workflows.select(Pick::Run(run_id.clone()));
             self.workflows.select_step(run_id, step_id);
         }
         cx.notify();
+    }
+
+    // ---- what the palette reads and does ---------------------------------------------
+
+    pub(super) fn workflow_defs(&self) -> &[WorkflowDef] {
+        &self.workflows.workflows
+    }
+
+    /// "Run workflow <name>\u{2026}": the library with that card's "What should this run work on?" row open.
+    pub(super) fn palette_start_row(&mut self, name: String, cx: &mut Context<Self>) {
+        if !self.open_screen(Route::Workflows, cx) {
+            return;
+        }
+        self.workflows.open = None;
+        self.workflows.tab = WfTab::Library;
+        self.workflows.starting = Some(name);
+        cx.notify();
+    }
+
+    /// Opens a run's page.
+    pub(super) fn palette_open_run(&mut self, run_id: String, cx: &mut Context<Self>) {
+        if self.open_screen(Route::Workflows, cx) {
+            self.touch_run(&run_id);
+            self.workflows.select(Pick::Run(run_id));
+        }
+        cx.notify();
+    }
+
+    /// The library with the workflow found by name selected.
+    pub(super) fn palette_open_library(&mut self, name: String, cx: &mut Context<Self>) {
+        if self.open_screen(Route::Workflows, cx) {
+            self.workflows.open = None;
+            self.workflows.tab = WfTab::Library;
+            self.workflows.selected = Some(name);
+        }
+        cx.notify();
+    }
+
+    /// "Stop run\u{2026}": the run's page with the same question its Stop button asks.
+    pub(super) fn palette_stop_run(&mut self, run_id: String, cx: &mut Context<Self>) {
+        if self.open_screen(Route::Workflows, cx) {
+            self.workflows.select(Pick::Run(run_id.clone()));
+            self.set_confirm(Some(Confirm::StopRun(run_id)), cx);
+        }
+    }
+
+    /// Pause, or resume (a paused or an interrupted run), the whole run.
+    pub(super) fn palette_pause_run(&mut self, run_id: String, resume: bool, cx: &mut Context<Self>) {
+        self.pause_workflow(run_id, None, resume, cx);
     }
 
     /// Shows a screen. Leaving one clears the error texts of the workflow buttons.

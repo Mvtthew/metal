@@ -1,0 +1,1 @@
+{"id": 63, "method": "lines.report", "params": {"from": "2026-12-01", "to": "2026-12-07", "bucket": "day", "scope": "project", "groupBy": "role"}}

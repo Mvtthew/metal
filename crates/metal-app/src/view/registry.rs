@@ -318,6 +318,7 @@ impl AppView {
     // ---- rendering ----------------------------------------------------------------
 
     pub(super) fn select_server(&mut self, name: String, cx: &mut Context<Self>) {
+        self.touch_recent(super::palette::recent::SERVER, &name, &name);
         self.mcp_selected = Some(name);
         cx.notify();
     }

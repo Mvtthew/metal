@@ -5,7 +5,7 @@
 //!
 //! The pure parts come first and are unit tested.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use gpui_kit::prelude::*;
@@ -186,6 +186,8 @@ pub enum ShellCmd {
     ToggleSidebar,
     ToggleRunPanel,
     FocusMaster,
+    /// "New session": stops Master and the agents of this run (after asking) and leaves the centre empty. No key.
+    NewSession,
     PauseResume,
     Interrupt,
     Stop,
@@ -200,6 +202,12 @@ pub enum ShellCmd {
     GraphZoomOut,
     GraphZoomIn,
     GraphFit,
+    /// ⌘K: search and commands.
+    Palette,
+    /// ⌘/: the list of shortcuts.
+    Shortcuts,
+    /// ⌘F: puts the cursor in the filter box of the screen, when it has one.
+    Find,
 }
 
 /// Every key binding of the shell: keystroke and what it does.
@@ -224,6 +232,9 @@ pub fn bindings() -> Vec<(&'static str, ShellCmd)> {
         ("cmd--", ShellCmd::GraphZoomOut),
         ("cmd-=", ShellCmd::GraphZoomIn),
         ("shift-cmd-0", ShellCmd::GraphFit),
+        ("cmd-k", ShellCmd::Palette),
+        ("cmd-/", ShellCmd::Shortcuts),
+        ("cmd-f", ShellCmd::Find),
     ]);
     all
 }
@@ -309,6 +320,8 @@ pub struct PanelPrefs {
 pub struct UiPrefs {
     pub sidebar: PanelPrefs,
     pub run_panel: PanelPrefs,
+    /// What the user opened last, for the palette (newest first, at most twelve).
+    pub recent: Vec<super::palette::recent::RecentItem>,
 }
 
 impl UiPrefs {
@@ -324,6 +337,7 @@ impl UiPrefs {
         for panel in [&mut prefs.sidebar, &mut prefs.run_panel] {
             panel.width = panel.width.filter(|w| w.is_finite()).map(clamp_panel);
         }
+        prefs.recent.truncate(super::palette::recent::KEEP);
         prefs
     }
 }
@@ -410,9 +424,10 @@ pub struct RunInfo {
     pub started: Option<String>,
 }
 
-/// The newest run of the agents (the run of the last agent) and when it started.
-pub fn current_run_info(agents: &[AgentInfo]) -> Option<RunInfo> {
-    let run = agents.last()?.run.as_deref()?;
+/// The run the run panel names: the run the sidecar is in (`current`, from its usage figures, the same run those figures
+/// cover), else the newest run of the agents (the run of the last agent); and when its first agent started.
+pub fn current_run_info(agents: &[AgentInfo], current: Option<&str>) -> Option<RunInfo> {
+    let run = current.or_else(|| agents.last()?.run.as_deref())?;
     let started = agents
         .iter()
         .filter(|a| a.run.as_deref() == Some(run))
@@ -421,6 +436,21 @@ pub fn current_run_info(agents: &[AgentInfo]) -> Option<RunInfo> {
         .min_by_key(|(epoch, _)| *epoch)
         .map(|(_, t)| t.to_string());
     Some(RunInfo { label: run_label(run), started })
+}
+
+/// The Master the Master screen shows: the newest top agent, unless it is over (done, stopped or failed) and belongs to
+/// an earlier run than the one the sidecar is in (`run`, from its usage figures). That is a finished session: its
+/// conversation is under Crew > Past, and the centre starts empty again, as after "New session", after a reopen whose
+/// Master was finished, or in a new project. An open or interrupted Master is shown too: the sidecar continues its run
+/// when it opens the project, so it is of the run in `run` (a sidecar before that change left it in an earlier run).
+/// Sending to it resumes it. Without a
+/// run (an old sidecar) the newest top agent is shown as before.
+pub fn current_master<'a>(agents: &'a [AgentInfo], run: Option<&str>) -> Option<&'a AgentInfo> {
+    let last = agents.iter().rev().find(|a| a.parent_id.is_none())?;
+    match (run, last.run.as_deref()) {
+        (Some(current), Some(of)) if !last.status.is_open() && of != current => None,
+        _ => Some(last),
+    }
 }
 
 /// "3 running · 1 paused": the agents of a run by state, only the states that are present.
@@ -608,6 +638,8 @@ pub struct Shell {
     pub tray_ix: usize,
     /// The agent whose "Stop…" waits for a yes.
     pub stop_confirm: Option<String>,
+    /// "New session" waits for a yes.
+    pub new_session_confirm: bool,
     pub focus: FocusHandle,
     /// The composer takes focus when the Master screen is next drawn.
     pub focus_composer: bool,
@@ -615,10 +647,38 @@ pub struct Shell {
     pub agent_task_tab: bool,
     /// The placeholders last put in the two composers.
     pub placeholders: (String, String),
+    /// The Crew list takes the keys ↑ ↓ and Space while it has focus; this is its row cursor.
+    pub crew_focus: FocusHandle,
+    pub crew_cursor: Option<String>,
+    /// The scroll of the Crew list, so the arrow keys can bring the cursor row into view.
+    pub crew_scroll: ScrollHandle,
+    /// The Crew list has the focus (set while the window is drawn).
+    pub crew_active: bool,
+    /// The list of shortcuts (⌘/) is open.
+    pub shortcuts_open: bool,
+    /// The screen last drawn, how often it changed, and where the switch animation is.
+    pub area_route: Route,
+    pub area_gen: usize,
+    pub area_phase: crate::ui::motion::Phase,
+    /// Waiting items: the count last drawn (the sidebar count pops when it grows), the entering phase
+    /// of each card by id, the items of the last frame and the ones that were just resolved.
+    pub needs_seen: Option<usize>,
+    pub needs_gen: usize,
+    pub pop: crate::ui::motion::Phase,
+    pub card_phases: HashMap<String, crate::ui::motion::Phase>,
+    pub needs_prev: Vec<super::needs::NeedItem>,
+    pub leaving: Vec<super::needs::Leaving>,
+    /// The height each card had when it was last drawn, by place and id (a leaving card collapses from it).
+    pub heights: std::rc::Rc<std::cell::RefCell<HashMap<String, f32>>>,
+    /// The entering phase of each agent: as a Crew row and as a node of the graph.
+    pub agent_phases: HashMap<String, crate::ui::motion::Phase>,
+    pub node_phases: HashMap<String, crate::ui::motion::Phase>,
+    /// The zoom of the graph as drawn this frame (it eases to the zoom the buttons set).
+    pub graph_z: f32,
 }
 
 impl Shell {
-    pub fn new(project: &str, focus: FocusHandle) -> Self {
+    pub fn new(project: &str, focus: FocusHandle, crew_focus: FocusHandle) -> Self {
         Self {
             prefs: load_prefs(project),
             run_tab: RunTab::Run,
@@ -631,10 +691,29 @@ impl Shell {
             notes_tab: Tab::Shared,
             tray_ix: 0,
             stop_confirm: None,
+            new_session_confirm: false,
+            crew_focus,
             focus,
             focus_composer: false,
             agent_task_tab: false,
             placeholders: (String::new(), String::new()),
+            crew_cursor: None,
+            crew_scroll: ScrollHandle::new(),
+            crew_active: false,
+            shortcuts_open: false,
+            area_route: Route::Master,
+            area_gen: 0,
+            area_phase: crate::ui::motion::Phase::DONE,
+            needs_seen: None,
+            needs_gen: 0,
+            pop: crate::ui::motion::Phase::DONE,
+            card_phases: HashMap::new(),
+            needs_prev: Vec::new(),
+            leaving: Vec::new(),
+            heights: Default::default(),
+            agent_phases: HashMap::new(),
+            node_phases: HashMap::new(),
+            graph_z: 1.,
         }
     }
 
@@ -717,7 +796,7 @@ impl AppView {
             Nav::Forward if from != target => self.shell.history.went_forward(from),
             _ => {}
         }
-        cx.notify();
+        self.screen_opened(target, cx);
         target == route
     }
 
@@ -726,6 +805,8 @@ impl AppView {
         if !self.open_screen(Route::Master, cx) {
             return;
         }
+        let name = self.agents.iter().find(|a| a.id == agent_id).map(|a| a.name.clone()).unwrap_or_else(|| agent_id.clone());
+        self.touch_recent(super::palette::recent::AGENT, &agent_id, &name);
         self.select_agent(agent_id);
         self.shell.run_tab = RunTab::Agent;
         self.show_run_panel(cx);
@@ -790,8 +871,19 @@ impl AppView {
 
     /// Runs a command of a key or a menu item.
     pub(super) fn run_command(&mut self, cmd: ShellCmd, window: &mut Window, cx: &mut Context<Self>) {
+        // While the palette is open it owns the keys: the global bindings (⌘↵, ⌘⌫ ...) would otherwise
+        // reach the screen underneath, or hide the key from the palette's text box.
+        if self.palette_open() && self.palette_command(cmd, window, cx) {
+            return;
+        }
         let waiting = super::needs::waiting_total(&self.needs());
         match cmd {
+            ShellCmd::Palette => self.open_palette(window, cx),
+            ShellCmd::Shortcuts => {
+                self.shell.shortcuts_open = !self.shell.shortcuts_open;
+                cx.notify();
+            }
+            ShellCmd::Find => self.find_in_view(window, cx),
             ShellCmd::Go(Route::Graph) => {
                 // The same shortcut again returns to Master.
                 let route = if self.route == Route::Graph { Route::Master } else { Route::Graph };
@@ -823,6 +915,7 @@ impl AppView {
             ShellCmd::ToggleSidebar => self.toggle_sidebar(cx),
             ShellCmd::ToggleRunPanel => self.toggle_run_panel(cx),
             ShellCmd::FocusMaster => self.focus_master_composer(cx),
+            ShellCmd::NewSession => self.new_session(cx),
             ShellCmd::PauseResume => {
                 if let Some(agent) = self.command_agent() {
                     self.pause_or_resume(&agent, cx);
@@ -840,6 +933,8 @@ impl AppView {
                     cx.notify();
                 }
             }
+            ShellCmd::AllowOnce if self.route == Route::Code => self.commit_from_key(window, cx),
+            ShellCmd::AllowOnce if self.send_from_key(window, cx) => {}
             ShellCmd::AllowOnce | ShellCmd::AlwaysAllow | ShellCmd::Deny => self.answer_first_approval(cmd, cx),
             ShellCmd::Save => match self.route {
                 Route::Tasks => self.save_task_command(cx),
@@ -875,7 +970,7 @@ impl AppView {
     }
 
     /// True while the graph is on screen: full width, or in the run panel.
-    fn graph_shown(&self) -> bool {
+    pub(super) fn graph_shown(&self) -> bool {
         self.route == Route::Graph
             || (self.route == Route::Master && self.shell.run_tab == RunTab::Graph && (self.shell.run_panel_visible(Route::Master) || self.shell.sheet_visible(Route::Master)))
     }
@@ -914,7 +1009,7 @@ impl AppView {
 
     /// The agent a command of the Agent menu is about: the one open in the Agent tab on the Master
     /// screen, otherwise Master.
-    fn command_agent(&self) -> Option<AgentInfo> {
+    pub(super) fn command_agent(&self) -> Option<AgentInfo> {
         let on_agent_tab = self.route == Route::Master && self.shell.run_tab == RunTab::Agent;
         let agent = if on_agent_tab { self.selected_agent() } else { None };
         agent.or_else(|| self.master()).cloned()
@@ -930,6 +1025,26 @@ impl AppView {
     }
 
     /// ⌘↵, ⌥⌘↵ and ⌘⌫ on the oldest waiting approval, while the cards are on screen.
+    /// ⌘↵ with the cursor in a message box: sends it. The shell binds ⌘↵ for approvals and a global
+    /// binding beats the text box's own, so the box never sees the key (see `commit_from_key`).
+    /// Returns whether a box took the key; if none did, the key allows the first approval.
+    fn send_from_key(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let question = self.question_inputs.iter().find(|(_, input)| input.focus_handle(cx).is_focused(window)).map(|(id, _)| id.clone());
+        if let Some(id) = question {
+            self.answer_question(id, window, cx);
+            return true;
+        }
+        if self.master_input.focus_handle(cx).is_focused(window) {
+            self.send_to_master(window, cx);
+            return true;
+        }
+        if self.agent_input.focus_handle(cx).is_focused(window) {
+            self.send_to_selected(window, cx);
+            return true;
+        }
+        false
+    }
+
     fn answer_first_approval(&mut self, cmd: ShellCmd, cx: &mut Context<Self>) {
         if !matches!(self.route, Route::Master | Route::NeedsYou) {
             return;
@@ -1026,6 +1141,9 @@ mod tests {
             ("cmd-n", ShellCmd::New),
             ("cmd-e", ShellCmd::EditNote),
             ("cmd-r", ShellCmd::Reload),
+            ("cmd-k", ShellCmd::Palette),
+            ("cmd-/", ShellCmd::Shortcuts),
+            ("cmd-f", ShellCmd::Find),
         ] {
             assert!(all.contains(&(keys, cmd)), "{keys}");
         }
@@ -1088,10 +1206,21 @@ mod tests {
         let prefs = UiPrefs {
             sidebar: PanelPrefs { width: Some(280.), collapsed: true },
             run_panel: PanelPrefs { width: None, collapsed: false },
+            recent: vec![
+                crate::view::palette::recent::RecentItem { kind: "agent".into(), key: "a7.6".into(), title: "Developer #2".into(), at: 1_796_677_000 },
+                crate::view::palette::recent::RecentItem { kind: "note".into(), key: "shared:notes/x.md".into(), title: "notes/x.md".into(), at: 1_796_676_000 },
+            ],
         };
         let text = prefs.to_toml();
         assert!(text.contains("[sidebar]") && text.contains("[run_panel]"), "{text}");
         assert_eq!(UiPrefs::from_toml(&text), prefs);
+        // The panels are still read when the list of recent items is empty, and an old file has none.
+        let plain = UiPrefs { recent: Vec::new(), ..prefs.clone() };
+        assert_eq!(UiPrefs::from_toml(&plain.to_toml()), plain);
+        assert_eq!(UiPrefs::from_toml("[sidebar]\nwidth = 300.0\n").recent, Vec::new());
+        // More than twelve are cut to the newest twelve.
+        let many = UiPrefs { recent: (0..20).map(|n| crate::view::palette::recent::RecentItem { kind: "run".into(), key: format!("w{n}"), title: String::new(), at: n }).collect(), ..UiPrefs::default() };
+        assert_eq!(UiPrefs::from_toml(&many.to_toml()).recent.len(), 12);
         assert_eq!(UiPrefs::from_toml(&UiPrefs::default().to_toml()), UiPrefs::default());
     }
 
@@ -1112,7 +1241,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let project = dir.to_string_lossy().into_owned();
         assert_eq!(load_prefs(&project), UiPrefs::default());
-        let prefs = UiPrefs { sidebar: PanelPrefs { width: Some(300.), collapsed: false }, run_panel: PanelPrefs { width: Some(410.), collapsed: true } };
+        let prefs = UiPrefs { sidebar: PanelPrefs { width: Some(300.), collapsed: false }, run_panel: PanelPrefs { width: Some(410.), collapsed: true }, recent: Vec::new() };
         save_prefs(&project, &prefs).unwrap();
         assert!(dir.join(".metal/ui.toml").is_file());
         assert_eq!(load_prefs(&project), prefs);
@@ -1139,6 +1268,28 @@ mod tests {
     }
 
     #[test]
+    fn the_master_in_view_is_the_newest_unless_it_is_over_and_of_an_earlier_run() {
+        let top = |id: &str, status: AgentStatus, run: &str| {
+            let mut a = agent(id, None, status);
+            a.run = Some(run.into());
+            a
+        };
+        let live = [top("a1", AgentStatus::Stopped, "run-6"), top("a2", AgentStatus::Idle, "run-7")];
+        assert_eq!(current_master(&live, Some("run-7")).map(|a| a.id.as_str()), Some("a2"));
+        // After a New session the sidecar is in run-8: a Master that is over belongs to the past, the centre starts empty.
+        let over = [top("a1", AgentStatus::Done, "run-6"), top("a2", AgentStatus::Stopped, "run-7")];
+        assert!(current_master(&over, Some("run-8")).is_none());
+        // A Master that is over but of this run stays in view, as it always did.
+        assert_eq!(current_master(&over, Some("run-7")).map(|a| a.id.as_str()), Some("a2"));
+        // An interrupted Master of an earlier run is the one the next message resumes: it stays in view.
+        let quit = [top("a1", AgentStatus::Interrupted, "run-7")];
+        assert_eq!(current_master(&quit, Some("run-8")).map(|a| a.id.as_str()), Some("a1"));
+        // Its children are no Master; without a run (an older sidecar) nothing changes.
+        assert_eq!(current_master(&over, None).map(|a| a.id.as_str()), Some("a2"));
+        assert!(current_master(&[], Some("run-8")).is_none());
+    }
+
+    #[test]
     fn the_run_is_named_and_dated_from_its_agents() {
         assert_eq!(run_label("run-7"), "Run #7");
         assert_eq!(run_label("run-12"), "Run #12");
@@ -1146,7 +1297,7 @@ mod tests {
         assert_eq!(window_label("session"), "5-hour");
         assert_eq!(window_label("weekly_all"), "Week");
         assert_eq!(window_label("weekly_opus"), "weekly opus");
-        assert_eq!(current_run_info(&[]), None);
+        assert_eq!(current_run_info(&[], None), None);
         let mut a = agent("a1", None, AgentStatus::Done);
         a.run = Some("run-6".into());
         a.created_at = Some("2026-12-06T10:00:00.000+01:00".into());
@@ -1156,9 +1307,14 @@ mod tests {
         let mut c = agent("a3", Some("a2"), AgentStatus::Running);
         c.run = Some("run-7".into());
         c.created_at = Some("2026-12-07T09:50:00.000+01:00".into());
-        let info = current_run_info(&[a, b, c]).unwrap();
+        let info = current_run_info(&[a.clone(), b.clone(), c.clone()], None).unwrap();
         assert_eq!(info.label, "Run #7");
         assert_eq!(info.started.as_deref(), Some("2026-12-07T09:50:00.000+01:00"));
+        // The label follows the run the figures are of: the sidecar's run, not the run of the last agent.
+        let of_six = current_run_info(&[a.clone(), b.clone(), c.clone()], Some("run-6")).unwrap();
+        assert_eq!((of_six.label.as_str(), of_six.started.as_deref()), ("Run #6", Some("2026-12-06T10:00:00.000+01:00")));
+        let none_yet = current_run_info(&[a, b, c], Some("run-8")).unwrap();
+        assert_eq!((none_yet.label.as_str(), none_yet.started), ("Run #8", None));
     }
 
     #[test]

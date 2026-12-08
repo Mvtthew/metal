@@ -434,6 +434,12 @@ export const Worktree = z.object({
   /** Commits on the branch that are not in the base. */
   ahead: z.number().int(),
   dirty: z.boolean(),
+  /** Net change of the branch against where it left its base, committed and uncommitted (see LinesFigure). Always sent; optional when parsing (default 0). */
+  files: z.number().int().optional(),
+  added: z.number().int().optional(),
+  removed: z.number().int().optional(),
+  /** The commits that are not in the base, newest first, at most 10 (`ahead` counts all). Always sent; optional when parsing (default empty). */
+  unmergedCommits: z.array(z.object({ hash: z.string(), short: z.string(), subject: z.string() })).optional(),
 });
 export type Worktree = z.infer<typeof Worktree>;
 
@@ -595,6 +601,324 @@ export const WorkflowRun = z.object({
 });
 export type WorkflowRun = z.infer<typeof WorkflowRun>;
 
+// ---- usage, lines and git summary (round 3, batch 1) -------------------------------
+
+/** Tokens and an estimate of their cost at per-token API prices. `costUsd` is null when nothing of it is priced. */
+export const UsageTotals = z.object({
+  input: z.number().int(),
+  output: z.number().int(),
+  cacheRead: z.number().int(),
+  cacheWrite: z.number().int(),
+  costUsd: z.number().nullable(),
+  /** Tokens (all four kinds) of models that have no price. `costUsd` is a lower bound when this is above 0. */
+  unpricedTokens: z.number().int(),
+  turns: z.number().int(),
+});
+export type UsageTotals = z.infer<typeof UsageTotals>;
+
+export const LimitShare = z.object({ account: z.string(), window: z.enum(["session", "weekly_all"]), percent: z.number() });
+export type LimitShare = z.infer<typeof LimitShare>;
+
+export const LinesSource = z.enum(["git", "edits", "mixed"]);
+export type LinesSource = z.infer<typeof LinesSource>;
+
+export const LinesFigure = z.object({ added: z.number().int(), removed: z.number().int(), files: z.number().int(), commits: z.number().int(), source: LinesSource });
+export type LinesFigure = z.infer<typeof LinesFigure>;
+
+const Keyed = z.object({ key: z.string(), totals: UsageTotals });
+
+export const UsageLive = z.object({
+  asOf: z.string(),
+  run: z.object({ id: z.string(), number: z.number().int(), startedAt: z.string().nullable(), totals: UsageTotals }),
+  agents: z.array(z.object({ agentId: z.string(), totals: UsageTotals, live: z.boolean(), limitShare: LimitShare.nullable() })),
+  byRole: z.array(Keyed),
+  byModel: z.array(Keyed),
+  byAccount: z.array(Keyed),
+  workflows: z.array(z.object({ runId: z.string(), totals: UsageTotals, lines: LinesFigure.nullable() })),
+  perMinute: z.array(z.object({ minute: z.string(), tokens: z.number().int() })),
+});
+export type UsageLive = z.infer<typeof UsageLive>;
+
+export const UsageBucket = z.enum(["day", "week", "month"]);
+export const UsageScope = z.enum(["project", "all"]);
+export const LimitKind = z.enum(["session", "weekly_all"]);
+const DateString = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
+
+export const UsageReportParams = z.object({
+  from: DateString,
+  to: DateString,
+  bucket: UsageBucket,
+  scope: UsageScope,
+  account: z.string().nullable(),
+  stack: z.enum(["account", "role", "model"]),
+  breakdown: z.enum(["role", "account", "model", "workflow", "project"]),
+  limitKind: LimitKind,
+  limitHours: z.number().int(),
+});
+export type UsageReportParams = z.infer<typeof UsageReportParams>;
+
+export const UsageReport = z.object({
+  from: z.string(),
+  to: z.string(),
+  bucket: UsageBucket,
+  scope: UsageScope,
+  account: z.string().nullable(),
+  totals: UsageTotals,
+  series: z.array(UsageTotals.extend({ start: z.string(), key: z.string() })),
+  limitSeries: z.array(
+    z.object({ account: z.string(), window: z.string(), pauseAtPercent: z.number(), points: z.array(z.object({ time: z.string(), percent: z.number() })) }),
+  ),
+  breakdown: z.array(z.object({ key: z.string(), label: z.string(), totals: UsageTotals })),
+  largestRuns: z.array(
+    z.object({
+      project: z.string(),
+      projectName: z.string(),
+      runId: z.string(),
+      number: z.number().int(),
+      title: z.string().nullable(),
+      startedAt: z.string().nullable(),
+      live: z.boolean(),
+      totals: UsageTotals,
+    }),
+  ),
+  largestAgents: z.array(
+    z.object({ project: z.string(), projectName: z.string(), runId: z.string(), agentId: z.string(), name: z.string(), role: z.string(), totals: UsageTotals }),
+  ),
+  pauses: z.array(z.object({ account: z.string(), window: z.string(), startedAt: z.string(), endedAt: z.string().nullable(), reason: z.string() })),
+  pauseCount: z.number().int(),
+  projects: z.array(z.object({ path: z.string(), name: z.string() })),
+  accounts: z.array(z.string()),
+});
+export type UsageReport = z.infer<typeof UsageReport>;
+
+export const UsageExportParams = z.object({
+  from: DateString,
+  to: DateString,
+  scope: UsageScope,
+  account: z.string().nullable(),
+  granularity: z.enum(["day", "turn"]),
+  path: z.string(),
+  overwrite: z.boolean(),
+});
+export type UsageExportParams = z.infer<typeof UsageExportParams>;
+
+export const UsagePrices = z.object({
+  files: z.array(z.object({ layer: z.enum(["builtin", "global", "project"]), path: z.string(), exists: z.boolean() })),
+  models: z.array(
+    z.object({ model: z.string(), input: z.number(), output: z.number(), cacheRead: z.number(), cacheWrite5m: z.number(), cacheWrite1h: z.number(), layer: z.string(), tokensSeen: z.number().int() }),
+  ),
+  aliases: z.array(z.object({ alias: z.string(), model: z.string() })),
+  webSearchPer1k: z.number(),
+  unpriced: z.array(z.object({ model: z.string(), tokens: z.number().int(), sdkCostUsd: z.number().nullable() })),
+});
+export type UsagePrices = z.infer<typeof UsagePrices>;
+
+export const LinesLive = z.object({
+  asOf: z.string(),
+  run: z.object({ added: z.number().int(), removed: z.number().int(), files: z.number().int(), commits: z.number().int(), branches: z.number().int(), source: LinesSource }),
+  agents: z.array(z.object({ agentId: z.string(), branch: z.string().nullable(), figure: LinesFigure })),
+  branches: z.array(z.object({ branch: z.string(), agentId: z.string().nullable(), agentName: z.string(), base: z.string(), figure: LinesFigure })),
+  projectFolder: z.object({ branch: z.string().nullable(), figure: LinesFigure }),
+});
+export type LinesLive = z.infer<typeof LinesLive>;
+
+export const LinesReportParams = z.object({ from: DateString, to: DateString, bucket: UsageBucket, scope: UsageScope, groupBy: z.enum(["role", "agent", "project"]) });
+export type LinesReportParams = z.infer<typeof LinesReportParams>;
+
+export const LinesReport = z.object({
+  from: z.string(),
+  to: z.string(),
+  bucket: UsageBucket,
+  scope: UsageScope,
+  totals: z.object({ added: z.number().int(), removed: z.number().int(), commits: z.number().int() }),
+  buckets: z.array(z.object({ start: z.string(), added: z.number().int(), removed: z.number().int(), commits: z.number().int() })),
+  groups: z.array(z.object({ key: z.string(), label: z.string(), added: z.number().int(), removed: z.number().int(), commits: z.number().int() })),
+  runs: z.array(
+    z.object({
+      project: z.string(),
+      projectName: z.string(),
+      runId: z.string(),
+      number: z.number().int(),
+      title: z.string().nullable(),
+      startedAt: z.string().nullable(),
+      commits: z.number().int(),
+      added: z.number().int(),
+      removed: z.number().int(),
+      merged: z.number().int().nullable(),
+    }),
+  ),
+  projects: z.array(z.object({ path: z.string(), name: z.string() })),
+});
+export type LinesReport = z.infer<typeof LinesReport>;
+
+/** The project folder's git state. `repo` false: `reason` is the sentence for the empty state. */
+export const GitSummary = z.object({
+  repo: z.boolean(),
+  reason: z.string().nullable(),
+  /** Null when detached or without a repository. */
+  branch: z.string().nullable(),
+  detached: z.boolean(),
+  /** Short hash; null in an empty repository. */
+  head: z.string().nullable(),
+  upstream: z.string().nullable(),
+  ahead: z.number().int(),
+  behind: z.number().int(),
+  remote: z.string().nullable(),
+  /** Changed tracked files in the project folder. */
+  dirty: z.number().int(),
+  staged: z.number().int(),
+  operation: z.enum(["merge", "rebase", "cherry-pick", "revert"]).nullable(),
+  /** Local time of the last fetch (FETCH_HEAD). */
+  fetchedAt: z.string().nullable(),
+  ghInstalled: z.boolean(),
+});
+export type GitSummary = z.infer<typeof GitSummary>;
+
+// ---- git: status, diff, stage, commit, discard, log, branches, remote (round 3, batch 2) -------
+
+export const GitOperation = z.enum(["merge", "rebase", "cherry-pick", "revert"]);
+
+/** One changed file. `index` and `worktree` are porcelain letters (M A D R C T U), "" for none; "?" only in `worktree`, with `index` "". */
+export const GitFile = z.object({
+  path: z.string(),
+  oldPath: z.string().nullable(),
+  index: z.string(),
+  worktree: z.string(),
+  added: z.number().int(),
+  removed: z.number().int(),
+  binary: z.boolean(),
+  /** Names of shared-checkout agents whose counted edits touched the file this run (project folder only). */
+  agents: z.array(z.string()),
+});
+export type GitFile = z.infer<typeof GitFile>;
+
+export const GitStatus = z.object({
+  /** The target of the request: null is the project folder, else the worktree branch. */
+  branch: z.string().nullable(),
+  repo: z.boolean(),
+  reason: z.string().nullable(),
+  /** The branch checked out there; null when detached. */
+  current: z.string().nullable(),
+  detached: z.boolean(),
+  head: z.string().nullable(),
+  upstream: z.string().nullable(),
+  ahead: z.number().int(),
+  behind: z.number().int(),
+  /** Worktrees only. */
+  base: z.string().nullable(),
+  aheadOfBase: z.number().int(),
+  operation: GitOperation.nullable(),
+  /** Sorted by path, at most 2000. */
+  files: z.array(GitFile),
+  totalFiles: z.number().int(),
+  truncated: z.boolean(),
+  /** Open agents whose folder is this target. */
+  workingAgents: z.array(z.object({ agentId: z.string(), name: z.string() })),
+  canWrite: z.boolean(),
+  writeBlockedReason: z.string().nullable(),
+});
+export type GitStatus = z.infer<typeof GitStatus>;
+
+export const GitHunkLine = z.object({
+  kind: z.enum(["context", "add", "del", "noeol"]),
+  old: z.number().int().nullable(),
+  new: z.number().int().nullable(),
+  text: z.string(),
+});
+export const GitHunk = z.object({
+  index: z.number().int(),
+  header: z.string(),
+  oldStart: z.number().int(),
+  oldLines: z.number().int(),
+  newStart: z.number().int(),
+  newLines: z.number().int(),
+  section: z.string(),
+  lines: z.array(GitHunkLine),
+});
+export type GitHunk = z.infer<typeof GitHunk>;
+
+export const GitDiffSide = z.enum(["unstaged", "staged", "commit"]);
+export const GitDiff = z.object({
+  branch: z.string().nullable(),
+  path: z.string(),
+  oldPath: z.string().nullable(),
+  side: GitDiffSide,
+  commit: z.string().nullable(),
+  binary: z.boolean(),
+  added: z.number().int(),
+  removed: z.number().int(),
+  truncated: z.boolean(),
+  tooLarge: z.boolean(),
+  /** 12 hex characters of the sha1 of the raw diff text: the `diffHash` of hunk requests. */
+  hash: z.string(),
+  notice: z.string().nullable(),
+  hunks: z.array(GitHunk),
+});
+export type GitDiff = z.infer<typeof GitDiff>;
+
+/** What a stage, unstage or discard acts on. `hunk` null is the whole file; `diffHash` is required when `hunk` is set. */
+export const GitItem = z.object({ path: z.string(), hunk: z.number().int().nullable(), diffHash: z.string().nullable() });
+export type GitItem = z.infer<typeof GitItem>;
+
+export const GitCommit = z.object({
+  hash: z.string(),
+  short: z.string(),
+  subject: z.string(),
+  author: z.string(),
+  authorKind: z.enum(["agent", "user"]),
+  agentId: z.string().nullable(),
+  agentName: z.string().nullable(),
+  runId: z.string().nullable(),
+  time: z.string(),
+  added: z.number().int(),
+  removed: z.number().int(),
+  files: z.number().int(),
+  merge: z.boolean(),
+});
+export type GitCommit = z.infer<typeof GitCommit>;
+
+export const GitBranch = z.object({
+  name: z.string(),
+  current: z.boolean(),
+  upstream: z.string().nullable(),
+  ahead: z.number().int(),
+  behind: z.number().int(),
+  /** Agent branches only. */
+  aheadOfBase: z.number().int().nullable(),
+  base: z.string().nullable(),
+  agentId: z.string().nullable(),
+  agentName: z.string().nullable(),
+  worktreePath: z.string().nullable(),
+  inUse: z.boolean(),
+  lastCommit: z.object({ short: z.string(), subject: z.string(), time: z.string() }),
+  lines: z.object({ added: z.number().int(), removed: z.number().int() }).nullable(),
+});
+export type GitBranch = z.infer<typeof GitBranch>;
+
+export const GitShow = z.object({ commit: GitCommit, body: z.string(), files: z.array(GitFile), truncated: z.boolean() });
+export type GitShow = z.infer<typeof GitShow>;
+export const GitCommitResult = z.object({ commit: GitCommit, status: GitStatus });
+export type GitCommitResult = z.infer<typeof GitCommitResult>;
+/** `lost` lists what was thrown away (an untracked file's `added` is its line count, `removed` 0); `failed` what could not be. */
+export const GitDiscardResult = z.object({
+  discarded: z.number().int(),
+  failed: z.array(z.object({ path: z.string(), error: z.string() })),
+  lost: z.array(z.object({ path: z.string(), added: z.number().int(), removed: z.number().int() })),
+  status: GitStatus,
+});
+export type GitDiscardResult = z.infer<typeof GitDiscardResult>;
+export const GitLog = z.object({ ref: z.string(), head: z.string(), base: z.string().nullable(), commits: z.array(GitCommit), nextCursor: z.string().nullable() });
+export type GitLog = z.infer<typeof GitLog>;
+export const GitBranches = z.object({ current: z.string().nullable(), detached: z.boolean(), remotes: z.array(z.string()), branches: z.array(GitBranch), truncated: z.boolean() });
+export type GitBranches = z.infer<typeof GitBranches>;
+export const GitSummaryResult = z.object({ summary: GitSummary });
+export const GitPullResult = z.object({ outcome: z.enum(["up_to_date", "fast_forward"]), commits: z.number().int(), summary: GitSummary });
+export type GitPullResult = z.infer<typeof GitPullResult>;
+export const GitPushResult = z.object({ pushed: z.number().int(), upstream: z.string(), setUpstream: z.boolean(), summary: GitSummary });
+export type GitPushResult = z.infer<typeof GitPushResult>;
+export const GitPrResult = z.object({ url: z.string(), existed: z.boolean(), pushed: z.boolean() });
+export type GitPrResult = z.infer<typeof GitPrResult>;
+
 export const Snapshot = z.object({
   project: z.string().nullable(),
   defaultAccount: z.string().nullable(),
@@ -623,12 +947,69 @@ export const Snapshot = z.object({
   workflowRuns: z.array(WorkflowRun),
   /** Asks the router refused because they would wait in a cycle, since this sidecar started. */
   waitCyclesRefused: z.number().int(),
+  /** Always sent once a project is open; optional when parsing. */
+  usage: UsageLive.optional(),
+  lines: LinesLive.optional(),
+  git: GitSummary.optional(),
 });
 export type Snapshot = z.infer<typeof Snapshot>;
 
+// ---- search (round 3, batch 3) -------------------------------------------------
+
+export const SearchKind = z.enum(["activity", "message", "note", "artifact"]);
+export type SearchKind = z.infer<typeof SearchKind>;
+
+export const SearchParams = z.object({
+  query: z.string(),
+  kinds: z.array(SearchKind),
+  /** Total hits, at most 50 (more is cut to 50); each kind gets at most ceil(limit / kinds). */
+  limit: z.number().int(),
+  /** Chosen by the app and echoed back; a newer id stops an older scan. */
+  searchId: z.number().int(),
+});
+export type SearchParams = z.infer<typeof SearchParams>;
+
+export const SearchHit = z.object({
+  kind: SearchKind,
+  /** Activity: the agent whose transcript it is; message: the sender; note and artifact: the last writer when in this run. */
+  agentId: z.string().nullable(),
+  /** Also set for a writer from an earlier run and for "You". */
+  agentName: z.string().nullable(),
+  /** Activity: AgentEvent.seq; message: Message.seq (as the app sees it; null for a message the app does not hold). */
+  seq: z.number().int().nullable(),
+  /** Local time of the line, or of the file's last change. */
+  time: z.string().nullable(),
+  title: z.string(),
+  /** At most 160 characters around the first match, "…" at a cut end. */
+  snippet: z.string(),
+  /** Occurrences in the item: 1 for a line, the body count for a note or artifact. */
+  count: z.number().int(),
+  scope: z.enum(["shared", "role"]).nullable(),
+  role: z.string().nullable(),
+  /** Notes: Note.path; artifacts: Artifact.name. */
+  path: z.string().nullable(),
+});
+export type SearchHit = z.infer<typeof SearchHit>;
+
+export const SearchResult = z.object({
+  query: z.string(),
+  searchId: z.number().int(),
+  tookMs: z.number().int(),
+  /** The 250 ms budget or a newer search stopped the scan. */
+  partial: z.boolean(),
+  /** More hits existed than `limit` allows. */
+  truncated: z.boolean(),
+  hits: z.array(SearchHit),
+});
+export type SearchResult = z.infer<typeof SearchResult>;
+
+/** The answer to `session.new`: the run that is current now, the agents it stopped (children first) and the workflow runs that stopped with them. */
+export const SessionReset = z.object({ run: z.string(), agents: z.array(z.string()), workflowRuns: z.array(z.string()) });
+export type SessionReset = z.infer<typeof SessionReset>;
+
 // ---- requests ---------------------------------------------------------------
 
-const req = <M extends string, P extends z.ZodType>(method: M, params: P) =>
+const req =<M extends string, P extends z.ZodType>(method: M, params: P) =>
   z.object({ id: z.number().int(), method: z.literal(method), params });
 
 export const Request = z.discriminatedUnion("method", [
@@ -636,6 +1017,15 @@ export const Request = z.discriminatedUnion("method", [
   req("project.open", z.object({ path: z.string() })),
   req("snapshot", z.object({})),
   req("master.send", z.object({ text: z.string().min(1) })),
+  /**
+   * "New session". Stops Master (open or interrupted) and every agent of the current run that is open, children before parents,
+   * with what waits on them: approvals are cancelled, questions end, held spawns are dropped and the workflow runs they started
+   * are stopped (which closes their gates). Then, when the run has any agent, a new run starts: its usage and lines figures
+   * start at zero (a `usage.updated` and a `lines.updated` go out at once) and the next `master.send` creates a new Master in it.
+   * Tasks, notes, artifacts, worktrees and git state are not touched. Nothing open is not an error. Result: `SessionReset`.
+   * Errors only while Master is still being created.
+   */
+  req("session.new", z.object({})),
   req("agent.send", z.object({ agentId: z.string(), text: z.string().min(1) })),
   req("agent.events", z.object({ agentId: z.string() })),
   req("agent.interrupt", z.object({ agentId: z.string() })),
@@ -766,6 +1156,48 @@ export const Request = z.discriminatedUnion("method", [
   req("workflow.delete", z.object({ name: z.string(), scope: WorkflowSource })),
   /** Reads the three role folders again and sends `roles.updated`. Result: `{}`. */
   req("roles.reload", z.object({})),
+  /** Usage over a range, bucketed, with the largest runs and agents, limit use and pauses. Result: UsageReport. */
+  req("usage.report", UsageReportParams),
+  /** Writes the range as CSV to `path` (absolute, ends in .csv, folder exists; refused when the file exists unless `overwrite`). Result: `{ path, rows, bytes }`. */
+  req("usage.export", UsageExportParams),
+  /** The effective price table, its files, and the models seen without a price. Result: UsagePrices. */
+  req("usage.prices", z.object({})),
+  /** Lines added and removed over a range. Result: LinesReport. */
+  req("lines.report", LinesReportParams),
+  /** The changed files of the project folder (`branch` null) or of a worktree. No repository is a result with `repo` false. Result: GitStatus. */
+  req("git.status", z.object({ branch: z.string().nullable() })),
+  /** One file's diff on one side (`commit` is the hash for side `commit`, else null). `context` is 3 by default and at most 20. Result: GitDiff. */
+  req("git.diff", z.object({ branch: z.string().nullable(), path: z.string(), side: GitDiffSide, commit: z.string().nullable(), context: z.number().int() })),
+  /** One commit with its files. Result: GitShow. */
+  req("git.show", z.object({ branch: z.string().nullable(), hash: z.string() })),
+  /** Stages whole files or hunks, in order; the first failure stops. Refused in a worktree an agent works in. Result: GitStatus. */
+  req("git.stage", z.object({ branch: z.string().nullable(), items: z.array(GitItem) })),
+  /** Unstages whole files or hunks, in order. Refused in a worktree an agent works in. Result: GitStatus. */
+  req("git.unstage", z.object({ branch: z.string().nullable(), items: z.array(GitItem) })),
+  /** Commits what is staged with `message`. Hooks run; nothing is amended. Refused in a worktree an agent works in. Result: GitCommitResult. */
+  req("git.commit", z.object({ branch: z.string().nullable(), message: z.string() })),
+  /** Throws away the changes of the named paths or hunks (untracked files are deleted for good). Every path must be in a fresh status or nothing is discarded. Result: GitDiscardResult. */
+  req("git.discard", z.object({ branch: z.string().nullable(), items: z.array(GitItem) })),
+  /** The commits of `ref`, newest first, optionally only those not in `base`; `cursor` null for the first page. Result: GitLog. */
+  req("git.log", z.object({ ref: z.string(), base: z.string().nullable(), limit: z.number().int(), cursor: z.string().nullable() })),
+  /** The local branches (at most 100). Result: GitBranches. */
+  req("git.branches", z.object({})),
+  /** Switches the project folder to an existing branch (`git switch`, never forced). Result: `{ summary }`. */
+  req("git.switch", z.object({ name: z.string() })),
+  /** Creates a branch (not under `metal/`) from `from` (null: HEAD) and switches to it. Result: `{ summary }`. */
+  req("git.branch.create", z.object({ name: z.string(), from: z.string().nullable() })),
+  /** `git fetch --prune` of the branch's remote. Result: `{ summary }`. */
+  req("git.fetch", z.object({})),
+  /** Fetches and fast-forwards the current branch; never a merge commit or a rebase. Result: GitPullResult. */
+  req("git.pull", z.object({})),
+  /** Pushes `branch` (null: the project folder's branch) without force, setting the upstream when there is none and one remote. Result: GitPushResult. */
+  req("git.push", z.object({ branch: z.string().nullable() })),
+  /** Opens a pull request through `gh` (pushing first when needed); an existing one is returned. Result: GitPrResult. */
+  req("git.pr", z.object({ branch: z.string().nullable(), base: z.string(), title: z.string(), body: z.string(), draft: z.boolean() })),
+  /** Recomputes the git summary now. Result: null. */
+  req("git.refresh", z.object({})),
+  /** Searches stored text (transcripts, messages, note and artifact bodies) for the ⌘K palette. Needs at least 2 characters. Result: SearchResult. */
+  req("search.query", SearchParams),
 ]);
 export type Request = z.infer<typeof Request>;
 
@@ -813,6 +1245,12 @@ export const Event = z.discriminatedUnion("event", [
   z.object({ event: z.literal("workflows.updated"), workflows: z.array(Workflow) }),
   /** One run, after any change of it. */
   z.object({ event: z.literal("workflow.updated"), run: WorkflowRun }),
+  /** The live usage figures; `agents` holds only the agents of the current run whose figures changed. At most once per second. */
+  z.object({ event: z.literal("usage.updated"), usage: UsageLive }),
+  /** The live lines figures. At most once per 5 seconds, only when changed. */
+  z.object({ event: z.literal("lines.updated"), lines: LinesLive }),
+  /** The project folder's git summary changed; `changed` names the targets (null: the project folder, else a worktree branch) whose state changed. */
+  z.object({ event: z.literal("git.updated"), summary: GitSummary, changed: z.array(z.string().nullable()) }),
   z.object({ event: z.literal("log"), level: z.enum(["info", "warn", "error"]), message: z.string() }),
 ]);
 export type Event = z.infer<typeof Event>;

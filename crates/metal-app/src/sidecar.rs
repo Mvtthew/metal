@@ -31,6 +31,8 @@ impl Sidecar {
         }
         let mut child = Command::new(&bun)
             .arg(&script)
+            // The app's version (Cargo.toml, `[workspace.package]`) is the only one: the sidecar reports it, it does not state its own.
+            .env("METAL_VERSION", env!("CARGO_PKG_VERSION"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())

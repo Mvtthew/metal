@@ -1,0 +1,22 @@
+{
+  "id": 85,
+  "ok": true,
+  "result": {
+    "summary": {
+      "repo": true,
+      "reason": null,
+      "branch": "release/0.13",
+      "detached": false,
+      "head": "9aa4d10",
+      "upstream": "origin/release/0.13",
+      "ahead": 0,
+      "behind": 0,
+      "remote": "origin",
+      "dirty": 0,
+      "staged": 0,
+      "operation": null,
+      "fetchedAt": "2026-12-07T21:40:12.000+01:00",
+      "ghInstalled": true
+    }
+  }
+}

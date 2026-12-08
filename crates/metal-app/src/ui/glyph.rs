@@ -95,16 +95,97 @@ impl From<AgentStatus> for Status {
 /// appearance. The box is square and does not shrink.
 pub fn glyph(status: Status, size: f32, cx: &App) -> Div {
     let t = tokens(cx);
-    let color = match status {
+    glyph_with(status, size, status_color(&t, status), t.halo)
+}
+
+fn status_color(t: &super::theme::Tokens, status: Status) -> Hsla {
+    match status {
         Status::NotStarted => t.status(status).opacity(0.6),
         _ => t.status(status),
-    };
-    glyph_with(status, size, color, t.halo)
+    }
+}
+
+/// Like [`glyph`], and when the status of the same `id` changes the old shape fades out scaling down to
+/// 0.9 while the new one fades in scaling from 0.85 to 1, over 160 ms (system.md section 7). The id
+/// must be the same for the same thing on every frame (the agent's id) and unique among siblings.
+/// Reduce motion swaps at once.
+pub fn glyph_for(id: impl Into<ElementId>, status: Status, size: f32) -> Div {
+    div().flex_none().w(px(size)).h(px(size)).child(StatusGlyph { id: id.into(), status, size })
+}
+
+/// The element behind [`glyph_for`]: it remembers the status it showed to cross-fade to the next.
+pub struct StatusGlyph {
+    id: ElementId,
+    status: Status,
+    size: f32,
+}
+
+struct GlyphMotion {
+    prev: Status,
+    cur: Status,
+    since_ms: f64,
+}
+
+impl Element for StatusGlyph {
+    /// The shape that is leaving, the one that is arriving, and how far the change is (0 to 1).
+    type RequestLayoutState = (Status, Status, f32);
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(&mut self, global_id: Option<&GlobalElementId>, _: Option<&InspectorElementId>, window: &mut Window, cx: &mut App) -> (LayoutId, Self::RequestLayoutState) {
+        let now = super::motion::now_ms(cx);
+        let reduced = super::motion::reduced(cx);
+        let status = self.status;
+        let (frame, moving) = window.with_element_state::<GlyphMotion, _>(global_id.unwrap(), |state, _| {
+            let mut state = state.unwrap_or(GlyphMotion { prev: status, cur: status, since_ms: f64::NEG_INFINITY });
+            if state.cur != status {
+                state.prev = state.cur;
+                state.cur = status;
+                state.since_ms = now;
+            }
+            let spec = super::motion::spec::STATUS;
+            let p = if reduced { 1.0 } else { ((now - state.since_ms) / f64::from(spec.ms)).clamp(0.0, 1.0) as f32 };
+            ((((state.prev, state.cur, p)), p < 1.0), state)
+        });
+        super::motion::Frames::while_moving(moving, window);
+        let mut style = Style::default();
+        style.size.width = relative(1.0).into();
+        style.size.height = relative(1.0).into();
+        (window.request_layout(style, None, cx), frame)
+    }
+
+    fn prepaint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, _: Bounds<Pixels>, _: &mut Self::RequestLayoutState, _: &mut Window, _: &mut App) {}
+
+    fn paint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, bounds: Bounds<Pixels>, frame: &mut Self::RequestLayoutState, _: &mut (), window: &mut Window, cx: &mut App) {
+        let t = tokens(cx);
+        let k = self.size / 14.0;
+        let (prev, cur, p) = *frame;
+        let ease = super::motion::spec::STATUS.curve.sample(p);
+        let draw = |window: &mut Window, status: Status, scale: f32, alpha: f32| {
+            let color = status_color(&t, status);
+            paint(window, bounds, k, scale, status, color.opacity(alpha), t.halo.opacity(alpha));
+        };
+        if p >= 1.0 || prev == cur {
+            draw(window, cur, 1.0, 1.0);
+        } else {
+            draw(window, prev, 1.0 - 0.1 * ease, 1.0 - ease);
+            draw(window, cur, 0.85 + 0.15 * ease, ease);
+        }
+    }
 }
 
 /// Like [`glyph`], with a tooltip that names the status. `id` must be unique among siblings.
 pub fn glyph_tip(id: impl Into<ElementId>, status: Status, size: f32, cx: &App) -> Stateful<Div> {
-    glyph(status, size, cx)
+    let id: ElementId = id.into();
+    let _ = cx;
+    glyph_for((id.clone(), "glyph"), status, size)
         .id(id)
         .tooltip(move |window, cx| Tooltip::new(status.label()).build(window, cx))
 }
@@ -114,7 +195,7 @@ pub fn glyph_with(status: Status, size: f32, color: Hsla, halo: Hsla) -> Div {
     div().flex_none().w(px(size)).h(px(size)).child(
         canvas(
             |_, _, _| (),
-            move |bounds, _, window, _| paint(window, bounds, size / 14.0, status, color, halo),
+            move |bounds, _, window, _| paint(window, bounds, size / 14.0, 1.0, status, color, halo),
         )
         .size_full(),
     )
@@ -131,8 +212,11 @@ pub fn status_label(status: Status, cx: &App) -> Div {
         .child(div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(color).child(status.label()))
 }
 
-fn paint(window: &mut Window, bounds: Bounds<Pixels>, k: f32, status: Status, color: Hsla, halo: Hsla) {
-    let at = |x: f32, y: f32| bounds.origin + point(px(x * k), px(y * k));
+/// Draws one status shape. `base` is the pt-per-unit of the 14 unit box; `scale` shrinks or grows the
+/// shape about the centre of the box (the status change scales it 0.85 to 1 and 1 to 0.9).
+fn paint(window: &mut Window, bounds: Bounds<Pixels>, base: f32, scale: f32, status: Status, color: Hsla, halo: Hsla) {
+    let k = base * scale;
+    let at = |x: f32, y: f32| bounds.origin + point(px(7.0 * base + (x - 7.0) * k), px(7.0 * base + (y - 7.0) * k));
     let fill = |window: &mut Window, build: &dyn Fn(&mut PathBuilder), color: Hsla| {
         let mut b = PathBuilder::fill();
         build(&mut b);

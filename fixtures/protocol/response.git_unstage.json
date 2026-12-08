@@ -1,0 +1,66 @@
+{
+  "id": 79,
+  "ok": true,
+  "result": {
+    "branch": null,
+    "repo": true,
+    "reason": null,
+    "current": "main",
+    "detached": false,
+    "head": "3b1f6c0",
+    "upstream": "origin/main",
+    "ahead": 2,
+    "behind": 0,
+    "base": null,
+    "aheadOfBase": 0,
+    "operation": null,
+    "files": [
+      {
+        "path": "Cargo.toml",
+        "oldPath": null,
+        "index": "M",
+        "worktree": "",
+        "added": 1,
+        "removed": 0,
+        "binary": false,
+        "agents": []
+      },
+      {
+        "path": "docs/api.md",
+        "oldPath": null,
+        "index": "",
+        "worktree": "M",
+        "added": 3,
+        "removed": 1,
+        "binary": false,
+        "agents": []
+      },
+      {
+        "path": "src/http/mod.rs",
+        "oldPath": null,
+        "index": "M",
+        "worktree": "M",
+        "added": 10,
+        "removed": 2,
+        "binary": false,
+        "agents": [
+          "Leader #1"
+        ]
+      }
+    ],
+    "totalFiles": 3,
+    "truncated": false,
+    "workingAgents": [
+      {
+        "agentId": "a7.1",
+        "name": "Master"
+      },
+      {
+        "agentId": "a7.2",
+        "name": "Leader #1"
+      }
+    ],
+    "canWrite": true,
+    "writeBlockedReason": null
+  }
+}

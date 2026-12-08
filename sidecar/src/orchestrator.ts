@@ -31,7 +31,7 @@ import { McpManager, SdkMcpSessions, type McpSessions, type McpTiming } from "./
 import { builtinRegistryFile, checkServerName, globalRegistryFile, inputProblem, inputToServer, loadRegistry, missingRequired, parseRegistry, profileFile, profileImport, projectRegistryFile, readProfileServers, readRegistryFile, registryToml, serverToInput, type Missing, type RegistrySource } from "./mcp";
 import { KeychainSecretStore, MemorySecretStore, type SecretStore } from "./secrets";
 import { clip, ruleForAlways, summarizeCall } from "./permissions";
-import type { AccountState, AgentEvent, AgentInfo, AgentStatus, Approval, ApprovalDecision, Event, Question, RoleSummary, Snapshot, UsageWindow } from "./protocol";
+import type { AccountState, AgentEvent, AgentInfo, AgentStatus, Approval, ApprovalDecision, Event, Question, RoleSummary, SessionReset, Snapshot, UsageWindow } from "./protocol";
 import { Router, RouterError, USER, type Outcome, type Party, type Resolution, type RoutedQuestion } from "./router";
 import { METAL_TOOLS, displayPath, guardRoleFile, loadRoleSet, parseRole, roleFileIn, roleFileText, roleVersion, checkRoleName, withoutFile, writeRoleFile, builtinRolesDir, type Role, type RoleSet } from "./roles";
 import { Store, type ResumeData, type StoredAgent } from "./store";
@@ -50,6 +50,16 @@ import {
 import { MAX_NOTE_VERSIONS, buildNotes, formatSearch, memoryRoot, recordOutsideVersions, toVersion, noteConflict, readNote, resolveNote, scanNotes, scanScope, searchNotes, startMemory, validateRoleName, writeNote, type AccessRow, type NoteConflict, type NoteVersionRow } from "./memory";
 import { TaskBoard, formatTasks, type Person } from "./tasks";
 import { WorktreeManager, hasCommit } from "./worktree";
+import { GitQueue, GitService } from "./git";
+import { Searcher } from "./search";
+import { StatusWriter, type StatusData } from "./status";
+import { GitTools } from "./git-tools";
+import { LinesTracker } from "./lines";
+import { PriceBook } from "./prices";
+import { UsageTracker, type AgentRef } from "./usage";
+import { Ledger, ledgerPath } from "./usage-ledger";
+import { UsageReports } from "./usage-report";
+import type { SearchParams, SearchResult, LinesReport, LinesReportParams, UsageExportParams, UsagePrices, UsageReport, UsageReportParams } from "./protocol";
 import { checkLibrary, checkSteps, checkWorkflowName, isReadableName, loadWorkflows, mergeLayers, nextReview, normalizeDefSteps, parseWorkflow, projectWorkflowsDir, readLayers, readProjectWorkflow, staleReviews, workflowFileText, workflowListText, type ReviewRow } from "./workflow";
 import { WorkflowRuns } from "./workflow-runs";
 
@@ -192,6 +202,27 @@ export class Orchestrator implements AgentHost {
   private mcpDebounce: ReturnType<typeof setTimeout> | null = null;
   private closed = false;
   private initialCheck: ReturnType<typeof setTimeout> | null = null;
+  /** Usage, cost and lines: recorded in the store, mirrored into the global ledger, sent as `usage.updated` and `lines.updated`. */
+  private usage: UsageTracker | null = null;
+  private lines: LinesTracker | null = null;
+  private reports: UsageReports | null = null;
+  private prices: PriceBook;
+  private gitQueue = new GitQueue();
+  private gitService: GitService | null = null;
+  private gitTools: GitTools | null = null;
+  private ledgerHandle: Ledger | null = null;
+  private ledgerRetryAt = 0;
+  /** The ledger row of each account's pause that is open, so the resume can close it. */
+  private openPauses = new Map<string, number>();
+  private workflowNames = new Map<string, string>();
+  private linesCache: { at: number; value: ReturnType<LinesTracker["live"]> } | null = null;
+  /** `<project>/.metal/status.json`, for the welcome window (part 5). */
+  private status: StatusWriter | null = null;
+  private searcher: Searcher | null = null;
+  /** Names of stored agents of earlier runs, read once per search. */
+  private storedNames: Map<string, string> | null = null;
+  /** How many messages of earlier runs the app was given at open (`seq` 0 to n-1). */
+  private earlierMessageCount = 0;
 
   constructor(
     private emit: (event: Event) => void,
@@ -203,8 +234,22 @@ export class Orchestrator implements AgentHost {
       mcp?: { secrets?: SecretStore; sessions?: McpSessions; timing?: Partial<McpTiming> };
       /** Milliseconds between worktree polls (default 5000), the quiet time before a note change is read (default 300), and the time over which changes of MCP server states go out as one `mcp.updated` (default 200; 0 sends each at once). Tests only. */
       watch?: { worktreePollMs?: number; notesDebounceMs?: number; mcpDebounceMs?: number };
+      /** Milliseconds between `usage.updated` (default 1000), `lines.updated` (default 5000) and ledger syncs (default 5000); the git summary poll in ms (default 15 000, and 5000 while an agent runs). Tests only. */
+      throttle?: { usageMs?: number; linesMs?: number; syncMs?: number; gitPollMs?: { idle: number; busy: number } };
+      /** Timeouts of the git requests in ms (local 20 000, reads 15 000, remote 60 000), and where `gh` is (null: not installed). Tests only. */
+      gitTimeouts?: { local?: number; read?: number; remote?: number };
+      gh?: () => string | null;
+      /** Quiet time before a changed status file is written (default 200 ms), the least time between such writes (2000) and the heartbeat (30 000). Tests only. */
+      status?: { coalesceMs?: number; minIntervalMs?: number; heartbeatMs?: number };
     } = {},
   ) {
+    // The status file follows what the app is told: these events are the ones that can change it. It compares before it writes.
+    const send = emit;
+    this.emit = (event) => {
+      send(event);
+      if (STATUS_EVENTS.has(event.event)) this.status?.changed();
+    };
+    this.prices = new PriceBook({ project: () => this.project, log: (level, message) => this.emit({ event: "log", level, message }) });
     this.router = new Router({
       idPrefix: () => `q${this.runNo}.`,
       timeoutMs: opts.questionTimeoutMs,
@@ -279,12 +324,16 @@ export class Orchestrator implements AgentHost {
       this.runs.recoverInterrupted();
       this.restoreEarlierRuns();
     }
+    this.startUsage(dir);
     this.board ??= new TaskBoard(this.store.runId, this.store.loadTasks(), (id) => {
       const a = this.agents.get(id);
       return a !== undefined && !CLOSED.includes(a.info.status);
     });
+    const store = this.store;
     this.worktrees ??= new WorktreeManager(dir, {
-      runId: this.store.runId,
+      get runId() {
+        return store.runId;
+      },
       store: {
         save: (row) => this.store?.saveWorktree(row),
         delete: (branch) => this.store?.deleteWorktree(branch),
@@ -295,7 +344,48 @@ export class Orchestrator implements AgentHost {
         const a = this.agents.get(id);
         return a !== undefined && !CLOSED.includes(a.info.status);
       },
+      queue: this.gitQueue,
+      measure: async (row, i) => (await this.lines?.measure(row, i)) ?? null,
+      beforeEnd: async (row, i) => void (await this.lines?.finalize(row, i)),
     });
+    this.gitService ??= new GitService({
+      project: dir,
+      emit: (event) => this.emit(event),
+      log: (level, message) => this.emit({ event: "log", level, message }),
+      queue: this.gitQueue,
+      worktrees: () => this.worktrees?.all() ?? [],
+      busy: () => [...this.agents.values()].some((a) => a.info.status === "running" || a.info.status === "starting"),
+      onTick: () => this.lines?.refreshProject(),
+      pollMs: this.opts.throttle?.gitPollMs,
+    });
+    this.gitTools ??= new GitTools({
+      project: dir,
+      queue: this.gitQueue,
+      service: () => this.gitService,
+      worktree: (branch) => this.worktrees?.get(branch),
+      inUse: (branch) => this.branchInUse(branch),
+      workingAgents: (branch) => this.workingAgents(branch),
+      editsInFlight: () => this.lines?.editsInFlight() ?? false,
+      editors: (path) => this.lines?.editors(path) ?? [],
+      branchLines: () => this.lines?.branchLines() ?? new Map(),
+      attribution: (hash) => this.lines?.attribution(hash) ?? null,
+      recordUserCommit: (c, branch) => this.lines?.recordUserCommit(c, branch),
+      afterWrite: async () => {
+        await this.refreshWorktrees();
+        await this.lines?.refreshProject();
+      },
+      timeouts: this.opts.gitTimeouts,
+      gh: this.opts.gh,
+    });
+    if (!this.status) {
+      this.status = new StatusWriter({
+        project: dir,
+        gather: () => this.statusData(),
+        log: (level, message) => this.emit({ event: "log", level, message }),
+        ...this.opts.status,
+      });
+      this.status.open();
+    }
     this.limitsChanged();
     try {
       this.mcp.reload();
@@ -316,7 +406,11 @@ export class Orchestrator implements AgentHost {
     this.reconciling = this.worktrees
       .reconcile()
       .catch((e) => this.emit({ event: "log", level: "warn", message: `worktrees not reconciled: ${(e as Error).message}` }))
-      .then(() => this.refreshWorktrees());
+      .then(() => this.refreshWorktrees())
+      .then(() => this.gitService?.refresh())
+      .then(() => this.lines?.refreshProject())
+      .then(() => this.gitService?.start())
+      .catch((e) => this.emit({ event: "log", level: "warn", message: `git summary not computed: ${(e as Error).message}` }));
     // Every server is checked for every account, but the snapshot does not wait for it.
     if (this.initialCheck) clearTimeout(this.initialCheck);
     this.initialCheck = setTimeout(() => {
@@ -375,7 +469,16 @@ export class Orchestrator implements AgentHost {
       if (persistent && info.parentId === null) this.master = agent;
     }
     // Stored seqs may repeat across runs (rows from before ids were unique): they are presented as 0, 1, 2, ... in order.
+    // The run may be one the sidecar continues: ids of this run are not handed out twice, whatever was stored for it.
+    const own = new RegExp(`^a${store.runNumber}\\.(\\d+)$`);
+    for (const id of this.agents.keys()) {
+      const m = own.exec(id);
+      if (m) this.nextAgent = Math.max(this.nextAgent, Number(m[1]) + 1);
+    }
+    this.nextApproval = store.highestId("approvals", store.runId) + 1;
+    this.router.seed(store.highestId("questions", store.runId) + 1);
     this.messages = store.loadMessages(EARLIER_MESSAGES).map((m, i) => ({ ...m, seq: i }));
+    this.earlierMessageCount = this.messages.length;
     this.nextSeq = Math.max(this.messages.length, store.maxMessageSeq() + 1);
   }
 
@@ -420,11 +523,21 @@ export class Orchestrator implements AgentHost {
       workflows: structuredClone(this.workflows),
       workflowRuns: this.runs.recent(),
       waitCyclesRefused: this.router.waitCyclesRefused,
+      ...(this.usage ? { usage: this.usage.snapshot() } : {}),
+      ...(this.lines ? { lines: this.lines.live() } : {}),
+      ...(this.gitService?.summary() ? { git: { ...this.gitService.summary()! } } : {}),
     };
   }
 
   async sendToMaster(text: string): Promise<AgentInfo> {
     if (!this.project) throw new Error("open a project first");
+    if (!this.masterStarting) this.runForNewMaster();
+    try {
+      this.store?.setRunTitleOnce(text);
+      this.usage?.scheduleSync();
+    } catch {
+      // the title is only a name for the run in reports
+    }
     if (this.master?.isOpen || this.master?.isInterrupted) {
       this.master.send(text, "you");
       this.logMessage(null, this.master, "you", text);
@@ -461,6 +574,7 @@ export class Orchestrator implements AgentHost {
         await this.masterStarting.catch(() => {});
         continue;
       }
+      this.runForNewMaster();
       this.masterStarting = this.createAgent(this.role("master"), null, MASTER_TASK, true, undefined, { text: null, from: "you" }, undefined, undefined, true).then(
         (a) => (this.master = a),
       );
@@ -512,6 +626,79 @@ export class Orchestrator implements AgentHost {
     this.cancelApprovals(agent);
     this.parked.delete(agent);
     agent.stop();
+  }
+
+  /**
+   * "New session": ends what the user has been talking to Master about and leaves the next message to start afresh.
+   * One request, so the order is right and nothing starts in between.
+   *
+   * It stops the session: Master (open or interrupted) with everything it started, and any other agent of this run that
+   * is still open, children before parents (`stop` does the same for one agent). Everything that waits on the stopped
+   * agents ends the way it does when they are stopped one by one: their approvals are cancelled, the questions they asked
+   * or were asked expire, their held spawns are dropped, and the workflow runs they started are stopped (not paused, not
+   * failed: `parentClosed`), which also closes their gates. A run that stopped cannot start a Master of its own through
+   * `masterForRun`, because nothing is left to advance it. Agents of earlier runs that are interrupted but not part of
+   * this session are left alone. Then, when this run has any agent, the store starts the next run: usage, lines and the
+   * run strip start again at zero, the old run keeps its rows, and the next `master.send` creates a new Master in the new
+   * run. Tasks, notes, artifacts, worktrees and git state are not touched.
+   */
+  newSession(): SessionReset {
+    this.requireProject();
+    const store = this.store!;
+    if (this.masterStarting) throw new Error("Master is still starting. Try again in a moment.");
+    const runId = store.runId;
+    const live = (a: AgentSession) => a.isOpen || a.isInterrupted;
+    const rootOf = (a: AgentSession) => {
+      let cur = a;
+      for (let i = 0; cur.parent && i < 100; i++) cur = cur.parent;
+      return cur;
+    };
+    const master = this.master && live(this.master) ? this.master : null;
+    const session = [...this.agents.values()].filter((a) => live(a) && (a.info.run === runId || (master !== null && rootOf(a) === master)));
+    const runsBefore = new Set(this.runs.recent(200).filter((r) => r.status === "running" || r.status === "interrupted").map((r) => r.id));
+    const stopped: string[] = [];
+    for (const a of session.sort((x, y) => y.info.depth - x.info.depth)) {
+      if (!live(a)) continue; // stopped with its parent's children already
+      this.stop(a.info.id);
+      stopped.push(a.info.id);
+    }
+    const stoppedRuns = this.runs.recent(200).filter((r) => runsBefore.has(r.id) && r.status === "stopped").map((r) => r.id);
+    if (this.runHasAgents()) this.rotateRun();
+    return { run: store.runId, agents: stopped, workflowRuns: stoppedRuns };
+  }
+
+  /** The current run has an agent (open, finished or interrupted): it is a session, so the next Master starts a run of its own. */
+  private runHasAgents(): boolean {
+    const runId = this.store?.runId;
+    return [...this.agents.values()].some((a) => a.info.run === runId);
+  }
+
+  /** The store starts the next run; usage, lines, the task board and the id counters start with it. The old run keeps its rows. */
+  private rotateRun() {
+    const store = this.store!;
+    const rotate = () => {
+      const next = store.startRun();
+      this.runNo = next.number;
+      this.nextAgent = 1;
+      this.nextApproval = 1;
+      this.nextHold = 1;
+      this.board?.startRun(next.id);
+    };
+    if (this.usage) this.usage.newRun(rotate);
+    else rotate();
+    this.linesCache = null;
+    this.lines?.newRun();
+    this.status?.changed();
+  }
+
+  /**
+   * A new Master is about to be created. A run is a session: when this run already has agents and its Master is neither open nor
+   * interrupted (so none can be resumed), the new Master starts the next run. A run with no agent (a fresh open, or after
+   * "New session") is used as it is.
+   */
+  private runForNewMaster() {
+    const live = this.master !== null && (this.master.isOpen || this.master.isInterrupted);
+    if (!live && this.runHasAgents()) this.rotateRun();
   }
 
   /** The user pauses an agent. Resolves when its turn has been interrupted. */
@@ -754,12 +941,16 @@ export class Orchestrator implements AgentHost {
   }
 
   shutdown() {
+    // First: the agents are still open here, and the last write says so (they are saved as interrupted below).
+    this.status?.close();
+    this.status = null;
     for (const t of this.pauseTimers.values()) clearTimeout(t);
     this.pauseTimers.clear();
     if (this.initialCheck) clearTimeout(this.initialCheck);
     this.closed = true;
     if (this.worktreePoll) clearInterval(this.worktreePoll);
     this.worktreePoll = null;
+    this.gitService?.stop();
     this.stopWatchingNotes();
     this.stopWatchingArtifacts();
     this.stopWatchingWorkflows();
@@ -772,6 +963,15 @@ export class Orchestrator implements AgentHost {
     this.queue = [];
     this.heldStarts = [];
     for (const agent of [...this.agents.values()]) if (agent.isOpen) this.suspendForShutdown(agent);
+    this.lines?.close();
+    this.usage?.close();
+    this.lines = this.usage = this.reports = this.gitService = this.gitTools = null;
+    try {
+      this.ledgerHandle?.close();
+    } catch {
+      // closed already
+    }
+    this.ledgerHandle = null;
     this.store?.close();
     this.store = null; // work still in flight (a git call) then has nowhere to write
   }
@@ -813,6 +1013,40 @@ export class Orchestrator implements AgentHost {
   agentEvent(entry: AgentEvent) {
     this.store?.saveEvent(entry);
     this.emit({ event: "agent.event", entry });
+  }
+
+  private refOf(agent: AgentSession): AgentRef {
+    return { id: agent.info.id, name: agent.info.name, role: agent.info.role, account: agent.info.account, workflowRun: agent.info.workflowRun ?? null, model: agent.info.model };
+  }
+
+  /** A failure in the usage or lines bookkeeping is a warning; the turn goes on. */
+  private bookkeeping<T>(what: string, f: () => T): T | undefined {
+    try {
+      return f();
+    } catch (e) {
+      this.emit({ event: "log", level: "warn", message: `${what} not recorded: ${(e as Error).message}` });
+      return undefined;
+    }
+  }
+
+  usageSeen(agent: AgentSession, messageId: string, usage: unknown, model: string | null) {
+    this.bookkeeping("usage", () => this.usage?.seen(this.refOf(agent), messageId, usage, model));
+  }
+
+  turnResult(agent: AgentSession, result: any) {
+    return this.bookkeeping("usage", () => this.usage?.recordResult(this.refOf(agent), result));
+  }
+
+  agentSettled(agent: AgentSession) {
+    this.bookkeeping("usage", () => this.usage?.flushPartial(this.refOf(agent)));
+  }
+
+  toolUse(agent: AgentSession, block: { id?: string; name?: string; input?: Record<string, unknown> }) {
+    this.bookkeeping("lines", () => this.lines?.toolUse({ id: agent.info.id, name: agent.info.name, role: agent.info.role, branch: agent.info.branch }, block));
+  }
+
+  toolResult(_agent: AgentSession, toolUseId: string, isError: boolean) {
+    this.bookkeeping("lines", () => this.lines?.toolResult(toolUseId, isError));
   }
 
   requestApproval(agent: AgentSession, tool: string, input: Record<string, unknown>, reason?: string): Promise<"allow" | "deny"> {
@@ -1032,6 +1266,7 @@ export class Orchestrator implements AgentHost {
       if (existing) Object.assign(existing, { percent, resetsAt: resetsAt ?? existing.resetsAt });
       else state.usage.push({ kind, percent, resetsAt });
       changed = true;
+      this.withLedger("limit sample", (l) => l.recordSample(account.name, kind, Date.now(), percent));
     }
     if (changed) {
       this.emit({ event: "account.updated", account: { ...state } });
@@ -1143,6 +1378,7 @@ export class Orchestrator implements AgentHost {
     const timer = this.pauseTimers.get(name);
     if (timer) clearTimeout(timer);
     this.pauseTimers.delete(name);
+    this.recordPause(name, pause);
     if (pause) {
       // Level info: the app shows a pause in the status bar from the account state, and it shows
       // warnings as a notice that stays, which would outlive the pause.
@@ -1153,6 +1389,16 @@ export class Orchestrator implements AgentHost {
       this.wakeSuspended(name);
     }
     this.refresh();
+  }
+
+  /** The ledger keeps the pauses of every account for the usage report: one row per pause, closed when it ends. */
+  private recordPause(account: string, pause: ReturnType<PauseTracker["get"]>) {
+    const open = this.openPauses.get(account);
+    this.withLedger("pause", (l) => {
+      if (open !== undefined) l.endPause(open, Date.now());
+      this.openPauses.delete(account);
+      if (pause && this.project) this.openPauses.set(account, l.startPause(this.project, account, pause.window, pause.reason, Date.now(), pause.resumesAtMs));
+    });
   }
 
   private scheduleResume(name: string, atMs: number) {
@@ -2186,7 +2432,211 @@ export class Orchestrator implements AgentHost {
     return formatTasks(this.board?.list(status) ?? []);
   }
 
+  // ---- usage and lines -----------------------------------------------------
+
+  /** The global ledger, opened when first needed. A failure to open it is a warning (once a minute); nothing waits for it. */
+  private ledger(): Ledger | null {
+    if (this.ledgerHandle) return this.ledgerHandle;
+    if (this.closed || Date.now() < this.ledgerRetryAt) return null;
+    try {
+      this.ledgerHandle = new Ledger();
+      if (this.project) this.ledgerHandle.closeOpenPauses(this.project, Date.now()); // a sidecar that died left its pauses open
+    } catch (e) {
+      this.ledgerRetryAt = Date.now() + 60_000;
+      this.emit({ event: "log", level: "warn", message: `usage ledger not opened: ${(e as Error).message}` });
+    }
+    return this.ledgerHandle;
+  }
+
+  private withLedger(what: string, f: (l: Ledger) => void) {
+    try {
+      const l = this.ledger();
+      if (l) f(l);
+    } catch (e) {
+      this.emit({ event: "log", level: "warn", message: `${what} not written to the usage ledger: ${(e as Error).message}` });
+    }
+  }
+
+  private workflowName(runId: string): string | null {
+    const known = this.workflowNames.get(runId);
+    if (known) return known;
+    const name = this.store?.loadWorkflowRun(runId)?.run.name ?? null;
+    if (name) this.workflowNames.set(runId, name);
+    return name;
+  }
+
+  /** The live lines figures, kept for a second so the figures of many workflow runs are made from one. */
+  private linesLive() {
+    if (!this.lines) return null;
+    const now = Date.now();
+    if (!this.linesCache || now - this.linesCache.at > 1000) this.linesCache = { at: now, value: this.lines.live() };
+    return this.linesCache.value;
+  }
+
+  private startUsage(dir: string) {
+    if (this.usage || !this.store) return;
+    const store = this.store;
+    const log = (level: "info" | "warn" | "error", message: string) => this.emit({ event: "log", level, message });
+    this.lines = new LinesTracker({
+      db: store.database,
+      project: dir,
+      get runId() {
+        return store.runId;
+      },
+      emit: (event) => this.emit(event),
+      log,
+      ledger: () => this.ledger(),
+      syncNow: () => this.usage?.syncNow(),
+      wrote: () => this.usage?.scheduleSync(),
+      roleOf: (id) => this.agents.get(id)?.info.role ?? "",
+      roleTitle: (role) => this.roles.get(role)?.title ?? null,
+      throttleMs: this.opts.throttle?.linesMs,
+    });
+    this.usage = new UsageTracker({
+      db: store.database,
+      project: dir,
+      get runId() {
+        return store.runId;
+      },
+      get runNumber() {
+        return store.runNumber;
+      },
+      prices: this.prices,
+      emit: (event) => this.emit(event),
+      log,
+      ledger: () => this.ledger(),
+      workflowName: (id) => this.workflowName(id),
+      workflowLines: (runId) => {
+        const live = this.linesLive();
+        if (!live) return null;
+        const ids = new Set([...this.agents.values()].filter((a) => a.info.workflowRun === runId).map((a) => a.info.id));
+        const hits = live.agents.filter((a) => ids.has(a.agentId));
+        if (hits.length === 0) return null;
+        const sources = new Set(hits.map((h) => h.figure.source));
+        return {
+          added: hits.reduce((n, h) => n + h.figure.added, 0),
+          removed: hits.reduce((n, h) => n + h.figure.removed, 0),
+          files: hits.reduce((n, h) => n + h.figure.files, 0),
+          commits: hits.reduce((n, h) => n + h.figure.commits, 0),
+          source: sources.size > 1 ? "mixed" : hits[0]!.figure.source,
+        };
+      },
+      sessionUsage: (account) => {
+        const w = this.accountState.get(account)?.usage.find((u) => u.kind === "session");
+        return w ? { percent: w.percent, resetsAt: w.resetsAt } : null;
+      },
+      throttleMs: this.opts.throttle?.usageMs,
+      syncMs: this.opts.throttle?.syncMs,
+    });
+    this.reports = new UsageReports({
+      db: store.database,
+      project: dir,
+      get runId() {
+        return store.runId;
+      },
+      prices: this.prices,
+      ledger: () => this.ledger(),
+      syncNow: () => this.usage?.syncNow(),
+      localRuns: () => store.allRuns(),
+      pauseAtPercent: () => this.limits.pauseAtPercent,
+      roleTitle: (role) => this.roles.get(role)?.title ?? null,
+      accountNames: () => [...this.accounts.keys()],
+      log,
+    });
+    // A sidecar that died left its pauses open in the ledger; they end now, before this one writes any.
+    if (existsSync(ledgerPath())) this.ledger();
+  }
+
+  usageReportRequest(params: UsageReportParams): UsageReport {
+    this.requireProject();
+    return this.reports!.report(params);
+  }
+
+  usageExportRequest(params: UsageExportParams): { path: string; rows: number; bytes: number } {
+    this.requireProject();
+    return this.reports!.export(params);
+  }
+
+  usagePricesRequest(): UsagePrices {
+    this.requireProject();
+    return this.reports!.prices();
+  }
+
+  async linesReportRequest(params: LinesReportParams): Promise<LinesReport> {
+    this.requireProject();
+    return this.lines!.report(params);
+  }
+
+  // ---- search and status ---------------------------------------------------
+
+  /** `search.query`: stored text for the palette. Never blocks the message loop (see search.ts). */
+  async searchRequest(params: SearchParams): Promise<SearchResult> {
+    this.requireProject();
+    const store = this.store;
+    if (!store) throw new Error("open a project first");
+    this.storedNames = null;
+    this.searcher ??= new Searcher({
+      events: () => this.store?.iterateEvents() ?? [],
+      messages: () => this.store?.iterateMessages() ?? [],
+      earlierMessages: () => this.earlierMessageCount,
+      agentName: (id) => this.agents.get(id)?.info.name ?? (this.storedNames ??= this.store?.agentNames() ?? new Map()).get(id) ?? null,
+      notes: () => (this.project ? this.notes() : []),
+      readNote: (n) => readNote(this.project!, n.scope, n.role, n.path),
+      artifacts: () => (this.project ? this.artifacts() : []),
+      readArtifact: (a) => readArtifactText(this.project!, a.name),
+    });
+    return this.searcher.query(params);
+  }
+
+  /** What `status.json` shows, from the live state. `run` is null until an agent exists in this run (or one of an earlier run is open again). */
+  private statusData(): StatusData {
+    const agents = [...this.agents.values()];
+    const runId = this.store?.runId ?? "";
+    const open = agents.filter((a) => a.isOpen);
+    const mine = agents.filter((a) => a.info.run === runId);
+    const summary = this.gitService?.summary() ?? null;
+    let run: StatusData["run"] = null;
+    if (this.store && (mine.length > 0 || open.length > 0)) {
+      const waiting =
+        this.approvals.size + this.router.all().filter((q) => q.status === "pending" && q.targetId === USER.id).length + this.holds.length + this.store.openGateCount();
+      const started = mine.map((a) => a.info.createdAt).filter((t): t is string => !!t).sort()[0] ?? null;
+      run = {
+        id: runId,
+        number: this.store.runNumber,
+        startedAt: started ?? this.runStartedAt(),
+        openAgents: open.length,
+        runningAgents: open.filter((a) => a.info.status === "running" || a.info.status === "starting").length,
+        waiting,
+        pausedAccounts: [...this.accountState.values()].filter((a) => a.paused).map((a) => a.name),
+      };
+    }
+    return { run, branch: summary?.branch ?? null, ahead: summary?.ahead ?? 0 };
+  }
+
+  private runStartedAt(): string | null {
+    const row = this.store?.runRow(this.store.runId);
+    const at = row ? new Date(row.startedAt) : null;
+    return at && !Number.isNaN(at.getTime()) ? localTime(at) : null;
+  }
+
   // ---- worktrees -----------------------------------------------------------
+
+  /** Open agents whose folder is the target: null is the shared project folder, else the worktree of that branch. */
+  private workingAgents(branch: string | null): { agentId: string; name: string }[] {
+    const out: { agentId: string; name: string }[] = [];
+    for (const a of this.agents.values()) {
+      const here = branch === null ? a.isOpen && a.info.branch === null : (a.isOpen || a.isInterrupted) && a.info.branch === branch;
+      if (here) out.push({ agentId: a.info.id, name: a.info.name });
+    }
+    return out;
+  }
+
+  /** The git requests of the Code area (part 3). */
+  git(): GitTools {
+    this.requireProject();
+    if (!this.gitTools) throw new Error("open a project first");
+    return this.gitTools;
+  }
 
   private branchInUse(branch: string): boolean {
     for (const a of this.agents.values()) if ((a.isOpen || a.isInterrupted) && a.info.branch === branch) return true;
@@ -2322,6 +2772,7 @@ export class Orchestrator implements AgentHost {
     this.requireProject();
     await this.reconciling;
     await this.refreshWorktrees();
+    await this.afterGitWrite();
     return null;
   }
 
@@ -2333,8 +2784,15 @@ export class Orchestrator implements AgentHost {
       await this.worktrees.cleanup(branch).catch((e) => this.emit({ event: "log", level: "warn", message: `merged ${branch}, but could not remove it: ${(e as Error).message}` }));
     } finally {
       await this.refreshWorktrees();
+      await this.afterGitWrite();
     }
     return null;
+  }
+
+  /** The project folder's git state and lines are looked at again, for example after a merge. */
+  private async afterGitWrite() {
+    await this.gitService?.refresh().catch(() => {});
+    await this.lines?.refreshProject();
   }
 
   async worktreeRemove(branch: string, force: boolean): Promise<null> {
@@ -2343,6 +2801,7 @@ export class Orchestrator implements AgentHost {
       await this.worktrees.remove(branch, force);
     } finally {
       await this.refreshWorktrees();
+      await this.afterGitWrite();
     }
     return null;
   }
@@ -2807,6 +3266,10 @@ export class Orchestrator implements AgentHost {
             .filter((l) => typeof l?.percent === "number")
             .map((l): UsageWindow => ({ kind: String(l.kind), percent: l.percent, resetsAt: toIso(l.resets_at) }));
           this.checkThreshold(account.name);
+          // What the check read is the first point of the limit chart; the chart has no other until a rate limit event changes a figure.
+          for (const u of state.usage) {
+            if (u.kind === "session" || u.kind === "weekly_all") this.withLedger("limit sample", (l) => l.recordSample(account.name, u.kind, Date.now(), u.percent));
+          }
         }
         if (m.type === "result") break;
       }
@@ -2876,6 +3339,9 @@ function stubRole(info: AgentInfo): Role {
 const MAX_RESOLVED_HOLDS = 20;
 
 const CLOSED: readonly AgentStatus[] = ["done", "error", "stopped"];
+
+/** The events after which the status file may differ (it compares before it writes). */
+const STATUS_EVENTS = new Set<string>(["agent.created", "agent.updated", "approval.requested", "approval.resolved", "question.asked", "question.answered", "account.updated", "holds.updated", "workflow.updated", "git.updated", "project.updated"]);
 
 function toWireQuestion(q: RoutedQuestion): Question {
   return { id: q.id, agentId: q.askerId, agentName: q.askerName, text: q.text, time: q.time, status: q.status, answer: q.answer };

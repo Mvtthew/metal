@@ -20,13 +20,19 @@ use crate::ui::theme::tokens;
 use proto::{Access, Artifact, ArtifactKind, Note, NoteScope, NoteVersion, Task, TaskStatus, Worktree, WorktreeState};
 
 mod artifacts;
-mod code;
+pub(in crate::view) mod code;
+mod code_changes;
+mod code_dialogs;
+mod code_git;
+mod code_history;
+mod code_report;
 mod notes;
 mod tasks;
 
 use code::*;
 use notes::*;
 use tasks::*;
+pub(in crate::view) use tasks::TaskNext;
 
 // ---- pure logic ---------------------------------------------------------------
 
@@ -132,6 +138,8 @@ pub enum Call {
     ReadArtifact { name: String, updated_at: String },
     Merge { branch: String },
     Remove { branch: String },
+    /// A request of the Changes or History tab (`code_git.rs`).
+    Git(code_git::GitCall),
     TaskCreate,
     TaskUpdate { id: u64, form: bool },
     TaskDelete,
@@ -219,6 +227,9 @@ pub struct FilterBox {
     _sub: Option<Subscription>,
     placeholder: &'static str,
     width: f32,
+    /// Put into the input, and focused, the next time the box is drawn (it needs the window).
+    pending_text: Option<String>,
+    pending_focus: bool,
 }
 
 impl FilterBox {
@@ -228,11 +239,25 @@ impl FilterBox {
 
     /// A box with its own placeholder and width (the timeline's "Filter by agent or text").
     pub(super) fn custom(placeholder: &'static str, width: f32) -> Self {
-        Self { input: None, _sub: None, placeholder, width }
+        Self { input: None, _sub: None, placeholder, width, pending_text: None, pending_focus: false }
     }
 
-    /// What is typed; empty until the box has been drawn once.
+    /// ⌘F: the cursor goes into the box when it is next drawn.
+    pub(super) fn request_focus(&mut self) {
+        self.pending_focus = true;
+    }
+
+    /// Replaces what is typed when the box is next drawn.
+    pub(super) fn set_text(&mut self, text: &str) {
+        self.pending_text = Some(text.to_string());
+    }
+
+    /// What is typed; empty until the box has been drawn once. A text set for the next frame counts
+    /// already, so the screen filters by it in the frame that draws the box.
     pub(super) fn value(&self, cx: &App) -> String {
+        if let Some(text) = &self.pending_text {
+            return text.clone();
+        }
         self.input.as_ref().map(|i| i.read(cx).value().to_string()).unwrap_or_default()
     }
 }
@@ -252,6 +277,12 @@ impl Render for FilterBox {
                 input
             }
         };
+        if let Some(text) = self.pending_text.take() {
+            input.update(cx, |i, cx| i.set_value(text, window, cx));
+        }
+        if std::mem::take(&mut self.pending_focus) {
+            input.update(cx, |i, cx| i.focus(window, cx));
+        }
         TextField::new(&input).width(self.width)
     }
 }
@@ -260,6 +291,8 @@ pub struct State {
     tab: Tab,
     /// Which part of the Code area is on show.
     code_tab: CodeTab,
+    /// What the Changes and History tabs hold.
+    code: code_git::CodeState,
     notes: Vec<Note>,
     tasks: Vec<Task>,
     artifacts: Vec<Artifact>,
@@ -302,7 +335,8 @@ impl Default for State {
     fn default() -> Self {
         Self {
             tab: Tab::Shared,
-            code_tab: CodeTab::Worktrees,
+            code_tab: CodeTab::Changes,
+            code: code_git::CodeState::default(),
             notes: Vec::new(),
             tasks: Vec::new(),
             artifacts: Vec::new(),
@@ -375,6 +409,7 @@ impl AppView {
         self.set_artifacts(artifacts);
         self.set_worktrees(worktrees);
         self.set_notes(notes);
+        self.code_snapshot();
     }
 
     /// Asks the sidecar to look at the worktrees; the answer is null and a change arrives as
@@ -462,6 +497,7 @@ impl AppView {
                     self.memory.errors.insert(branch, error);
                 }
             }
+            Call::Git(call) => self.finish_git_call(call, response),
             Call::TaskCreate => match error {
                 Some(error) => {
                     self.memory.task_error = Some(error);
@@ -505,6 +541,78 @@ impl AppView {
     /// The tab the area screens show, for the shell's routes.
     pub(super) fn memory_tab(&self) -> Tab {
         self.memory.tab
+    }
+
+    // ---- what the palette reads and does ---------------------------------------------
+
+    pub(super) fn memory_tasks(&self) -> &[Task] {
+        &self.memory.tasks
+    }
+
+    pub(super) fn memory_notes(&self) -> &[Note] {
+        &self.memory.notes
+    }
+
+    pub(super) fn memory_artifacts(&self) -> &[Artifact] {
+        &self.memory.artifacts
+    }
+
+    /// The Notes & artifacts filter box, once the area has been opened.
+    pub(super) fn notes_filter_box(&self) -> Option<Entity<FilterBox>> {
+        self.memory.filter.clone()
+    }
+
+    /// A task form is open and could be saved (⌘S).
+    pub(super) fn task_form_savable(&self, cx: &App) -> bool {
+        self.memory.task_form.as_ref().is_some_and(|f| !f.saving && tasks::task_form_ready(f.title.read(cx).value().as_ref()))
+    }
+
+    /// ⌘E would edit the note on show.
+    pub(super) fn note_editable(&self) -> bool {
+        self.memory.editor.is_none() && self.memory.tab.scope().is_some()
+    }
+
+    /// The branches the Code area last heard of; empty before the first answer.
+    pub(super) fn code_branches_list(&self) -> &[proto::GitBranch] {
+        self.memory.code.branches.as_ref().map(|b| b.branches.as_slice()).unwrap_or(&[])
+    }
+
+    /// The branch "Open pull request" would be about: the one the history shows, when it has commits
+    /// that its base does not.
+    pub(super) fn code_pr_branch(&self) -> Option<String> {
+        let name = self.history_ref_now()?;
+        let branch = self.code_branches_list().iter().find(|b| b.name == name)?;
+        (branch.ahead_of_base.unwrap_or(0) > 0).then_some(name)
+    }
+
+    /// Commit staged changes: with the message in the commit box; an empty box gets the cursor.
+    pub(super) fn commit_or_ask_for_message(&mut self, cx: &mut Context<Self>) {
+        let empty = self.memory.code.inputs.as_ref().is_none_or(|i| i.message.read(cx).value().trim().is_empty());
+        if empty {
+            self.memory.code.focus = Some(code_git::InputId::Message);
+            cx.notify();
+        } else {
+            self.commit(cx);
+        }
+    }
+
+    /// Opens a note by what the palette knows of it: its tab, then the note.
+    pub(super) fn open_note(&mut self, scope: NoteScope, role: Option<String>, path: String, cx: &mut Context<Self>) {
+        let tab = if scope == NoteScope::Role { Tab::Role } else { Tab::Shared };
+        if !self.open_screen(Route::Notes, cx) {
+            return;
+        }
+        self.memory_goto(tab, cx);
+        self.select_note(notes::NoteKey::of(scope, role, path), cx);
+    }
+
+    /// Opens an artifact by name.
+    pub(super) fn open_artifact(&mut self, name: String, cx: &mut Context<Self>) {
+        if !self.open_screen(Route::Notes, cx) {
+            return;
+        }
+        self.memory_goto(Tab::Artifacts, cx);
+        self.select_artifact(name, cx);
     }
 
     /// Asks to show `tab`; the editor's own guard may ask the user first. The filter box is made
@@ -625,6 +733,10 @@ pub(super) mod fixtures {
             state,
             ahead,
             dirty,
+            files: 0,
+            added: 0,
+            removed: 0,
+            unmerged_commits: vec![],
         }
     }
 

@@ -4,6 +4,7 @@
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+use std::collections::HashMap;
 use metal_protocol as proto;
 use proto::{AgentStatus, Command};
 
@@ -13,18 +14,18 @@ use crate::ui::feedback::close_top;
 use super::shell::{
     Drag, HEADER_HEIGHT, Route, SHEET_WIDTH, STRIP_HEIGHT, SidebarMode, clamp_panel, run_panel_docked, run_panel_width, sidebar_width,
 };
-use super::shell::current_run_info;
 use super::{AppView, memory, resume_time};
 use crate::ui::components::{Btn, BtnKind, BtnSize, ConfirmTone, IconBtn, Notice, NoticeKind, confirmation, resize_gutter};
-use crate::ui::glyph::{Status, glyph};
+use crate::ui::glyph::{Status, glyph_for};
 use crate::ui::feedback::modal;
 use crate::ui::icons::icon;
 use crate::ui::layout::take_header;
+use crate::ui::motion;
 use crate::ui::theme::tokens;
 
 /// The title of a screen: the route's name, except that Graph and Timeline say which run they show.
 fn title(view: &AppView, route: Route) -> String {
-    let run = || current_run_info(&view.agents).map_or_else(|| "Run".to_string(), |r| r.label);
+    let run = || view.run_info().map_or_else(|| "Run".to_string(), |r| r.label);
     match route {
         Route::Graph => format!("{} \u{b7} Graph", run()),
         Route::Timeline => format!("{} \u{b7} Timeline", run()),
@@ -40,9 +41,9 @@ fn subtitle(view: &AppView, route: Route, needs: usize) -> String {
         Route::NeedsYou => needs_subtitle(needs),
         Route::Tasks => "Agents add and move tasks as they work; you can too".into(),
         Route::Notes => "Shared notes, role notes and artifacts of this project".into(),
-        Route::Code => "One folder per agent branch, under .metal/worktrees".into(),
+        Route::Code => "Whose changes are whose: yours in the project folder, each agent\u{2019}s in its own worktree".into(),
         Route::Workflows => "Runs and the library of workflow files".into(),
-        Route::Usage => "Accounts and how much of each limit is used".into(),
+        Route::Usage => "Every cost here is an estimate at per-token API prices. Your subscriptions are flat-fee; nothing is billed per token".into(),
         Route::Roles => view.roles_subtitle(),
         Route::Servers => "MCP servers give agents extra tools; each is checked per account before any agent starts".into(),
         Route::Settings => "Applies to this Mac. Limits can be overridden for one project".into(),
@@ -119,13 +120,14 @@ impl AppView {
                             .items_center()
                             .gap(px(8.))
                             .child(div().text_size(px(15.)).font_weight(FontWeight::BOLD).text_color(t.tx).child("Master"))
-                            .child(glyph(status, 14., cx))
+                            .child(glyph_for("master-head-g", status, 14.))
                             .child(div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(t.status(status)).child(status.label())),
                     )
                     .child(div().truncate().text_size(px(12.)).text_color(t.mu).child(now))
                     .into_any_element(),
                 vec![
                     demo,
+                    Some(self.new_session_button(cx)),
                     chip.map(|c| div().flex_none().px(px(7.)).py(px(2.)).rounded(px(6.)).border_1().border_color(t.line2).text_size(px(11.)).text_color(t.mu).child(c).into_any_element()),
                     Some(
                         IconBtn::new("pause-master", if pause_label == "Resume" { "play" } else { "pause" }, if pause_label == "Resume" { "Resume Master" } else { "Pause Master" })
@@ -159,7 +161,7 @@ impl AppView {
         // Screens that have their own tabs and actions declare them; only the full-width Graph and
         // Timeline, which are the run panel's tabs, get their controls here.
         let mut controls: Vec<Option<AnyElement>> = match route {
-            Route::Graph => vec![Some(self.render_graph_scope(cx).into_any_element()), Some(back(cx).into_any_element())],
+            Route::Graph => vec![Some(self.render_graph_scope(false, cx).into_any_element()), Some(back(cx).into_any_element())],
             Route::Timeline => vec![Some(back(cx).into_any_element())],
             _ => vec![],
         };
@@ -217,7 +219,7 @@ impl AppView {
             .window_control_area(WindowControlArea::Drag)
             .children(back)
             .child(tile)
-            .child(title)
+            .child(motion::enter(div().flex().flex_1().min_w_0().child(title), self.shell.area_phase, motion::TITLE_SLIDE))
             .children(controls.into_iter().flatten())
             .into_any_element()
     }
@@ -395,18 +397,57 @@ impl AppView {
     pub(super) fn render_window(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = tokens(cx);
         self.shell.window_width = f32::from(window.viewport_size().width);
+        self.shell.crew_active = self.shell.crew_focus.contains_focused(window, cx);
         // The areas of the old Memory screen follow the tab the note editor's guard settled on.
         if self.route.is_memory() {
             self.route = Route::for_tab(self.memory_tab());
         }
         let route = self.route;
+        // Area switch: the centre fades in and the header title slides 6 pt. Not on the first frame.
+        if self.shell.area_route != route {
+            self.shell.area_route = route;
+            self.shell.area_gen += 1;
+        }
+        self.shell.area_phase = motion::entering(window, cx, ("area", self.shell.area_gen), self.shell.area_gen > 0, motion::spec::AREA);
+        let area = self.shell.area_phase;
         let needs = self.needs();
+        self.update_needs_motion(&needs, window, cx);
+        // Agents that join the run: their Crew row fades in from 4 pt below, their graph node fades in.
+        {
+            let rows = motion::Arrivals::begin(window, cx, "crew-rows");
+            let nodes = motion::Arrivals::begin(window, cx, "graph-nodes");
+            let mut row_phases = HashMap::new();
+            let mut node_phases = HashMap::new();
+            for a in &self.agents {
+                row_phases.insert(a.id.clone(), rows.phase(window, cx, &a.id, motion::spec::LIST_IN));
+                node_phases.insert(a.id.clone(), nodes.phase(window, cx, &a.id, motion::spec::NODE));
+            }
+            self.shell.agent_phases = row_phases;
+            self.shell.node_phases = node_phases;
+            // The graph zoom eases between the steps.
+            let zoom = super::screen_state::with(cx, |s| s.graph.zoom);
+            self.shell.graph_z = if self.graph_shown() { motion::animated(window, cx, "graph-zoom", zoom, motion::spec::ZOOM) } else { zoom };
+        }
         let mode = self.shell.sidebar_mode();
         let docked = run_panel_docked(self.shell.window_width);
-        let sidebar_w = sidebar_width(mode, self.shell.prefs.sidebar.width);
-        let panel_visible = self.shell.run_panel_visible(route);
+        let full_w = sidebar_width(SidebarMode::Full, self.shell.prefs.sidebar.width);
+        let sidebar_target = sidebar_width(mode, self.shell.prefs.sidebar.width);
         let panel_w = run_panel_width(self.shell.prefs.run_panel.width, self.shell.run_tab);
-        let centre_w = self.shell.window_width - sidebar_w - if mode == SidebarMode::Full { 6. } else { 0. } - if panel_visible { panel_w + 6. } else { 0. };
+        // A panel edge that is dragged follows the pointer; every other change of width eases.
+        let dragging = self.shell.drag.is_some();
+        let glide = |window: &mut Window, cx: &mut Context<Self>, id: &'static str, target: f32| {
+            if dragging { motion::snap(window, cx, id, target) } else { motion::animated(window, cx, id, target, motion::spec::PANEL) }
+        };
+        let sidebar_w = glide(window, cx, "sidebar-w", sidebar_target);
+        // The panel eases open and closed by its own switch; the screen decides separately whether
+        // it has a place at all, so a change of screen does not animate it.
+        let panel_open = !self.shell.prefs.run_panel.collapsed && docked;
+        let panel_anim = glide(window, cx, "run-panel-w", if panel_open { panel_w } else { 0. });
+        let sheet_anim = motion::animated(window, cx, "run-sheet-w", if self.shell.sheet_open && !docked { SHEET_WIDTH } else { 0. }, motion::spec::PANEL);
+        let panel_visible = route == Route::Master && panel_anim > 0.5;
+        let panel_shown_w = if panel_visible { panel_anim } else { 0. };
+        let sheet_shown = route == Route::Master && !docked && sheet_anim > 0.5;
+        let centre_w = self.shell.window_width - sidebar_w - if mode == SidebarMode::Full { 6. } else { 0. } - if panel_visible { panel_shown_w + 6. } else { 0. };
         // The screens of the old window work out their layout from the window width, less the 520 pt of
         // its sidebar and chat. Hand them the width the centre has.
         let width_for_screens = centre_w + memory::SIDE_PANES;
@@ -427,20 +468,24 @@ impl AppView {
             Route::Agent => self.render_agent_full(&needs, cx),
         };
         // The Master screen fills the height (composer at the bottom); the old screens lay themselves out.
-        let body = div().flex().flex_1().min_w_0().min_h_0().when(route != Route::Master, |d| d.items_start()).child(body);
+        let body = div().flex().flex_1().min_w_0().min_h_0().when(route != Route::Master, |d| d.items_start()).when(!area.settled(), |d| d.opacity(area.opacity())).child(body);
 
         let stop = self.shell.stop_confirm.clone().and_then(|id| self.render_stop_confirmation(&id, cx));
-        let sheet = self.shell.sheet_visible(route).then(|| {
+        let new_session = self.render_new_session_confirmation(cx);
+        let sheet = sheet_shown.then(|| {
+            // The sheet slides in from the right edge: its width eases open and its content fades in last.
+            let fade = motion::panel_fade(sheet_anim / SHEET_WIDTH);
             div()
                 .id("run-sheet")
                 .absolute()
                 .top(px(HEADER_HEIGHT))
                 .right_0()
                 .bottom(px(STRIP_HEIGHT))
-                .w(px(SHEET_WIDTH))
+                .w(px(sheet_anim))
+                .overflow_hidden()
                 .shadow(vec![gpui::BoxShadow { color: hsla(0., 0., 0., if cx.theme().is_dark() { 0.55 } else { 0.18 }), offset: point(px(0.), px(24.)), blur_radius: px(60.), spread_radius: px(0.), inset: false }])
                 .occlude()
-                .child(self.render_run_panel(SHEET_WIDTH, true, &needs, cx))
+                .child(div().w(px(SHEET_WIDTH)).h_full().flex_none().when(fade < 1., |d| d.opacity(fade)).child(self.render_run_panel(SHEET_WIDTH, true, &needs, cx)))
                 .into_any_element()
         });
 
@@ -457,11 +502,22 @@ impl AppView {
             .child(body)
             .when(!panel_visible, |col| col.child(self.render_run_strip(cx)))
             .children(sheet)
-            .children(stop);
+            .children(stop)
+            .children(new_session);
 
-        let sidebar = self.render_sidebar(mode, sidebar_w, &needs, cx);
+        // Collapsing or expanding the sidebar: the width eases, the content fades out first and the other
+        // form fades in once the width has crossed the middle.
+        let f = ((sidebar_w - 56.) / (full_w - 56.)).clamp(0., 1.);
+        let (content_alpha, open_form) = motion::content_fade(f);
+        let (shown_mode, body_w) = if open_form { (SidebarMode::Full, full_w) } else { (SidebarMode::Strip, 56.) };
+        let sidebar = self.render_sidebar(shown_mode, sidebar_w, body_w, content_alpha, &needs, cx);
+        let palette = self.render_palette(window, cx);
+        // A palette that is fading out keeps asking for frames until the timer removes it.
+        motion::Frames::while_moving(self.palette_closing.is_some(), window);
+        let shortcuts = self.render_shortcuts(cx);
         div()
             .id("window")
+            .relative()
             .key_context("MetalWindow")
             .track_focus(&self.shell.focus)
             .flex()
@@ -491,8 +547,19 @@ impl AppView {
             .child(centre)
             .when(panel_visible, |row| {
                 row.child(resize_gutter("run-gutter", cx).on_mouse_down(MouseButton::Left, cx.listener(|this, event: &MouseDownEvent, _, cx| this.gutter_down(false, event, cx))))
-                    .child(self.render_run_panel(panel_w, false, &needs, cx))
+                    .child(
+                        // The panel's width eases; its content keeps its own width, is clipped, and fades with it.
+                        div()
+                            .id("run-panel-clip")
+                            .flex_none()
+                            .w(px(panel_shown_w))
+                            .h_full()
+                            .overflow_hidden()
+                            .child(div().w(px(panel_w)).h_full().flex_none().when(panel_shown_w < panel_w, |d| d.opacity(motion::panel_fade(panel_shown_w / panel_w))).child(self.render_run_panel(panel_w, false, &needs, cx))),
+                    )
             })
+            .children(shortcuts)
+            .children(palette)
             .into_any_element()
     }
 }

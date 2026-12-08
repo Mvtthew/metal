@@ -1,0 +1,1 @@
+{"id": 60, "method": "usage.report", "params": {"from": "2026-11-24", "to": "2026-12-07", "bucket": "day", "scope": "all", "account": null, "stack": "account", "breakdown": "role", "limitKind": "session", "limitHours": 12}}

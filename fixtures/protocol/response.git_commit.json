@@ -1,0 +1,73 @@
+{
+  "id": 80,
+  "ok": true,
+  "result": {
+    "commit": {
+      "hash": "e7d3a91c0b5f4a2e8c6d1b9f7a3e5c2d4b6a8f01",
+      "short": "e7d3a91",
+      "subject": "Wire RateLimitLayer into the public router",
+      "author": "Mat",
+      "authorKind": "user",
+      "agentId": null,
+      "agentName": null,
+      "runId": null,
+      "time": "2026-12-07T22:09:03.000+01:00",
+      "added": 9,
+      "removed": 2,
+      "files": 2,
+      "merge": false
+    },
+    "status": {
+      "branch": null,
+      "repo": true,
+      "reason": null,
+      "current": "main",
+      "detached": false,
+      "head": "e7d3a91",
+      "upstream": "origin/main",
+      "ahead": 3,
+      "behind": 0,
+      "base": null,
+      "aheadOfBase": 0,
+      "operation": null,
+      "files": [
+        {
+          "path": "docs/api.md",
+          "oldPath": null,
+          "index": "",
+          "worktree": "M",
+          "added": 3,
+          "removed": 1,
+          "binary": false,
+          "agents": []
+        },
+        {
+          "path": "src/http/mod.rs",
+          "oldPath": null,
+          "index": "",
+          "worktree": "M",
+          "added": 2,
+          "removed": 0,
+          "binary": false,
+          "agents": [
+            "Leader #1"
+          ]
+        }
+      ],
+      "totalFiles": 2,
+      "truncated": false,
+      "workingAgents": [
+        {
+          "agentId": "a7.1",
+          "name": "Master"
+        },
+        {
+          "agentId": "a7.2",
+          "name": "Leader #1"
+        }
+      ],
+      "canWrite": true,
+      "writeBlockedReason": null
+    }
+  }
+}

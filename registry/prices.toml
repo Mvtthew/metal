@@ -1,0 +1,28 @@
+# Prices for the usage estimate (built-in layer; the same format works in ~/.config/metal/prices.toml and
+# <project>/.metal/prices.toml, each layer replaces a model of the same name).
+#
+# Metal never bills anything: your subscriptions are flat-fee. Token counts become an ESTIMATE of what the same
+# tokens would cost at per-token API prices.
+#
+# No prices are shipped. A model without a row here is estimated with the cost the Agent SDK itself reports for it.
+# A model that has neither (the SDK says its cost is a guess) is counted in tokens and shown as unpriced ("+").
+# Add a row below to price a model yourself; a row always wins over the SDK's figure, also for turns already recorded.
+#
+# USD per million tokens. `input` and `output` are required. The others default to multiples of `input`:
+#   cache_read     = input x 0.1
+#   cache_write_5m = input x 1.25
+#   cache_write_1h = input x 2
+#
+# web_search_per_1k = 10.0              # optional, USD per 1000 web search requests
+#
+# [models."claude-sonnet-5-5"]          # a model id the SDK reports with a date or suffix
+#                                       # ("claude-sonnet-5-5-20261101", "claude-sonnet-5-5[1m]") is matched by
+#                                       # the longest row name that is a prefix of it
+# input = 3.0
+# output = 15.0
+# cache_read = 0.3
+# cache_write_5m = 3.75
+# cache_write_1h = 6.0
+#
+# [aliases]                             # short names used in role files
+# sonnet = "claude-sonnet-5-5"

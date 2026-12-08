@@ -14,7 +14,8 @@ use super::data::*;
 use super::feedback::*;
 use super::forms::*;
 use super::layout::*;
-use super::glyph::{Status, glyph, glyph_tip, status_label};
+use super::glyph::{Status, glyph, glyph_for, glyph_tip, status_label};
+use super::motion::{self, Arrivals, spec};
 use super::icons::{icon, icon_names};
 use super::theme::{Tokens, tokens};
 use crate::view::sync_appearance;
@@ -55,7 +56,32 @@ struct Gallery {
     narrow: bool,
     folds: HashSet<FoldKey>,
     log: NoticeLog,
+    /// The Motion section: what each button has set.
+    m: MotionDemo,
     _subs: Vec<Subscription>,
+}
+
+/// State of the Motion section.
+struct MotionDemo {
+    panel_open: bool,
+    cards: Vec<u32>,
+    next_card: u32,
+    /// Cards that were resolved and are collapsing: id and the time they started (ms on the motion clock).
+    leaving: Vec<(u32, f64)>,
+    status: usize,
+    figure: u64,
+    bar: f32,
+    bars: Vec<f32>,
+    modal: bool,
+    notices: Vec<u32>,
+    waiting: bool,
+    zoom: usize,
+}
+
+impl MotionDemo {
+    fn new() -> Self {
+        Self { panel_open: true, cards: vec![1, 2], next_card: 3, leaving: Vec::new(), status: 3, figure: 1_710_000, bar: 0.62, bars: vec![0.3, 0.7, 0.5, 0.9, 0.4], modal: false, notices: vec![1], waiting: false, zoom: 2 }
+    }
 }
 
 impl Gallery {
@@ -84,8 +110,98 @@ impl Gallery {
             narrow: false,
             folds: HashSet::new(),
             log,
+            m: MotionDemo::new(),
             _subs: subs,
         }
+    }
+}
+
+impl Gallery {
+    /// The Motion section: one small stage per row of the motion table, each with a button that triggers it.
+    fn motion(&mut self, view: &Entity<Gallery>, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let t = tokens(cx);
+        let mono = mono_font(cx);
+        let now = motion::now_ms(cx);
+        let stage = |title: &str, note: &str| -> Div {
+            div().flex().flex_col().gap(px(8.)).w(px(330.)).p(px(12.)).rounded(px(10.)).border_1().border_color(t.line).bg(t.s1).child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).child(title.to_string())).child(div().text_size(px(11.)).text_color(t.mu).child(note.to_string()))
+        };
+        let set = |view: &Entity<Gallery>, f: fn(&mut Gallery)| {
+            let view = view.clone();
+            move |_: &ClickEvent, _: &mut Window, cx: &mut App| view.update(cx, |g, cx| { f(g); cx.notify(); })
+        };
+
+        // Panel collapse and expand: the width eases, the content fades.
+        let width = motion::animated(window, cx, "g-panel", if self.m.panel_open { 200. } else { 0. }, spec::PANEL);
+        let panel = stage("Panel collapse / expand (200 ms)", "Width eases; the content fades out first, then in.")
+            .child(Btn::new("m-panel", if self.m.panel_open { "Collapse" } else { "Expand" }).size(BtnSize::Small).on_click(set(view, |g| g.m.panel_open = !g.m.panel_open)))
+            .child(div().flex().h(px(54.)).child(div().w(px(width)).h_full().overflow_hidden().rounded(px(8.)).bg(t.side).border_1().border_color(t.line).child(div().w(px(200.)).p(px(10.)).opacity(motion::panel_fade(width / 200.)).text_size(px(12.)).child("Sidebar content")))
+                .child(div().flex_1().h_full().rounded(px(8.)).bg(t.bg).border_1().border_color(t.line).p(px(10.)).text_size(px(12.)).text_color(t.mu).child("Centre")));
+
+        // New waiting item and item resolved.
+        self.m.leaving.retain(|(_, start)| now - start < f64::from(spec::RESOLVE.ms));
+        let arrivals = Arrivals::begin(window, cx, "g-cards");
+        let mut cards: Vec<AnyElement> = Vec::new();
+        for id in self.m.cards.clone() {
+            let phase = arrivals.phase(window, cx, &id.to_string(), spec::CARD_IN);
+            let card = div().px(px(10.)).py(px(8.)).rounded(px(8.)).border_1().border_color(t.amb_line).bg(t.amb_tint).text_size(px(12.)).child(format!("Developer #{id} \u{b7} approval"));
+            cards.push(motion::enter(div().child(card), phase, motion::CARD_SLIDE).into_any_element());
+        }
+        for (id, start) in self.m.leaving.clone() {
+            let p = spec::RESOLVE.curve.sample(((now - start) / f64::from(spec::RESOLVE.ms)).clamp(0., 1.) as f32);
+            let card = div().px(px(10.)).py(px(8.)).rounded(px(8.)).border_1().border_color(t.amb_line).bg(t.amb_tint).text_size(px(12.)).child(format!("Developer #{id} \u{b7} approval"));
+            cards.push(div().overflow_hidden().h(px(34. * (1. - p))).opacity(1. - p).child(card).into_any_element());
+        }
+        motion::Frames::while_moving(!self.m.leaving.is_empty(), window);
+        let items = stage("New waiting item / item resolved", "A card slides down 8 pt and fades in (220 ms); a resolved card collapses and fades (200 ms).")
+            .child(wrap().child(Btn::new("m-add", "New item").size(BtnSize::Small).on_click(set(view, |g| { let id = g.m.next_card; g.m.next_card += 1; g.m.cards.push(id); })))
+                .child(Btn::new("m-resolve", "Resolve first").size(BtnSize::Small).on_click({ let view = view.clone(); move |_, _, cx| view.update(cx, |g, cx| { if !g.m.cards.is_empty() { let id = g.m.cards.remove(0); let start = motion::now_ms(cx); g.m.leaving.push((id, start)); } cx.notify(); }) })))
+            .child(div().flex().flex_col().gap(px(6.)).children(cards));
+
+        // Status change and the needs-you ring.
+        let status = Status::ALL[self.m.status % Status::ALL.len()];
+        let chip = div().flex().items_center().justify_center().size(px(28.)).rounded_full().bg(t.amb).text_color(t.on_amb).font_weight(FontWeight::EXTRA_BOLD).child("3");
+        let ring = if self.m.waiting { motion::breathing(chip.relative(), 28., t.amb, cx) } else { div().flex().items_center().justify_center().size(px(28.)).rounded_full().bg(t.s3).text_color(t.mu).child("0").into_any_element() };
+        let status_stage = stage("Status change (160 ms) and the needs-you ring (2400 ms loop)", "The glyph cross-fades and scales 0.85 to 1. The ring grows 0 to 4 pt while it fades; it is the only loop and stops with the last item.")
+            .child(wrap().child(Btn::new("m-status", "Next status").size(BtnSize::Small).on_click(set(view, |g| g.m.status = (g.m.status + 1) % Status::ALL.len())))
+                .child(Btn::new("m-waiting", if self.m.waiting { "Nothing waits" } else { "Something waits" }).size(BtnSize::Small).on_click(set(view, |g| g.m.waiting = !g.m.waiting))))
+            .child(wrap().gap(px(20.)).child(glyph_for("g-status-glyph", status, 28.)).child(div().text_size(px(12.)).child(status.label())).child(div().p(px(6.)).child(ring)));
+
+        // Live figure, bar and chart.
+        let figure = stage("Live figure (400 ms), bar (300 ms), chart", "The number counts to its value (at most 4 updates a second); the fill and the bars ease.")
+            .child(wrap().child(Btn::new("m-figure", "Add tokens").size(BtnSize::Small).on_click(set(view, |g| { g.m.figure += 640_000; g.m.bar = (g.m.bar + 0.23) % 1.0; g.m.bars.rotate_left(1); g.m.bars[4] = (g.m.bars[4] + 0.37) % 1.0; })))
+                .child(Btn::new("m-fig-reset", "Reset").size(BtnSize::Small).kind(BtnKind::Ghost).on_click(set(view, |g| { g.m.figure = 1_710_000; g.m.bar = 0.62; g.m.bars = vec![0.3, 0.7, 0.5, 0.9, 0.4]; }))))
+            .child(div().font_family(mono.clone()).text_size(px(19.)).child(Counted::new("g-figure", self.m.figure as f64, |v| crate::view::figures::tokens_short(v.round() as u64))))
+            .child(progress_id("g-meter", "personal", self.m.bar, format!("{:.0}%", self.m.bar * 100.), t.ac, cx))
+            .child(BarChart::new(vec!["a", "b", "c", "d", "e"], vec![ChartSeries::new("tokens", self.m.bars.iter().map(|v| v * 100.).collect()).slot(0)]).height(70.).y_max(100.).legend(false).id("g-chart"));
+
+        // Notices.
+        let notice_stage = {
+            let mut s = stage("Notices (180 ms in, 200 ms out)", "A notice fades in from 4 pt below; Dismiss fades it out before it goes.")
+                .child(Btn::new("m-notice", "Add notice").size(BtnSize::Small).on_click(set(view, |g| { let n = g.m.notices.last().copied().unwrap_or(0) + 1; g.m.notices.push(n); })));
+            for n in self.m.notices.clone() {
+                let v = view.clone();
+                s = s.child(Notice::new(SharedString::from(format!("g-notice-{n}")), NoticeKind::Info, format!("Notice {n}: restoring opens this version in the editor.")).on_dismiss(move |_, _, cx| v.update(cx, |g, cx| { g.m.notices.retain(|x| *x != n); cx.notify(); })));
+            }
+            s
+        };
+
+        // Dialog.
+        let dialog = stage("Dialog / palette open (160 ms)", "The overlay fades to 60 %, the dialog fades in and rises (the library cannot scale elements).")
+            .child(Btn::new("m-dialog", "Open dialog").size(BtnSize::Small).on_click(set(view, |g| g.m.modal = true)))
+            .child(div().relative().h(px(120.)).overflow_hidden().rounded(px(8.)).bg(t.bg).border_1().border_color(t.line).children(self.m.modal.then(|| {
+                let v = view.clone();
+                let v2 = view.clone();
+                modal("g-motion-modal", div().w(px(260.)).p(px(14.)).rounded(px(12.)).bg(t.s1).border_1().border_color(t.line2).text_size(px(12.5)).child("A dialog").child(div().mt(px(8.)).child(Btn::new("m-close", "Close").size(BtnSize::Small).on_click(move |_, _, cx| v.update(cx, |g, cx| { g.m.modal = false; cx.notify(); })))), move |_, _, cx| v2.update(cx, |g, cx| { g.m.modal = false; cx.notify(); }), cx)
+            })));
+
+        // Graph zoom.
+        let zooms = [0.5f32, 0.8, 1.0, 1.25, 1.5];
+        let z = motion::animated(window, cx, "g-zoom", zooms[self.m.zoom % zooms.len()], spec::ZOOM);
+        let zoom = stage("Graph zoom (160 ms)", "The diagram eases between the zoom steps.")
+            .child(wrap().child(Btn::new("m-zoom", "Next zoom").size(BtnSize::Small).on_click(set(view, |g| g.m.zoom = (g.m.zoom + 1) % 5))).child(div().font_family(mono).text_size(px(11.5)).child(format!("{:.0}%", z * 100.))))
+            .child(div().h(px(80.)).overflow_hidden().child(div().flex().gap(px(8. * z)).children((0..3).map(|i| div().w(px(70. * z)).h(px(40. * z)).rounded(px(8. * z)).border_1().border_color(t.line2).bg(t.s2).text_size(px(10. * z)).child(format!("Node {i}"))))));
+
+        wrap().items_start().gap(px(14.)).child(panel).child(items).child(status_stage).child(figure).child(notice_stage).child(dialog).child(zoom)
     }
 }
 
@@ -113,7 +229,7 @@ fn wrap() -> Div {
 }
 
 impl Render for Gallery {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
         let dark = cx.theme().is_dark();
         let view = cx.entity();
@@ -374,6 +490,7 @@ impl Render for Gallery {
                     .child(section("Data: diff view, key-value list, table with fixed first column, by whom and when", cx).child(self.data(&view, cx)))
                     .child(section("Charts: bars, stacked bars, line and area, horizontal bars", cx).child(self.charts(cx)))
                     .child(section("Feedback: unsaved and changed-on-disk strips, notice stack, modal over the centre", cx).child(self.feedback(&view, cx)))
+                    .child(section("Motion: each transition of system.md section 7, triggered by its button (METAL_REDUCE_MOTION=1 makes them instant)", cx).child(self.motion(&view, window, cx)))
                     .child(section("Options: error and disabled states, sizes, colour slots", cx).child(self.options(&view, cx)))
                     .child(section("Icon sizes (stroke 1.75, 1.5 from 24)", cx).child(sizes))
                     .child(section("Icons (89)", cx).child(icons)),

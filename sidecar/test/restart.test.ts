@@ -255,9 +255,9 @@ test("resuming an agent resumes its interrupted descendants; closed ones stay cl
   expect(inputs(master)).toEqual(["The app was restarted. Call wait_agent for the agents you started.\n\ncarry on"]);
   expect(inputs(sessions(o).get("a1.3")!)).toEqual(["The app was restarted. A command that was running at that moment was cut off: run it again if you still need its result. Continue where you stopped."]);
   expect([...sessions(o).values()].map((a) => a.info.status)).toEqual(["running", "running", "running"]);
-  // No new ids were taken from the earlier run's numbers.
+  // The run continues: its ids are not handed out twice, and no run was started.
   const fresh = await child(o, master, "checker", "another");
-  expect(fresh.info).toMatchObject({ id: "a2.1", run: "run-2" });
+  expect(fresh.info).toMatchObject({ id: "a1.4", run: "run-1" });
 });
 
 test("a result that arrives for an interrupted parent is kept, survives another restart and is delivered when the parent is resumed", async () => {
@@ -356,7 +356,7 @@ test("a new agent's number continues after the highest of its role in the run it
   o.stop("a1.2"); // and a1.3 with it
   expect(sessions(o).get("a1.2")!.info.status).toBe("stopped");
   const fresh = await child(o, master, "checker", "another");
-  expect(fresh.info).toMatchObject({ id: "a2.1", name: "Checker #3", run: "run-2" }); // the new run's id, the old run's numbering
+  expect(fresh.info).toMatchObject({ id: "a1.4", name: "Checker #3", run: "run-1" }); // the run continues: the next id and number of the run
   // Another role has its own count.
   expect((await child(o, master, "dev", "work")).info.name).toBe("Dev #1");
   o.shutdown();
@@ -366,8 +366,8 @@ test("a new agent's number continues after the highest of its role in the run it
   o3.openProject(project);
   const master3 = sessions(o3).get("a1.1")!;
   const again = await child(o3, master3, "checker", "and again");
-  expect(again.info).toMatchObject({ id: "a3.1", name: "Checker #4", run: "run-3" });
-  expect((await child(o3, sessions(o3).get("a2.1")!, "checker", "deeper")).info.name).toBe("Checker #5"); // same tree, a child of the run-2 agent
+  expect(again.info).toMatchObject({ id: "a1.6", name: "Checker #4", run: "run-1" });
+  expect((await child(o3, sessions(o3).get("a1.4")!, "checker", "deeper")).info.name).toBe("Checker #5"); // same tree, a child of an agent made after the first restart
   const ids = [...sessions(o3).keys()];
   expect(new Set(ids).size).toBe(ids.length);
   const stored = rows().map((r) => `${r.run_id}/${r.data.id}`);

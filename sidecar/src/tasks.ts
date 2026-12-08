@@ -37,12 +37,16 @@ export class TaskBoard {
   private items = new Map<number, StoredTask>();
   private next = 1;
 
+  /** The runs of this process: a task keeps its owner while the owner's run is one of them (a New session starts another). */
+  private runs = new Set<string>();
+
   constructor(
     private runId: string,
     stored: StoredTask[] = [],
     /** True for an agent of an earlier run that is not closed: a task it owns keeps its owner. */
     private keepOwner: (agentId: string) => boolean = () => false,
   ) {
+    this.runs.add(runId);
     for (const s of stored) {
       this.items.set(s.task.id, s);
       this.next = Math.max(this.next, s.task.id + 1);
@@ -122,6 +126,12 @@ export class TaskBoard {
     return this.wire(stored);
   }
 
+  /** A New session started the run `runId`: tasks made from now on are owned in it, and the ones made earlier keep their owners. */
+  startRun(runId: string) {
+    this.runId = runId;
+    this.runs.add(runId);
+  }
+
   /** Removes a task. An unknown id is an error. */
   delete(id: number): void {
     if (!this.items.delete(id)) throw new Error(`there is no task ${id}`);
@@ -135,7 +145,7 @@ export class TaskBoard {
   }
 
   private wire(s: StoredTask): Task {
-    const keep = s.task.ownerId !== null && (s.ownerRun === this.runId || this.keepOwner(s.task.ownerId));
+    const keep = s.task.ownerId !== null && ((s.ownerRun !== null && this.runs.has(s.ownerRun)) || this.keepOwner(s.task.ownerId));
     return { ...s.task, ownerId: keep ? s.task.ownerId : null };
   }
 }

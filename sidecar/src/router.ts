@@ -69,6 +69,11 @@ export class Router {
   private timers = new Map<string, ReturnType<typeof setTimeout>>();
   private perPair = new Map<string, number>();
   private next = 1;
+
+  /** The next question gets at least this number: a project that continues a run keeps the ids of its earlier questions apart. */
+  seed(next: number) {
+    this.next = Math.max(this.next, next);
+  }
   private cyclesRefused = 0;
   private readonly now: () => string;
 

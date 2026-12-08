@@ -11,6 +11,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use super::components::{Btn, BtnKind, BtnSize, Notice, NoticeKind};
+use super::motion::{Appear, spec};
 use super::theme::tokens;
 
 type ClickFn = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
@@ -77,6 +78,8 @@ pub fn close_top(window: &mut Window, cx: &mut App) -> bool {
 /// `modal("stop-scrim", confirmation(..), cx.listener(|this, _: &ClickEvent, _, cx| this.cancel(cx)), cx).top(px(HEADER_HEIGHT))`.
 pub fn modal(id: impl Into<ElementId>, dialog: impl IntoElement, on_esc: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static, cx: &App) -> Stateful<Div> {
     register_escape(cx, Rc::new(on_esc));
+    let id: ElementId = id.into();
+    let id_for_scrim = id.clone();
     let t = tokens(cx);
     let shadow = BoxShadow {
         color: hsla(0., 0., 0., if cx.theme().is_dark() { 0.55 } else { 0.18 }),
@@ -95,9 +98,11 @@ pub fn modal(id: impl Into<ElementId>, dialog: impl IntoElement, on_esc: impl Fn
         .flex()
         .items_center()
         .justify_center()
-        .bg(t.overlay)
         .occlude()
-        .child(div().rounded(px(14.)).shadow(vec![shadow]).child(dialog))
+        // The scrim fades in and the dialog fades in and rises a little (system.md section 7); the
+        // library has no scale transform, so the 0.97 to 1 scale is the rise.
+        .child(Appear::scrim((id_for_scrim.clone(), "scrim"), t.overlay))
+        .child(Appear::content((id_for_scrim, "dialog"), spec::DIALOG, 6., div().rounded(px(14.)).shadow(vec![shadow]).child(dialog)))
 }
 
 // Popover confirmation --------------------------------------------------------------------
@@ -150,6 +155,7 @@ impl RenderOnce for PopoverConfirm {
             inset: false,
         };
         let outside = dismiss.clone();
+        let appear_id = self.id.clone();
         let panel = div()
             .id((self.id, "popover"))
             .occlude()
@@ -165,7 +171,7 @@ impl RenderOnce for PopoverConfirm {
             .child(dialog.w(px(POPOVER_WIDTH)));
         let anchor = bounds.read(cx).get();
         match anchor {
-            Some(target) => trigger.child(deferred(anchored().anchor(Anchor::TopRight).attach(target, Anchor::BottomRight).offset(point(px(0.), px(6.))).child(panel)).with_priority(1)).into_any_element(),
+            Some(target) => trigger.child(deferred(anchored().anchor(Anchor::TopRight).attach(target, Anchor::BottomRight).offset(point(px(0.), px(6.))).child(Appear::content((appear_id, "appear"), spec::MENU, super::motion::MENU_SLIDE, panel))).with_priority(1)).into_any_element(),
             None => {
                 // The trigger was not painted yet (it just appeared): draw once more when its bounds are known.
                 window.request_animation_frame();

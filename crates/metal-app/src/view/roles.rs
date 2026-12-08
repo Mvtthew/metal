@@ -1107,6 +1107,11 @@ impl AppView {
         cx.notify();
     }
 
+    /// The role catalogue, for the palette.
+    pub(super) fn role_list(&self) -> &[RoleSummary] {
+        &self.roles.roles
+    }
+
     pub(super) fn select_role(&mut self, name: String, cx: &mut Context<Self>) {
         self.roles_request_leave(Leave::Select(name), cx);
     }
@@ -1355,7 +1360,7 @@ impl AppView {
     // ---- commands ------------------------------------------------------------------
 
     /// Whether "Save" is enabled: an editor is open with something to save.
-    fn roles_save_enabled(&self, cx: &App) -> bool {
+    pub(super) fn roles_save_enabled(&self, cx: &App) -> bool {
         let editor = self.roles.editor.as_ref();
         let name = editor.map(|e| e.typed_name(cx)).unwrap_or_default();
         editor.is_some() && !self.roles.saving && can_save(self.roles.new_scope.is_some(), self.roles_unsaved(cx), &name, &self.roles.taken())

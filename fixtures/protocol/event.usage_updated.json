@@ -1,0 +1,303 @@
+{
+  "event": "usage.updated",
+  "usage": {
+    "asOf": "2026-12-07T22:06:40.000+01:00",
+    "run": {
+      "id": "run-7",
+      "number": 7,
+      "startedAt": "2026-12-07T21:52:00.000+01:00",
+      "totals": {
+        "input": 246645,
+        "output": 118755,
+        "cacheRead": 1315440,
+        "cacheWrite": 146160,
+        "turns": 76,
+        "costUsd": 4.2819,
+        "unpricedTokens": 0
+      }
+    },
+    "agents": [
+      {
+        "agentId": "a7.6",
+        "totals": {
+          "input": 38880,
+          "output": 18720,
+          "cacheRead": 207360,
+          "cacheWrite": 23040,
+          "costUsd": 0.546,
+          "unpricedTokens": 0,
+          "turns": 11
+        },
+        "live": true,
+        "limitShare": {
+          "account": "personal",
+          "window": "session",
+          "percent": 9
+        }
+      },
+      {
+        "agentId": "a7.8",
+        "totals": {
+          "input": 4185,
+          "output": 2015,
+          "cacheRead": 22320,
+          "cacheWrite": 2480,
+          "costUsd": 0.0196,
+          "unpricedTokens": 0,
+          "turns": 6
+        },
+        "live": true,
+        "limitShare": {
+          "account": "personal",
+          "window": "session",
+          "percent": 1
+        }
+      }
+    ],
+    "byRole": [
+      {
+        "key": "master",
+        "totals": {
+          "input": 86400,
+          "output": 41600,
+          "cacheRead": 460800,
+          "cacheWrite": 51200,
+          "turns": 14,
+          "costUsd": 2.0224,
+          "unpricedTokens": 0
+        }
+      },
+      {
+        "key": "developer",
+        "totals": {
+          "input": 66690,
+          "output": 32110,
+          "cacheRead": 355680,
+          "cacheWrite": 39520,
+          "turns": 20,
+          "costUsd": 0.9366,
+          "unpricedTokens": 0
+        }
+      },
+      {
+        "key": "leader",
+        "totals": {
+          "input": 55620,
+          "output": 26780,
+          "cacheRead": 296640,
+          "cacheWrite": 32960,
+          "turns": 22,
+          "costUsd": 0.7812,
+          "unpricedTokens": 0
+        }
+      },
+      {
+        "key": "planner",
+        "totals": {
+          "input": 12960,
+          "output": 6240,
+          "cacheRead": 69120,
+          "cacheWrite": 7680,
+          "turns": 3,
+          "costUsd": 0.3034,
+          "unpricedTokens": 0
+        }
+      },
+      {
+        "key": "tester",
+        "totals": {
+          "input": 9990,
+          "output": 4810,
+          "cacheRead": 53280,
+          "cacheWrite": 5920,
+          "turns": 4,
+          "costUsd": 0.1403,
+          "unpricedTokens": 0
+        }
+      },
+      {
+        "key": "explorer",
+        "totals": {
+          "input": 7830,
+          "output": 3770,
+          "cacheRead": 41760,
+          "cacheWrite": 4640,
+          "turns": 5,
+          "costUsd": 0.0367,
+          "unpricedTokens": 0
+        }
+      },
+      {
+        "key": "websearch",
+        "totals": {
+          "input": 4185,
+          "output": 2015,
+          "cacheRead": 22320,
+          "cacheWrite": 2480,
+          "turns": 6,
+          "costUsd": 0.0196,
+          "unpricedTokens": 0
+        }
+      },
+      {
+        "key": "webchrome",
+        "totals": {
+          "input": 2970,
+          "output": 1430,
+          "cacheRead": 15840,
+          "cacheWrite": 1760,
+          "turns": 2,
+          "costUsd": 0.0417,
+          "unpricedTokens": 0
+        }
+      }
+    ],
+    "byModel": [
+      {
+        "key": "claude-opus-5-5",
+        "totals": {
+          "input": 99360,
+          "output": 47840,
+          "cacheRead": 529920,
+          "cacheWrite": 58880,
+          "turns": 17,
+          "costUsd": 2.3258,
+          "unpricedTokens": 0
+        }
+      },
+      {
+        "key": "claude-sonnet-5-5",
+        "totals": {
+          "input": 135270,
+          "output": 65130,
+          "cacheRead": 721440,
+          "cacheWrite": 80160,
+          "turns": 48,
+          "costUsd": 1.8998,
+          "unpricedTokens": 0
+        }
+      },
+      {
+        "key": "claude-haiku-5-5",
+        "totals": {
+          "input": 12015,
+          "output": 5785,
+          "cacheRead": 64080,
+          "cacheWrite": 7120,
+          "turns": 11,
+          "costUsd": 0.0563,
+          "unpricedTokens": 0
+        }
+      }
+    ],
+    "byAccount": [
+      {
+        "key": "personal",
+        "totals": {
+          "input": 236655,
+          "output": 113945,
+          "cacheRead": 1262160,
+          "cacheWrite": 140240,
+          "turns": 72,
+          "costUsd": 4.1416,
+          "unpricedTokens": 0
+        }
+      },
+      {
+        "key": "work",
+        "totals": {
+          "input": 9990,
+          "output": 4810,
+          "cacheRead": 53280,
+          "cacheWrite": 5920,
+          "turns": 4,
+          "costUsd": 0.1403,
+          "unpricedTokens": 0
+        }
+      }
+    ],
+    "workflows": [
+      {
+        "runId": "w3",
+        "totals": {
+          "input": 91665,
+          "output": 44135,
+          "cacheRead": 488880,
+          "cacheWrite": 54320,
+          "turns": 34,
+          "costUsd": 1.2963,
+          "unpricedTokens": 0
+        },
+        "lines": {
+          "added": 310,
+          "removed": 50,
+          "files": 7,
+          "commits": 7,
+          "source": "git"
+        }
+      }
+    ],
+    "perMinute": [
+      {
+        "minute": "2026-12-07T21:52:00.000+01:00",
+        "tokens": 12000
+      },
+      {
+        "minute": "2026-12-07T21:53:00.000+01:00",
+        "tokens": 18000
+      },
+      {
+        "minute": "2026-12-07T21:54:00.000+01:00",
+        "tokens": 9000
+      },
+      {
+        "minute": "2026-12-07T21:55:00.000+01:00",
+        "tokens": 31000
+      },
+      {
+        "minute": "2026-12-07T21:56:00.000+01:00",
+        "tokens": 44000
+      },
+      {
+        "minute": "2026-12-07T21:57:00.000+01:00",
+        "tokens": 38000
+      },
+      {
+        "minute": "2026-12-07T21:58:00.000+01:00",
+        "tokens": 52000
+      },
+      {
+        "minute": "2026-12-07T21:59:00.000+01:00",
+        "tokens": 61000
+      },
+      {
+        "minute": "2026-12-07T21:60:00.000+01:00",
+        "tokens": 47000
+      },
+      {
+        "minute": "2026-12-07T21:61:00.000+01:00",
+        "tokens": 39000
+      },
+      {
+        "minute": "2026-12-07T21:62:00.000+01:00",
+        "tokens": 88000
+      },
+      {
+        "minute": "2026-12-07T21:63:00.000+01:00",
+        "tokens": 96000
+      },
+      {
+        "minute": "2026-12-07T21:64:00.000+01:00",
+        "tokens": 120000
+      },
+      {
+        "minute": "2026-12-07T21:65:00.000+01:00",
+        "tokens": 131000
+      },
+      {
+        "minute": "2026-12-07T21:66:00.000+01:00",
+        "tokens": 142000
+      }
+    ]
+  }
+}

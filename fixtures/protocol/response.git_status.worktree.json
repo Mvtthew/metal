@@ -1,0 +1,70 @@
+{
+  "id": 71,
+  "ok": true,
+  "result": {
+    "branch": "metal/run-7/developer-2",
+    "repo": true,
+    "reason": null,
+    "current": "metal/run-7/developer-2",
+    "detached": false,
+    "head": "a41c9e2",
+    "upstream": null,
+    "ahead": 0,
+    "behind": 0,
+    "base": "main",
+    "aheadOfBase": 5,
+    "operation": null,
+    "files": [
+      {
+        "path": "src/limits/store.rs",
+        "oldPath": null,
+        "index": "",
+        "worktree": "M",
+        "added": 88,
+        "removed": 12,
+        "binary": false,
+        "agents": []
+      },
+      {
+        "path": "src/limits/mod.rs",
+        "oldPath": null,
+        "index": "",
+        "worktree": "M",
+        "added": 6,
+        "removed": 2,
+        "binary": false,
+        "agents": []
+      },
+      {
+        "path": "src/limits/jitter.rs",
+        "oldPath": null,
+        "index": "",
+        "worktree": "?",
+        "added": 40,
+        "removed": 0,
+        "binary": false,
+        "agents": []
+      },
+      {
+        "path": "assets/limits.png",
+        "oldPath": null,
+        "index": "",
+        "worktree": "?",
+        "added": 0,
+        "removed": 0,
+        "binary": true,
+        "agents": []
+      }
+    ],
+    "totalFiles": 4,
+    "truncated": false,
+    "workingAgents": [
+      {
+        "agentId": "a7.6",
+        "name": "Developer #2"
+      }
+    ],
+    "canWrite": false,
+    "writeBlockedReason": "Developer #2 is working in this folder. Its changes are shown, but only the agent can change them while it works."
+  }
+}

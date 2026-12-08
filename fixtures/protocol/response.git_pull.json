@@ -1,0 +1,24 @@
+{
+  "id": 88,
+  "ok": true,
+  "result": {
+    "outcome": "fast_forward",
+    "commits": 1,
+    "summary": {
+      "repo": true,
+      "reason": null,
+      "branch": "main",
+      "detached": false,
+      "head": "f00dbab",
+      "upstream": "origin/main",
+      "ahead": 2,
+      "behind": 0,
+      "remote": "origin",
+      "dirty": 3,
+      "staged": 2,
+      "operation": null,
+      "fetchedAt": "2026-12-07T22:11:00.000+01:00",
+      "ghInstalled": true
+    }
+  }
+}

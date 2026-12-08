@@ -323,6 +323,8 @@ export interface PauseInfo {
   reason: string;
   /** Epoch ms; null when unknown. */
   resumesAtMs: number | null;
+  /** The window that crossed the threshold or refused the request: `session`, `weekly_all`, or the SDK's own name. */
+  window: string;
 }
 
 export type PauseChange = "paused" | "resumed" | null;
@@ -370,6 +372,7 @@ export class PauseTracker {
       kind: "threshold",
       reason: `usage is at ${over.percent}% of the ${windowName(over.kind)} window (pause threshold ${pauseAtPercent}%)`,
       resumesAtMs: Number.isNaN(at) ? null : at,
+      window: over.kind,
     });
     return "paused";
   }
@@ -380,7 +383,8 @@ export class PauseTracker {
     const reason = `usage limit reached (${info.rateLimitType ?? "unknown"} window)`;
     const current = this.paused.get(account);
     if (current?.kind === "rejected" && current.reason === reason && current.resumesAtMs === resumesAtMs) return null;
-    this.paused.set(account, { kind: "rejected", reason, resumesAtMs });
+    const window = info.rateLimitType === "five_hour" ? "session" : info.rateLimitType === "seven_day" ? "weekly_all" : (info.rateLimitType ?? "unknown");
+    this.paused.set(account, { kind: "rejected", reason, resumesAtMs, window });
     this.overrides.delete(account);
     return "paused";
   }

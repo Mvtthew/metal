@@ -1,0 +1,55 @@
+{
+  "event": "worktrees.updated",
+  "worktrees": [
+    {
+      "branch": "metal/run-7/developer-2",
+      "path": "/Users/me/harbor/.metal/worktrees/run-7-developer-2",
+      "base": "main",
+      "agentId": "a7.6",
+      "agent": "Developer #2",
+      "state": "active",
+      "ahead": 5,
+      "dirty": true,
+      "files": 4,
+      "added": 214,
+      "removed": 38,
+      "unmergedCommits": [
+        {
+          "hash": "a41c9e2d8b0f4c1e9a77d3b5c6e1f20a98b7c6d5",
+          "short": "a41c9e2",
+          "subject": "Add TTL jitter to keep keys from expiring together"
+        },
+        {
+          "hash": "7fd03b1c2a9e4d5f6a7b8c9d0e1f2a3b4c5d6e7f",
+          "short": "7fd03b1",
+          "subject": "RedisStore: INCR + EXPIRE in one MULTI"
+        }
+      ]
+    },
+    {
+      "branch": "metal/run-6/developer-3",
+      "path": "/Users/me/harbor/.metal/worktrees/run-6-developer-3",
+      "base": "main",
+      "agentId": "a6.3",
+      "agent": "Developer #3",
+      "state": "dirty",
+      "ahead": 2,
+      "dirty": true,
+      "files": 1,
+      "added": 40,
+      "removed": 0,
+      "unmergedCommits": [
+        {
+          "hash": "c0ffee11d8b0f4c1e9a77d3b5c6e1f20a98b7c6d",
+          "short": "c0ffee1",
+          "subject": "Document 429 responses"
+        },
+        {
+          "hash": "b1d2e3f4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0",
+          "short": "b1d2e3f",
+          "subject": "Add limits table"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,1 @@
+{"id": 78, "method": "git.stage", "params": {"branch": null, "items": [{"path": "docs/api.md", "hunk": null, "diffHash": null}, {"path": "src/http/mod.rs", "hunk": 1, "diffHash": "9c1e5b7a40d2"}]}}

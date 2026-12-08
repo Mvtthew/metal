@@ -231,9 +231,9 @@ test("a running step whose agent is closed starts again with a new agent", async
   expect(sessions(o).get("a1.3")!.info.status).toBe("stopped");
   expect(snapRun(o).status).toBe("interrupted");
   await o.workflowResumeRequest("w1", null);
-  const again = await waitFor("the new agent of B", () => sessions(o).get("a2.1"));
+  const again = await waitFor("the new agent of B", () => sessions(o).get("a1.4"));
   expect(again.info).toMatchObject({ workflowRun: "w1", workflowStep: "b" });
-  expect(stepOf("b")).toMatchObject({ status: "running", agentIds: ["a1.3", "a2.1"] });
+  expect(stepOf("b")).toMatchObject({ status: "running", agentIds: ["a1.3", "a1.4"] });
   expect(lastRun().changes.map((c) => c.text)).toContain("B: Started again: its agent ended while the app was closed");
   expect(inputs(again)[0] ?? "").toContain("Do B");
   await end(again, "RESULT-B2");
@@ -290,8 +290,8 @@ test("for_each with one item done, one running and one pending goes on; the repo
   const two2 = sessions(o).get(two.info.id)!;
   expect(two2.info.status).not.toBe("interrupted");
   const three = await agentOf(o, "fix", "w1", 3);
-  expect(three.info.id).toBe("a2.1");
-  expect(stepOf("fix").items!.map((i) => [i.status, i.agentId])).toEqual([["done", one.info.id], ["running", two.info.id], ["running", "a2.1"]]);
+  expect(three.info.id).toBe("a1.5");
+  expect(stepOf("fix").items!.map((i) => [i.status, i.agentId])).toEqual([["done", one.info.id], ["running", two.info.id], ["running", "a1.5"]]);
   await end(two2, "FIXED-2");
   expect(stepOf("fix").status).toBe("running");
   await end(three, "FIXED-3");

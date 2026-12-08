@@ -3,8 +3,11 @@
 //! window has its own sidecar.
 
 mod demo;
+mod demo_git;
 mod demo_server;
+mod demo_usage;
 mod notify;
+mod project_status;
 mod recent;
 mod resume_time;
 mod sidecar;
@@ -32,6 +35,8 @@ fn main() {
         if let Some(mode) = view::parse_appearance(std::env::var("METAL_APPEARANCE").ok().as_deref()) {
             cx.set_global(view::AppearanceOverride(mode));
         }
+        // Reduce motion: the system setting (read by the library) and METAL_REDUCE_MOTION.
+        ui::motion::init(cx);
         view::sync_appearance(None, cx);
         windows::init(cx);
 

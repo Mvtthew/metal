@@ -1,0 +1,5 @@
+{
+  "id": 95,
+  "ok": false,
+  "error": "cannot fast-forward: main and origin/main have both moved. Merge or rebase in a terminal; Metal only fast-forwards."
+}

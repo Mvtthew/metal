@@ -1,0 +1,23 @@
+{
+  "event": "git.updated",
+  "summary": {
+    "repo": true,
+    "reason": null,
+    "branch": "main",
+    "detached": false,
+    "head": "3b1f6c0",
+    "upstream": "origin/main",
+    "ahead": 2,
+    "behind": 0,
+    "remote": "origin",
+    "dirty": 3,
+    "staged": 2,
+    "operation": null,
+    "fetchedAt": "2026-12-07T21:40:12.000+01:00",
+    "ghInstalled": true
+  },
+  "changed": [
+    null,
+    "metal/run-7/developer-2"
+  ]
+}

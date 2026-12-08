@@ -160,6 +160,7 @@ impl AppView {
     }
 
     pub(in crate::view) fn select_artifact(&mut self, name: String, cx: &mut Context<Self>) {
+        self.touch_recent(crate::view::palette::recent::ARTIFACT, &name, &name);
         let failed = self.memory.artifact_body.as_ref().is_some_and(|b| b.error.is_some());
         if self.memory.artifact_selected.as_deref() == Some(name.as_str()) && !failed {
             return;

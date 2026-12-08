@@ -170,6 +170,45 @@ pub fn describe(resumes_at: &str, now: i64) -> Option<(String, String)> {
     Some((countdown_text(now, at.epoch), tooltip_text(now, &at)))
 }
 
+/// A calendar date: year, month, day.
+pub type Date = (i64, u32, u32);
+
+/// The calendar date of an epoch read in a UTC offset (seconds).
+pub fn local_date(epoch: i64, offset: i32) -> Date {
+    civil_from_days((epoch + offset as i64).div_euclid(86_400))
+}
+
+/// The date `days` after `date` (negative: before).
+pub fn add_days(date: Date, days: i64) -> Date {
+    civil_from_days(days_from_civil(date.0, date.1, date.2) + days)
+}
+
+/// Days from `from` to `to` (negative when `to` is earlier).
+pub fn days_between(from: Date, to: Date) -> i64 {
+    days_from_civil(to.0, to.1, to.2) - days_from_civil(from.0, from.1, from.2)
+}
+
+/// `YYYY-MM-DD`.
+pub fn date_string(date: Date) -> String {
+    format!("{:04}-{:02}-{:02}", date.0, date.1, date.2)
+}
+
+/// Parses `YYYY-MM-DD`.
+pub fn parse_date(text: &str) -> Option<Date> {
+    let b = text.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    let (y, m, d) = (digits(text, 0, 4)? as i64, digits(text, 5, 2)?, digits(text, 8, 2)?);
+    ((1..=12).contains(&m) && d >= 1 && d <= days_in_month(y, m)).then_some((y, m, d))
+}
+
+/// Three-letter weekday of a date.
+pub fn date_weekday(date: Date) -> &'static str {
+    const NAMES: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+    NAMES[(days_from_civil(date.0, date.1, date.2) + 3).rem_euclid(7) as usize]
+}
+
 /// The current time in epoch seconds.
 pub fn now_epoch() -> i64 {
     std::time::SystemTime::now()

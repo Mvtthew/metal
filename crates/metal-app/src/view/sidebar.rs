@@ -11,15 +11,18 @@ use metal_protocol as proto;
 
 use super::needs::{NeedItem, agent_waits, sidebar_cards};
 use super::shell::{Route, RunTab, SidebarMode, TRAFFIC_LIGHTS_HEIGHT, crew_split, Guard, guard, names_list, time_label};
+use super::figure_views::lines_span;
+use super::figures;
 use super::{AppView, resume_time, settings};
 use crate::ui::components::{IconBtn, TagKind, key_hint, list_row, mono_font, section_label, tag};
-use crate::ui::glyph::{Status, glyph, glyph_tip};
+use crate::ui::glyph::{Status, glyph, glyph_for, glyph_tip};
 use crate::ui::icons::icon;
+use crate::ui::motion;
 use crate::ui::theme::tokens;
 
 impl AppView {
     /// The sidebar in the form the window width and the user's choice call for.
-    pub(super) fn render_sidebar(&self, mode: SidebarMode, width: f32, needs: &[NeedItem], cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_sidebar(&self, mode: SidebarMode, width: f32, body_w: f32, alpha: f32, needs: &[NeedItem], cx: &mut Context<Self>) -> AnyElement {
         let t = tokens(cx);
         let body = match mode {
             SidebarMode::Full => self.render_sidebar_full(needs, cx).into_any_element(),
@@ -32,10 +35,12 @@ impl AppView {
             .flex_none()
             .w(px(width))
             .h_full()
+            .overflow_hidden()
             .bg(t.side)
             .border_r_1()
             .border_color(t.line)
-            .child(body)
+            // The content keeps the width of its form while the sidebar eases between the two.
+            .child(div().flex().flex_col().flex_none().w(px(body_w)).h_full().when(alpha < 1., |d| d.opacity(alpha)).child(body))
             .into_any_element()
     }
 
@@ -105,11 +110,26 @@ impl AppView {
                         menu.item(PopupMenuItem::new("Open Project\u{2026}").on_click(|_, _, cx| crate::windows::pick_project(cx)))
                     }),
             )
-            .child(div().w_full().px(px(10.)).font_family(mono.clone()).text_size(px(11.)).text_color(t.fa).truncate().child(folder));
+            .child({
+                let (place, branch) = project_line_parts(&folder, self.git.as_ref());
+                div()
+                    .w_full()
+                    .px(px(10.))
+                    .flex()
+                    .flex_row()
+                    .overflow_hidden()
+                    .font_family(mono.clone())
+                    .text_size(px(11.))
+                    .text_color(t.fa)
+                    .child(div().min_w_0().truncate().child(place))
+                    .child(div().flex_none().whitespace_nowrap().child(branch))
+            });
 
-        // The search box only shows its placeholder for now.
+        // The search box opens the palette (⌘K).
         let search = div()
             .id("search-box")
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_palette(window, cx)))
             .flex()
             .items_center()
             .gap(px(8.))
@@ -157,7 +177,10 @@ impl AppView {
                 "nav-code",
                 Route::Code,
                 route == Route::Code,
-                Some(badge(if counts[1] == 0 { "clean".to_string() } else { format!("{} to merge", counts[1]) })),
+                Some(match figures::code_badge(self.lines.as_ref(), counts[1], self.git.as_ref().map_or(0, |g| g.dirty)) {
+                    figures::CodeBadge::Lines { added, removed } => lines_span(added, removed, cx).text_size(px(11.)).font_family(mono.clone()).into_any_element(),
+                    other => badge(figures::code_badge_text(&other).unwrap_or_default()),
+                }),
                 cx,
             ))
             .child(self.nav_row(
@@ -213,19 +236,23 @@ impl AppView {
             .child(if needs.is_empty() {
                 div().min_w_0().truncate().text_size(px(11.)).font_weight(FontWeight::NORMAL).text_color(t.fa).child("nothing waiting").into_any_element()
             } else {
-                div().font_family(mono).child(needs.len().to_string()).into_any_element()
+                // The count sits in a round chip; the amber ring around it breathes while anything waits, and
+                // the count pops when a new item arrives.
+                let pop = self.shell.pop.pop(motion::POP_PEAK);
+                let chip = div().relative().flex().flex_none().items_center().justify_center().size(px(18.)).rounded_full().font_family(mono).text_size(px(11. * pop)).child(needs.len().to_string());
+                motion::breathing(chip, 18., t.amb, cx)
             })
             .child(div().flex_none().text_size(px(10.5)).font_weight(FontWeight::NORMAL).text_color(t.fa).child("\u{2318}2"))
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.open_screen(Route::NeedsYou, cx);
             }));
-        let rows: Vec<AnyElement> = cards
-            .shown
-            .iter()
-            .enumerate()
-            .map(|(ix, item)| {
-                div()
-                    .id(("need-card", ix))
+        let now = motion::now_ms(cx);
+        let rows: Vec<AnyElement> = self
+            .needs_with_leaving(&cards.shown, true, now)
+            .into_iter()
+            .map(|(item, leaving)| {
+                let card = div()
+                    .id(SharedString::from(format!("need-card-{:?}-{}", item.kind, item.id)))
                     .flex()
                     .items_center()
                     .gap(px(8.))
@@ -249,7 +276,8 @@ impl AppView {
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.open_screen(Route::NeedsYou, cx);
                     }))
-                    .into_any_element()
+                    .into_any_element();
+                self.card_slot(&item, "sidebar", leaving, card).into_any_element()
             })
             .collect();
         div().flex().flex_col().gap(px(4.)).child(header).children(rows).when(cards.more > 0, |col| {
@@ -278,13 +306,18 @@ impl AppView {
         let indent = if live { agent.depth.saturating_sub(1) } else { agent.depth };
         let closed = !agent.status.is_open();
         let started = (!live).then(|| agent.created_at.as_deref().and_then(|c| time_label(c, now))).flatten();
-        list_row(SharedString::from(format!("agent-{}", agent.id)), selected, cx)
+        // The row the arrow keys are on, while the list has the focus.
+        let cursor = self.shell.crew_active && self.shell.crew_cursor.as_deref() == Some(agent.id.as_str());
+        let phase = self.shell.agent_phases.get(&agent.id).copied().unwrap_or(motion::Phase::DONE);
+        let row = list_row(SharedString::from(format!("agent-{}", agent.id)), selected, cx)
+            .when(cursor && !selected, |row| row.bg(t.s3))
             .pl(px(6. + 14. * indent as f32))
-            .child(glyph(Status::from(agent.status), 14., cx))
+            .child(glyph_for(SharedString::from(format!("crew-g-{}", agent.id)), Status::from(agent.status), 14.))
             .child(div().min_w_0().truncate().text_color(if closed { t.fa } else if selected { t.tx } else { t.tx2 }).child(agent.name.clone()))
             .when(agent_waits(needs, &agent.id), |row| row.child(div().flex_none().size(px(6.)).rounded_full().bg(t.amb)))
             .child(div().flex_1())
             .children(started.map(|text| div().flex_none().text_size(px(10.5)).text_color(t.fa).child(text)))
+            .children((live && self.usage.is_some()).then(|| div().flex_none().text_size(px(10.5)).text_color(t.fa).child(self.agent_tokens_text(&agent.id))))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 // On the Past screen a row picks the agent of its aside; elsewhere it opens the Agent tab.
                 if on_past {
@@ -293,8 +326,74 @@ impl AppView {
                 } else {
                     this.show_agent(id.clone(), cx);
                 }
-            }))
-            .into_any_element()
+            }));
+        motion::enter(row, phase, motion::ROW_RISE).into_any_element()
+    }
+
+    /// The agents of the Crew list in the order they are drawn.
+    fn crew_ids(&self) -> Vec<String> {
+        let crew = crew_split(&self.agents);
+        if self.shell.crew_past {
+            crew.past.iter().flat_map(|g| g.agents.iter().map(|a| a.id.clone())).collect()
+        } else {
+            crew.live.iter().filter(|a| a.parent_id.is_some()).map(|a| a.id.clone()).collect()
+        }
+    }
+
+    /// Where the row of an agent is among the children of the Crew list (Past has a label per group).
+    fn crew_child_index(&self, id: &str) -> Option<usize> {
+        if !self.shell.crew_past {
+            return self.crew_ids().iter().position(|a| a == id);
+        }
+        let crew = crew_split(&self.agents);
+        let mut at = 0;
+        for group in &crew.past {
+            at += 1;
+            for agent in &group.agents {
+                if agent.id == id {
+                    return Some(at);
+                }
+                at += 1;
+            }
+        }
+        None
+    }
+
+    /// ↑ and ↓ move the cursor of the Crew list; Space (quick look) and Return open the agent as a click does.
+    fn crew_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let mods = event.keystroke.modifiers;
+        if mods.platform || mods.control || mods.alt {
+            return;
+        }
+        let ids = self.crew_ids();
+        let at = self.shell.crew_cursor.as_ref().and_then(|c| ids.iter().position(|id| id == c));
+        match event.keystroke.key.as_str() {
+            "down" | "up" if !ids.is_empty() => {
+                let next = match (at, event.keystroke.key.as_str()) {
+                    (None, "down") => 0,
+                    (None, _) => ids.len() - 1,
+                    (Some(ix), "down") => (ix + 1).min(ids.len() - 1),
+                    (Some(ix), _) => ix.saturating_sub(1),
+                };
+                self.shell.crew_cursor = Some(ids[next].clone());
+                if let Some(child) = self.crew_child_index(&ids[next]) {
+                    self.shell.crew_scroll.scroll_to_item(child);
+                }
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "space" | "enter" => {
+                let Some(id) = at.map(|ix| ids[ix].clone()) else { return };
+                if self.route == Route::Past {
+                    self.select_agent(id);
+                } else {
+                    self.show_agent(id, cx);
+                }
+                cx.stop_propagation();
+                cx.notify();
+            }
+            _ => {}
+        }
     }
 
     /// The Crew block: Live (the tree of the current run, below Master) or Past (earlier runs, by outcome).
@@ -363,12 +462,16 @@ impl AppView {
             .child(
                 div()
                     .id("crew-list")
+                    .key_context("Crew")
+                    .track_focus(&self.shell.crew_focus)
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| this.crew_key(event, cx)))
                     .flex()
                     .flex_col()
                     .flex_1()
                     .min_h_0()
                     .gap(px(1.))
                     .overflow_y_scroll()
+                    .track_scroll(&self.shell.crew_scroll)
                     .children(rows)
                     .when(empty, |col| {
                         col.child(
@@ -472,8 +575,10 @@ impl AppView {
         };
         let count = needs.len();
         let waiting = if count > 0 {
-            div()
+            let pop = self.shell.pop.pop(motion::POP_PEAK);
+            let chip = div()
                 .id("strip-needs")
+                .relative()
                 .flex()
                 .flex_none()
                 .items_center()
@@ -482,15 +587,16 @@ impl AppView {
                 .rounded_full()
                 .bg(t.amb)
                 .text_color(t.on_amb)
-                .text_size(px(13.))
+                .text_size(px(13. * pop))
                 .font_weight(FontWeight::EXTRA_BOLD)
                 .cursor_pointer()
                 .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(format!("{count} {} (\u{2318}2)", if count == 1 { "item needs you" } else { "items need you" })).build(window, cx))
                 .child(count.to_string())
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.open_screen(Route::NeedsYou, cx);
-                }))
-                .into_any_element()
+                }));
+            // The ring around the chip breathes while anything waits.
+            motion::breathing(chip, 32., t.amb, cx)
         } else {
             icon_btn("strip-needs", Route::NeedsYou, 32., cx).into_any_element()
         };
@@ -511,7 +617,7 @@ impl AppView {
                     .h(px(16.))
                     .cursor_pointer()
                     .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
-                    .child(glyph(Status::from(a.status), 12., cx))
+                    .child(glyph_for(SharedString::from(format!("strip-g-{}", a.id)), Status::from(a.status), 12.))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.show_agent(id.clone(), cx)))
                     .into_any_element()
             })
@@ -526,6 +632,7 @@ impl AppView {
             .pb(px(10.))
             .child(div().w_full().h(px(TRAFFIC_LIGHTS_HEIGHT)).flex_none().window_control_area(WindowControlArea::Drag))
             .when(wide_enough, |col| col.child(IconBtn::new("show-sidebar", "panel-left", "Show sidebar (\u{2318}0)").on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_sidebar(cx)))))
+            .child(IconBtn::new("strip-search", "search", "Search or run (\u{2318}K)").on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_palette(window, cx))))
             .child(waiting)
             .child(icon_btn("strip-master", Route::Master, 32., cx))
             .child(icon_btn("strip-tasks", Route::Tasks, 32., cx))
@@ -551,7 +658,74 @@ impl AppView {
     }
 }
 
+/// `~/code/harbor · main ↑2`: the folder, then the branch and how far it is ahead of or behind its
+/// remote. Detached: the short commit. No repository, or no summary yet: the folder alone.
+#[cfg(test)]
+pub fn project_line(folder: &str, git: Option<&proto::GitSummary>) -> String {
+    let (folder, branch) = project_line_parts(folder, git);
+    format!("{folder}{branch}")
+}
+
+/// The same line in two parts: the folder, and ` · main ↑2` (empty without a branch). The sidebar
+/// shortens the folder when the line is too long, never the branch.
+pub fn project_line_parts(folder: &str, git: Option<&proto::GitSummary>) -> (String, String) {
+    let none = || (folder.to_string(), String::new());
+    let Some(git) = git.filter(|g| g.repo) else { return none() };
+    let place = match (&git.branch, &git.head) {
+        (Some(branch), _) => branch.clone(),
+        (None, Some(head)) if git.detached => head.clone(),
+        _ => return none(),
+    };
+    let mut line = format!(" \u{b7} {place}");
+    if git.ahead > 0 {
+        line.push_str(&format!(" \u{2191}{}", git.ahead));
+    }
+    if git.behind > 0 {
+        line.push_str(&format!(" \u{2193}{}", git.behind));
+    }
+    (folder.to_string(), line)
+}
+
 /// Puts a text on one line.
 fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use core::prelude::v1::test;
+
+    use super::project_line;
+    use metal_protocol::GitSummary;
+
+    fn summary(branch: Option<&str>, ahead: u32, behind: u32) -> GitSummary {
+        GitSummary {
+            repo: true,
+            reason: None,
+            branch: branch.map(String::from),
+            detached: branch.is_none(),
+            head: Some("a1b2c3d".into()),
+            upstream: Some("origin/main".into()),
+            ahead,
+            behind,
+            remote: Some("origin".into()),
+            dirty: 0,
+            staged: 0,
+            operation: None,
+            fetched_at: None,
+            gh_installed: true,
+        }
+    }
+
+    #[test]
+    fn the_project_line_names_the_branch_and_how_far_it_is_from_the_remote() {
+        let folder = "~/code/harbor";
+        assert_eq!(project_line(folder, None), folder);
+        assert_eq!(project_line(folder, Some(&summary(Some("main"), 2, 0))), "~/code/harbor \u{b7} main \u{2191}2");
+        assert_eq!(project_line(folder, Some(&summary(Some("main"), 2, 1))), "~/code/harbor \u{b7} main \u{2191}2 \u{2193}1");
+        assert_eq!(project_line(folder, Some(&summary(Some("main"), 0, 0))), "~/code/harbor \u{b7} main");
+        assert_eq!(project_line(folder, Some(&summary(None, 0, 0))), "~/code/harbor \u{b7} a1b2c3d");
+        let no_repo = GitSummary { repo: false, branch: None, head: None, ..summary(None, 0, 0) };
+        assert_eq!(project_line(folder, Some(&no_repo)), folder);
+    }
 }

@@ -1,0 +1,33 @@
+{
+  "id": 73,
+  "ok": true,
+  "result": {
+    "branch": null,
+    "repo": true,
+    "reason": null,
+    "current": null,
+    "detached": true,
+    "head": "88d0e41",
+    "upstream": null,
+    "ahead": 0,
+    "behind": 0,
+    "base": null,
+    "aheadOfBase": 0,
+    "operation": null,
+    "files": [],
+    "totalFiles": 0,
+    "truncated": false,
+    "workingAgents": [
+      {
+        "agentId": "a7.1",
+        "name": "Master"
+      },
+      {
+        "agentId": "a7.2",
+        "name": "Leader #1"
+      }
+    ],
+    "canWrite": true,
+    "writeBlockedReason": null
+  }
+}

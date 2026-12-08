@@ -1,6 +1,7 @@
 //! One run of a workflow (screens.md 3.22, 3.23): the graph of its steps, the overview under it
 //! (figures, gates, changes), and the page of one step.
 
+use super::figures;
 use super::workflow_graph;
 use super::workflow_library::kind_icon;
 use super::*;
@@ -273,6 +274,21 @@ impl AppView {
         let figure = |fig: Div| div().flex().flex_col().flex_1().min_w(px(150.)).child(fig);
         let gates: Vec<(usize, &StepRun)> = run.steps.iter().enumerate().filter(|(_, s)| s.kind == StepKind::Gate && s.status == StepStatus::Gate && run.status == RunStatus::Running).collect();
         let changes = changes_newest_first(run);
+        // A run with no entry in the sidecar's figures (or an older sidecar) shows dashes.
+        let usage = figures::workflow_usage(self.usage.as_ref(), &run.id);
+        let tokens_card = match usage {
+            Some(u) => {
+                let tip: SharedString = figures::cost_tip(&u.totals).into();
+                live_figure("Tokens", super::figure_views::count_tokens(SharedString::from(format!("wf-fig-tokens-{}", run.id)), figures::tokens_all(&u.totals)), Some(format!("{} est.", figures::cost_short(&u.totals)).into()), cx)
+                    .id("run-tokens")
+                    .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
+            }
+            None => live_figure("Tokens", "\u{2014}", None, cx).id("run-tokens"),
+        };
+        let lines_card = match usage.and_then(|u| u.lines.as_ref()) {
+            Some(l) => live_figure("Lines", super::figure_views::lines_span_counting(&format!("wf-fig-lines-{}", run.id), l.added, l.removed, cx), Some(figures::files_label(l.files).into()), cx),
+            None => live_figure("Lines", "\u{2014}", None, cx),
+        };
         div()
             .flex()
             .flex_col()
@@ -286,8 +302,8 @@ impl AppView {
                     .gap(px(10.))
                     .child(figure(live_figure("Progress", format!("{} / {}", done_steps(run), run.steps.len()), Some("steps done".into()), cx)))
                     .child(figure(live_figure(label, value, Some(since.into()), cx)))
-                    .child(figure(live_figure("Tokens", "\u{2014}", None, cx)))
-                    .child(figure(live_figure("Lines", "\u{2014}", None, cx))),
+                    .child(figure(div().size_full().child(tokens_card)))
+                    .child(figure(lines_card)),
             )
             .child(
                 div()

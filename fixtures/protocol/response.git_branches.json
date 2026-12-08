@@ -1,0 +1,118 @@
+{
+  "id": 84,
+  "ok": true,
+  "result": {
+    "current": "main",
+    "detached": false,
+    "remotes": [
+      "origin"
+    ],
+    "truncated": false,
+    "branches": [
+      {
+        "name": "main",
+        "current": true,
+        "upstream": "origin/main",
+        "ahead": 2,
+        "behind": 0,
+        "aheadOfBase": null,
+        "base": null,
+        "agentId": null,
+        "agentName": null,
+        "worktreePath": null,
+        "inUse": false,
+        "lastCommit": {
+          "short": "3b1f6c0",
+          "subject": "Merge pagination for /v1/events",
+          "time": "2026-12-04T17:52:00.000+01:00"
+        },
+        "lines": null
+      },
+      {
+        "name": "metal/run-7/developer-2",
+        "current": false,
+        "upstream": null,
+        "ahead": 0,
+        "behind": 0,
+        "aheadOfBase": 5,
+        "base": "main",
+        "agentId": "a7.6",
+        "agentName": "Developer #2",
+        "worktreePath": "/Users/me/harbor/.metal/worktrees/run-7-developer-2",
+        "inUse": true,
+        "lastCommit": {
+          "short": "a41c9e2",
+          "subject": "Add TTL jitter to keep keys from expiring together",
+          "time": "2026-12-07T22:07:00.000+01:00"
+        },
+        "lines": {
+          "added": 214,
+          "removed": 38
+        }
+      },
+      {
+        "name": "metal/run-7/developer-1",
+        "current": false,
+        "upstream": null,
+        "ahead": 0,
+        "behind": 0,
+        "aheadOfBase": 2,
+        "base": "main",
+        "agentId": "a7.5",
+        "agentName": "Developer #1",
+        "worktreePath": "/Users/me/harbor/.metal/worktrees/run-7-developer-1",
+        "inUse": true,
+        "lastCommit": {
+          "short": "d4b2c7e",
+          "subject": "Keyed limiter middleware skeleton",
+          "time": "2026-12-07T21:58:00.000+01:00"
+        },
+        "lines": {
+          "added": 96,
+          "removed": 12
+        }
+      },
+      {
+        "name": "metal/run-6/developer-3",
+        "current": false,
+        "upstream": null,
+        "ahead": 0,
+        "behind": 0,
+        "aheadOfBase": 2,
+        "base": "main",
+        "agentId": "a6.3",
+        "agentName": "Developer #3",
+        "worktreePath": "/Users/me/harbor/.metal/worktrees/run-6-developer-3",
+        "inUse": false,
+        "lastCommit": {
+          "short": "b1d2e3f",
+          "subject": "Add limits table",
+          "time": "2026-12-06T18:03:00.000+01:00"
+        },
+        "lines": {
+          "added": 40,
+          "removed": 0
+        }
+      },
+      {
+        "name": "release/0.13",
+        "current": false,
+        "upstream": "origin/release/0.13",
+        "ahead": 0,
+        "behind": 0,
+        "aheadOfBase": null,
+        "base": null,
+        "agentId": null,
+        "agentName": null,
+        "worktreePath": null,
+        "inUse": false,
+        "lastCommit": {
+          "short": "9aa4d10",
+          "subject": "Release 0.13.2",
+          "time": "2026-11-30T11:00:00.000+01:00"
+        },
+        "lines": null
+      }
+    ]
+  }
+}

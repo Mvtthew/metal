@@ -1,0 +1,174 @@
+{
+  "id": 74,
+  "ok": true,
+  "result": {
+    "branch": null,
+    "path": "src/http/mod.rs",
+    "oldPath": null,
+    "side": "unstaged",
+    "commit": null,
+    "binary": false,
+    "added": 10,
+    "removed": 2,
+    "truncated": false,
+    "tooLarge": false,
+    "hash": "9c1e5b7a40d2",
+    "notice": null,
+    "hunks": [
+      {
+        "index": 0,
+        "header": "@@ -14,9 +14,15 @@ pub fn router(state: AppState) -> Router",
+        "oldStart": 14,
+        "oldLines": 9,
+        "newStart": 14,
+        "newLines": 15,
+        "section": "pub fn router(state: AppState) -> Router",
+        "lines": [
+          {
+            "kind": "context",
+            "old": 14,
+            "new": 14,
+            "text": "pub fn router(state: AppState) -> Router {"
+          },
+          {
+            "kind": "context",
+            "old": 15,
+            "new": 15,
+            "text": "    let api = Router::new()"
+          },
+          {
+            "kind": "context",
+            "old": 16,
+            "new": 16,
+            "text": "        .route(\"/v1/events\", get(events::list))"
+          },
+          {
+            "kind": "del",
+            "old": 17,
+            "new": null,
+            "text": "        .route(\"/v1/orders\", get(orders::list));"
+          },
+          {
+            "kind": "del",
+            "old": 18,
+            "new": null,
+            "text": "    Router::new().nest(\"/v1\", api).with_state(state)"
+          },
+          {
+            "kind": "add",
+            "old": null,
+            "new": 17,
+            "text": "        .route(\"/v1/orders\", get(orders::list))"
+          },
+          {
+            "kind": "add",
+            "old": null,
+            "new": 18,
+            "text": "        .layer(RateLimitLayer::new(state.limits.clone()));"
+          },
+          {
+            "kind": "add",
+            "old": null,
+            "new": 19,
+            "text": ""
+          },
+          {
+            "kind": "add",
+            "old": null,
+            "new": 20,
+            "text": "    // Health checks stay open: they are not under /v1."
+          },
+          {
+            "kind": "add",
+            "old": null,
+            "new": 21,
+            "text": "    Router::new()"
+          },
+          {
+            "kind": "add",
+            "old": null,
+            "new": 22,
+            "text": "        .route(\"/healthz\", get(health::ok))"
+          },
+          {
+            "kind": "add",
+            "old": null,
+            "new": 23,
+            "text": "        .nest(\"/v1\", api)"
+          },
+          {
+            "kind": "add",
+            "old": null,
+            "new": 24,
+            "text": "        .with_state(state)"
+          },
+          {
+            "kind": "context",
+            "old": 19,
+            "new": 25,
+            "text": "}"
+          },
+          {
+            "kind": "context",
+            "old": 20,
+            "new": 26,
+            "text": ""
+          },
+          {
+            "kind": "context",
+            "old": 21,
+            "new": 27,
+            "text": "#[cfg(test)]"
+          },
+          {
+            "kind": "context",
+            "old": 22,
+            "new": 28,
+            "text": "mod tests {"
+          }
+        ]
+      },
+      {
+        "index": 1,
+        "header": "@@ -41,3 +47,5 @@ mod tests",
+        "oldStart": 41,
+        "oldLines": 3,
+        "newStart": 47,
+        "newLines": 5,
+        "section": "mod tests",
+        "lines": [
+          {
+            "kind": "context",
+            "old": 41,
+            "new": 47,
+            "text": "    #[tokio::test]"
+          },
+          {
+            "kind": "context",
+            "old": 42,
+            "new": 48,
+            "text": "    async fn health_is_open() {"
+          },
+          {
+            "kind": "add",
+            "old": null,
+            "new": 49,
+            "text": "        let app = router(test_state());"
+          },
+          {
+            "kind": "add",
+            "old": null,
+            "new": 50,
+            "text": "        assert_eq!(get(&app, \"/healthz\").await.status(), 200);"
+          },
+          {
+            "kind": "context",
+            "old": 43,
+            "new": 51,
+            "text": "    }"
+          }
+        ]
+      }
+    ]
+  }
+}

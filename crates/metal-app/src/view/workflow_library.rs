@@ -235,6 +235,7 @@ impl AppView {
         let name = def.name.clone();
         let status = library_status(&def.name, runs, now);
         let starting = self.workflows.starting.as_deref() == Some(def.name.as_str());
+        let selected = self.workflows.selected.as_deref() == Some(def.name.as_str());
         let reviewing = in_review(def);
 
         let mut chips: Vec<AnyElement> = Vec::new();
@@ -273,8 +274,8 @@ impl AppView {
             .py(px(10.))
             .rounded(px(10.))
             .border_1()
-            .border_color(t.line)
-            .bg(t.s1)
+            .border_color(if selected { t.ac_line } else { t.line })
+            .bg(if selected { t.sel } else { t.s1 })
             .child(
                 div()
                     .flex()

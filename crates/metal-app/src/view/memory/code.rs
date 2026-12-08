@@ -1,8 +1,10 @@
-//! The Code area (screens.md 3.17 to 3.20). Only Worktrees has data today: the branch of each
-//! agent, whether it can be merged, and removing it. Changes, History and Report need git status,
-//! diffs, commits and line counts from the sidecar (round 3); their tabs are here as the design
-//! has them and say what will appear. The pure parts come first.
+//! The Code area (screens.md 3.17 to 3.20): the header (tabs, branch chip, Pull and Push), Worktrees
+//! (the branch of each agent, its lines, whether it can be merged, and removing it) and the way the
+//! four tabs are told apart. Changes are in `code_changes.rs`, History in `code_history.rs`, Report
+//! in `code_report.rs`; the git state and its requests are in `code_git.rs` and the questions in
+//! `code_dialogs.rs`. The pure parts come first.
 
+use super::code_git::{GitCall, NO_REMOTE, chip_text, is_agent_branch, pull_button, push_button};
 use super::*;
 use crate::ui::data::{Column, DataTable};
 
@@ -29,11 +31,6 @@ impl CodeTab {
         }
     }
 
-    /// True for the parts that have data to show today.
-    pub fn is_ready(self) -> bool {
-        self == Self::Worktrees
-    }
-
     pub fn empty_icon(self) -> &'static str {
         match self {
             Self::Changes => "git-commit-horizontal",
@@ -45,20 +42,19 @@ impl CodeTab {
 
     pub fn empty_title(self) -> &'static str {
         match self {
-            Self::Changes => "Changes are not available yet",
-            Self::History => "History is not available yet",
+            Self::Changes | Self::History => super::code_git::NO_REPO_TITLE,
             Self::Worktrees => "No worktrees",
-            Self::Report => "The report is not available yet",
+            Self::Report => "No lines recorded in this range",
         }
     }
 
-    /// What will appear in the part, and what it waits for.
+    /// What will appear in the part, and what it waits for. Changes and History show it only for a
+    /// folder that is not a repository.
     pub fn empty_text(self) -> &'static str {
         match self {
-            Self::Changes => "This will list the files changed in the project folder and in each agent's worktree, with stage, commit and discard. It needs git status and diffs from the sidecar, which come in a later version. Until then, Worktrees lets you merge or remove an agent's branch.",
-            Self::History => "This will show the commits of each branch, the branches themselves, and push, pull and pull request. It needs git history from the sidecar, which comes in a later version. Until then, Worktrees shows each agent's branch and how far it is ahead.",
+            Self::Changes | Self::History => super::code_git::NO_REPO_TEXT,
             Self::Worktrees => "A Developer gets its own branch and folder under .metal/worktrees when it starts. They appear here, with whether each can be merged or removed.",
-            Self::Report => "This will show the lines added and removed per day, role, agent and run. It needs line counts per agent and branch from the sidecar, which come in a later version.",
+            Self::Report => "Metal counts the lines an agent adds and removes in its branch and through its edits. They appear here once an agent has changed a file or made a commit.",
         }
     }
 }
@@ -91,9 +87,10 @@ pub fn worktree_tags(worktree: &Worktree) -> Vec<(&'static str, TagKind)> {
     tags
 }
 
-/// The Changes column: the commits ahead of the base; the sidecar does not count files or lines yet.
+/// The Changes column: `4 files · +214 −38 · 5 commits`.
 pub fn changes_text(worktree: &Worktree) -> String {
-    if worktree.ahead > 0 { format!("{} ahead", commits(worktree.ahead)) } else { "\u{2014}".into() }
+    let text = figures::worktree_changes(worktree.files, worktree.added, worktree.removed, worktree.ahead);
+    if text == "\u{2014}" { "no changes".into() } else { text }
 }
 
 /// Merge needs a worktree no agent works in and nothing uncommitted.
@@ -142,14 +139,27 @@ pub fn remove_title(worktree: &Worktree) -> String {
     format!("Remove worktree {}?", worktree.branch)
 }
 
-/// What the removal throws away, one line each.
+/// What the removal throws away, one line each: the commits with their subjects, the uncommitted
+/// changes, and the size of everything the branch changed.
 pub fn lost_items(worktree: &Worktree) -> Vec<String> {
     let mut items = Vec::new();
     if worktree.dirty {
         items.push("uncommitted changes in the worktree".to_string());
     }
     if worktree.ahead > 0 {
-        items.push(format!("{} not merged into {}", commits(worktree.ahead), worktree.base));
+        let mut line = format!("{} not merged into {}", commits(worktree.ahead), worktree.base);
+        if !worktree.unmerged_commits.is_empty() {
+            let subjects: Vec<String> = worktree.unmerged_commits.iter().map(|c| format!("\u{201c}{}\u{201d}", c.subject)).collect();
+            line.push_str(&format!(": {}", subjects.join(", ")));
+            let more = (worktree.ahead as usize).saturating_sub(worktree.unmerged_commits.len());
+            if more > 0 {
+                line.push_str(&format!(" and {more} more"));
+            }
+        }
+        items.push(line);
+    }
+    if (worktree.dirty || worktree.ahead > 0) && (worktree.files > 0 || worktree.added > 0 || worktree.removed > 0) {
+        items.push(format!("in all, {} changed: {}", figures::files_label(worktree.files as u64), figures::lines_label(worktree.added as u64, worktree.removed as u64)));
     }
     items
 }
@@ -174,12 +184,24 @@ impl AppView {
     pub(in crate::view) fn set_worktrees(&mut self, worktrees: Vec<Worktree>) {
         self.memory.errors.clear();
         self.memory.confirm = self.memory.confirm.take().filter(|b| worktrees.iter().any(|w| &w.branch == b && can_remove(w)));
+        // A worktree that is gone cannot stay the place whose changes are shown.
+        if self.memory.code.place.as_ref().is_some_and(|b| !worktrees.iter().any(|w| &w.branch == b)) {
+            self.memory.code.place = None;
+            self.memory.code.selected = None;
+            self.memory.code.diffs.clear();
+        }
         self.memory.worktrees = worktrees;
     }
 
     pub(in crate::view) fn set_code_tab(&mut self, tab: CodeTab, cx: &mut Context<Self>) {
         self.memory.code_tab = tab;
+        self.code_tab_opened();
         cx.notify();
+    }
+
+    /// The tab of the Code area that is open.
+    pub(in crate::view) fn code_tab_now(&self) -> CodeTab {
+        self.memory.code_tab
     }
 
     pub(in crate::view) fn worktree(&self, branch: &str) -> Option<&Worktree> {
@@ -230,14 +252,14 @@ impl AppView {
 // ---- rendering --------------------------------------------------------------------
 
 /// A tooltip around an element, for the reason a disabled button is off.
-fn with_tip(id: impl Into<ElementId>, tip: Option<String>, element: impl IntoElement) -> Stateful<Div> {
+pub(in crate::view) fn with_tip(id: impl Into<ElementId>, tip: Option<String>, element: impl IntoElement) -> Stateful<Div> {
     div().id(id).flex_none().when_some(tip, |d, tip| d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))).child(element)
 }
 
 impl AppView {
-    /// The four tabs of the Code header. The branch chip, Pull and Push of the design need the git
-    /// state of the project, which the sidecar does not report yet.
-    pub(in crate::view) fn declare_code_header(&self, cx: &mut Context<Self>) {
+    /// The header of the Code area: the four tabs, then the branch chip with Pull and Push. Narrow
+    /// windows keep the tabs and Push (screens.md 1.11).
+    pub(in crate::view) fn declare_code_header(&self, narrow: bool, cx: &mut Context<Self>) {
         let view = cx.entity();
         let mut spec = HeaderSpec::new();
         for tab in CodeTab::ALL {
@@ -246,19 +268,92 @@ impl AppView {
                 view.update(cx, |this, cx| this.set_code_tab(tab, cx));
             }));
         }
+        let t = tokens(cx);
+        if let Some(summary) = self.git.clone().filter(|g| g.repo) {
+            let busy = self.remote_busy().is_some();
+            if !narrow {
+                if let Some(text) = chip_text(&summary) {
+                    spec = spec.action(self.branch_chip(&summary, text, view.clone()));
+                }
+            }
+            if summary.remote.is_some() {
+                if !narrow {
+                    let (label, reason) = pull_button(&summary);
+                    let working = self.memory.pending.values().any(|c| matches!(c, Call::Git(GitCall::Pull)));
+                    spec = spec.action(with_tip(
+                        "code-pull-tip",
+                        reason.clone(),
+                        Btn::new("code-pull", if working { "Pulling\u{2026}".to_string() } else { label })
+                            .kind(BtnKind::Ghost)
+                            .icon("download")
+                            .disabled(reason.is_some() || busy)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.ask_pull(cx))),
+                    ));
+                }
+                let (label, reason) = push_button(&summary);
+                let working = self.memory.pending.values().any(|c| matches!(c, Call::Git(GitCall::Push)));
+                spec = spec.action(with_tip(
+                    "code-push-tip",
+                    reason.clone(),
+                    Btn::new("code-push", if working { "Pushing\u{2026}".to_string() } else { label })
+                        .icon("upload")
+                        .disabled(reason.is_some() || busy)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.ask_push(cx))),
+                ));
+            } else if !narrow {
+                spec = spec.action(div().flex_none().text_size(px(12.)).text_color(t.fa).child(NO_REMOTE));
+            }
+        }
         declare_header(cx, spec);
     }
 
+    /// The branch chip: the branch with how far it is from its remote; it opens the branches to
+    /// switch to, creating one, and Fetch.
+    fn branch_chip(&self, summary: &proto::GitSummary, text: String, view: Entity<AppView>) -> Select {
+        let local: Vec<(String, bool)> = match &self.memory.code.branches {
+            Some(b) => b.branches.iter().filter(|b| !is_agent_branch(b)).map(|b| (b.name.clone(), b.current)).collect(),
+            None => summary.branch.iter().map(|b| (b.clone(), true)).collect(),
+        };
+        let from = summary.branch.clone().unwrap_or_else(|| "HEAD".into());
+        let remote = summary.remote.clone();
+        let fetched = summary.fetched_at.as_deref().map(|t| format!("Last fetched {}", time_label(t, resume_time::now_epoch())));
+        let off = self.remote_busy().is_some();
+        let width = (text.chars().count() as f32 * 7. + 56.).clamp(120., 280.);
+        Select::new("code-branch-chip", text).lead("git-branch").compact().width(width).disabled(off).menu(move || {
+            let mut entries = vec![MenuEntry::Label("Local".into())];
+            for (name, current) in &local {
+                let (view, target) = (view.clone(), name.clone());
+                entries.push(MenuEntry::item(MenuOption::new(name.clone()).checked(*current).on_click(move |_, _, cx| {
+                    view.update(cx, |this, cx| this.ask_switch(target.clone(), cx));
+                })));
+            }
+            entries.push(MenuEntry::Separator);
+            let create = view.clone();
+            entries.push(MenuEntry::item(MenuOption::new(format!("Create branch from {from}\u{2026}")).icon("plus").on_click(move |_, _, cx| {
+                create.update(cx, |this, cx| this.open_create_branch(cx));
+            })));
+            if let Some(remote) = &remote {
+                let fetch = view.clone();
+                entries.push(MenuEntry::item(MenuOption::new(format!("Fetch {remote}\u{2026}")).icon("refresh-cw").on_click(move |_, _, cx| {
+                    fetch.update(cx, |this, cx| this.ask_fetch(cx));
+                })));
+                if let Some(fetched) = &fetched {
+                    entries.push(MenuEntry::Label(fetched.clone().into()));
+                }
+            }
+            entries.push(MenuEntry::Label("Agent branches are switched in their own worktrees, not here.".into()));
+            entries
+        })
+    }
+
     pub(in crate::view) fn render_code(&self, narrow: bool, cx: &mut Context<Self>) -> AnyElement {
-        self.declare_code_header(cx);
-        let tab = self.memory.code_tab;
-        if !tab.is_ready() {
-            let to_worktrees = Btn::new("code-to-worktrees", "Show worktrees")
-                .icon("git-branch")
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.set_code_tab(CodeTab::Worktrees, cx)));
-            return centred(empty_state(tab.empty_icon(), tab.empty_title(), tab.empty_text(), Some(to_worktrees.into_any_element()), cx));
+        self.declare_code_header(narrow, cx);
+        match self.memory.code_tab {
+            CodeTab::Changes => self.render_changes(narrow, cx),
+            CodeTab::History => self.render_history(narrow, cx),
+            CodeTab::Report => self.render_code_report(narrow, cx),
+            CodeTab::Worktrees => self.render_worktrees(narrow, cx),
         }
-        self.render_worktrees(narrow, cx)
     }
 
     pub(in crate::view) fn render_worktrees(&self, narrow: bool, cx: &mut Context<Self>) -> AnyElement {
@@ -275,7 +370,7 @@ impl AppView {
                 Column::new("Agent", 170.),
                 Column::new("Base", 70.),
                 Column::new("State", 240.).grow(),
-                Column::new("Changes", 150.),
+                Column::new("Changes", 200.),
                 Column::new("", 190.).end(),
             ],
         )
@@ -323,7 +418,15 @@ impl AppView {
                 agent,
                 div().text_size(px(11.)).text_color(t.tx2).child(w.base.clone()).into_any_element(),
                 tags.into_any_element(),
-                div().text_size(px(12.)).text_color(t.tx2).child(changes_text(w)).into_any_element(),
+                {
+                    // `4 files · +214 −38 · 5 commits` on two lines when it has three parts: the cell is narrow.
+                    let text = changes_text(w);
+                    let (top, bottom) = match text.rsplit_once(" \u{b7} ") {
+                        Some((a, b)) if a.contains(" \u{b7} ") => (a.to_string(), Some(b.to_string())),
+                        _ => (text, None),
+                    };
+                    div().text_size(px(12.)).text_color(t.tx2).child(div().whitespace_nowrap().child(top)).children(bottom.map(|b| div().whitespace_nowrap().child(b))).into_any_element()
+                },
                 actions.into_any_element(),
             ]);
         }
@@ -435,9 +538,12 @@ mod tests {
         assert_eq!(tags(worktree(WorktreeState::Dirty, 0, true)), ["Uncommitted"]);
         assert_eq!(tags(worktree(WorktreeState::Unmerged, 1, false)), ["Not merged"]);
         assert_eq!(worktree_tags(&worktree(WorktreeState::Unmerged, 0, false)), [("Merged", TagKind::Success), ("clean", TagKind::Neutral)]);
-        assert_eq!(changes_text(&worktree(WorktreeState::Unmerged, 1, false)), "1 commit ahead");
-        assert_eq!(changes_text(&worktree(WorktreeState::Unmerged, 3, false)), "3 commits ahead");
-        assert_eq!(changes_text(&worktree(WorktreeState::Dirty, 0, true)), "\u{2014}");
+        assert_eq!(changes_text(&worktree(WorktreeState::Unmerged, 1, false)), "1 commit");
+        assert_eq!(changes_text(&worktree(WorktreeState::Unmerged, 3, false)), "3 commits");
+        assert_eq!(changes_text(&worktree(WorktreeState::Dirty, 0, true)), "no changes");
+        let mut counted = worktree(WorktreeState::Active, 5, true);
+        (counted.files, counted.added, counted.removed) = (4, 214, 38);
+        assert_eq!(changes_text(&counted), "4 files \u{b7} +214 \u{2212}38 \u{b7} 5 commits");
     }
 
     #[test]
@@ -473,6 +579,30 @@ mod tests {
     }
 
     #[test]
+    fn the_remove_dialog_names_the_commits_it_would_lose() {
+        let mut w = worktree(WorktreeState::Unmerged, 2, true);
+        w.unmerged_commits = vec![
+            metal_protocol::UnmergedCommit { hash: "c0ffee1d".into(), short: "c0ffee1".into(), subject: "Document 429 responses".into() },
+            metal_protocol::UnmergedCommit { hash: "b1d2e3f4".into(), short: "b1d2e3f".into(), subject: "Add limits table".into() },
+        ];
+        (w.files, w.added, w.removed) = (1, 40, 0);
+        assert_eq!(
+            lost_items(&w),
+            [
+                "uncommitted changes in the worktree",
+                "2 commits not merged into main: \u{201c}Document 429 responses\u{201d}, \u{201c}Add limits table\u{201d}",
+                "in all, 1 file changed: +40 \u{2212}0"
+            ]
+        );
+        // More commits than the sidecar lists (it sends at most 10).
+        w.ahead = 12;
+        w.dirty = false;
+        assert!(lost_items(&w)[0].ends_with("and 10 more"));
+        // Nothing counted, nothing said about size.
+        assert_eq!(lost_items(&worktree(WorktreeState::Unmerged, 1, false)), ["1 commit not merged into main"]);
+    }
+
+    #[test]
     fn the_folder_is_named_from_the_metal_folder_on() {
         assert_eq!(short_path("/Users/me/harbor/.metal/worktrees/dev-3"), ".metal/worktrees/dev-3");
         assert_eq!(short_path("/p"), "/p");
@@ -488,12 +618,11 @@ mod tests {
     }
 
     #[test]
-    fn only_worktrees_has_data_and_the_others_say_what_they_wait_for() {
+    fn changes_and_history_keep_only_the_no_repository_text() {
         assert_eq!(CodeTab::ALL.map(|t| t.label()), ["Changes", "History", "Worktrees", "Report"]);
-        assert_eq!(CodeTab::ALL.map(|t| t.is_ready()), [false, false, true, false]);
-        for tab in [CodeTab::Changes, CodeTab::History, CodeTab::Report] {
-            assert!(tab.empty_title().contains("not available yet"));
-            assert!(tab.empty_text().contains("sidecar"));
+        for tab in [CodeTab::Changes, CodeTab::History] {
+            assert_eq!(tab.empty_title(), "This folder is not a git repository");
+            assert!(tab.empty_text().contains("git init"));
         }
     }
 }

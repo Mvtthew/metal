@@ -24,12 +24,16 @@ use crate::ui::components::{seg_group, seg_item};
 use shell::{Route, Shell};
 
 mod chrome;
+mod figure_views;
+pub(crate) mod figures;
 mod graph;
 mod master;
 mod memory;
 mod needs;
+mod palette;
 mod registry;
 mod registry_edit;
+mod reports;
 mod roles;
 pub(crate) mod settings;
 pub(crate) mod shell;
@@ -38,6 +42,8 @@ mod timeline;
 mod usage;
 mod runpanel;
 mod screen_state;
+mod session;
+mod shortcuts;
 mod workflows;
 
 /// A forced appearance for this process (`METAL_APPEARANCE`); the system setting is then ignored.
@@ -138,15 +144,36 @@ pub struct AppView {
     agent_input: Entity<TextareaState>,
     master_scroll: ScrollHandle,
     agent_scroll: ScrollHandle,
+    /// The screen the last frame drew. A box focused on a screen that has just gone (the filter of
+    /// Notes or the Timeline) must not keep the keyboard: shortcuts reach the window through the focus.
+    last_route: Route,
+    /// A transcript line the palette opened: the agent and the `seq` the Activity list is scrolled to
+    /// as soon as the list holds it.
+    agent_focus_seq: std::cell::RefCell<Option<(String, u32)>>,
     /// Agents whose events were asked for with `agent.events` (answered or on the way). The events
     /// of an agent from an earlier run are not streamed, so the first look at it requests them.
     events_requested: HashSet<String>,
     /// Request id of each `agent.events` call in flight, with the agent it is for.
     events_pending: HashMap<u64, String>,
+    /// Tokens and cost estimates of the run and its agents (round 3); `None` until the sidecar sends them.
+    usage: Option<proto::UsageLive>,
+    /// Lines changed by the run, by agent and branch.
+    lines: Option<proto::LinesLive>,
+    /// The project folder's branch and how far it is from its remote.
+    git: Option<proto::GitSummary>,
+    /// The controls and the answers of the Usage screen and the Code report.
+    reports: reports::ReportState,
     /// Which Mac notifications the user wants.
     notifications: proto::Notifications,
     /// Posts the Mac notifications and knows whether the window is in front.
     notifier: notify::Notifier,
+    /// The ⌘K palette, while it is open.
+    palette: Option<palette::PaletteState>,
+    /// When the palette started to close (ms on the motion clock): it stays drawn, inert, while it fades out.
+    palette_closing: Option<f64>,
+    /// `search.query` requests in flight, by request id, with the search id they carry. Kept apart from
+    /// the palette so that an answer arriving after it closed is dropped, not shown as a notice.
+    palette_pending: HashMap<u64, u32>,
     _subs: Vec<Subscription>,
 }
 
@@ -154,7 +181,11 @@ impl AppView {
     pub fn new(project: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (master_input, agent_input, mut subs) = Self::new_composers(window, cx);
         subs.push(cx.observe_window_appearance(window, |_, window, cx| sync_appearance(Some(window), cx)));
-        subs.push(cx.observe_window_activation(window, |this, window, cx| this.notifier.window_activity(window.is_window_active(), cx)));
+        subs.push(cx.observe_window_activation(window, |this, window, cx| {
+            // A change of "Reduce motion" in System Settings is picked up when the app comes back.
+            crate::ui::motion::refresh(cx);
+            this.notifier.window_activity(window.is_window_active(), cx)
+        }));
 
         let mut notice = None;
         let demo = crate::demo::enabled() && project == crate::demo::PROJECT;
@@ -192,6 +223,7 @@ impl AppView {
                     if this.accounts.iter().any(|a| a.checked && a.paused && a.resumes_at.is_some()) || this.workflows.has_running() || this.pending_count() > 0 {
                         cx.notify();
                     }
+                    this.refresh_reports(cx);
                 });
                 if alive.is_err() {
                     break;
@@ -234,7 +266,7 @@ impl AppView {
             secret_inputs: HashMap::new(),
             secret_subs: HashMap::new(),
             route: Route::Master,
-            shell: Shell::new(&project_for_shell, cx.focus_handle()),
+            shell: Shell::new(&project_for_shell, cx.focus_handle(), cx.focus_handle()),
             graph_scope: graph::Scope::Open,
             selected: None,
             notice,
@@ -243,10 +275,19 @@ impl AppView {
             agent_input,
             master_scroll: ScrollHandle::new(),
             agent_scroll: ScrollHandle::new(),
+            last_route: Route::Master,
+            agent_focus_seq: std::cell::RefCell::new(None),
             events_requested: HashSet::new(),
             events_pending: HashMap::new(),
+            usage: None,
+            lines: None,
+            git: None,
+            reports: reports::ReportState::default(),
             notifications: proto::Notifications::default(),
             notifier,
+            palette: None,
+            palette_closing: None,
+            palette_pending: HashMap::new(),
             _subs: subs,
         }
     }
@@ -267,6 +308,10 @@ impl AppView {
     fn on_line(&mut self, line: &str, cx: &mut Context<Self>) {
         match proto::parse_line(line) {
             Ok(proto::Incoming::Response(response)) => {
+                if self.palette_wants(response.id) {
+                    self.palette_finish(response, cx);
+                    return;
+                }
                 if let Some(agent_id) = u64::try_from(response.id).ok().and_then(|id| self.events_pending.remove(&id)) {
                     self.finish_events_call(agent_id, response);
                     cx.notify();
@@ -276,6 +321,10 @@ impl AppView {
                     self.account_pending = None;
                     self.settings_error = (!response.ok).then(|| response.error.unwrap_or_else(|| "The request failed.".into()));
                     cx.notify();
+                    return;
+                }
+                if let Some(call) = self.take_report_call(response.id) {
+                    self.finish_report_call(call, response, cx);
                     return;
                 }
                 let memory_call = self.take_memory_call(response.id);
@@ -334,6 +383,9 @@ impl AppView {
         self.apply_role_options(snapshot.role_options);
         self.apply_roles(snapshot.roles, snapshot.role_errors);
         self.workflows.apply_snapshot(snapshot.workflows, snapshot.workflow_runs);
+        self.usage = snapshot.usage;
+        self.lines = snapshot.lines;
+        self.git = snapshot.git;
         self.timeline_to_newest();
         // Master's chat is in view from the start, and an interrupted Master of an earlier run has no streamed events.
         if let Some(master) = self.master().map(|m| m.id.clone()) {
@@ -366,7 +418,7 @@ impl AppView {
         };
         let list = self.events.entry(agent_id.clone()).or_default();
         merge_events(list, stored);
-        if self.selected.as_deref() == Some(agent_id.as_str()) {
+        if self.selected.as_deref() == Some(agent_id.as_str()) && !self.agent_focus_pending(&agent_id) {
             self.agent_scroll.scroll_to_bottom();
         }
         if self.master().is_some_and(|m| m.id == agent_id) {
@@ -377,8 +429,16 @@ impl AppView {
     /// Opens an agent in the detail and loads its events when they were not seen yet.
     fn select_agent(&mut self, agent_id: String) {
         self.request_events(&agent_id);
+        if !self.agent_focus_pending(&agent_id) {
+            *self.agent_focus_seq.borrow_mut() = None;
+            self.agent_scroll.scroll_to_bottom();
+        }
         self.selected = Some(agent_id);
-        self.agent_scroll.scroll_to_bottom();
+    }
+
+    /// The palette asked for a line of this agent's transcript: the list must not jump to the bottom.
+    fn agent_focus_pending(&self, agent_id: &str) -> bool {
+        self.agent_focus_seq.borrow().as_ref().is_some_and(|(id, _)| id == agent_id)
     }
 
     fn on_event(&mut self, event: proto::Event, cx: &App) {
@@ -477,6 +537,12 @@ impl AppView {
             }
             proto::Event::RouterUpdated { wait_cycles_refused } => self.wait_cycles_refused = wait_cycles_refused,
             proto::Event::WorktreesUpdated { worktrees } => self.set_worktrees(worktrees),
+            proto::Event::UsageUpdated { usage } => self.usage = Some(figures::merge_usage(self.usage.take(), usage)),
+            proto::Event::LinesUpdated { lines } => self.lines = Some(lines),
+            proto::Event::GitUpdated { summary, changed } => {
+                self.git = Some(summary);
+                self.git_changed(&changed);
+            }
             proto::Event::WorkflowsUpdated { workflows } => self.workflows.set_workflows(workflows),
             proto::Event::WorkflowUpdated { run } => self.workflows.upsert_run(run),
             proto::Event::RolesUpdated { roles, role_errors } => {
@@ -501,7 +567,17 @@ impl AppView {
     // ---- derived state -----------------------------------------------------
 
     fn master(&self) -> Option<&proto::AgentInfo> {
-        self.agents.iter().rev().find(|a| a.parent_id.is_none())
+        shell::current_master(&self.agents, self.current_run())
+    }
+
+    /// The run of the session on show (the run panel's title and the graph's): none while there is no Master in view.
+    fn run_info(&self) -> Option<shell::RunInfo> {
+        self.master().and_then(|_| shell::current_run_info(&self.agents, self.current_run()))
+    }
+
+    /// The run the sidecar is in, from the usage figures; `None` before the first of them.
+    fn current_run(&self) -> Option<&str> {
+        self.usage.as_ref().map(|u| u.run.id.as_str())
     }
 
     fn selected_agent(&self) -> Option<&proto::AgentInfo> {
@@ -611,10 +687,12 @@ impl Render for AppView {
         self.sync_roles(window, cx);
         self.sync_registry(window, cx);
         self.sync_composers(window, cx);
+        self.sync_code_inputs(window, cx);
         // Keys and menu items reach the window through the focused element; keep one focused.
-        if window.focused(cx).is_none() {
+        if window.focused(cx).is_none() || self.route != self.last_route {
             window.focus(&self.shell.focus, cx);
         }
+        self.last_route = self.route;
         self.render_window(window, cx)
     }
 }

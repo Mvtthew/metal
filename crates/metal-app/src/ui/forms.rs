@@ -293,7 +293,7 @@ impl Checkbox {
         self.label = Some(label.into());
         self
     }
-    /// Greys it to 45% and ignores clicks.
+    /// Draws the box in the muted colour (the label at 45%) and ignores clicks.
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
         self
@@ -305,17 +305,30 @@ impl Checkbox {
     }
 }
 
+/// (fill, border, mark) of a checkbox box. A disabled box is not faded (a faded `line2` border or
+/// accent fill disappears on the selection tint of a selected row): it is drawn in the muted text
+/// colour, which reads on `s1`, `s2` and `sel` in both appearances.
+pub fn checkbox_colors(state: CheckState, disabled: bool, t: &Tokens) -> (Option<Hsla>, Hsla, Hsla) {
+    let filled = state != CheckState::Off;
+    match (filled, disabled) {
+        (true, false) => (Some(t.ac), t.ac, t.ac_on),
+        (false, false) => (None, t.line2, t.ac_on),
+        (true, true) => (Some(t.mu), t.mu, t.ac_on),
+        (false, true) => (None, t.mu, t.ac_on),
+    }
+}
+
 impl RenderOnce for Checkbox {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = tokens(cx);
         let state = self.state;
-        let filled = state != CheckState::Off;
-        let box_ = border_width(div().flex().flex_none().items_center().justify_center().size(px(15.)).rounded(px(4.)), 1.5)
-            .border_color(if filled { t.ac } else { t.line2 })
-            .when(filled, |d| d.bg(t.ac))
-            .when(state == CheckState::On, |d| d.child(icon("check", 11., t.ac_on)))
-            .when(state == CheckState::Some, |d| d.child(icon("minus", 11., t.ac_on)));
         let disabled = self.disabled;
+        let (fill, border, mark) = checkbox_colors(state, disabled, t);
+        let box_ = border_width(div().flex().flex_none().items_center().justify_center().size(px(15.)).rounded(px(4.)), 1.5)
+            .border_color(border)
+            .when_some(fill, |d, fill| d.bg(fill))
+            .when(state == CheckState::On, |d| d.child(icon("check", 11., mark)))
+            .when(state == CheckState::Some, |d| d.child(icon("minus", 11., mark)));
         div()
             .id(self.id)
             .flex()
@@ -324,10 +337,9 @@ impl RenderOnce for Checkbox {
             .gap(px(7.))
             .text_size(px(12.5))
             .text_color(t.tx)
-            .when(disabled, |d| d.opacity(0.45))
             .when(!disabled, |d| d.cursor_pointer())
             .child(box_)
-            .when_some(self.label, |d, label| d.child(label))
+            .when_some(self.label, |d, label| d.child(div().when(disabled, |d| d.opacity(0.45)).child(label)))
             .when_some(self.on_click.filter(|_| !disabled), |d, f| d.on_click(move |_, w, cx| f(state.toggled(), w, cx)))
     }
 }
@@ -716,12 +728,24 @@ pub struct Select {
     error: Option<SharedString>,
     disabled: bool,
     entries: Option<MenuFn>,
+    lead: Option<&'static str>,
+    compact: bool,
 }
 
 impl Select {
     /// A select showing `value` (or a placeholder such as "Choose…"); `id` must be unique among siblings.
     pub fn new(id: impl Into<ElementId>, value: impl Into<SharedString>) -> Self {
-        Self { id: id.into(), value: value.into(), width: None, label: None, help: None, error: None, disabled: false, entries: None }
+        Self { id: id.into(), value: value.into(), width: None, label: None, help: None, error: None, disabled: false, entries: None, lead: None, compact: false }
+    }
+    /// A Lucide icon before the value (the branch chip's `git-branch`).
+    pub fn lead(mut self, icon: &'static str) -> Self {
+        self.lead = Some(icon);
+        self
+    }
+    /// 28 high instead of 30, for a chip in the header.
+    pub fn compact(mut self) -> Self {
+        self.compact = true;
+        self
     }
     /// Fixes the width in pt (the sample is 150); the menu is at least as wide.
     pub fn width(mut self, width: f32) -> Self {
@@ -764,7 +788,7 @@ impl RenderOnce for Select {
             .flex()
             .items_center()
             .gap(px(8.))
-            .h(px(30.))
+            .h(px(if self.compact { 28. } else { 30. }))
             .pl(px(9.))
             .pr(px(8.))
             .rounded(px(7.))
@@ -779,6 +803,7 @@ impl RenderOnce for Select {
             })
             .when(self.disabled, |d| d.opacity(0.45))
             .when(!self.disabled, |d| d.cursor_pointer())
+            .when_some(self.lead, |d, name| d.child(icon(name, 14., t.mu)))
             .child(div().flex_1().min_w_0().truncate().child(self.value))
             .child(icon("chevron-down", 13., t.mu));
         let trigger = MenuTrigger { base, selected: false };
@@ -922,7 +947,7 @@ impl RenderOnce for FieldRow {
 
 #[cfg(test)]
 mod tests {
-    use super::{CheckState, step_value, switch_colors, text_area_height};
+    use super::{CheckState, checkbox_colors, step_value, switch_colors, text_area_height};
     use crate::ui::theme::Tokens;
     use gpui_kit::Hsla;
 
@@ -946,6 +971,22 @@ mod tests {
                 let (track, _, thumb) = switch_colors(on, t);
                 let ratio = contrast(track, thumb);
                 assert!(ratio >= 3.0, "thumb on track is {ratio:.2}:1 (dark {dark}, on {on})");
+            }
+        }
+    }
+
+    #[test]
+    fn a_disabled_checkbox_reads_on_the_selection_tint_in_every_state_and_appearance() {
+        for dark in [true, false] {
+            let t = Tokens::for_mode(dark);
+            for state in [CheckState::Off, CheckState::On, CheckState::Some] {
+                let (fill, border, mark) = checkbox_colors(state, true, t);
+                let ratio = contrast(border, t.sel);
+                assert!(ratio >= 3.0, "border on the selection is {ratio:.2}:1 (dark {dark}, {state:?})");
+                if let Some(fill) = fill {
+                    let ratio = contrast(mark, fill);
+                    assert!(ratio >= 3.0, "mark on fill is {ratio:.2}:1 (dark {dark}, {state:?})");
+                }
             }
         }
     }

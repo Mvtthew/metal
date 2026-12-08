@@ -1,0 +1,392 @@
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { AgentSession } from "../src/agent";
+import { DIFF_LINE_CAP, LinesTracker, diffCounts, editCounts, lineCount, parseLog, parseNumstat, textLines, treeFigure } from "../src/lines";
+import { Orchestrator } from "../src/orchestrator";
+import { Event as EventSchema, LinesLive, LinesReport, LinesReportParams, Snapshot, type Event } from "../src/protocol";
+import { Store } from "../src/store";
+import { WorktreeManager, git } from "../src/worktree";
+
+// Lines changed: counting, the worktree figure on scratch repositories, edits of shared-checkout agents, commit history, the report.
+
+let base: string;
+let project: string;
+let saved: Record<string, string | undefined>;
+const spies: { mockRestore(): void }[] = [];
+const ENV = ["METAL_CONFIG_DIR", "METAL_PRICES_FILE", "METAL_REGISTRY_FILE"];
+
+async function g(cwd: string, ...args: string[]) {
+  const r = await git(cwd, ["-c", "user.name=Test", "-c", "user.email=test@example.com", ...args]);
+  if (r.code !== 0) throw new Error(`git ${args.join(" ")}: ${r.stderr}`);
+  return r.stdout;
+}
+
+const lines = (n: number, prefix = "l") => Array.from({ length: n }, (_, i) => `${prefix}${i + 1}`).join("\n") + "\n";
+
+async function commitAll(cwd: string, message: string) {
+  await g(cwd, "add", "-A");
+  await g(cwd, "commit", "-m", message);
+}
+
+beforeEach(async () => {
+  base = mkdtempSync(join(tmpdir(), "metal-lines-"));
+  project = join(base, "project");
+  mkdirSync(project);
+  saved = Object.fromEntries(ENV.map((k) => [k, process.env[k]]));
+  process.env.METAL_CONFIG_DIR = join(base, "config");
+  process.env.METAL_PRICES_FILE = join(base, "no-prices.toml");
+  process.env.METAL_REGISTRY_FILE = join(base, "no-registry.toml");
+});
+
+afterEach(() => {
+  for (const s of spies.splice(0)) s.mockRestore();
+  for (const k of ENV) {
+    if (saved[k] === undefined) delete process.env[k];
+    else process.env[k] = saved[k];
+  }
+  rmSync(base, { recursive: true, force: true });
+});
+
+/** A repository on main with a.txt (1 line) and old.txt (5 lines). */
+async function repo() {
+  await g(project, "init", "-b", "main");
+  await g(project, "config", "user.name", "Test");
+  await g(project, "config", "user.email", "test@example.com");
+  writeFileSync(join(project, "a.txt"), "one\n");
+  writeFileSync(join(project, "old.txt"), lines(5, "o"));
+  writeFileSync(join(project, ".gitignore"), ".metal/\n");
+  await commitAll(project, "base");
+}
+
+function setup() {
+  const store = new Store(project);
+  const events: Event[] = [];
+  const logs: string[] = [];
+  const open = new Set<string>();
+  const roles = new Map<string, string>([["a1.2", "developer"]]);
+  const tracker = new LinesTracker({
+    db: store.database,
+    project,
+    runId: store.runId,
+    emit: (e) => events.push(e),
+    log: (_l, m) => logs.push(m),
+    ledger: () => null,
+    syncNow: () => {},
+    roleOf: (id) => roles.get(id) ?? "",
+    roleTitle: (r) => (r === "developer" ? "Developer" : null),
+    throttleMs: 0,
+  });
+  const mgr = new WorktreeManager(project, {
+    runId: store.runId,
+    store: null,
+    inUse: (b) => open.has(b),
+    measure: async (row, i) => tracker.measure(row, i),
+    beforeEnd: async (row, i) => tracker.finalize(row, i),
+  });
+  return { store, events, logs, open, tracker, mgr };
+}
+
+// ---- counting ---------------------------------------------------------------
+
+test("lineCount and diffCounts on small cases", () => {
+  expect([lineCount(""), lineCount("a"), lineCount("a\n"), lineCount("a\nb"), lineCount("a\n\nb\n")]).toEqual([0, 1, 1, 2, 3]);
+  expect(textLines("a\nb\n")).toEqual(["a", "b"]);
+  expect(diffCounts("", "a\nb\n")).toEqual({ added: 2, removed: 0 });
+  expect(diffCounts("a\nb\n", "")).toEqual({ added: 0, removed: 2 });
+  expect(diffCounts("a\nb\nc\n", "a\nb\nc\n")).toEqual({ added: 0, removed: 0 });
+  expect(diffCounts("a\nb\nc\n", "a\nX\nc\n")).toEqual({ added: 1, removed: 1 });
+  expect(diffCounts("a\nb\nc\nd\n", "b\nd\ne\n")).toEqual({ added: 1, removed: 2 }); // the longest common subsequence is b, d
+  expect(diffCounts("a\nb\n", "b\na\n")).toEqual({ added: 1, removed: 1 });
+  expect(diffCounts("same\n", "same")).toEqual({ added: 0, removed: 0 }); // a final newline is not a line
+});
+
+test("diffCounts above 5000 lines on either side counts everything as removed and added", () => {
+  const big = lines(DIFF_LINE_CAP + 1);
+  expect(diffCounts(big, big)).toEqual({ added: DIFF_LINE_CAP + 1, removed: DIFF_LINE_CAP + 1 });
+  expect(diffCounts("x\n", big)).toEqual({ added: DIFF_LINE_CAP + 1, removed: 1 });
+  const edge = lines(DIFF_LINE_CAP - 1);
+  expect(diffCounts(edge, edge + "extra\n")).toEqual({ added: 1, removed: 0 }); // at the cap it still compares
+});
+
+test("editCounts: Edit by line diff, replace_all times the occurrences, Write over an existing file or a new one", () => {
+  expect(editCounts("Edit", { old_string: "a\nb\n", new_string: "a\nB\nc\n" }, "a\nb\nx\n")).toEqual({ added: 2, removed: 1 });
+  expect(editCounts("Edit", { old_string: "foo", new_string: "bar", replace_all: true }, "foo foo\nfoo\n")).toEqual({ added: 3, removed: 3 });
+  expect(editCounts("Edit", { old_string: "foo", new_string: "bar", replace_all: false }, "foo foo\nfoo\n")).toEqual({ added: 1, removed: 1 });
+  expect(editCounts("Write", { content: "1\n2\n3\n" }, null)).toEqual({ added: 3, removed: 0 });
+  expect(editCounts("Write", { content: "1\n2\n3\n4\n" }, "1\n2\n3\n")).toEqual({ added: 1, removed: 0 });
+});
+
+test("parseNumstat and parseLog read git's records", () => {
+  expect(parseNumstat("3\t1\tsrc/a b.rs\0-\t-\timg.png\0")).toEqual([
+    { path: "src/a b.rs", added: 3, removed: 1, binary: false },
+    { path: "img.png", added: 0, removed: 0, binary: true },
+  ]);
+  const log = `\x1eh1\x1f2026-12-07T10:00:00+01:00\x1fsubject one\n\n3\t1\ta.rs\n-\t-\tb.png\n\x1eh2\x1f2026-12-07T11:00:00+01:00\x1fsecond\x1fme@x.org\n\n10\t0\tc.rs\n`;
+  expect(parseLog(log).map((c) => [c.hash, c.subject, c.email, c.added, c.removed, c.files])).toEqual([
+    ["h1", "subject one", "", 3, 1, 2],
+    ["h2", "second", "me@x.org", 10, 0, 1],
+  ]);
+});
+
+// ---- a worktree's figure ----------------------------------------------------
+
+test("the figure of a worktree: commits, a staged change, an unstaged one, untracked files, junk and binary files, net against the base", async () => {
+  await repo();
+  const { store, tracker, mgr } = setup();
+  const row = await mgr.create("developer", { id: "a1.2", name: "Developer #1" });
+  const w = row.path;
+  writeFileSync(join(w, "b.txt"), lines(3, "b"));
+  writeFileSync(join(w, "bin.dat"), Buffer.from([1, 2, 0, 3]));
+  await commitAll(w, "add b and a binary");
+  writeFileSync(join(w, "a.txt"), "one\ntwo\n");
+  await commitAll(w, "a gets a line");
+  writeFileSync(join(w, "b.txt"), "b1\nb3\n"); // staged: one line of b removed again
+  await g(w, "add", "b.txt");
+  writeFileSync(join(w, "a.txt"), "one\ntwo\nthree\n"); // unstaged: a third line
+  writeFileSync(join(w, "old.txt"), lines(3, "o")); // unstaged: two lines removed
+  writeFileSync(join(w, "d.txt"), lines(4, "d")); // untracked
+  writeFileSync(join(w, "img.bin"), Buffer.from([0, 1, 2])); // untracked binary
+  mkdirSync(join(w, "__pycache__"));
+  writeFileSync(join(w, "__pycache__", "m.pyc"), "junk\njunk\n"); // generated junk is not counted
+  const i = await mgr.inspect(row.branch);
+  expect(i).toMatchObject({ ahead: 2, dirty: true });
+  const fig = await tracker.measure(row, i);
+  // Against the base: a.txt +2, b.txt +2, d.txt +4, old.txt -2; bin.dat and img.bin are files with no lines.
+  expect(fig).toEqual({ files: 6, added: 8, removed: 2 });
+  const live = tracker.live();
+  expect(live.branches).toEqual([{ branch: row.branch, agentId: "a1.2", agentName: "Developer #1", base: "main", figure: { added: 8, removed: 2, files: 6, commits: 2, source: "git" } }]);
+  expect(live.run).toEqual({ added: 8, removed: 2, files: 6, commits: 2, branches: 1, source: "git" });
+  expect(live.agents).toEqual([{ agentId: "a1.2", branch: row.branch, figure: { added: 8, removed: 2, files: 6, commits: 2, source: "git" } }]);
+  // The list a worktree is sent in carries the figure and the unmerged commits.
+  const listed = (await mgr.list())[0]!;
+  expect(listed).toMatchObject({ files: 6, added: 8, removed: 2, ahead: 2 });
+  expect(listed.unmergedCommits!.map((c) => c.subject)).toEqual(["a gets a line", "add b and a binary"]);
+  expect(listed.unmergedCommits![0]!.hash).toMatch(/^[0-9a-f]{40}$/);
+  LinesLive.parse(live);
+  store.close();
+});
+
+test("a clean worktree is not measured again while its HEAD stays; a dirty one is; a change of HEAD is", async () => {
+  await repo();
+  const { store, tracker, mgr } = setup();
+  const row = await mgr.create("developer", { id: "a1.2", name: "Developer #1" });
+  const w = row.path;
+  writeFileSync(join(w, "b.txt"), lines(3, "b"));
+  await commitAll(w, "b");
+  const counted = () => (tracker as any).computations as number;
+  expect(await tracker.measure(row, await mgr.inspect(row.branch))).toEqual({ files: 1, added: 3, removed: 0 });
+  const after = counted();
+  expect(after).toBe(1);
+  await tracker.measure(row, await mgr.inspect(row.branch));
+  await tracker.measure(row, await mgr.inspect(row.branch));
+  expect(counted()).toBe(after); // nothing changed: the last figure stands
+  writeFileSync(join(w, "b.txt"), lines(4, "b"));
+  expect(await tracker.measure(row, await mgr.inspect(row.branch))).toEqual({ files: 1, added: 4, removed: 0 });
+  expect(counted()).toBe(after + 1);
+  await commitAll(w, "more b");
+  await tracker.measure(row, await mgr.inspect(row.branch)); // dirty before, so it is measured again, now clean
+  expect(counted()).toBe(after + 2);
+  await tracker.measure(row, await mgr.inspect(row.branch));
+  expect(counted()).toBe(after + 2);
+  writeFileSync(join(w, "c.txt"), "c\n");
+  await commitAll(w, "c"); // HEAD moved
+  expect(await tracker.measure(row, await mgr.inspect(row.branch))).toEqual({ files: 2, added: 5, removed: 0 });
+  store.close();
+});
+
+test("a merge keeps the final figure; commits are recorded once across refreshes and across a --no-ff merge", async () => {
+  await repo();
+  const { store, tracker, mgr, logs } = setup();
+  const row = await mgr.create("developer", { id: "a1.2", name: "Developer #1" });
+  const w = row.path;
+  writeFileSync(join(w, "b.txt"), lines(3, "b"));
+  await commitAll(w, "first");
+  writeFileSync(join(w, "old.txt"), lines(2, "o"));
+  await commitAll(w, "second");
+  const db = store.database;
+  await tracker.measure(row, await mgr.inspect(row.branch));
+  await tracker.measure(row, await mgr.inspect(row.branch), true);
+  expect(db.query("SELECT COUNT(*) AS n FROM line_commits").get()).toEqual({ n: 2 });
+  expect(db.query("SELECT subject, kind, run_id, agent_id, role, added, removed, files FROM line_commits ORDER BY subject").all()).toEqual([
+    { subject: "first", kind: "agent", run_id: "run-1", agent_id: "a1.2", role: "developer", added: 3, removed: 0, files: 1 },
+    { subject: "second", kind: "agent", run_id: "run-1", agent_id: "a1.2", role: "developer", added: 0, removed: 3, files: 1 },
+  ]);
+  // The merge: the hook measures once more before it acts, then the worktree and its branch are gone.
+  await mgr.merge(row.branch);
+  await mgr.cleanup(row.branch);
+  expect(await mgr.list()).toEqual([]);
+  expect(db.query("SELECT branch, added, removed, files, commits, final FROM line_stats").all()).toEqual([{ branch: row.branch, added: 3, removed: 3, files: 2, commits: 2, final: 1 }]);
+  const live = tracker.live();
+  expect(live.run).toMatchObject({ added: 3, removed: 3, files: 2, commits: 2, branches: 1 });
+  // The project folder's commits are looked at: the merged commits are on main now, with the user's e-mail, but stay the agent's.
+  // Only the user's own "base" commit is new.
+  await tracker.refreshProject();
+  expect(db.query("SELECT COUNT(*) AS n FROM line_commits").get()).toEqual({ n: 3 });
+  expect(db.query("SELECT subject FROM line_commits WHERE kind = 'agent' ORDER BY subject").all()).toEqual([{ subject: "first" }, { subject: "second" }]);
+  expect(logs).toEqual([]);
+  store.close();
+});
+
+test("the user's commits on the project's branch are recorded under their e-mail, once; other authors are not", async () => {
+  await repo();
+  const { store, tracker } = setup();
+  writeFileSync(join(project, "u.txt"), lines(7, "u"));
+  await commitAll(project, "my change");
+  writeFileSync(join(project, "x.txt"), "x\n");
+  await g(project, "add", "-A");
+  await g(project, "-c", "user.email=colleague@example.com", "commit", "-m", "theirs");
+  await tracker.refreshProject();
+  await tracker.refreshProject();
+  const rows = store.database.query("SELECT subject, kind, role, run_id, added FROM line_commits ORDER BY subject").all();
+  expect(rows).toEqual([
+    { subject: "base", kind: "user", role: "you", run_id: null, added: 7 },
+    { subject: "my change", kind: "user", role: "you", run_id: null, added: 7 },
+  ]);
+  expect(tracker.live().projectFolder).toEqual({ branch: "main", figure: { added: 0, removed: 0, files: 0, commits: 0, source: "git" } });
+  // The folder's own change: tracked and untracked files, not .metal.
+  writeFileSync(join(project, "a.txt"), "one\ntwo\n");
+  writeFileSync(join(project, "n.txt"), lines(3, "n"));
+  mkdirSync(join(project, ".metal", "memory"), { recursive: true });
+  writeFileSync(join(project, ".metal", "memory", "note.md"), "# note\n");
+  await tracker.refreshProject();
+  expect(tracker.live().projectFolder.figure).toMatchObject({ added: 4, removed: 0, files: 2 });
+  store.close();
+});
+
+test("no repository: zeros, no branch, nothing recorded, nothing thrown", async () => {
+  const { store, tracker, events } = setup();
+  await tracker.refreshProject();
+  expect(tracker.live().projectFolder).toEqual({ branch: null, figure: { added: 0, removed: 0, files: 0, commits: 0, source: "git" } });
+  expect(tracker.live().run).toEqual({ added: 0, removed: 0, files: 0, commits: 0, branches: 0, source: "git" });
+  // A worktree row that does not exist is not measured and does not throw.
+  const row = { branch: "metal/run-1/x-1", path: join(base, "nowhere"), base: "main", agent: "X #1", runId: "run-1", agentId: "a1.9" };
+  expect(await tracker.measure(row, { ahead: 0, dirty: false })).toBeNull();
+  expect(store.database.query("SELECT COUNT(*) AS n FROM line_commits").get()).toEqual({ n: 0 });
+  expect(events).toEqual([]);
+  const report = await tracker.report(LinesReportParams.parse({ from: "2026-12-01", to: "2026-12-03", bucket: "day", scope: "project", groupBy: "role" }));
+  expect(report.buckets).toHaveLength(3);
+  expect(report.runs).toEqual([]);
+  store.close();
+});
+
+// ---- the report -----------------------------------------------------------------
+
+test("report: buckets of every kind with zeros, groups with 'you', runs with merged counted by --is-ancestor", async () => {
+  await repo();
+  const { store, tracker, mgr } = setup();
+  const db = store.database;
+  const row = await mgr.create("developer", { id: "a1.2", name: "Developer #1" });
+  writeFileSync(join(row.path, "b.txt"), lines(2, "b"));
+  await commitAll(row.path, "one");
+  writeFileSync(join(row.path, "c.txt"), lines(2, "c"));
+  await commitAll(row.path, "two");
+  await tracker.measure(row, await mgr.inspect(row.branch));
+  // Put the commits on known days (the day is the one recorded when the commit was seen), and add the rest by hand.
+  db.query("UPDATE line_commits SET day = '2026-12-02' WHERE subject = 'one'").run();
+  db.query("UPDATE line_commits SET day = '2026-12-09' WHERE subject = 'two'").run();
+  db.query("INSERT INTO line_commits (hash, kind, run_id, agent_id, agent_name, role, branch, at, day, added, removed, files, subject) VALUES ('u1', 'user', NULL, NULL, NULL, 'you', NULL, 1, '2026-12-06', 10, 4, 1, 'mine')").run();
+  db.query("INSERT INTO line_edits (run_id, agent_id, agent_name, role, path, added, removed, at, day) VALUES ('run-1', 'a1.3', 'Tester #1', 'tester', 'x.txt', 7, 2, 1, '2026-12-09')").run();
+  db.query("UPDATE runs SET title = 'Rate limiting' WHERE id = 'run-1'").run();
+  const p = (over: object) => LinesReportParams.parse({ from: "2026-12-01", to: "2026-12-13", bucket: "day", scope: "project", groupBy: "role", ...over });
+  const day = await tracker.report(p({}));
+  LinesReport.parse(day);
+  expect(day.buckets).toHaveLength(13); // every day, zeros included
+  expect(day.buckets.find((b) => b.start === "2026-12-02")).toEqual({ start: "2026-12-02", added: 2, removed: 0, commits: 1 });
+  expect(day.buckets.find((b) => b.start === "2026-12-03")).toEqual({ start: "2026-12-03", added: 0, removed: 0, commits: 0 });
+  expect(day.totals).toEqual({ added: 2 + 2 + 10 + 7, removed: 4 + 2, commits: 3 });
+  const week = await tracker.report(p({ bucket: "week" })); // 2026-12-01 is a Tuesday: the first bucket is the Monday before
+  expect(week.buckets.map((b) => [b.start, b.added, b.commits])).toEqual([["2026-11-30", 12, 2], ["2026-12-07", 9, 1]]);
+  const month = await tracker.report(p({ bucket: "month" }));
+  expect(month.buckets).toEqual([{ start: "2026-12-01", added: 21, removed: 6, commits: 3 }]);
+  expect(day.groups.map((x) => [x.key, x.label, x.added, x.removed, x.commits])).toEqual([["you", "You", 10, 4, 1], ["tester", "Tester", 7, 2, 0], ["developer", "Developer", 4, 0, 2]]);
+  expect((await tracker.report(p({ groupBy: "agent" }))).groups.map((x) => x.key)).toEqual(["you", "a1.3", "a1.2"]);
+  expect((await tracker.report(p({ groupBy: "project" }))).groups.map((x) => [x.key, x.label])).toEqual([[project, "project"]]);
+  // The run: its two commits and the tester's edits; none of the commits is in main yet.
+  expect(day.runs).toEqual([{ project, projectName: "project", runId: "run-1", number: 1, title: "Rate limiting", startedAt: expect.stringMatching(/^\d{4}-/), commits: 2, added: 11, removed: 2, merged: 0 }]);
+  await mgr.merge(row.branch);
+  expect((await tracker.report(p({}))).runs[0]).toMatchObject({ commits: 2, merged: 2 });
+  expect((await tracker.report(p({ scope: "all" }))).runs[0]!.merged).toBeNull(); // no ledger here: the project's own rows, but merged is only for one project
+  await expect(tracker.report(p({ from: "2025-01-01", to: "2026-12-13" }))).rejects.toThrow("366 days");
+  store.close();
+});
+
+// ---- Edit and Write through an agent session ------------------------------------
+
+const ROLE = (name: string, tools = "report_result") => `---\nname: ${name}\nmodel: claude-haiku-5-5\ntools: [Read, Edit, Write]\nmetal_tools: [${tools}]\n---\nYou are ${name}.\n`;
+
+test("successful Edit and Write calls of an agent in the shared folder are counted; failures, other folders and shell commands are not", async () => {
+  mkdirSync(join(project, ".metal", "roles"), { recursive: true });
+  mkdirSync(join(base, "config"), { recursive: true });
+  writeFileSync(join(base, "config", "accounts.toml"), `[accounts.me]\nconfig_dir = "${base}"\n`);
+  writeFileSync(join(project, ".metal", "roles", "master.md"), ROLE("master"));
+  writeFileSync(join(project, "a.txt"), "one\ntwo\nthree\n");
+  writeFileSync(join(project, "r.txt"), "foo foo\nfoo\n");
+  writeFileSync(join(base, "outside.txt"), "x\n");
+  spies.push(spyOn(AgentSession.prototype as any, "openSession").mockImplementation(() => ({ [Symbol.asyncIterator]: () => ({ next: () => new Promise<never>(() => {}) }), close() {}, interrupt: async () => {} })));
+  const events: Event[] = [];
+  const o = new Orchestrator((e) => events.push(e), {
+    probe: async (_a, s) => {
+      s.ok = true;
+      s.checked = true;
+    },
+    throttle: { usageMs: 10_000, linesMs: 0, syncMs: 10_000, gitPollMs: { idle: 60_000, busy: 60_000 } },
+  });
+  o.openProject(project);
+  await o.ready();
+  await o.sendToMaster("go");
+  const a = ((o as any).agents as Map<string, AgentSession>).get("a1.1")! as any;
+  const call = (id: string, name: string, input: Record<string, unknown>, error = false) => {
+    a.handle({ type: "assistant", parent_tool_use_id: null, uuid: `u${id}`, message: { id: `m${id}`, content: [{ type: "tool_use", id, name, input }] } });
+    a.handle({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: id, is_error: error, content: error ? "no" : "ok" }] } });
+  };
+  call("t1", "Edit", { file_path: join(project, "a.txt"), old_string: "two\n", new_string: "2\nextra\n" }); // +2 -1
+  call("t2", "Edit", { file_path: join(project, "a.txt"), old_string: "one\n", new_string: "ONE\n" }, true); // refused: not counted
+  call("t3", "Edit", { file_path: join(project, "r.txt"), old_string: "foo", new_string: "bar", replace_all: true }); // 3 occurrences: +3 -3
+  call("t4", "Write", { file_path: join(project, "a.txt"), content: "one\ntwo\nthree\nfour\n" }); // over the existing file: +1
+  call("t5", "Write", { file_path: join(project, "new", "n.txt"), content: lines(4) }); // a new file: +4
+  call("t6", "Write", { file_path: join(base, "outside.txt"), content: lines(9) }); // outside the project: ignored
+  call("t7", "Bash", { command: "sed -i s/a/b/ a.txt" }); // a shell command is not counted
+  const live = o.snapshot().lines!;
+  Snapshot.parse(o.snapshot());
+  expect(live.agents).toEqual([{ agentId: "a1.1", branch: null, figure: { added: 2 + 3 + 1 + 4, removed: 1 + 3, files: 3, commits: 0, source: "edits" } }]);
+  expect(live.run).toEqual({ added: 10, removed: 4, files: 3, commits: 0, branches: 0, source: "edits" });
+  expect(live.projectFolder.branch).toBeNull(); // not a repository
+  const stored = (o as any).store.database.query("SELECT path, added, removed FROM line_edits ORDER BY id").all();
+  expect(stored.map((r: any) => r.path)).toEqual(["a.txt", "r.txt", "a.txt", join("new", "n.txt")]);
+  const sent = events.filter((e) => e.event === "lines.updated");
+  expect(sent.length).toBeGreaterThan(0);
+  for (const e of events) EventSchema.parse(e);
+  o.shutdown();
+});
+
+test("lines.updated is sent at most once per throttle, only when the figures changed", async () => {
+  const { store, tracker, events } = setup();
+  (tracker as any).deps.throttleMs = 60;
+  const edit = (id: string) => {
+    tracker.toolUse({ id: "a1.2", name: "Developer #1", role: "developer", branch: null }, { id, name: "Write", input: { file_path: join(project, `f${id}.txt`), content: "x\n" } });
+    tracker.toolResult(id, false);
+  };
+  for (let i = 0; i < 20; i++) edit(`t${i}`);
+  await Bun.sleep(150);
+  expect(events.filter((e) => e.event === "lines.updated")).toHaveLength(2);
+  tracker.changed();
+  await Bun.sleep(100);
+  expect(events.filter((e) => e.event === "lines.updated")).toHaveLength(2); // nothing changed
+  tracker.close();
+  store.close();
+});
+
+test("treeFigure counts the 2001st untracked file and later as files with no lines, and follows no symlink out of the folder", async () => {
+  await repo();
+  mkdirSync(join(project, "many"));
+  for (let i = 0; i < 2003; i++) writeFileSync(join(project, "many", `f${i}.txt`), "x\n");
+  writeFileSync(join(base, "secret.txt"), lines(50));
+  symlinkSync(join(base, "secret.txt"), join(project, "link.txt"));
+  const fig = await treeFigure(project, "HEAD");
+  expect(fig.files).toBe(2000); // capped
+  expect(fig.paths.size).toBeGreaterThan(2000);
+  expect(fig.added).toBeLessThanOrEqual(2000);
+  void readFileSync;
+});

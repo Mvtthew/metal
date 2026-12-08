@@ -16,6 +16,12 @@ pub struct NoteKey {
     path: String,
 }
 
+impl NoteKey {
+    pub fn of(scope: NoteScope, role: Option<String>, path: String) -> Self {
+        Self { scope, role, path }
+    }
+}
+
 pub fn note_key(note: &Note) -> NoteKey {
     NoteKey { scope: note.scope, role: note.role.clone(), path: note.path.clone() }
 }
@@ -605,6 +611,12 @@ impl AppView {
     }
 
     pub(in crate::view) fn select_note(&mut self, key: NoteKey, cx: &mut Context<Self>) {
+        let recent_key = crate::view::palette::recent::note_key(key.scope, key.role.as_deref(), &key.path);
+        let title = match (key.scope, key.role.as_deref()) {
+            (NoteScope::Role, Some(role)) => format!("{role}/{}", key.path),
+            _ => key.path.clone(),
+        };
+        self.touch_recent(crate::view::palette::recent::NOTE, &recent_key, &title);
         self.request_leave(Leave::Select(key), cx);
     }
 

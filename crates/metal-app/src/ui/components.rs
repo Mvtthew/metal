@@ -9,6 +9,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use super::icons::icon;
+use super::motion;
 use super::theme::{Tokens, tokens};
 
 type ClickFn = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
@@ -469,8 +470,15 @@ impl Notice {
 }
 
 impl RenderOnce for Notice {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = tokens(cx);
+        // Entering: it fades in from 4 pt below. Leaving: Dismiss starts a fade and the owner's handler
+        // runs when it is over (at once with Reduce motion).
+        let entered = motion::entering(window, cx, (self.id.clone(), "notice-in"), true, motion::spec::LIST_IN);
+        let closing = window.use_keyed_state((self.id.clone(), "notice-closing"), cx, |_, _| None::<f64>);
+        let closing_at = *closing.read(cx);
+        let fade_out = closing_at.map(|start| motion::spec::RESOLVE.curve.sample(((motion::now_ms(cx) - start) / f64::from(motion::spec::RESOLVE.ms)).clamp(0., 1.) as f32));
+        motion::Frames::while_moving(fade_out.is_some_and(|p| p < 1.), window);
         let (fill, border, icon_name, icon_color) = match self.kind {
             NoticeKind::Info => (t.ac_tint, t.ac_line, "info", t.ac_text),
             NoticeKind::Warning => (t.amb_tint, t.amb_line, "triangle-alert", t.amb_tx),
@@ -480,7 +488,7 @@ impl RenderOnce for Notice {
         };
         let icon_name = self.icon.unwrap_or(icon_name);
         let on_dismiss = self.on_dismiss;
-        div()
+        let row = div()
             .id(self.id.clone())
             .flex()
             .items_center()
@@ -492,6 +500,7 @@ impl RenderOnce for Notice {
             .py(px(7.))
             .pl(px(11.))
             .pr(px(8.))
+            .when_some(fade_out, |d, p| d.opacity(1. - p))
             .text_size(px(12.5))
             .text_color(t.tx)
             .child(icon(icon_name, 15.0, icon_color))
@@ -505,8 +514,26 @@ impl RenderOnce for Notice {
             )
             .children(self.actions)
             .when_some(on_dismiss, |d, f| {
-                d.child(IconBtn::new((self.id, "dismiss"), "x", "Dismiss").small().on_click(move |e, w, cx| f(e, w, cx)))
-            })
+                d.child(IconBtn::new((self.id, "dismiss"), "x", "Dismiss").small().on_click(move |e, w, cx| {
+                    if motion::reduced(cx) {
+                        f(e, w, cx);
+                        return;
+                    }
+                    if closing.read(cx).is_some() {
+                        return;
+                    }
+                    let now = motion::now_ms(cx);
+                    closing.update(cx, |c, _| *c = Some(now));
+                    let f = f.clone();
+                    let wait = std::time::Duration::from_millis(motion::spec::RESOLVE.ms as u64);
+                    w.spawn(cx, async move |cx| {
+                        cx.background_executor().timer(wait).await;
+                        cx.update(|window, cx| f(&ClickEvent::default(), window, cx)).ok();
+                    })
+                    .detach();
+                }))
+            });
+        motion::enter(row, entered, motion::ROW_RISE)
     }
 }
 
@@ -519,6 +546,9 @@ pub enum ConfirmTone {
     Unsaved,
     /// Amber tile, `triangle-alert`: the file changed on disk.
     Conflict,
+    /// Accent tile with the given icon: an action that sends something away or changes something
+    /// that can be undone (fetch, pull, push, open a pull request, switch branch).
+    Action(&'static str),
 }
 
 /// The confirmation pattern: 420 wide, icon tile, bold title, body, buttons right-aligned (system.md
@@ -529,6 +559,7 @@ pub fn confirmation(tone: ConfirmTone, title: impl Into<SharedString>, body: imp
         ConfirmTone::Destructive => (t.red_tint, "trash-2", t.red),
         ConfirmTone::Unsaved => (t.ac_tint, "square-pen", t.ac),
         ConfirmTone::Conflict => (t.amb_tint, "triangle-alert", t.amb_tx),
+        ConfirmTone::Action(name) => (t.ac_tint, name, t.ac),
     };
     div()
         .flex()
@@ -621,6 +652,30 @@ pub fn live_figure(label: impl Into<SharedString>, value: impl IntoElement, sub:
         .when_some(sub, |d, sub| d.child(div().mt(px(1.)).text_size(px(11.)).text_color(t.mu).child(sub)))
 }
 
+/// A figure that counts from its old value to a new one (400 ms, at most four changes a second,
+/// a jump with Reduce motion). `id` must be the same for the same figure on every frame; `format`
+/// turns the number on screen into its text (`figures::tokens_short` and the like), so the text
+/// is always a figure the app could have shown.
+#[derive(IntoElement)]
+pub struct Counted {
+    id: ElementId,
+    value: f64,
+    format: Box<dyn Fn(f64) -> String>,
+}
+
+impl Counted {
+    pub fn new(id: impl Into<ElementId>, value: f64, format: impl Fn(f64) -> String + 'static) -> Self {
+        Self { id: id.into(), value, format: Box::new(format) }
+    }
+}
+
+impl RenderOnce for Counted {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let shown = motion::counted(window, cx, self.id, self.value);
+        div().flex_none().whitespace_nowrap().child((self.format)(shown))
+    }
+}
+
 /// A bar: an `s3` track `height` high with a `color` fill of `fraction` (0 to 1) of its width.
 pub fn bar(fraction: f32, color: Hsla, height: f32, cx: &App) -> Div {
     div()
@@ -632,15 +687,53 @@ pub fn bar(fraction: f32, color: Hsla, height: f32, cx: &App) -> Div {
         .child(div().h_full().w(relative(fraction.clamp(0.0, 1.0))).rounded(px(4.)).bg(color))
 }
 
+/// A bar whose fill eases to its new `fraction` (300 ms, a jump with Reduce motion). `id` must be the
+/// same for the same bar on every frame.
+pub fn bar_id(id: impl Into<ElementId>, fraction: f32, color: Hsla, height: f32, cx: &App) -> Div {
+    div()
+        .flex_1()
+        .h(px(height))
+        .rounded(px(4.))
+        .bg(tokens(cx).s3)
+        .overflow_hidden()
+        .child(BarFill { id: id.into(), fraction: fraction.clamp(0.0, 1.0), color })
+}
+
+#[derive(IntoElement)]
+struct BarFill {
+    id: ElementId,
+    fraction: f32,
+    color: Hsla,
+}
+
+impl RenderOnce for BarFill {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let shown = motion::animated(window, cx, self.id, self.fraction, motion::spec::BAR);
+        div().h_full().w(relative(shown.clamp(0.0, 1.0))).rounded(px(4.)).bg(self.color)
+    }
+}
+
 /// A meter row: muted label, 5 pt bar, mono value ("62% · 01:10"). A paused account uses `vio`.
 pub fn progress(label: impl Into<SharedString>, fraction: f32, value: impl Into<SharedString>, color: Hsla, cx: &App) -> Div {
+    progress_row(None, label, fraction, value, color, cx)
+}
+
+/// Like [`progress`], with the fill easing to a new value; `id` is the same for the same meter every frame.
+pub fn progress_id(id: impl Into<ElementId>, label: impl Into<SharedString>, fraction: f32, value: impl Into<SharedString>, color: Hsla, cx: &App) -> Div {
+    progress_row(Some(id.into()), label, fraction, value, color, cx)
+}
+
+fn progress_row(id: Option<ElementId>, label: impl Into<SharedString>, fraction: f32, value: impl Into<SharedString>, color: Hsla, cx: &App) -> Div {
     let t = tokens(cx);
     div()
         .flex()
         .items_center()
         .gap(px(8.))
         .child(div().w(px(60.)).flex_none().truncate().text_size(px(12.)).text_color(t.mu).child(label.into()))
-        .child(bar(fraction, color, 5.0, cx))
+        .child(match id {
+            Some(id) => bar_id(id, fraction, color, 5.0, cx),
+            None => bar(fraction, color, 5.0, cx),
+        })
         .child(div().flex_none().font_family(mono_font(cx)).text_size(px(11.)).text_color(t.mu).child(value.into()))
 }
 

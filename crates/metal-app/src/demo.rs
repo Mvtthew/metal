@@ -8,6 +8,8 @@ use std::collections::HashMap;
 
 use metal_protocol::*;
 
+use crate::demo_usage;
+
 /// The fake project folder; its name shows as "harbor".
 pub const PROJECT: &str = "/Users/demo/code/harbor";
 
@@ -47,6 +49,59 @@ pub fn local_offset() -> i32 {
         (Some(b'-'), Some(h), Some(m)) => -(h * 3600 + m * 60),
         _ => 0,
     }
+}
+
+/// The UTC offset the sample was written in, read back from its own times.
+pub fn local_offset_of(demo: &Demo) -> i32 {
+    demo.snapshot.usage.as_ref().and_then(|u| crate::resume_time::parse_iso(&u.as_of)).map(|t| t.offset).unwrap_or(0)
+}
+
+/// [`local_offset`], read once.
+pub fn cached_local_offset() -> i32 {
+    static OFFSET: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *OFFSET.get_or_init(local_offset)
+}
+
+/// What the welcome window of `METAL_WELCOME=1` says on the right of each sample project (the five
+/// of the design, in the order of `windows::PREVIEW_RECENT`): built like the status files the real
+/// sidecar writes, with times relative to `now`, and read through the same `describe`.
+pub fn welcome_statuses(now: i64) -> Vec<(String, crate::project_status::StatusLine)> {
+    welcome_statuses_at(now, cached_local_offset())
+}
+
+/// [`welcome_statuses`] in a given UTC offset (seconds).
+pub fn welcome_statuses_at(now: i64, offset: i32) -> Vec<(String, crate::project_status::StatusLine)> {
+    use crate::project_status::{ProjectStatus, RunState, RunStatus, describe};
+    const DAY: i64 = 86_400;
+    let status = |path: &str, ago: i64, run: Option<RunStatus>, open: bool| ProjectStatus {
+        version: 1,
+        project_path: path.into(),
+        opened_at: None,
+        updated_at: iso_at(now - ago, offset),
+        run,
+        branch: Some("main".into()),
+        ahead: 0,
+        window_open: open,
+    };
+    let run = |number: u32, state: RunState, open: u32, running: u32, waiting: u32, paused: &[&str]| RunStatus {
+        id: format!("run-{number}"),
+        number,
+        started_at: None,
+        state,
+        open_agents: open,
+        running_agents: running,
+        waiting,
+        paused_accounts: paused.iter().map(|a| a.to_string()).collect(),
+    };
+    let rows = [
+        // The design's first row: this window's project, a run whose work account is paused.
+        status("/Users/demo/code/harbor", 20, Some(run(7, RunState::Paused, 10, 3, 2, &["work"])), true),
+        status("/Users/demo/code/tidepool", 3 * DAY, Some(run(6, RunState::Interrupted, 3, 0, 0, &[])), false),
+        status("/Users/demo/code/metal", 40, Some(run(2, RunState::Running, 4, 3, 0, &[])), true),
+        status("/Users/demo/dotfiles", 18 * DAY, None, false),
+        status("/Users/demo/notes/rfc-limits", 400 * DAY, None, false),
+    ];
+    rows.into_iter().map(|s| (s.project_path.clone(), describe(&s, now, false))).collect()
 }
 
 // ---- time ------------------------------------------------------------------------------------
@@ -1229,6 +1284,10 @@ fn worktrees() -> Vec<Worktree> {
             state: WorktreeState::Active,
             ahead: 2,
             dirty: true,
+            files: 4,
+            added: 214,
+            removed: 38,
+            unmerged_commits: demo_usage::unmerged("metal/run-7/developer-2"),
         },
         Worktree {
             branch: s("metal/run-6/developer-3"),
@@ -1239,6 +1298,10 @@ fn worktrees() -> Vec<Worktree> {
             state: WorktreeState::Unmerged,
             ahead: 1,
             dirty: false,
+            files: 1,
+            added: 40,
+            removed: 0,
+            unmerged_commits: demo_usage::unmerged("metal/run-6/developer-3"),
         },
     ]
 }
@@ -1470,7 +1533,19 @@ pub fn build_with_offset(now_epoch: i64, offset: i32) -> Demo {
         role_options: role_options(&crew.roles),
         role_errors: vec![],
         wait_cycles_refused: 2,
+        usage: None,
+        lines: None,
+        git: None,
     };
+    let mut snapshot = snapshot;
+    let workflow_lines = demo_usage::workflow_lines();
+    let members: [(&str, Vec<&str>, LinesFigure); 2] = [
+        (workflow_lines[0].0, vec![A_EXPLORER1, A_PLANNER, A_DEV1, A_DEV2, A_SEARCH1], workflow_lines[0].1.clone()),
+        (workflow_lines[1].0, vec!["a9", "a8", "a10"], workflow_lines[1].1.clone()),
+    ];
+    snapshot.usage = Some(demo_usage::live(now_epoch, offset, &snapshot.agents, &members));
+    snapshot.lines = Some(demo_usage::lines(now_epoch, offset));
+    snapshot.git = Some(demo_usage::git(now_epoch, offset));
     let role_prompts = crew.roles.iter().map(|r| (s(r.name), r.body())).collect();
     Demo { snapshot, events: events(&c), note_versions, artifact_bodies, role_prompts }
 }

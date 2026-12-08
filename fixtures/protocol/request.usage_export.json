@@ -1,0 +1,1 @@
+{"id": 61, "method": "usage.export", "params": {"from": "2026-11-24", "to": "2026-12-07", "scope": "all", "account": null, "granularity": "day", "path": "/Users/me/Downloads/metal-usage-2026-11-24_2026-12-07.csv", "overwrite": false}}

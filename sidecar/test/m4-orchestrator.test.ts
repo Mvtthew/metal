@@ -18,6 +18,20 @@ const spies: { mockRestore(): void }[] = [];
 const ROLE = (name: string, extra = "") =>
   `---\nname: ${name}\nmodel: claude-haiku-5-5\ntools: [Read]\nmetal_tools: [report_result, memory_read, memory_write, memory_search, artifact_put, artifact_get, artifact_list, task_create, task_update, task_list]\n${extra}---\nYou are ${name}.\n`;
 
+/** Polls until `f` is true. `again` runs every 300 ms of waiting (a file watcher can miss a change made right after it started, when the machine is busy). */
+async function until(what: string, f: () => boolean, again?: () => void, ms = 3000) {
+  const end = Date.now() + ms;
+  let next = Date.now() + 300;
+  while (!f()) {
+    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
+    if (again && Date.now() >= next) {
+      again();
+      next = Date.now() + 300;
+    }
+    await Bun.sleep(5);
+  }
+}
+
 async function g(cwd: string, ...args: string[]) {
   const r = await git(cwd, ["-c", "user.name=Test", "-c", "user.email=test@example.com", ...args]);
   if (r.code !== 0) throw new Error(`git ${args.join(" ")}: ${r.stderr}`);
@@ -336,7 +350,7 @@ test("tasks: create, update, list, events, owner rules and persistence across ru
 test("a project that is not a git repository: the agent works in the project folder with a note and a warning", async () => {
   o.openProject(project);
   const child = await o.spawnChild(boss(), "dev", "change it");
-  await Bun.sleep(30);
+  await until("the agent to start", () => started.length === 1);
   expect(started).toHaveLength(1);
   expect(child.info).toMatchObject({ cwd: project, branch: null });
   expect(started[0]!.message).toContain("not a git repository");
@@ -357,7 +371,7 @@ test("a developer gets a worktree on metal/<run>/<role>-<n>; the list is sent; a
   expect(started).toHaveLength(1);
   expect(started[0]!.message).not.toContain("not a git repository");
   expect(existsSync(join(path, "a.txt"))).toBe(true);
-  expect(o.snapshot().worktrees).toEqual([{ branch, path, base: "main", agentId: child.info.id, agent: "Dev #1", state: "active", ahead: 0, dirty: false }]);
+  expect(o.snapshot().worktrees).toEqual([{ branch, path, base: "main", agentId: child.info.id, agent: "Dev #1", state: "active", ahead: 0, dirty: false, files: 0, added: 0, removed: 0, unmergedCommits: [] }]);
   expect(last("worktrees.updated").worktrees).toHaveLength(1);
 
   // It stops without changing anything: the worktree and branch go, and the spawner is told.
@@ -660,8 +674,9 @@ test("history: the sidecar's own writes are not followed by an outside version w
 test("history: the watcher records a file changed by hand while the app runs", async () => {
   o.openProject(project);
   mkdirSync(join(project, ".metal/memory/shared"), { recursive: true });
-  writeFileSync(join(project, ".metal/memory/shared/hand.md"), "# Hand\n");
-  await Bun.sleep(400);
+  const hand = join(project, ".metal/memory/shared/hand.md");
+  writeFileSync(hand, "# Hand\n");
+  await until("the file to be noticed", () => history("hand.md").length > 0, () => writeFileSync(hand, "# Hand\n"));
   expect(history("hand.md").map((x) => [x.name, x.body])).toEqual([["Someone outside Metal", "# Hand\n"]]);
 });
 

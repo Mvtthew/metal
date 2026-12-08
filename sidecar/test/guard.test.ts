@@ -243,6 +243,7 @@ describe("pause", () => {
       kind: "threshold",
       reason: "usage is at 87% of the session window (pause threshold 85%)",
       resumesAtMs: Date.parse("2026-12-07T12:00:00.000Z"),
+      window: "session",
     });
     expect(p.usage("a", session(88), 85)).toBeNull();
     expect(p.isPaused("b")).toBe(false);
@@ -253,7 +254,7 @@ describe("pause", () => {
   test("pauses on a rejected rate limit event until the reset time", () => {
     const p = new PauseTracker(() => t0);
     expect(p.rejected("a", { resetsAt: 1796644800, rateLimitType: "five_hour" })).toBe("paused");
-    expect(p.get("a")).toEqual({ kind: "rejected", reason: "usage limit reached (five_hour window)", resumesAtMs: 1796644800_000 });
+    expect(p.get("a")).toEqual({ kind: "rejected", reason: "usage limit reached (five_hour window)", resumesAtMs: 1796644800_000, window: "session" });
     expect(p.rejected("a", { resetsAt: 1796644800, rateLimitType: "five_hour" })).toBeNull();
     expect(p.usage("a", session(5), 85)).toBeNull(); // low numbers do not lift a rejection
     expect(p.isPaused("a")).toBe(true);

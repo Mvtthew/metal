@@ -791,6 +791,25 @@ pub struct Worktree {
     /// Commits on the branch that the base does not have.
     pub ahead: u32,
     pub dirty: bool,
+    /// Changed files, lines added and removed against where the branch left its base. Always
+    /// sent; absent from a sidecar that predates lines (counts as 0).
+    #[serde(default)]
+    pub files: u32,
+    #[serde(default)]
+    pub added: u32,
+    #[serde(default)]
+    pub removed: u32,
+    /// The commits the base does not have, newest first, at most 10 (`ahead` counts all).
+    #[serde(default)]
+    pub unmerged_commits: Vec<UnmergedCommit>,
+}
+
+/// One commit of a worktree's branch that is not in its base.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UnmergedCommit {
+    pub hash: String,
+    pub short: String,
+    pub subject: String,
 }
 
 /// The answer to `memory.read`.
@@ -1076,6 +1095,15 @@ pub struct WorkflowRun {
     pub paused: bool,
 }
 
+/// The answer to `session.new`: the run that is current now, the agents it stopped (children first) and the workflow runs that stopped with them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionReset {
+    pub run: String,
+    pub agents: Vec<String>,
+    pub workflow_runs: Vec<String>,
+}
+
 /// The answer to `workflow.start`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1173,6 +1201,794 @@ pub struct Snapshot {
     /// older sidecar, which counts as 0.
     #[serde(default)]
     pub wait_cycles_refused: u64,
+    /// Token and cost figures (round 3). Absent from a sidecar that predates usage tracking.
+    #[serde(default)]
+    pub usage: Option<UsageLive>,
+    /// Lines changed (round 3). Absent from an older sidecar.
+    #[serde(default)]
+    pub lines: Option<LinesLive>,
+    /// The project folder's git summary (round 3). Absent from an older sidecar.
+    #[serde(default)]
+    pub git: Option<GitSummary>,
+}
+
+// ---- round 3, batch 1: usage and cost, lines changed, the git summary ----------------------------
+
+/// Tokens and the cost estimate of one figure. The cost is an estimate in US dollars; `None` means
+/// nothing of it is priced. `unpriced_tokens` are tokens (all four kinds) of models without a price,
+/// so a `Some` cost with unpriced tokens is a lower bound.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageTotals {
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub cost_usd: Option<f64>,
+    pub unpriced_tokens: u64,
+    pub turns: u64,
+}
+
+/// The estimated share of an account's limit window that one agent used.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LimitShare {
+    pub account: String,
+    pub window: String,
+    pub percent: f64,
+}
+
+/// The figure of one agent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentUsage {
+    pub agent_id: String,
+    pub totals: UsageTotals,
+    /// True while the figure includes an overlay of a turn in progress.
+    pub live: bool,
+    pub limit_share: Option<LimitShare>,
+}
+
+/// The figure of the sidecar run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunUsage {
+    pub id: String,
+    pub number: u32,
+    pub started_at: Option<String>,
+    pub totals: UsageTotals,
+}
+
+/// A figure with the key it is grouped by (role, model or account).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KeyedTotals {
+    pub key: String,
+    pub totals: UsageTotals,
+}
+
+/// The figure of a workflow run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowUsage {
+    pub run_id: String,
+    pub totals: UsageTotals,
+    pub lines: Option<LinesFigure>,
+}
+
+/// Tokens in one minute of the run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MinuteTokens {
+    pub minute: String,
+    pub tokens: u64,
+}
+
+/// The live usage figures, in the snapshot and in `usage.updated`. In the snapshot `agents` lists
+/// every agent with a recorded turn; in the event only the agents of the current run whose figures
+/// changed, and the app replaces those entries and keeps the rest.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageLive {
+    pub as_of: String,
+    pub run: RunUsage,
+    pub agents: Vec<AgentUsage>,
+    pub by_role: Vec<KeyedTotals>,
+    pub by_model: Vec<KeyedTotals>,
+    pub by_account: Vec<KeyedTotals>,
+    pub workflows: Vec<WorkflowUsage>,
+    pub per_minute: Vec<MinuteTokens>,
+}
+
+/// Where lines were counted: from git, from the agents' own edit calls, or both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinesSource {
+    Git,
+    Edits,
+    Mixed,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LinesFigure {
+    pub added: u64,
+    pub removed: u64,
+    pub files: u64,
+    pub commits: u64,
+    pub source: LinesSource,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunLines {
+    pub added: u64,
+    pub removed: u64,
+    pub files: u64,
+    pub commits: u64,
+    pub branches: u64,
+    pub source: LinesSource,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentLines {
+    pub agent_id: String,
+    pub branch: Option<String>,
+    pub figure: LinesFigure,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BranchLines {
+    pub branch: String,
+    pub agent_id: Option<String>,
+    pub agent_name: String,
+    pub base: String,
+    pub figure: LinesFigure,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FolderLines {
+    pub branch: Option<String>,
+    pub figure: LinesFigure,
+}
+
+/// The live lines-changed figures, in the snapshot and in `lines.updated` (always the whole value).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinesLive {
+    pub as_of: String,
+    pub run: RunLines,
+    pub agents: Vec<AgentLines>,
+    pub branches: Vec<BranchLines>,
+    pub project_folder: FolderLines,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitOperation {
+    Merge,
+    Rebase,
+    CherryPick,
+    Revert,
+}
+
+/// The project folder's git state: what the sidebar's project line and the Code header need.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitSummary {
+    pub repo: bool,
+    /// The sentence for the empty state when `repo` is false.
+    pub reason: Option<String>,
+    /// None when detached or with no repository.
+    pub branch: Option<String>,
+    pub detached: bool,
+    pub head: Option<String>,
+    pub upstream: Option<String>,
+    pub ahead: u32,
+    pub behind: u32,
+    pub remote: Option<String>,
+    pub dirty: u32,
+    pub staged: u32,
+    pub operation: Option<GitOperation>,
+    pub fetched_at: Option<String>,
+    pub gh_installed: bool,
+}
+
+// ---- round 3, batch 2: git status, diff, stage, commit, discard, log, branches, remote -------------
+
+/// One changed file of a git status (`index` and `worktree` are the porcelain letters, "" for none;
+/// "?" only in `worktree`, with an empty `index`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitFile {
+    pub path: String,
+    pub old_path: Option<String>,
+    pub index: String,
+    pub worktree: String,
+    pub added: u32,
+    pub removed: u32,
+    pub binary: bool,
+    /// Names of shared-checkout agents whose counted edits touched the file this run.
+    pub agents: Vec<String>,
+}
+
+/// An open agent whose folder is the target of a status.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitWorkingAgent {
+    pub agent_id: String,
+    pub name: String,
+}
+
+/// The answer to `git.status`, and what the writes answer with: the files of one place.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitStatus {
+    /// The target: None is the project folder, otherwise the worktree's branch.
+    pub branch: Option<String>,
+    pub repo: bool,
+    pub reason: Option<String>,
+    /// The branch checked out there; None when detached.
+    pub current: Option<String>,
+    pub detached: bool,
+    pub head: Option<String>,
+    pub upstream: Option<String>,
+    pub ahead: u32,
+    pub behind: u32,
+    /// Worktrees only.
+    pub base: Option<String>,
+    pub ahead_of_base: u32,
+    pub operation: Option<GitOperation>,
+    pub files: Vec<GitFile>,
+    pub total_files: u32,
+    pub truncated: bool,
+    pub working_agents: Vec<GitWorkingAgent>,
+    pub can_write: bool,
+    pub write_blocked_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitLineKind {
+    Context,
+    Add,
+    Del,
+    /// "\ No newline at end of file".
+    Noeol,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GitDiffLine {
+    pub kind: GitLineKind,
+    pub old: Option<u32>,
+    pub new: Option<u32>,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitHunk {
+    pub index: u32,
+    pub header: String,
+    pub old_start: u32,
+    pub old_lines: u32,
+    pub new_start: u32,
+    pub new_lines: u32,
+    pub section: String,
+    pub lines: Vec<GitDiffLine>,
+}
+
+/// Which side of the index a diff shows, or a commit's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitDiffSide {
+    Unstaged,
+    Staged,
+    Commit,
+}
+
+/// The answer to `git.diff`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitDiff {
+    pub branch: Option<String>,
+    pub path: String,
+    pub old_path: Option<String>,
+    pub side: GitDiffSide,
+    pub commit: Option<String>,
+    pub binary: bool,
+    pub added: u32,
+    pub removed: u32,
+    pub truncated: bool,
+    pub too_large: bool,
+    /// 12 hex characters: the `diff_hash` of hunk requests.
+    pub hash: String,
+    pub notice: Option<String>,
+    pub hunks: Vec<GitHunk>,
+}
+
+/// A file, or one hunk of it, in a stage, unstage or discard request. `diff_hash` is required when
+/// `hunk` is set.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitItem {
+    pub path: String,
+    pub hunk: Option<u32>,
+    pub diff_hash: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitAuthorKind {
+    Agent,
+    User,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitCommit {
+    pub hash: String,
+    pub short: String,
+    pub subject: String,
+    /// The git author name, never the e-mail.
+    pub author: String,
+    pub author_kind: GitAuthorKind,
+    pub agent_id: Option<String>,
+    pub agent_name: Option<String>,
+    pub run_id: Option<String>,
+    pub time: String,
+    pub added: u32,
+    pub removed: u32,
+    pub files: u32,
+    pub merge: bool,
+}
+
+/// The answer to `git.show`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GitShow {
+    pub commit: GitCommit,
+    pub body: String,
+    pub files: Vec<GitFile>,
+    pub truncated: bool,
+}
+
+/// The answer to `git.commit`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GitCommitted {
+    pub commit: GitCommit,
+    pub status: GitStatus,
+}
+
+/// A path that could not be discarded, and why.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GitDiscardFailure {
+    pub path: String,
+    pub error: String,
+}
+
+/// What a discard threw away.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GitLost {
+    pub path: String,
+    pub added: u32,
+    pub removed: u32,
+}
+
+/// The answer to `git.discard`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GitDiscarded {
+    pub discarded: u32,
+    pub failed: Vec<GitDiscardFailure>,
+    pub lost: Vec<GitLost>,
+    pub status: GitStatus,
+}
+
+/// The answer to `git.log`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitLog {
+    #[serde(rename = "ref")]
+    pub reference: String,
+    /// The hash that pins the history for the next pages.
+    pub head: String,
+    pub base: Option<String>,
+    pub commits: Vec<GitCommit>,
+    pub next_cursor: Option<String>,
+}
+
+/// The newest commit of a branch, as the branch list shows it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GitLastCommit {
+    pub short: String,
+    pub subject: String,
+    pub time: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitLinesCount {
+    pub added: u32,
+    pub removed: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitBranch {
+    pub name: String,
+    pub current: bool,
+    pub upstream: Option<String>,
+    pub ahead: u32,
+    pub behind: u32,
+    /// Agent branches only.
+    pub ahead_of_base: Option<u32>,
+    pub base: Option<String>,
+    pub agent_id: Option<String>,
+    pub agent_name: Option<String>,
+    pub worktree_path: Option<String>,
+    pub in_use: bool,
+    pub last_commit: GitLastCommit,
+    pub lines: Option<GitLinesCount>,
+}
+
+/// The answer to `git.branches`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GitBranches {
+    pub current: Option<String>,
+    pub detached: bool,
+    pub remotes: Vec<String>,
+    pub branches: Vec<GitBranch>,
+    pub truncated: bool,
+}
+
+/// The answer to `git.switch`, `git.branch.create` and `git.fetch`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GitSummaryResult {
+    pub summary: GitSummary,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitPullOutcome {
+    UpToDate,
+    FastForward,
+}
+
+/// The answer to `git.pull`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GitPulled {
+    pub outcome: GitPullOutcome,
+    pub commits: u32,
+    pub summary: GitSummary,
+}
+
+/// The answer to `git.push`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitPushed {
+    pub pushed: u32,
+    pub upstream: String,
+    pub set_upstream: bool,
+    pub summary: GitSummary,
+}
+
+/// The answer to `git.pr`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GitPullRequest {
+    pub url: String,
+    pub existed: bool,
+    pub pushed: bool,
+}
+
+// ---- reports ----
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReportBucket {
+    Day,
+    Week,
+    Month,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReportScope {
+    Project,
+    All,
+}
+
+/// What the columns of the usage chart are split by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageStack {
+    Account,
+    Role,
+    Model,
+}
+
+/// The dimension of the usage breakdown table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageBreakdown {
+    Role,
+    Account,
+    Model,
+    Workflow,
+    Project,
+}
+
+/// The window of the limit chart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LimitKind {
+    Session,
+    WeeklyAll,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportGranularity {
+    Day,
+    Turn,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinesGroup {
+    Role,
+    Agent,
+    Project,
+}
+
+/// One column segment of the usage chart: the figure of one stack key in one bucket.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsageSeriesPoint {
+    /// The first day of the bucket, `YYYY-MM-DD`.
+    pub start: String,
+    pub key: String,
+    #[serde(flatten)]
+    pub totals: UsageTotals,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LimitPoint {
+    pub time: String,
+    pub percent: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LimitSeries {
+    pub account: String,
+    pub window: String,
+    pub pause_at_percent: f64,
+    pub points: Vec<LimitPoint>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BreakdownRow {
+    pub key: String,
+    pub label: String,
+    pub totals: UsageTotals,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LargestRun {
+    pub project: String,
+    pub project_name: String,
+    pub run_id: String,
+    pub number: u32,
+    pub title: Option<String>,
+    pub started_at: Option<String>,
+    pub live: bool,
+    pub totals: UsageTotals,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LargestAgent {
+    pub project: String,
+    pub project_name: String,
+    pub run_id: String,
+    pub agent_id: String,
+    pub name: String,
+    pub role: String,
+    pub totals: UsageTotals,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LimitPause {
+    pub account: String,
+    pub window: String,
+    pub started_at: String,
+    pub ended_at: Option<String>,
+    pub reason: String,
+}
+
+/// A project the ledger knows.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProjectRef {
+    pub path: String,
+    pub name: String,
+}
+
+/// The answer to `usage.report`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageReport {
+    pub from: String,
+    pub to: String,
+    pub bucket: ReportBucket,
+    pub scope: ReportScope,
+    pub account: Option<String>,
+    pub totals: UsageTotals,
+    pub series: Vec<UsageSeriesPoint>,
+    pub limit_series: Vec<LimitSeries>,
+    pub breakdown: Vec<BreakdownRow>,
+    pub largest_runs: Vec<LargestRun>,
+    pub largest_agents: Vec<LargestAgent>,
+    pub pauses: Vec<LimitPause>,
+    pub pause_count: u32,
+    pub projects: Vec<ProjectRef>,
+    pub accounts: Vec<String>,
+}
+
+/// The answer to `usage.export`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsageExported {
+    pub path: String,
+    pub rows: u64,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PriceFile {
+    /// "builtin", "global" or "project".
+    pub layer: String,
+    pub path: String,
+    pub exists: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PriceRow {
+    pub model: String,
+    pub input: f64,
+    pub output: f64,
+    pub cache_read: f64,
+    pub cache_write5m: f64,
+    pub cache_write1h: f64,
+    pub layer: String,
+    pub tokens_seen: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PriceAlias {
+    pub alias: String,
+    pub model: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnpricedModel {
+    pub model: String,
+    pub tokens: u64,
+    pub sdk_cost_usd: Option<f64>,
+}
+
+/// The answer to `usage.prices`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsagePrices {
+    pub files: Vec<PriceFile>,
+    pub models: Vec<PriceRow>,
+    pub aliases: Vec<PriceAlias>,
+    pub web_search_per_1k: f64,
+    pub unpriced: Vec<UnpricedModel>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LinesTotals {
+    pub added: u64,
+    pub removed: u64,
+    pub commits: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LinesBucket {
+    pub start: String,
+    pub added: u64,
+    pub removed: u64,
+    pub commits: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LinesGroupRow {
+    pub key: String,
+    pub label: String,
+    pub added: u64,
+    pub removed: u64,
+    pub commits: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinesRun {
+    pub project: String,
+    pub project_name: String,
+    pub run_id: String,
+    pub number: u32,
+    pub title: Option<String>,
+    pub started_at: Option<String>,
+    pub commits: u64,
+    pub added: u64,
+    pub removed: u64,
+    /// Commits reachable from the project's current branch; None for scope `all` or no repository.
+    pub merged: Option<u64>,
+}
+
+/// The answer to `lines.report`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LinesReport {
+    pub from: String,
+    pub to: String,
+    pub bucket: ReportBucket,
+    pub scope: ReportScope,
+    pub totals: LinesTotals,
+    pub buckets: Vec<LinesBucket>,
+    pub groups: Vec<LinesGroupRow>,
+    pub runs: Vec<LinesRun>,
+    pub projects: Vec<ProjectRef>,
+}
+
+
+// ---- round 3, batch 3: search ----------------------------------------------------------------------
+
+/// What `search.query` looks through: the stored text the app does not hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchKind {
+    Activity,
+    Message,
+    Note,
+    Artifact,
+}
+
+/// One place where the stored text matched.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchHit {
+    pub kind: SearchKind,
+    /// Activity: the agent whose transcript it is; message: the sender; note and artifact: the last
+    /// writer's id when it is in this run.
+    pub agent_id: Option<String>,
+    /// Also set for a writer of an earlier run, and "You".
+    pub agent_name: Option<String>,
+    /// Activity: `AgentEvent.seq`; message: `Message.seq`.
+    pub seq: Option<i64>,
+    /// Local time of the line, or of the file's last change.
+    pub time: Option<String>,
+    pub title: String,
+    /// At most 160 characters around the first match.
+    pub snippet: String,
+    /// Occurrences in the item: 1 for a line, the body count for a note or artifact.
+    pub count: u32,
+    /// Notes only.
+    pub scope: Option<NoteScope>,
+    pub role: Option<String>,
+    /// Notes: `Note.path`; artifacts: `Artifact.name`.
+    pub path: Option<String>,
+}
+
+/// The answer to `search.query`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchResult {
+    pub query: String,
+    pub search_id: u32,
+    pub took_ms: u32,
+    /// The scan stopped at its time budget or for a newer search.
+    pub partial: bool,
+    /// More hits existed than the limit.
+    pub truncated: bool,
+    pub hits: Vec<SearchHit>,
 }
 
 /// What the app asks the sidecar to do. Serialized as `{"method": ..., "params": {...}}`;
@@ -1202,6 +2018,11 @@ pub enum Command {
     AgentResume { agent_id: String },
     #[serde(rename = "agent.stop", rename_all = "camelCase")]
     AgentStop { agent_id: String },
+    /// "New session": stops Master and every open agent of the current run, children before parents, with what waits on them
+    /// (approvals are cancelled, questions end, held spawns are dropped, the workflow runs they started are stopped), and, when
+    /// the run has any agent, starts the next run with its figures at zero. The answer is a [`SessionReset`]. Nothing open is not an error.
+    #[serde(rename = "session.new")]
+    SessionNew {},
     #[serde(rename = "approval.resolve", rename_all = "camelCase")]
     ApprovalResolve {
         approval_id: String,
@@ -1357,6 +2178,80 @@ pub enum Command {
     /// Reads the three role folders again; `roles.updated` follows.
     #[serde(rename = "roles.reload")]
     RolesReload {},
+    /// The usage report; the answer is a [`UsageReport`].
+    #[serde(rename = "usage.report", rename_all = "camelCase")]
+    UsageReport {
+        from: String,
+        to: String,
+        bucket: ReportBucket,
+        scope: ReportScope,
+        account: Option<String>,
+        stack: UsageStack,
+        breakdown: UsageBreakdown,
+        limit_kind: LimitKind,
+        limit_hours: u32,
+    },
+    /// Writes the usage as CSV to `path` (from the save dialog); the answer is a [`UsageExported`].
+    #[serde(rename = "usage.export")]
+    UsageExport { from: String, to: String, scope: ReportScope, account: Option<String>, granularity: ExportGranularity, path: String, overwrite: bool },
+    /// The effective price table; the answer is a [`UsagePrices`].
+    #[serde(rename = "usage.prices")]
+    UsagePrices {},
+    /// The lines-changed report; the answer is a [`LinesReport`].
+    #[serde(rename = "lines.report", rename_all = "camelCase")]
+    LinesReport { from: String, to: String, bucket: ReportBucket, scope: ReportScope, group_by: LinesGroup },
+    /// The files changed in one place (`branch` None: the project folder); the answer is a [`GitStatus`].
+    #[serde(rename = "git.status")]
+    GitStatus { branch: Option<String> },
+    /// One file's diff; the answer is a [`GitDiff`]. `commit` is set for the `commit` side.
+    #[serde(rename = "git.diff")]
+    GitDiff { branch: Option<String>, path: String, side: GitDiffSide, commit: Option<String>, context: u32 },
+    /// One commit with its files; the answer is a [`GitShow`].
+    #[serde(rename = "git.show")]
+    GitShow { branch: Option<String>, hash: String },
+    /// Stages files or hunks; the answer is the [`GitStatus`] after.
+    #[serde(rename = "git.stage")]
+    GitStage { branch: Option<String>, items: Vec<GitItem> },
+    /// Unstages files or hunks; the answer is the [`GitStatus`] after.
+    #[serde(rename = "git.unstage")]
+    GitUnstage { branch: Option<String>, items: Vec<GitItem> },
+    /// Commits what is staged; the answer is a [`GitCommitted`].
+    #[serde(rename = "git.commit")]
+    GitCommit { branch: Option<String>, message: String },
+    /// Throws away the named changes for good; the answer is a [`GitDiscarded`].
+    #[serde(rename = "git.discard")]
+    GitDiscard { branch: Option<String>, items: Vec<GitItem> },
+    /// The commits of a ref, newest first, a page at a time; the answer is a [`GitLog`].
+    #[serde(rename = "git.log")]
+    GitLog { #[serde(rename = "ref")] reference: String, base: Option<String>, limit: u32, cursor: Option<String> },
+    /// The local branches; the answer is a [`GitBranches`].
+    #[serde(rename = "git.branches")]
+    GitBranches {},
+    /// Switches the project folder to a branch; the answer is a [`GitSummaryResult`].
+    #[serde(rename = "git.switch")]
+    GitSwitch { name: String },
+    /// Creates a branch and switches to it; the answer is a [`GitSummaryResult`].
+    #[serde(rename = "git.branch.create")]
+    GitBranchCreate { name: String, from: Option<String> },
+    /// Fetches the remote; the answer is a [`GitSummaryResult`].
+    #[serde(rename = "git.fetch")]
+    GitFetch {},
+    /// Fetches and fast-forwards; the answer is a [`GitPulled`].
+    #[serde(rename = "git.pull")]
+    GitPull {},
+    /// Pushes a branch (None: the project folder's); the answer is a [`GitPushed`].
+    #[serde(rename = "git.push")]
+    GitPush { branch: Option<String> },
+    /// Opens a pull request through `gh`; the answer is a [`GitPullRequest`].
+    #[serde(rename = "git.pr")]
+    GitPr { branch: String, base: String, title: String, body: String, draft: bool },
+    /// Recomputes the git summary now. The answer is null.
+    #[serde(rename = "git.refresh")]
+    GitRefresh {},
+    /// Searches the stored text (transcripts, messages, note and artifact bodies); the answer is a
+    /// [`SearchResult`]. `search_id` is chosen by the app and echoed back.
+    #[serde(rename = "search.query", rename_all = "camelCase")]
+    SearchQuery { query: String, kinds: Vec<SearchKind>, limit: u32, search_id: u32 },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1447,6 +2342,16 @@ pub enum Event {
     /// The whole role list, sent after every reload.
     #[serde(rename = "roles.updated", rename_all = "camelCase")]
     RolesUpdated { roles: Vec<RoleSummary>, role_errors: Vec<RoleError> },
+    /// Live usage figures; `usage.agents` lists only the changed agents of the current run.
+    #[serde(rename = "usage.updated")]
+    UsageUpdated { usage: UsageLive },
+    /// The whole lines-changed value.
+    #[serde(rename = "lines.updated")]
+    LinesUpdated { lines: LinesLive },
+    /// The project folder's git summary; `changed` names the targets (None: the project folder,
+    /// else a worktree branch) whose state changed.
+    #[serde(rename = "git.updated")]
+    GitUpdated { summary: GitSummary, changed: Vec<Option<String>> },
     #[serde(rename = "log")]
     Log { level: LogLevel, message: String },
 }
@@ -1892,7 +2797,14 @@ mod tests {
             "event.worktrees_updated.json",
             "event.message_logged_memory.json",
         ] {
-            let expected: serde_json::Value = serde_json::from_str(&by_name(name)).unwrap();
+            let mut expected: serde_json::Value = serde_json::from_str(&by_name(name)).unwrap();
+            // A fixture from before round 3 leaves out the keys the sidecar now always sends.
+            for worktree in expected.get_mut("worktrees").and_then(|w| w.as_array_mut()).into_iter().flatten() {
+                let worktree = worktree.as_object_mut().unwrap();
+                for (key, default) in [("files", serde_json::json!(0)), ("added", serde_json::json!(0)), ("removed", serde_json::json!(0)), ("unmergedCommits", serde_json::json!([]))] {
+                    worktree.entry(key).or_insert(default);
+                }
+            }
             let event: Event = serde_json::from_value(expected.clone()).unwrap();
             assert_eq!(serde_json::to_value(&event).unwrap(), expected, "{name}");
         }
@@ -1926,6 +2838,9 @@ mod tests {
         };
         let started: WorkflowStarted = serde_json::from_value(response.result).unwrap();
         assert_eq!(started.run_id, "w1");
+        assert_eq!(command_of("request.session_new.json"), Command::SessionNew {});
+        let reset: SessionReset = assert_round_trips(result_of("response.session_new.json"), "session reset");
+        assert_eq!((reset.run.as_str(), reset.agents.len(), reset.workflow_runs.as_slice()), ("run-8", 3, ["w3".to_string()].as_slice()));
         let Request { command, .. } = serde_json::from_str(&by_name("request.workflow_gate.json")).unwrap();
         assert_eq!(
             command,
@@ -2598,5 +3513,316 @@ mod tests {
         let Ok(Incoming::Event(Event::HoldsUpdated { holds })) = parse_line(&by_name("event.holds_updated.json")) else { panic!("not holds.updated") };
         assert_eq!((holds[0].status, holds[0].resolved_at.as_deref()), (HoldStatus::Open, None));
         assert_eq!((holds[1].status, holds[1].resolved_at.is_some()), (HoldStatus::Skipped, true));
+    }
+
+    // ---- round 3, batch 1 ----
+
+    fn result_of(name: &str) -> serde_json::Value {
+        let Ok(Incoming::Response(response)) = parse_line(&by_name(name)) else { panic!("{name} is not a response") };
+        assert!(response.ok, "{name}");
+        response.result
+    }
+
+    /// The value with every number as a float, so `9` and `9.0` compare equal.
+    fn floats(value: serde_json::Value) -> serde_json::Value {
+        use serde_json::Value;
+        match value {
+            Value::Number(n) => serde_json::Number::from_f64(n.as_f64().unwrap()).map(Value::Number).unwrap(),
+            Value::Array(items) => Value::Array(items.into_iter().map(floats).collect()),
+            Value::Object(map) => Value::Object(map.into_iter().map(|(k, v)| (k, floats(v))).collect()),
+            other => other,
+        }
+    }
+
+    /// Decodes `value` as `T` and encodes it again: a key the type does not know would be lost, a
+    /// key it invents would appear, either way the JSON differs.
+    fn assert_round_trips<T: serde::de::DeserializeOwned + Serialize>(value: serde_json::Value, what: &str) -> T {
+        let typed: T = serde_json::from_value(value.clone()).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(floats(serde_json::to_value(&typed).unwrap()), floats(value), "{what}");
+        typed
+    }
+
+    #[test]
+    fn usage_updated_decodes_and_round_trips() {
+        let text = by_name("event.usage_updated.json");
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let Ok(Incoming::Event(Event::UsageUpdated { usage })) = parse_line(&text) else { panic!("not usage.updated") };
+        assert_eq!(floats(serde_json::to_value(Event::UsageUpdated { usage: usage.clone() }).unwrap()), floats(value));
+        assert_eq!(usage.run.id, "run-7");
+        assert_eq!(usage.run.number, 7);
+        assert_eq!(usage.run.totals.turns, 76);
+        assert_eq!(usage.run.totals.cost_usd, Some(4.2819));
+        assert_eq!(usage.agents.len(), 2);
+        assert!(usage.agents[0].live);
+        assert_eq!(usage.agents[0].limit_share.as_ref().map(|l| (l.account.as_str(), l.window.as_str(), l.percent)), Some(("personal", "session", 9.0)));
+        assert_eq!(usage.by_role.len(), 8);
+        assert_eq!(usage.by_model[0].key, "claude-opus-5-5");
+        assert_eq!(usage.workflows[0].lines.as_ref().map(|l| (l.added, l.source)), Some((310, LinesSource::Git)));
+        assert!(usage.per_minute.len() > 10);
+    }
+
+    #[test]
+    fn lines_and_git_events_decode_and_round_trip() {
+        let text = by_name("event.lines_updated.json");
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let Ok(Incoming::Event(Event::LinesUpdated { lines })) = parse_line(&text) else { panic!("not lines.updated") };
+        assert_eq!(floats(serde_json::to_value(Event::LinesUpdated { lines: lines.clone() }).unwrap()), floats(value));
+        assert_eq!((lines.run.added, lines.run.removed, lines.run.files, lines.run.branches), (351, 50, 9, 2));
+        assert_eq!(lines.run.source, LinesSource::Mixed);
+        assert_eq!(lines.agents[2].branch, None);
+        assert_eq!(lines.agents[2].figure.source, LinesSource::Edits);
+        assert_eq!(lines.branches[0].agent_name, "Developer #2");
+        assert_eq!(lines.project_folder.branch.as_deref(), Some("main"));
+
+        let text = by_name("event.git_updated.json");
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let Ok(Incoming::Event(Event::GitUpdated { summary, changed })) = parse_line(&text) else { panic!("not git.updated") };
+        assert_eq!(serde_json::to_value(Event::GitUpdated { summary: summary.clone(), changed: changed.clone() }).unwrap(), value);
+        assert_eq!((summary.branch.as_deref(), summary.ahead, summary.behind, summary.dirty, summary.staged), (Some("main"), 2, 0, 3, 2));
+        assert_eq!(summary.upstream.as_deref(), Some("origin/main"));
+        assert_eq!(changed, [None, Some("metal/run-7/developer-2".to_string())]);
+    }
+
+    #[test]
+    fn worktrees_carry_their_lines_and_unmerged_commits() {
+        let text = by_name("event.worktrees_updated.lines.json");
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let Ok(Incoming::Event(Event::WorktreesUpdated { worktrees })) = parse_line(&text) else { panic!("not worktrees.updated") };
+        assert_eq!(serde_json::to_value(Event::WorktreesUpdated { worktrees: worktrees.clone() }).unwrap(), value);
+        assert_eq!((worktrees[0].files, worktrees[0].added, worktrees[0].removed), (4, 214, 38));
+        assert_eq!(worktrees[0].unmerged_commits[0].short, "a41c9e2");
+        assert_eq!(worktrees[1].unmerged_commits.len(), 2);
+        // An older sidecar leaves the four keys out.
+        let old = r#"{"branch":"b","path":"/p","base":"main","agentId":null,"agent":"x","state":"dirty","ahead":1,"dirty":true}"#;
+        let worktree: Worktree = serde_json::from_str(old).unwrap();
+        assert_eq!((worktree.files, worktree.added, worktree.removed, worktree.unmerged_commits.len()), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn the_round_three_snapshot_carries_usage_lines_and_git() {
+        let snapshot: Snapshot = serde_json::from_value(result_of("response.snapshot.json")).unwrap();
+        let usage = snapshot.usage.expect("usage");
+        assert_eq!(usage.run.id, "run-3");
+        assert_eq!(usage.agents.len(), 2);
+        assert!(usage.agents[1].live);
+        assert_eq!(usage.agents[1].limit_share, None);
+        assert_eq!(usage.per_minute.len(), 2);
+        let lines = snapshot.lines.expect("lines");
+        assert_eq!((lines.run.added, lines.run.removed), (0, 0));
+        let git = snapshot.git.expect("git");
+        assert_eq!((git.branch.as_deref(), git.head.as_deref(), git.ahead), (Some("main"), Some("88d0e41"), 0));
+        assert!(git.gh_installed);
+        assert!(snapshot.worktrees[0].files > 0);
+        // A snapshot from before this round still parses, with the keys absent.
+        let mut old = result_of("response.snapshot.json");
+        for key in ["usage", "lines", "git"] {
+            old.as_object_mut().unwrap().remove(key);
+        }
+        let old: Snapshot = serde_json::from_value(old).unwrap();
+        assert!(old.usage.is_none() && old.lines.is_none() && old.git.is_none());
+    }
+
+    #[test]
+    fn the_usage_report_and_its_request_decode() {
+        let Request { command, .. } = serde_json::from_str(&by_name("request.usage_report.json")).unwrap();
+        let Command::UsageReport { from, to, bucket, scope, account, stack, breakdown, limit_kind, limit_hours } = command else { panic!("not usage.report") };
+        assert_eq!((from.as_str(), to.as_str()), ("2026-11-24", "2026-12-07"));
+        assert_eq!((bucket, scope, account, stack, breakdown, limit_kind, limit_hours), (ReportBucket::Day, ReportScope::All, None, UsageStack::Account, UsageBreakdown::Role, LimitKind::Session, 12));
+
+        let report: UsageReport = assert_round_trips(result_of("response.usage_report.json"), "usage report");
+        assert_eq!(report.totals.turns, 516);
+        assert_eq!(report.series.len(), 25);
+        assert_eq!(report.series[0].key, "personal");
+        assert_eq!(report.series[0].totals.turns, 23);
+        assert_eq!(report.limit_series.len(), 2);
+        assert_eq!(report.limit_series[1].pause_at_percent, 85.0);
+        assert_eq!(report.breakdown[0].label, "Developer");
+        assert_eq!(report.largest_runs[0].project_name, "harbor");
+        assert_eq!(report.largest_agents[0].agent_id, "a6.5");
+        assert_eq!((report.pauses.len(), report.pause_count), (3, 3));
+        assert_eq!(report.pauses[0].ended_at, None);
+        assert_eq!(report.accounts, ["personal", "work"]);
+        assert_eq!(report.projects.len(), 2);
+    }
+
+    #[test]
+    fn export_prices_and_lines_report_decode() {
+        let Request { command, .. } = serde_json::from_str(&by_name("request.usage_export.json")).unwrap();
+        let Command::UsageExport { granularity, overwrite, path, .. } = command else { panic!("not usage.export") };
+        assert_eq!((granularity, overwrite), (ExportGranularity::Day, false));
+        assert!(path.ends_with(".csv"));
+        let exported: UsageExported = assert_round_trips(result_of("response.usage_export.json"), "usage export");
+        assert_eq!((exported.rows, exported.bytes), (96, 11874));
+
+        let Request { command, .. } = serde_json::from_str(&by_name("request.usage_prices.json")).unwrap();
+        assert_eq!(command, Command::UsagePrices {});
+        let prices: UsagePrices = assert_round_trips(result_of("response.usage_prices.json"), "usage prices");
+        assert_eq!(prices.models.len(), 3);
+        assert_eq!(prices.models[0].cache_write5m, 6.25);
+        assert_eq!(prices.files[0].layer, "builtin");
+        assert!(!prices.files[1].exists);
+        assert_eq!(prices.unpriced[0].sdk_cost_usd, Some(6.31));
+
+        let Request { command, .. } = serde_json::from_str(&by_name("request.lines_report.json")).unwrap();
+        assert_eq!(command, Command::LinesReport { from: "2026-12-01".into(), to: "2026-12-07".into(), bucket: ReportBucket::Day, scope: ReportScope::Project, group_by: LinesGroup::Role });
+        let report: LinesReport = assert_round_trips(result_of("response.lines_report.json"), "lines report");
+        assert_eq!((report.totals.added, report.totals.removed, report.totals.commits), (2722, 840, 43));
+        assert_eq!(report.buckets.len(), 7);
+        assert_eq!(report.groups[2].key, "you");
+        assert_eq!(report.runs[0].merged, Some(0));
+        assert_eq!(report.runs[1].merged, Some(6));
+    }
+
+    fn command_of(name: &str) -> Command {
+        serde_json::from_str::<Request>(&by_name(name)).unwrap_or_else(|e| panic!("{name}: {e}")).command
+    }
+
+    fn error_of(name: &str) -> String {
+        let Ok(Incoming::Response(response)) = parse_line(&by_name(name)) else { panic!("{name} is not a response") };
+        assert!(!response.ok, "{name}");
+        response.error.expect("an error sentence")
+    }
+
+    #[test]
+    fn git_status_decodes_for_the_folder_a_worktree_and_the_empty_states() {
+        assert_eq!(command_of("request.git_status.json"), Command::GitStatus { branch: None });
+        assert_eq!(command_of("request.git_status.worktree.json"), Command::GitStatus { branch: Some("metal/run-7/developer-2".into()) });
+        let folder: GitStatus = assert_round_trips(result_of("response.git_status.json"), "git status");
+        assert_eq!((folder.current.as_deref(), folder.upstream.as_deref(), folder.ahead, folder.behind), (Some("main"), Some("origin/main"), 2, 0));
+        assert_eq!(folder.files.len(), 3);
+        assert_eq!((folder.files[2].index.as_str(), folder.files[2].worktree.as_str()), ("M", "M"));
+        assert_eq!(folder.files[2].agents, ["Leader #1"]);
+        assert_eq!(folder.working_agents[1], GitWorkingAgent { agent_id: "a7.2".into(), name: "Leader #1".into() });
+        assert!(folder.can_write && folder.write_blocked_reason.is_none());
+        let lines: u32 = folder.files.iter().map(|f| f.added).sum();
+        assert_eq!(lines, 14);
+
+        let worktree: GitStatus = assert_round_trips(result_of("response.git_status.worktree.json"), "git status of a worktree");
+        assert_eq!((worktree.base.as_deref(), worktree.ahead_of_base, worktree.can_write), (Some("main"), 5, false));
+        assert!(worktree.write_blocked_reason.as_deref().unwrap().starts_with("Developer #2 is working"));
+        assert_eq!(worktree.files[2].worktree, "?");
+        assert!(worktree.files[3].binary);
+
+        let none: GitStatus = assert_round_trips(result_of("response.git_status.no_repo.json"), "git status without a repository");
+        assert!(!none.repo && none.files.is_empty() && !none.can_write);
+        assert_eq!(none.reason.as_deref(), Some("This folder is not a git repository."));
+        let detached: GitStatus = assert_round_trips(result_of("response.git_status.detached.json"), "git status, detached");
+        assert!(detached.detached && detached.current.is_none() && detached.can_write);
+        for name in ["response.git_stage.json", "response.git_unstage.json"] {
+            let status: GitStatus = assert_round_trips(result_of(name), name);
+            assert_eq!(status.files.len(), 3);
+        }
+    }
+
+    #[test]
+    fn git_diffs_decode_with_their_limits() {
+        let Command::GitDiff { branch, path, side, commit, context } = command_of("request.git_diff.json") else { panic!("not git.diff") };
+        assert_eq!((branch, path.as_str(), side, commit, context), (None, "src/http/mod.rs", GitDiffSide::Unstaged, None, 3));
+        let diff: GitDiff = assert_round_trips(result_of("response.git_diff.json"), "git diff");
+        assert_eq!((diff.added, diff.removed, diff.hash.as_str()), (10, 2, "9c1e5b7a40d2"));
+        assert_eq!(diff.hunks.len(), 2);
+        assert_eq!(diff.hunks[0].lines[3], GitDiffLine { kind: GitLineKind::Del, old: Some(17), new: None, text: "        .route(\"/v1/orders\", get(orders::list));".into() });
+        assert_eq!(diff.hunks[1].section, "mod tests");
+        let binary: GitDiff = assert_round_trips(result_of("response.git_diff.binary.json"), "binary diff");
+        assert!(binary.binary && binary.hunks.is_empty());
+        assert_eq!(binary.notice.as_deref(), Some("Binary file: not shown."));
+        let big: GitDiff = assert_round_trips(result_of("response.git_diff.truncated.json"), "truncated diff");
+        assert!(big.truncated && big.too_large);
+        assert_eq!(big.added, 48210);
+    }
+
+    #[test]
+    fn git_writes_decode() {
+        let Command::GitStage { branch, items } = command_of("request.git_stage.json") else { panic!("not git.stage") };
+        assert_eq!(branch, None);
+        assert_eq!(items[0], GitItem { path: "docs/api.md".into(), hunk: None, diff_hash: None });
+        assert_eq!(items[1], GitItem { path: "src/http/mod.rs".into(), hunk: Some(1), diff_hash: Some("9c1e5b7a40d2".into()) });
+        assert!(matches!(command_of("request.git_unstage.json"), Command::GitUnstage { .. }));
+        assert!(matches!(command_of("request.git_discard.json"), Command::GitDiscard { .. }));
+        let Command::GitCommit { message, .. } = command_of("request.git_commit.json") else { panic!("not git.commit") };
+        assert!(message.starts_with("Wire RateLimitLayer into the public router\n\n"));
+        let done: GitCommitted = assert_round_trips(result_of("response.git_commit.json"), "git commit");
+        assert_eq!((done.commit.short.as_str(), done.commit.author_kind, done.commit.agent_id), ("e7d3a91", GitAuthorKind::User, None));
+        assert_eq!((done.status.ahead, done.status.files.len()), (3, 2));
+        let discarded: GitDiscarded = assert_round_trips(result_of("response.git_discard.json"), "git discard");
+        assert_eq!(discarded.discarded, 1);
+        assert_eq!(discarded.lost, [GitLost { path: "docs/api.md".into(), added: 3, removed: 1 }]);
+        assert!(discarded.failed.is_empty());
+    }
+
+    #[test]
+    fn git_history_and_branches_decode() {
+        let Command::GitLog { reference, base, limit, cursor } = command_of("request.git_log.json") else { panic!("not git.log") };
+        assert_eq!((reference.as_str(), base.as_deref(), limit, cursor), ("metal/run-7/developer-2", Some("main"), 50, None));
+        let Command::GitLog { cursor, limit, .. } = command_of("request.git_log.next.json") else { panic!("not git.log") };
+        assert_eq!((limit, cursor.as_deref()), (3, Some("3b1f6c0000000000000000000000000000000000:0")));
+        let log: GitLog = assert_round_trips(result_of("response.git_log.json"), "git log");
+        assert_eq!((log.reference.as_str(), log.commits.len(), log.next_cursor.is_none()), ("metal/run-7/developer-2", 5, true));
+        assert_eq!((log.commits[0].agent_name.as_deref(), log.commits[0].run_id.as_deref()), (Some("Developer #2"), Some("run-7")));
+        assert_eq!(log.commits[2].author_kind, GitAuthorKind::User);
+        let page: GitLog = assert_round_trips(result_of("response.git_log.page.json"), "git log page");
+        assert!(page.commits[0].merge);
+        assert_eq!(page.next_cursor.as_deref(), Some("3b1f6c0000000000000000000000000000000000:3"));
+        assert_eq!(command_of("request.git_branches.json"), Command::GitBranches {});
+        let branches: GitBranches = assert_round_trips(result_of("response.git_branches.json"), "git branches");
+        assert_eq!((branches.current.as_deref(), branches.remotes.as_slice(), branches.branches.len()), (Some("main"), ["origin".to_string()].as_slice(), 5));
+        assert_eq!(branches.branches[1].lines, Some(GitLinesCount { added: 214, removed: 38 }));
+        assert!(branches.branches[1].in_use && !branches.branches[3].in_use);
+        assert_eq!(branches.branches[4].upstream.as_deref(), Some("origin/release/0.13"));
+        let shown: GitShow = assert_round_trips(result_of("response.git_show.json"), "git show");
+        assert_eq!((shown.commit.files, shown.files.len()), (2, 2));
+        assert!(matches!(command_of("request.git_show.json"), Command::GitShow { .. }));
+    }
+
+    #[test]
+    fn git_branch_and_remote_actions_decode() {
+        assert_eq!(command_of("request.git_switch.json"), Command::GitSwitch { name: "release/0.13".into() });
+        assert_eq!(command_of("request.git_branch_create.json"), Command::GitBranchCreate { name: "feature/limits-docs".into(), from: None });
+        assert_eq!(command_of("request.git_fetch.json"), Command::GitFetch {});
+        assert_eq!(command_of("request.git_pull.json"), Command::GitPull {});
+        assert_eq!(command_of("request.git_push.json"), Command::GitPush { branch: None });
+        assert_eq!(command_of("request.git_refresh.json"), Command::GitRefresh {});
+        let Command::GitPr { branch, base, draft, body, .. } = command_of("request.git_pr.json") else { panic!("not git.pr") };
+        assert_eq!((branch.as_str(), base.as_str(), draft), ("metal/run-7/developer-2", "main", false));
+        assert!(body.ends_with('\n'));
+        for name in ["response.git_switch.json", "response.git_branch_create.json", "response.git_fetch.json"] {
+            let result: GitSummaryResult = assert_round_trips(result_of(name), name);
+            assert!(result.summary.repo);
+        }
+        let pulled: GitPulled = assert_round_trips(result_of("response.git_pull.json"), "git pull");
+        assert_eq!((pulled.outcome, pulled.commits), (GitPullOutcome::FastForward, 1));
+        let pushed: GitPushed = assert_round_trips(result_of("response.git_push.json"), "git push");
+        assert_eq!((pushed.pushed, pushed.upstream.as_str(), pushed.set_upstream), (2, "origin/main", false));
+        let pr: GitPullRequest = assert_round_trips(result_of("response.git_pr.json"), "git pr");
+        assert_eq!((pr.url.as_str(), pr.existed, pr.pushed), ("https://github.com/me/harbor/pull/58", false, true));
+    }
+
+    #[test]
+    fn search_query_and_its_answer_decode_and_round_trip() {
+        let Request { command, .. } = serde_json::from_str(&by_name("request.search_query.json")).unwrap();
+        assert_eq!(
+            command,
+            Command::SearchQuery { query: "redis".into(), kinds: vec![SearchKind::Activity, SearchKind::Message, SearchKind::Note, SearchKind::Artifact], limit: 30, search_id: 12 }
+        );
+        let result: SearchResult = assert_round_trips(result_of("response.search_query.json"), "search result");
+        assert_eq!((result.search_id, result.took_ms, result.partial, result.truncated), (12, 41, false, false));
+        assert_eq!(result.hits.len(), 4);
+        let kinds: Vec<SearchKind> = result.hits.iter().map(|h| h.kind).collect();
+        assert_eq!(kinds, [SearchKind::Activity, SearchKind::Message, SearchKind::Note, SearchKind::Artifact]);
+        assert_eq!((result.hits[0].agent_id.as_deref(), result.hits[0].seq), (Some("a7.6"), Some(41)));
+        // A note hit carries its scope and path and the body count; the writer has no id in this run.
+        let note = &result.hits[2];
+        assert_eq!((note.count, note.scope, note.path.as_deref(), note.agent_id.as_deref()), (6, Some(NoteScope::Shared), Some("notes/redis-local-setup.md"), None));
+        assert_eq!(result.hits[3].count, 14);
+        assert_eq!(result.hits[3].path.as_deref(), Some("dev-2-store.diff"));
+    }
+
+    #[test]
+    fn git_errors_are_plain_sentences() {
+        assert!(error_of("response.error.git_push_rejected.json").starts_with("push rejected: origin/main has commits you do not have."));
+        assert!(error_of("response.error.git_pull_diverged.json").starts_with("cannot fast-forward: main and origin/main have both moved."));
+        assert!(error_of("response.error.gh_missing.json").contains("https://cli.github.com"));
+        assert!(error_of("response.error.git_branch_in_use.json").ends_with("while an agent works in it."));
+        assert!(error_of("response.error.git_discard_unlisted.json").ends_with("Nothing was discarded."));
     }
 }

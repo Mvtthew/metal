@@ -1,0 +1,5 @@
+{
+  "id": 92,
+  "ok": false,
+  "error": "push rejected: origin/main has commits you do not have. Pull first (Metal never forces a push). git said: ! [rejected] main -> main (fetch first)"
+}

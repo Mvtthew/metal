@@ -1,0 +1,87 @@
+{
+  "id": 82,
+  "ok": true,
+  "result": {
+    "ref": "metal/run-7/developer-2",
+    "head": "a41c9e2000000000000000000000000000000000",
+    "base": "main",
+    "commits": [
+      {
+        "hash": "a41c9e2000000000000000000000000000000000",
+        "short": "a41c9e2",
+        "subject": "Add TTL jitter to keep keys from expiring together",
+        "author": "Mat",
+        "authorKind": "agent",
+        "agentId": "a7.6",
+        "agentName": "Developer #2",
+        "runId": "run-7",
+        "time": "2026-12-07T22:07:00.000+01:00",
+        "added": 14,
+        "removed": 3,
+        "files": 2,
+        "merge": false
+      },
+      {
+        "hash": "7fd03b1000000000000000000000000000000000",
+        "short": "7fd03b1",
+        "subject": "RedisStore: INCR + EXPIRE in one MULTI",
+        "author": "Mat",
+        "authorKind": "agent",
+        "agentId": "a7.6",
+        "agentName": "Developer #2",
+        "runId": "run-7",
+        "time": "2026-12-07T22:05:00.000+01:00",
+        "added": 88,
+        "removed": 12,
+        "files": 2,
+        "merge": false
+      },
+      {
+        "hash": "c2e8810000000000000000000000000000000000",
+        "short": "c2e8810",
+        "subject": "Rename window_secs to window across limits",
+        "author": "Mat",
+        "authorKind": "user",
+        "agentId": null,
+        "agentName": null,
+        "runId": null,
+        "time": "2026-12-07T22:04:00.000+01:00",
+        "added": 6,
+        "removed": 6,
+        "files": 3,
+        "merge": false
+      },
+      {
+        "hash": "19b77aa000000000000000000000000000000000",
+        "short": "19b77aa",
+        "subject": "Add CounterStore trait and in-memory test store",
+        "author": "Mat",
+        "authorKind": "agent",
+        "agentId": "a7.6",
+        "agentName": "Developer #2",
+        "runId": "run-7",
+        "time": "2026-12-07T22:01:00.000+01:00",
+        "added": 71,
+        "removed": 0,
+        "files": 2,
+        "merge": false
+      },
+      {
+        "hash": "e0a52d4000000000000000000000000000000000",
+        "short": "e0a52d4",
+        "subject": "Scaffold src/limits module",
+        "author": "Mat",
+        "authorKind": "agent",
+        "agentId": "a7.6",
+        "agentName": "Developer #2",
+        "runId": "run-7",
+        "time": "2026-12-07T21:59:00.000+01:00",
+        "added": 35,
+        "removed": 17,
+        "files": 3,
+        "merge": false
+      }
+    ],
+    "nextCursor": null
+  }
+}

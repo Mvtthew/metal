@@ -6,11 +6,12 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 
+use super::figures;
 use super::timeline::{PairCount, pairs_with_ids};
 use super::workflows::Tone;
 use super::*;
 use crate::ui::components::{Btn, BtnKind, BtnSize, IconBtn, mono_font};
-use crate::ui::glyph::{Status, glyph};
+use crate::ui::glyph::{Status, glyph, glyph_for};
 use crate::ui::theme::tokens;
 
 const NODE_W: f32 = 168.;
@@ -39,6 +40,21 @@ impl Scope {
             Self::All => "All this run",
         }
     }
+
+    /// The same choice in the run panel, which is too narrow for the full words.
+    pub fn compact_label(self) -> &'static str {
+        match self {
+            Self::Open => "Open",
+            Self::All => "All",
+        }
+    }
+}
+
+/// The scope the graph draws with. "Open agents" would show the Master alone once the run is over (the Master stays open
+/// after its agents finish), so while no agent other than a Master is open it draws every agent of the run instead. The
+/// choice itself is left as it is: the control keeps showing it, and the graph says what it did.
+pub fn effective_scope(nodes: &[(String, Option<String>, bool)], chosen: Scope) -> Scope {
+    if chosen == Scope::Open && !nodes.iter().any(|(_, parent, open)| parent.is_some() && *open) { Scope::All } else { chosen }
 }
 
 /// Where each node sits, and the size of the whole diagram. Positions are the top-left corners.
@@ -119,12 +135,15 @@ pub fn kept(nodes: &[(String, Option<String>, bool)], scope: Scope) -> Vec<Strin
     nodes.iter().filter(|n| keep.contains(n.0.as_str())).map(|n| n.0.clone()).collect()
 }
 
-/// The agents of the newest run: the ones with the same run as the last agent. Indices into `runs`.
-pub fn current_run(runs: &[Option<&str>]) -> Vec<usize> {
-    match runs.last() {
-        None => Vec::new(),
-        Some(newest) => runs.iter().enumerate().filter(|(_, r)| *r == newest).map(|(i, _)| i).collect(),
+/// The agents of the run the graph draws: the run the sidecar is in (`current`, from its usage figures) when it is known and
+/// has agents, else the newest run, the one of the last agent. Indices into `runs`.
+pub fn current_run(runs: &[Option<&str>], current: Option<&str>) -> Vec<usize> {
+    let of = |wanted: Option<&str>| -> Vec<usize> { runs.iter().enumerate().filter(|(_, r)| **r == wanted).map(|(i, _)| i).collect() };
+    let named = current.map(|run| of(Some(run))).unwrap_or_default();
+    if !named.is_empty() {
+        return named;
     }
+    runs.last().map(|newest| of(*newest)).unwrap_or_default()
 }
 
 /// The pairs of the Timeline, split for drawing.
@@ -209,9 +228,33 @@ pub fn node_look(status: AgentStatus, asking: bool) -> (Tone, bool) {
 
 /// One line to paint, in the coordinates of the diagram.
 struct Line {
+    /// How much of the line is drawn, 0 to 1: a new agent's link draws from its parent.
+    grow: f32,
     points: Vec<(f32, f32)>,
     dashed: bool,
     color: Hsla,
+}
+
+/// The first `fraction` (0 to 1) of a polyline, measured along its length: a link that draws itself
+/// from its start.
+pub fn truncate_polyline(points: &[(f32, f32)], fraction: f32) -> Vec<(f32, f32)> {
+    if fraction >= 1. || points.len() < 2 {
+        return points.to_vec();
+    }
+    let lengths: Vec<f32> = points.windows(2).map(|w| ((w[1].0 - w[0].0).powi(2) + (w[1].1 - w[0].1).powi(2)).sqrt()).collect();
+    let mut left = lengths.iter().sum::<f32>() * fraction.max(0.);
+    let mut out = vec![points[0]];
+    for (w, len) in points.windows(2).zip(lengths) {
+        if left >= len {
+            out.push(w[1]);
+            left -= len;
+        } else {
+            let t = if len > 0. { left / len } else { 0. };
+            out.push((w[0].0 + (w[1].0 - w[0].0) * t, w[0].1 + (w[1].1 - w[0].1) * t));
+            break;
+        }
+    }
+    out
 }
 
 // ---- zoom -----------------------------------------------------------------------------------
@@ -342,12 +385,13 @@ pub fn node_border(status: AgentStatus, asking: bool, selected: bool, t: &crate:
 }
 
 impl AppView {
-    /// The scope choice, drawn in the header ahead of the "Back to Master" button.
-    pub(super) fn render_graph_scope(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The scope choice, drawn in the header ahead of the "Back to Master" button, and in the run panel (`compact`).
+    pub(super) fn render_graph_scope(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let items: Vec<AnyElement> = Scope::ALL
             .iter()
             .map(|&scope| {
-                seg_item(("graph-scope", scope as usize), scope.label().to_string(), self.graph_scope == scope, false, cx)
+                let label = if compact { scope.compact_label() } else { scope.label() };
+                seg_item(("graph-scope", scope as usize), label.to_string(), self.graph_scope == scope, false, cx)
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.graph_scope = scope;
                         cx.notify();
@@ -383,13 +427,16 @@ impl AppView {
         let t = tokens(cx);
         // The agents of the current run, then the ones the scope keeps.
         let runs: Vec<Option<&str>> = self.agents.iter().map(|a| a.run.as_deref()).collect();
-        let in_run: Vec<&proto::AgentInfo> = current_run(&runs).into_iter().map(|i| &self.agents[i]).collect();
+        let in_run: Vec<&proto::AgentInfo> = if self.master().is_none() { Vec::new() } else { current_run(&runs, self.current_run()).into_iter().map(|i| &self.agents[i]).collect() };
         let all: Vec<(String, Option<String>, bool)> = in_run.iter().map(|a| (a.id.clone(), a.parent_id.clone(), a.status.is_open())).collect();
-        let keep: HashSet<String> = kept(&all, self.graph_scope).into_iter().collect();
+        let scope = effective_scope(&all, self.graph_scope);
+        // The graph shows more than the choice says: tell so, or "Open agents" next to a full graph reads as a mistake.
+        let widened = scope != self.graph_scope && kept(&all, Scope::Open).len() < all.len();
+        let keep: HashSet<String> = kept(&all, scope).into_iter().collect();
         let shown: Vec<&proto::AgentInfo> = in_run.into_iter().filter(|a| keep.contains(&a.id)).collect();
 
         if shown.is_empty() {
-            let (title, text) = if self.agents.is_empty() {
+            let (title, text) = if self.master().is_none() {
                 ("No agents yet", "The graph draws who started whom and how many messages passed on each link. It fills as Master starts agents; send Master a message to begin.")
             } else {
                 ("No open agents in this run", "Every agent of this run has finished. Choose \"All this run\" to see the closed ones.")
@@ -408,7 +455,8 @@ impl AppView {
 
         let (zoom, selected, scroll) = super::screen_state::with(cx, |s| (s.graph.zoom, s.graph.selected.clone(), s.graph.scroll.clone()));
         let viewport = super::screen_state::with(cx, |s| s.graph_viewport.clone());
-        let z = zoom;
+        let _ = zoom;
+        let z = self.shell.graph_z;
 
         let nodes: Vec<(String, Option<String>)> = shown.iter().map(|a| (a.id.clone(), a.parent_id.clone())).collect();
         let laid = layout(&nodes, NODE_W, NODE_H, GAP_X, GAP_Y);
@@ -421,14 +469,14 @@ impl AppView {
 
         let mut lines: Vec<Line> = Vec::new();
         // (spot, text, peer)
-        let mut pills: Vec<((f32, f32), String, bool)> = Vec::new();
+        let mut pills: Vec<((f32, f32), String, usize, bool)> = Vec::new();
         for agent in &shown {
             let (Some(parent), Some(child)) = (agent.parent_id.as_deref().and_then(rect_of), rect_of(&agent.id)) else { continue };
             let points = spawn_elbow(parent, child);
             if let Some(&n) = split.on_spawn.get(&agent.id) {
-                pills.push((pill_spot(&points), n.to_string(), false));
+                pills.push((pill_spot(&points), format!("spawn-{}", agent.id), n, false));
             }
-            lines.push(Line { points, dashed: false, color: t.line2 });
+            lines.push(Line { grow: self.shell.node_phases.get(&agent.id).map_or(1., |p| p.p), points, dashed: false, color: t.line2 });
         }
         for (a, b, n) in &split.messages {
             let (Some(ra), Some(rb)) = (rect_of(a), rect_of(b)) else { continue };
@@ -444,8 +492,8 @@ impl AppView {
             } else {
                 vec![from, to]
             };
-            pills.push((pill_spot(&points), n.to_string(), true));
-            lines.push(Line { points, dashed: true, color: t.ac_line });
+            pills.push((pill_spot(&points), format!("msg-{a}-{b}"), *n, true));
+            lines.push(Line { grow: 1., points, dashed: true, color: t.ac_line });
         }
 
         let asking: HashSet<&str> = self.pending_questions().map(|q| q.agent_id.as_str()).collect();
@@ -459,6 +507,7 @@ impl AppView {
                 let status = Status::from(agent.status);
                 let closed = !agent.status.is_open();
                 let id = agent.id.clone();
+                let node_p = self.shell.node_phases.get(&agent.id).map_or(1., |p| p.p);
                 let is_selected = selected.as_deref() == Some(agent.id.as_str());
                 let now_text = agent.now.trim();
                 let repeats = now_text.to_lowercase().starts_with(&status.label().to_lowercase());
@@ -469,10 +518,13 @@ impl AppView {
                 } else {
                     format!("{} \u{b7} {now_text}", status.label())
                 };
-                let third = match &agent.effort {
-                    Some(effort) => format!("{} \u{b7} {effort}", agent.model),
-                    None => agent.model.clone(),
-                };
+                // The agent's tokens, and its lines once it has some (the design's third line: model left,
+                // figures right).
+                let tokens_text = self.usage.as_ref().map(|_| {
+                    figures::agent_usage(self.usage.as_ref(), &agent.id).map(|u| figures::tokens_short(figures::tokens_all(&u.totals))).unwrap_or_else(|| "0".into())
+                });
+                let agent_lines = figures::agent_lines(self.lines.as_ref(), &agent.id).map(|l| (l.added, l.removed));
+                let third = short_model(&agent.model);
                 Some(
                     div()
                         .id(SharedString::from(format!("graph-{}", agent.id)))
@@ -494,6 +546,7 @@ impl AppView {
                         .border_color(node_border(agent.status, asking.contains(agent.id.as_str()), is_selected, t))
                         .bg(t.s1)
                         .cursor_pointer()
+                        .when(node_p < 1., |d| d.opacity(node_p))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(
                             div()
@@ -529,9 +582,21 @@ impl AppView {
                                     )
                                 }),
                         )
-                        .when(!closed, |d| {
-                            d.child(div().truncate().text_size(px(11. * z)).text_color(t.tx2).child(second))
-                                .child(div().truncate().font_family(mono_font(cx)).text_size(px(10.5 * z)).text_color(t.fa).child(third))
+                        .when(!closed, |d| d.child(div().truncate().text_size(px(11. * z)).text_color(t.tx2).child(second)))
+                        .when(!closed || tokens_text.is_some(), |d| {
+                            d.child(
+                                div()
+                                    .flex()
+                                    .gap(px(8. * z))
+                                    .overflow_hidden()
+                                    .font_family(mono_font(cx))
+                                    .text_size(px(10.5 * z))
+                                    .text_color(t.fa)
+                                    .child(div().min_w_0().truncate().child(if closed { String::new() } else { third }))
+                                    .child(div().flex_1())
+                                    .children(tokens_text.map(|text| div().flex_none().whitespace_nowrap().child(text)))
+                                    .children(agent_lines.map(|(added, removed)| super::figure_views::lines_span(added, removed, cx))),
+                            )
                         })
                         .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                             if event.click_count() >= 2 {
@@ -548,7 +613,7 @@ impl AppView {
 
         let pill_elements: Vec<AnyElement> = pills
             .into_iter()
-            .map(|((x, y), text, peer)| {
+            .map(|((x, y), key, count, peer)| {
                 let w = PILL_W;
                 div()
                     .absolute()
@@ -567,7 +632,8 @@ impl AppView {
                     .font_family(mono_font(cx))
                     .text_size(px(10. * z))
                     .text_color(if peer { t.ac_text } else { t.tx2 })
-                    .child(text)
+                    // The count ticks up with the figure rule (400 ms) when a message passes.
+                    .child(crate::ui::components::Counted::new(SharedString::from(format!("link-count-{key}")), count as f64, |v| (v.round() as u64).to_string()))
                     .into_any_element()
             })
             .collect();
@@ -601,7 +667,7 @@ impl AppView {
                             .flex()
                             .items_center()
                             .gap(px(8.))
-                            .child(glyph(Status::from(agent.status), 14., cx))
+                            .child(glyph_for(SharedString::from(format!("pop-g-{}", agent.id)), Status::from(agent.status), 14.))
                             .child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).font_weight(FontWeight::BOLD).text_color(t.tx).child(agent.name.clone()))
                             .child(IconBtn::new("graph-popover-close", "x", "Close").small().on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
                                 super::screen_state::with(cx, |s| s.graph.selected = None);
@@ -643,7 +709,7 @@ impl AppView {
                     if line.dashed {
                         builder = builder.dash_array(&[px(6. * z), px(4. * z)]);
                     }
-                    for (i, &(x, y)) in line.points.iter().enumerate() {
+                    for (i, &(x, y)) in truncate_polyline(&line.points, line.grow).iter().enumerate() {
                         let at = point(bounds.origin.x + px(x * z), bounds.origin.y + px(y * z));
                         if i == 0 { builder.move_to(at) } else { builder.line_to(at) }
                     }
@@ -665,12 +731,17 @@ impl AppView {
             |_, _, _| (),
             move |bounds, _, window, _| {
                 measure.set((f32::from(bounds.size.width), f32::from(bounds.size.height)));
+                // One dashed hairline per row (dots 1.5 pt wide, 20 pt apart) instead of a quad per dot: a
+                // quad per dot was about two thousand primitives, redrawn on every keystroke anywhere.
                 let step = 20.;
-                let (cols, rows) = ((f32::from(bounds.size.width) / step) as i32 + 1, (f32::from(bounds.size.height) / step) as i32 + 1);
-                for r in 0..rows {
-                    for c in 0..cols {
-                        let at = point(bounds.origin.x + px(c as f32 * step + 10.), bounds.origin.y + px(r as f32 * step + 10.));
-                        window.paint_quad(fill(Bounds::new(at, size(px(1.5), px(1.5))), dot).corner_radii(px(0.75)));
+                let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+                for r in 0..(h / step) as i32 + 1 {
+                    let y = r as f32 * step + 10.75;
+                    let mut builder = PathBuilder::stroke(px(1.5)).dash_array(&[px(1.5), px(step - 1.5)]);
+                    builder.move_to(bounds.origin + point(px(10.), px(y)));
+                    builder.line_to(bounds.origin + point(px(w + step), px(y)));
+                    if let Ok(path) = builder.build() {
+                        window.paint_path(path, dot);
                     }
                 }
             },
@@ -734,6 +805,23 @@ impl AppView {
             .on_mouse_up_out(MouseButton::Left, cx.listener(|_, _: &MouseUpEvent, _, cx| super::screen_state::with(cx, |s| s.graph.pan = None)))
             .child(div().flex().min_w_full().child(content));
 
+        let widened_note = widened.then(|| {
+            div()
+                .id("graph-widened")
+                .absolute()
+                .left(px(14.))
+                .top(px(10.))
+                .px(px(8.))
+                .py(px(4.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(t.line)
+                .bg(t.s1)
+                .text_size(px(11.))
+                .text_color(t.mu)
+                .child(format!("No agent is open: showing all {} of this run", shown.len()))
+        });
+
         let legend = (!compact).then(|| {
             let sample = |dashed: bool, color: Hsla| {
                 div().w(px(22.)).h(px(0.)).border_t_2().when(dashed, |d| d.border_dashed()).border_color(color)
@@ -775,7 +863,7 @@ impl AppView {
                 super::screen_state::with(cx, |s| s.graph.zoom = zoom_out(s.graph.zoom));
                 cx.notify();
             })))
-            .child(div().w(px(44.)).text_center().font_family(mono_font(cx)).text_size(px(11.5)).text_color(t.tx).child(zoom_label(z)))
+            .child(div().w(px(44.)).text_center().font_family(mono_font(cx)).text_size(px(11.5)).text_color(t.tx).child(zoom_label(zoom)))
             .child(IconBtn::new("graph-zoom-in", "plus", "Zoom in").small().on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
                 super::screen_state::with(cx, |s| s.graph.zoom = zoom_in(s.graph.zoom));
                 cx.notify();
@@ -807,15 +895,21 @@ impl AppView {
             .child(grid)
             .child(canvas_area)
             .children(legend)
+            .children(widened_note)
             .child(zoom_box)
             .into_any_element()
     }
 }
 
+/// The model as the third line of a graph node shows it: `sonnet`, `opus`, `haiku`; any other name as it is.
+fn short_model(model: &str) -> String {
+    ["opus", "sonnet", "haiku"].iter().find(|name| model.contains(**name)).map(|n| n.to_string()).unwrap_or_else(|| model.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     // Not `super::*`: that would bring GPUI's `test` macro in and shadow the built-in attribute.
-    use super::{LinkInfo, Scope, ZOOM_STEPS, current_run, fit_zoom, kept, layout, links_of, links_text, nearest_sides, node_border, node_look, spawn_elbow, split_pairs, zoom_in, zoom_label, zoom_out};
+    use super::{LinkInfo, Scope, ZOOM_STEPS, current_run, effective_scope, fit_zoom, kept, layout, links_of, links_text, nearest_sides, node_border, node_look, spawn_elbow, split_pairs, zoom_in, zoom_label, zoom_out};
     use super::super::timeline::PairCount;
     use super::super::workflows::Tone;
     use metal_protocol::AgentStatus;
@@ -933,10 +1027,30 @@ mod tests {
     }
 
     #[test]
-    fn the_current_run_is_the_one_of_the_newest_agent() {
-        assert_eq!(current_run(&[Some("run-1"), Some("run-2"), Some("run-1"), Some("run-2")]), [1, 3]);
-        assert_eq!(current_run(&[None, None]), [0, 1]);
-        assert!(current_run(&[]).is_empty());
+    fn the_current_run_is_the_sidecars_or_else_the_one_of_the_newest_agent() {
+        let runs = [Some("run-1"), Some("run-2"), Some("run-1"), Some("run-2")];
+        assert_eq!(current_run(&runs, None), [1, 3]);
+        assert_eq!(current_run(&runs, Some("run-1")), [0, 2]);
+        // A run without agents (a new session that has no Master yet) falls back to the newest one.
+        assert_eq!(current_run(&runs, Some("run-9")), [1, 3]);
+        assert_eq!(current_run(&[None, None], None), [0, 1]);
+        assert!(current_run(&[], Some("run-1")).is_empty());
+    }
+
+    #[test]
+    fn open_agents_widen_to_the_whole_run_while_only_the_master_is_open() {
+        let finished = vec![agent("m", None, true), agent("a", Some("m"), false), agent("a1", Some("a"), false), agent("b", Some("m"), false)];
+        assert_eq!(effective_scope(&finished, Scope::Open), Scope::All);
+        assert_eq!(kept(&finished, effective_scope(&finished, Scope::Open)).len(), 4);
+        // A Master that is closed too, and a run with the Master alone, widen as well.
+        assert_eq!(effective_scope(&[agent("m", None, false), agent("a", Some("m"), false)], Scope::Open), Scope::All);
+        assert_eq!(effective_scope(&[agent("m", None, true)], Scope::Open), Scope::All);
+        // One open agent other than a Master keeps the choice; "All this run" is never changed.
+        let busy = vec![agent("m", None, true), agent("a", Some("m"), true), agent("b", Some("m"), false)];
+        assert_eq!(effective_scope(&busy, Scope::Open), Scope::Open);
+        assert_eq!(effective_scope(&finished, Scope::All), Scope::All);
+        assert_eq!(Scope::Open.compact_label(), "Open");
+        assert_eq!(Scope::All.compact_label(), "All");
     }
 
     fn pair(a: Option<&str>, b: Option<&str>, count: usize) -> PairCount {

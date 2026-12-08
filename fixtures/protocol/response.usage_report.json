@@ -1,0 +1,529 @@
+{
+  "id": 60,
+  "ok": true,
+  "result": {
+    "from": "2026-11-24",
+    "to": "2026-12-07",
+    "bucket": "day",
+    "scope": "all",
+    "account": null,
+    "totals": {
+      "input": 6399000,
+      "output": 3081000,
+      "cacheRead": 34128000,
+      "cacheWrite": 3792000,
+      "turns": 516,
+      "costUsd": 89.8704,
+      "unpricedTokens": 0
+    },
+    "series": [
+      {
+        "start": "2026-11-24",
+        "key": "personal",
+        "input": 283500,
+        "output": 136500,
+        "cacheRead": 1512000,
+        "cacheWrite": 168000,
+        "costUsd": 3.9816,
+        "unpricedTokens": 0,
+        "turns": 23
+      },
+      {
+        "start": "2026-11-24",
+        "key": "work",
+        "input": 121500,
+        "output": 58500,
+        "cacheRead": 648000,
+        "cacheWrite": 72000,
+        "costUsd": 1.7064,
+        "unpricedTokens": 0,
+        "turns": 10
+      },
+      {
+        "start": "2026-11-25",
+        "key": "personal",
+        "input": 324000,
+        "output": 156000,
+        "cacheRead": 1728000,
+        "cacheWrite": 192000,
+        "costUsd": 4.5504,
+        "unpricedTokens": 0,
+        "turns": 26
+      },
+      {
+        "start": "2026-11-25",
+        "key": "work",
+        "input": 202500,
+        "output": 97500,
+        "cacheRead": 1080000,
+        "cacheWrite": 120000,
+        "costUsd": 2.844,
+        "unpricedTokens": 0,
+        "turns": 16
+      },
+      {
+        "start": "2026-11-26",
+        "key": "personal",
+        "input": 256500,
+        "output": 123500,
+        "cacheRead": 1368000,
+        "cacheWrite": 152000,
+        "costUsd": 3.6024,
+        "unpricedTokens": 0,
+        "turns": 21
+      },
+      {
+        "start": "2026-11-26",
+        "key": "work",
+        "input": 148500,
+        "output": 71500,
+        "cacheRead": 792000,
+        "cacheWrite": 88000,
+        "costUsd": 2.0856,
+        "unpricedTokens": 0,
+        "turns": 12
+      },
+      {
+        "start": "2026-11-27",
+        "key": "personal",
+        "input": 108000,
+        "output": 52000,
+        "cacheRead": 576000,
+        "cacheWrite": 64000,
+        "costUsd": 1.5168,
+        "unpricedTokens": 0,
+        "turns": 8
+      },
+      {
+        "start": "2026-11-27",
+        "key": "work",
+        "input": 54000,
+        "output": 26000,
+        "cacheRead": 288000,
+        "cacheWrite": 32000,
+        "costUsd": 0.7584,
+        "unpricedTokens": 0,
+        "turns": 4
+      },
+      {
+        "start": "2026-11-28",
+        "key": "personal",
+        "input": 40500,
+        "output": 19500,
+        "cacheRead": 216000,
+        "cacheWrite": 24000,
+        "costUsd": 0.5688,
+        "unpricedTokens": 0,
+        "turns": 3
+      },
+      {
+        "start": "2026-11-29",
+        "key": "personal",
+        "input": 418500,
+        "output": 201500,
+        "cacheRead": 2232000,
+        "cacheWrite": 248000,
+        "costUsd": 5.8776,
+        "unpricedTokens": 0,
+        "turns": 34
+      },
+      {
+        "start": "2026-11-29",
+        "key": "work",
+        "input": 256500,
+        "output": 123500,
+        "cacheRead": 1368000,
+        "cacheWrite": 152000,
+        "costUsd": 3.6024,
+        "unpricedTokens": 0,
+        "turns": 21
+      },
+      {
+        "start": "2026-11-30",
+        "key": "personal",
+        "input": 378000,
+        "output": 182000,
+        "cacheRead": 2016000,
+        "cacheWrite": 224000,
+        "costUsd": 5.3088,
+        "unpricedTokens": 0,
+        "turns": 31
+      },
+      {
+        "start": "2026-11-30",
+        "key": "work",
+        "input": 229500,
+        "output": 110500,
+        "cacheRead": 1224000,
+        "cacheWrite": 136000,
+        "costUsd": 3.2232,
+        "unpricedTokens": 0,
+        "turns": 18
+      },
+      {
+        "start": "2026-12-01",
+        "key": "personal",
+        "input": 337500,
+        "output": 162500,
+        "cacheRead": 1800000,
+        "cacheWrite": 200000,
+        "costUsd": 4.74,
+        "unpricedTokens": 0,
+        "turns": 27
+      },
+      {
+        "start": "2026-12-01",
+        "key": "work",
+        "input": 283500,
+        "output": 136500,
+        "cacheRead": 1512000,
+        "cacheWrite": 168000,
+        "costUsd": 3.9816,
+        "unpricedTokens": 0,
+        "turns": 23
+      },
+      {
+        "start": "2026-12-02",
+        "key": "personal",
+        "input": 445500,
+        "output": 214500,
+        "cacheRead": 2376000,
+        "cacheWrite": 264000,
+        "costUsd": 6.2568,
+        "unpricedTokens": 0,
+        "turns": 36
+      },
+      {
+        "start": "2026-12-02",
+        "key": "work",
+        "input": 351000,
+        "output": 169000,
+        "cacheRead": 1872000,
+        "cacheWrite": 208000,
+        "costUsd": 4.9296,
+        "unpricedTokens": 0,
+        "turns": 28
+      },
+      {
+        "start": "2026-12-03",
+        "key": "personal",
+        "input": 229500,
+        "output": 110500,
+        "cacheRead": 1224000,
+        "cacheWrite": 136000,
+        "costUsd": 3.2232,
+        "unpricedTokens": 0,
+        "turns": 18
+      },
+      {
+        "start": "2026-12-03",
+        "key": "work",
+        "input": 121500,
+        "output": 58500,
+        "cacheRead": 648000,
+        "cacheWrite": 72000,
+        "costUsd": 1.7064,
+        "unpricedTokens": 0,
+        "turns": 10
+      },
+      {
+        "start": "2026-12-04",
+        "key": "personal",
+        "input": 391500,
+        "output": 188500,
+        "cacheRead": 2088000,
+        "cacheWrite": 232000,
+        "costUsd": 5.4984,
+        "unpricedTokens": 0,
+        "turns": 32
+      },
+      {
+        "start": "2026-12-04",
+        "key": "work",
+        "input": 162000,
+        "output": 78000,
+        "cacheRead": 864000,
+        "cacheWrite": 96000,
+        "costUsd": 2.2752,
+        "unpricedTokens": 0,
+        "turns": 13
+      },
+      {
+        "start": "2026-12-05",
+        "key": "personal",
+        "input": 486000,
+        "output": 234000,
+        "cacheRead": 2592000,
+        "cacheWrite": 288000,
+        "costUsd": 6.8256,
+        "unpricedTokens": 0,
+        "turns": 40
+      },
+      {
+        "start": "2026-12-05",
+        "key": "work",
+        "input": 270000,
+        "output": 130000,
+        "cacheRead": 1440000,
+        "cacheWrite": 160000,
+        "costUsd": 3.792,
+        "unpricedTokens": 0,
+        "turns": 22
+      },
+      {
+        "start": "2026-12-07",
+        "key": "personal",
+        "input": 202500,
+        "output": 97500,
+        "cacheRead": 1080000,
+        "cacheWrite": 120000,
+        "costUsd": 2.844,
+        "unpricedTokens": 0,
+        "turns": 16
+      },
+      {
+        "start": "2026-12-07",
+        "key": "work",
+        "input": 297000,
+        "output": 143000,
+        "cacheRead": 1584000,
+        "cacheWrite": 176000,
+        "costUsd": 4.1712,
+        "unpricedTokens": 0,
+        "turns": 24
+      }
+    ],
+    "limitSeries": [
+      {
+        "account": "personal",
+        "window": "session",
+        "pauseAtPercent": 85,
+        "points": [
+          {
+            "time": "2026-12-07T12:00:00.000+01:00",
+            "percent": 4
+          },
+          {
+            "time": "2026-12-07T14:30:00.000+01:00",
+            "percent": 22
+          },
+          {
+            "time": "2026-12-07T17:00:00.000+01:00",
+            "percent": 31
+          },
+          {
+            "time": "2026-12-07T20:00:00.000+01:00",
+            "percent": 48
+          },
+          {
+            "time": "2026-12-07T22:06:00.000+01:00",
+            "percent": 62
+          }
+        ]
+      },
+      {
+        "account": "work",
+        "window": "session",
+        "pauseAtPercent": 85,
+        "points": [
+          {
+            "time": "2026-12-07T12:00:00.000+01:00",
+            "percent": 10
+          },
+          {
+            "time": "2026-12-07T16:00:00.000+01:00",
+            "percent": 52
+          },
+          {
+            "time": "2026-12-07T20:30:00.000+01:00",
+            "percent": 88
+          },
+          {
+            "time": "2026-12-07T22:01:00.000+01:00",
+            "percent": 100
+          }
+        ]
+      }
+    ],
+    "breakdown": [
+      {
+        "key": "developer",
+        "label": "Developer",
+        "totals": {
+          "input": 2889000,
+          "output": 1391000,
+          "cacheRead": 15408000,
+          "cacheWrite": 1712000,
+          "costUsd": 40.5744,
+          "unpricedTokens": 0,
+          "turns": 310
+        }
+      },
+      {
+        "key": "leader",
+        "label": "Leader",
+        "totals": {
+          "input": 1323000,
+          "output": 637000,
+          "cacheRead": 7056000,
+          "cacheWrite": 784000,
+          "costUsd": 18.5808,
+          "unpricedTokens": 0,
+          "turns": 190
+        }
+      },
+      {
+        "key": "reviewer",
+        "label": "Reviewer",
+        "totals": {
+          "input": 972000,
+          "output": 468000,
+          "cacheRead": 5184000,
+          "cacheWrite": 576000,
+          "costUsd": 22.752,
+          "unpricedTokens": 0,
+          "turns": 80
+        }
+      },
+      {
+        "key": "tester",
+        "label": "Tester",
+        "totals": {
+          "input": 688500,
+          "output": 331500,
+          "cacheRead": 3672000,
+          "cacheWrite": 408000,
+          "costUsd": 9.6696,
+          "unpricedTokens": 0,
+          "turns": 74
+        }
+      },
+      {
+        "key": "master",
+        "label": "Master",
+        "totals": {
+          "input": 621000,
+          "output": 299000,
+          "cacheRead": 3312000,
+          "cacheWrite": 368000,
+          "costUsd": 14.536,
+          "unpricedTokens": 0,
+          "turns": 120
+        }
+      }
+    ],
+    "largestRuns": [
+      {
+        "project": "/Users/me/harbor",
+        "projectName": "harbor",
+        "runId": "run-6",
+        "number": 6,
+        "title": "Cursor pagination",
+        "startedAt": "2026-12-04T16:05:00.000+01:00",
+        "live": false,
+        "totals": {
+          "input": 1228500,
+          "output": 591500,
+          "cacheRead": 6552000,
+          "cacheWrite": 728000,
+          "costUsd": 17.2536,
+          "unpricedTokens": 0,
+          "turns": 120
+        }
+      },
+      {
+        "project": "/Users/me/tidepool",
+        "projectName": "tidepool",
+        "runId": "run-2",
+        "number": 2,
+        "title": "Search index rebuild",
+        "startedAt": "2026-12-02T10:00:00.000+01:00",
+        "live": false,
+        "totals": {
+          "input": 864000,
+          "output": 416000,
+          "cacheRead": 4608000,
+          "cacheWrite": 512000,
+          "costUsd": 12.1344,
+          "unpricedTokens": 0,
+          "turns": 90
+        }
+      },
+      {
+        "project": "/Users/me/harbor",
+        "projectName": "harbor",
+        "runId": "run-7",
+        "number": 7,
+        "title": "Rate limiting",
+        "startedAt": "2026-12-07T21:52:00.000+01:00",
+        "live": true,
+        "totals": {
+          "input": 246645,
+          "output": 118755,
+          "cacheRead": 1315440,
+          "cacheWrite": 146160,
+          "turns": 76,
+          "costUsd": 4.2819,
+          "unpricedTokens": 0
+        }
+      }
+    ],
+    "largestAgents": [
+      {
+        "project": "/Users/me/harbor",
+        "projectName": "harbor",
+        "runId": "run-6",
+        "agentId": "a6.5",
+        "name": "Developer #1",
+        "role": "developer",
+        "totals": {
+          "input": 432000,
+          "output": 208000,
+          "cacheRead": 2304000,
+          "cacheWrite": 256000,
+          "costUsd": 6.0672,
+          "unpricedTokens": 0,
+          "turns": 40
+        }
+      }
+    ],
+    "pauses": [
+      {
+        "account": "work",
+        "window": "session",
+        "startedAt": "2026-12-07T22:01:00.000+01:00",
+        "endedAt": null,
+        "reason": "usage is at 100% of the 5-hour window (pause threshold 85%)"
+      },
+      {
+        "account": "work",
+        "window": "weekly_all",
+        "startedAt": "2026-11-29T18:20:00.000+01:00",
+        "endedAt": "2026-11-30T09:00:00.000+01:00",
+        "reason": "usage limit reached (seven_day window)"
+      },
+      {
+        "account": "personal",
+        "window": "session",
+        "startedAt": "2026-12-04T14:05:00.000+01:00",
+        "endedAt": "2026-12-04T15:12:00.000+01:00",
+        "reason": "usage is at 86% of the 5-hour window (pause threshold 85%)"
+      }
+    ],
+    "pauseCount": 3,
+    "projects": [
+      {
+        "path": "/Users/me/harbor",
+        "name": "harbor"
+      },
+      {
+        "path": "/Users/me/tidepool",
+        "name": "tidepool"
+      }
+    ],
+    "accounts": [
+      "personal",
+      "work"
+    ]
+  }
+}
