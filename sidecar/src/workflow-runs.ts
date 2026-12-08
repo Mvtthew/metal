@@ -1,6 +1,6 @@
 // Runs of workflows: starts the agents of steps as their needs are done, waits at gates, and keeps
 // the run's state, log and stored copy. What to do next is decided by `decide` in workflow.ts.
-import type { AgentSession, IncomingQuestion, Waitable } from "./agent";
+import type { AgentSession } from "./agent";
 import { clip } from "./permissions";
 import { localTime, type Event, type Workflow, type WorkflowEdit, type WorkflowItem, type WorkflowRun, type WorkflowRunStep, type WorkflowStepStatus } from "./protocol";
 import type { Store, StoredWorkflowRun } from "./store";
@@ -22,6 +22,8 @@ export interface RunsHost {
   resumeAgent(agent: AgentSession): Promise<void>;
   /** The agent with this id, open, interrupted or closed; undefined when it is not known. */
   agent(id: string): AgentSession | undefined;
+  /** The report of a run that `agent` started: `done` resolves with it when the run has ended. The host hands it to the agent. */
+  reportRun(agent: AgentSession, runId: string, done: Promise<string>): void;
   /** The names of the roles that exist. */
   roles(): ReadonlySet<string>;
   /** The workflow library as it is on disk now. */
@@ -74,7 +76,14 @@ export class WorkflowRuns {
     const live = this.create(workflow, input, by, parent, null);
     this.save(live);
     this.advance(live);
-    return { id: live.run.id, waitable: this.waitableOf(live) };
+    this.reportTo(live);
+    return { id: live.run.id, done: live.done };
+  }
+
+  /** The report of a run an agent started goes to that agent as a message when the run ends (also after a restart: a continued run). A run the user started has no one to tell. */
+  private reportTo(live: Live) {
+    if (live.run.parentRunId || live.run.startedBy.agentId === null) return;
+    this.host.reportRun(live.parent, live.run.id, live.done);
   }
 
   /** Makes a run and registers it; the caller saves it and calls `advance`. `from` is the step (and item) of a parent run that starts it as a child. */
@@ -114,17 +123,6 @@ export class WorkflowRuns {
     const live: Live = { run, parent, results: new Map(), reported: new Map(), itemAgents: new Map(), agents: new Map(), done, finish };
     this.live.set(run.id, live);
     return live;
-  }
-
-  /** What to wait for to see a run end. A run of an earlier process has ended already. */
-  waitable(runId: string): Waitable {
-    const live = this.live.get(runId);
-    if (live) return this.waitableOf(live);
-    const stored = this.host.store()?.loadWorkflowRun(runId);
-    if (!stored) throw new Error(`there is no workflow run "${runId}"`);
-    const results = new Map(Object.entries(stored.results));
-    const text = stored.run.status === "interrupted" ? interruptedReport(stored.run, results) : runReport(stored.run, results);
-    return { finished: Promise.resolve(text), owns: () => false, earlyText: () => "" };
   }
 
   statusText(runId: string): string {
@@ -323,6 +321,11 @@ export class WorkflowRuns {
     return result.stepId;
   }
 
+  /** The ids of the runs `agent` started that are still running (child runs belong to their parent run). */
+  openRunsOf(agent: AgentSession): string[] {
+    return [...this.live.values()].filter((l) => l.parent === agent && !l.run.parentRunId && l.run.status === "running").map((l) => l.run.id);
+  }
+
   /** An agent closed: the runs it is the parent of stop, since nobody is left to receive their results. */
   parentClosed(agent: AgentSession) {
     if (this.closed) return;
@@ -399,7 +402,7 @@ export class WorkflowRuns {
     const live = this.continueRun(stored, parent);
     if (live.run.parentRunId || !(parent.role.metalTools as string[]).includes("workflow_status")) return;
     try {
-      parent.send(`Workflow run ${live.run.id} (${live.run.name}) was continued after the restart. Call workflow_status with wait to get its result.`, "Metal");
+      parent.receive("Message from Metal", `Workflow run ${live.run.id} (${live.run.name}) was continued after the restart. Its report will reach you as a message when it ends.`, "Metal");
     } catch {
       // the agent has finished meanwhile
     }
@@ -423,6 +426,7 @@ export class WorkflowRuns {
       if (own) live.agents.set(s.id, own);
     }
     this.live.set(run.id, live);
+    this.reportTo(live);
     this.log(live, "Continued by you");
     this.save(live);
     const running = run.steps.filter((s) => s.status === "running");
@@ -776,32 +780,6 @@ export class WorkflowRuns {
     this.runEnded(live);
   }
 
-  private waitableOf(live: Live): Waitable {
-    /** The run and its child runs, recursively. */
-    const tree = (): Live[] => {
-      const out = [live];
-      for (const l of out) for (const s of l.run.steps) for (const c of this.childrenOf(l, s.id)) if (!out.includes(c)) out.push(c);
-      return out;
-    };
-    const stepOf = (agentId: string) => {
-      for (const l of tree()) {
-        const step = l.run.steps.find((s) => s.agentIds.includes(agentId));
-        if (step) return { step, in: l };
-      }
-      return undefined;
-    };
-    return {
-      finished: live.done,
-      owns: (askerId) => stepOf(askerId) !== undefined,
-      earlyText: (q: IncomingQuestion) => {
-        const found = stepOf(q.askerId);
-        const where = found ? `step ${found.step.title}${found.in === live ? "" : `, run ${found.in.run.id}`}` : "";
-        const who = found ? `${q.askerName} (${where}) asks` : `Meanwhile ${q.askerName} asks`;
-        return `Workflow run ${live.run.id} has not ended. ${who} (question ${q.id}): ${q.text}\nAnswer with reply (id "${q.id}"), then call workflow_status with run_id "${live.run.id}" and wait true to wait for the run again.`;
-      },
-    };
-  }
-
   private log(live: Live, text: string) {
     live.run.changes.push({ time: localTime(), text });
     if (live.run.changes.length > MAX_CHANGES) live.run.changes.splice(0, live.run.changes.length - MAX_CHANGES);
@@ -822,5 +800,6 @@ function interruptedNote(run: WorkflowRun): string {
 
 export interface Run {
   id: string;
-  waitable: Waitable;
+  /** Resolves with the report of the run when it has ended. */
+  done: Promise<string>;
 }

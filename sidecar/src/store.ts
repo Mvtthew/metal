@@ -362,7 +362,8 @@ export class Store {
   /**
    * Every stored message, newest first in the order `loadMessages` uses (runs by number, then seq), paged by run and seq.
    * `stored` is the seq as stored; `earlierRank` counts the messages the app holds as earlier ones from the newest (0, 1, ...):
-   * those stored when the project was opened, also of a run this sidecar continues. -1 for the ones written since.
+   * those of the current run stored when the project was opened (a run this sidecar continues). -1 for the ones written since,
+   * -2 for the ones of another run: the app holds only the current run's messages.
    */
   *iterateMessages(): Generator<{ message: Message; stored: number; earlierRank: number }> {
     const runs = (this.db.query("SELECT DISTINCT run_id FROM messages").all() as { run_id: string }[]).map((r) => r.run_id).sort((a, b) => runNumber(b) - runNumber(a));
@@ -379,8 +380,9 @@ export class Store {
           } catch {
             continue;
           }
-          const mine = run === this.runId && r.seq > this.openMessageSeq;
-          yield { message: { ...m, fromId: presentAgentId(m.fromId, run), toId: presentAgentId(m.toId, run) }, stored: r.seq, earlierRank: mine ? -1 : rank++ };
+          const current = run === this.runId;
+          const mine = current && r.seq > this.openMessageSeq;
+          yield { message: { ...m, fromId: presentAgentId(m.fromId, run), toId: presentAgentId(m.toId, run) }, stored: r.seq, earlierRank: mine ? -1 : current ? rank++ : -2 };
         }
         if (rows.length < PAGE_ROWS) break;
         before = rows[rows.length - 1]!.seq;
@@ -468,11 +470,9 @@ export class Store {
     this.db.query("INSERT OR REPLACE INTO messages (run_id, seq, data) VALUES (?, ?, ?)").run(this.runId, message.seq, JSON.stringify(message));
   }
 
-  /** The `limit` newest messages of every run, oldest first, ids mapped. */
-  loadMessages(limit: number): Message[] {
-    const rows = this.db
-      .query("SELECT run_id, data FROM messages ORDER BY CAST(SUBSTR(run_id, 5) AS INTEGER) DESC, seq DESC LIMIT ?")
-      .all(limit) as { run_id: string; data: string }[];
+  /** The `limit` newest messages of one run, oldest first, ids mapped. Rows of other runs stay in the database and are not read. */
+  loadMessages(limit: number, runId: string): Message[] {
+    const rows = this.db.query("SELECT run_id, data FROM messages WHERE run_id = ? ORDER BY seq DESC LIMIT ?").all(runId, limit) as { run_id: string; data: string }[];
     return rows
       .reverse()
       .map((r) => {

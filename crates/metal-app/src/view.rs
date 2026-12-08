@@ -85,8 +85,6 @@ pub struct AppView {
     sidecar: Option<Sidecar>,
     project: String,
     default_account: Option<String>,
-    /// Asks the router refused because of a wait cycle, since the sidecar started.
-    wait_cycles_refused: u64,
     /// Request id of the `project.account.set` the Settings screen waits for.
     account_pending: Option<u64>,
     /// The last error of the default-account row.
@@ -245,7 +243,6 @@ impl AppView {
             sidecar,
             project,
             default_account: None,
-            wait_cycles_refused: 0,
             account_pending: None,
             settings_error: None,
             agents: Vec::new(),
@@ -379,12 +376,12 @@ impl AppView {
             self.project = project;
         }
         self.default_account = snapshot.default_account;
-        self.wait_cycles_refused = snapshot.wait_cycles_refused;
         self.agents = snapshot.agents;
         self.approvals = snapshot.approvals;
         self.questions = snapshot.questions;
         self.accounts = snapshot.accounts;
         self.messages = snapshot.messages;
+        timeline::trim_messages(&mut self.messages, timeline::MAX_TIMELINE_MESSAGES);
         self.mcp = snapshot.mcp;
         self.holds = snapshot.holds;
         self.registry.retain_holds(&self.holds);
@@ -514,6 +511,7 @@ impl AppView {
                     Some(existing) => *existing = message,
                     None => self.messages.push(message),
                 }
+                timeline::trim_messages(&mut self.messages, timeline::MAX_TIMELINE_MESSAGES);
                 if follow {
                     self.timeline_to_newest();
                 }
@@ -546,9 +544,15 @@ impl AppView {
                 self.default_account = default_account;
                 self.settings_error = None;
             }
-            proto::Event::RouterUpdated { wait_cycles_refused } => self.wait_cycles_refused = wait_cycles_refused,
+            proto::Event::RouterUpdated { .. } => {} // the figure is always 0: nothing waits for an answer any more
             proto::Event::WorktreesUpdated { worktrees } => self.set_worktrees(worktrees),
-            proto::Event::UsageUpdated { usage } => self.usage = Some(figures::merge_usage(self.usage.take(), usage)),
+            proto::Event::UsageUpdated { usage } => {
+                // A new run (a new session) starts with an empty Timeline: the sidecar says so by naming it here.
+                if figures::run_changed(self.usage.as_ref(), &usage) {
+                    self.messages.clear();
+                }
+                self.usage = Some(figures::merge_usage(self.usage.take(), usage));
+            }
             proto::Event::LinesUpdated { lines } => self.lines = Some(lines),
             proto::Event::GitUpdated { summary, changed } => {
                 self.git = Some(summary);

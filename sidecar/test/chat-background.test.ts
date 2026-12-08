@@ -80,15 +80,18 @@ test("stop kills the task through the SDK; the agent is not told unless asked", 
   expect(lastList()).toEqual([]);
 });
 
-const note = (d: string) => `The user stopped your background task '${d}'. Do not start it again unless asked.`;
+const note = (d: string) => `[Message from Metal]\nThe user stopped your background task '${d}'. Do not start it again unless asked.`;
 
-test("stop and tell, mid-turn: the note is pushed into the running turn, not through the user queue", async () => {
+test("stop and tell, mid-turn: the note waits for the end of the turn; it does not go through the user queue", async () => {
   const { o, master } = await chat.withMaster();
   list(master, [{ id: "b1", description: "sleep 300" }]);
   const before = inputs(master).length;
   await o.backgroundStopRequest(master.info.id, "b1", true);
-  expect(inputs(master).slice(before)).toEqual([note("sleep 300")]);
+  expect(inputs(master).slice(before)).toEqual([]);
   expect(master.queueItems()).toEqual([]);
+  expect(master.info.status).toBe("running");
+  sdk.result(master);
+  expect(inputs(master).slice(before)).toEqual([note("sleep 300")]);
   expect(master.info.status).toBe("running");
 });
 
@@ -148,6 +151,7 @@ test("closing the query ends the tasks: stop, suspend, restart and settle clear 
   const w2 = (await (o as any).startChild(master, "worker", "t2", "t2", { fanOut: false })) as any;
   list(w2, [{ id: "w2", description: "serve 2" }]);
   expect(lastList()!.length).toBe(1);
+  w2.reportResult("done");
   sdk.result(w2);
   expect(w2.info.status).toBe("done");
   expect(lastList()).toEqual([]);

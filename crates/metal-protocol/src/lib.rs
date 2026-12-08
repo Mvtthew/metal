@@ -287,7 +287,7 @@ pub struct RoleSummary {
     /// Tool patterns that never ask, as written in the file.
     #[serde(default)]
     pub allowed_tools: Vec<String>,
-    /// Orchestration tools as written in the file, without the automatic `wait_agent`.
+    /// Orchestration tools as written in the file, without the tools that come with `spawn_agent`.
     #[serde(default)]
     pub metal_tools: Vec<String>,
     #[serde(default)]
@@ -1267,7 +1267,7 @@ pub struct Snapshot {
     /// Role files that could not be loaded.
     #[serde(default)]
     pub role_errors: Vec<RoleError>,
-    /// Asks the router refused because of a wait cycle, since the sidecar started. Absent from an
+    /// Always 0 since asks stopped waiting (no ask is refused for a wait cycle). Absent from an
     /// older sidecar, which counts as 0.
     #[serde(default)]
     pub wait_cycles_refused: u64,

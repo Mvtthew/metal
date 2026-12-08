@@ -50,7 +50,7 @@ export function useChat(): Chat {
     mkdirSync(join(chat.base, "config", "workflows"), { recursive: true });
     writeFileSync(join(chat.base, "config", "accounts.toml"), `[accounts.me]\nconfig_dir = "${chat.base}"\n`);
     const roles = join(chat.project, ".metal", "roles");
-    writeFileSync(join(roles, "master.md"), ROLE("master", "can_spawn: [worker]\n", "spawn_agent, wait_agent, report_result, reply"));
+    writeFileSync(join(roles, "master.md"), ROLE("master", "can_spawn: [worker]\n", "spawn_agent, report_result, reply"));
     writeFileSync(join(roles, "worker.md"), ROLE("worker"));
     saved = process.env.METAL_CONFIG_DIR;
     process.env.METAL_CONFIG_DIR = join(chat.base, "config");

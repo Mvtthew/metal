@@ -63,7 +63,7 @@ beforeEach(() => {
   mkdirSync(join(base, "config", "workflows"), { recursive: true });
   writeFileSync(join(base, "config", "accounts.toml"), `[accounts.me]\nconfig_dir = "${base}"\n`);
   const roles = join(project, ".metal", "roles");
-  writeFileSync(join(roles, "master.md"), ROLE("master", "can_spawn: [checker]\n", "spawn_agent, wait_agent, report_result, reply, workflow_run, workflow_status"));
+  writeFileSync(join(roles, "master.md"), ROLE("master", "can_spawn: [checker]\n", "spawn_agent, report_result, reply, workflow_run, workflow_status"));
   writeFileSync(join(roles, "checker.md"), ROLE("checker"));
   saved = process.env.METAL_CONFIG_DIR;
   process.env.METAL_CONFIG_DIR = join(base, "config");
@@ -207,7 +207,7 @@ test("resume re-attaches to the interrupted step agent; the run ends done and a 
   expect(Object.fromEntries(opened.map((x) => [x.id, x.options.resume]))).toEqual({ "a1.1": "sess-master", "a1.3": "sess-b" });
   // The parent is told once, with its restart message.
   expect(inputs(master)).toHaveLength(1);
-  expect(inputs(master)[0]).toContain("Workflow run w1 (three) was continued after the restart. Call workflow_status with wait to get its result.");
+  expect(inputs(master)[0]).toContain("Workflow run w1 (three) was continued after the restart. Its report will reach you as a message when it ends.");
   expect(inputs(master)[0]).toContain("The app was restarted.");
   await o.workflowResumeRequest("w1", null); // a run that is live is left alone
   expect(inputs(master)).toHaveLength(1);
@@ -416,15 +416,14 @@ test("a run whose agent has ended refuses to continue; stopping that agent stops
   expect(snapRun(o).status).toBe("stopped"); // stays so
 });
 
-test("a wait for an interrupted run returns at once and says so", async () => {
+test("workflow_status of an interrupted run says so", async () => {
   await threeThatQuits();
   const o = makeOrchestrator();
   o.openProject(project);
   const master = sessions(o).get("a1.1")!;
-  const text = await o.workflowWaitable(master, "w1").finished;
+  const text = o.workflowStatus(master, "w1");
   expect(text).toContain("run w1: interrupted");
-  expect(text).toContain("resume");
-  expect(o.workflowStatus(master, "w1")).toContain("interrupted");
+  expect(text).toContain("interrupted");
 });
 
 test("a paused step keeps its agents interrupted until the step is resumed", async () => {

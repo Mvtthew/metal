@@ -236,7 +236,7 @@ async function orchestrator() {
   mkdirSync(join(project, ".metal", "roles"), { recursive: true });
   mkdirSync(join(base, "config"), { recursive: true });
   writeFileSync(join(base, "config", "accounts.toml"), `[accounts.me]\nconfig_dir = "${base}"\n`);
-  writeFileSync(join(project, ".metal", "roles", "master.md"), ROLE("master", "can_spawn: [dev]\n", "spawn_agent, wait_agent, report_result, reply"));
+  writeFileSync(join(project, ".metal", "roles", "master.md"), ROLE("master", "can_spawn: [dev]\n", "spawn_agent, report_result, reply"));
   writeFileSync(join(project, ".metal", "roles", "dev.md"), ROLE("dev"));
   spies.push(spyOn(AgentSession.prototype as any, "openSession").mockImplementation(() => fakeQuery()));
   const events: Event[] = [];

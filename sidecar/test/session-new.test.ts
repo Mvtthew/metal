@@ -63,8 +63,8 @@ beforeEach(() => {
   mkdirSync(join(base, "config", "workflows"), { recursive: true });
   writeFileSync(join(base, "config", "accounts.toml"), `[accounts.me]\nconfig_dir = "${base}"\n`);
   const roles = join(project, ".metal", "roles");
-  writeFileSync(join(roles, "master.md"), ROLE("master", "can_spawn: [checker]\n", "spawn_agent, wait_agent, report_result, reply, workflow_run, workflow_status"));
-  writeFileSync(join(roles, "checker.md"), ROLE("checker", "can_spawn: [checker]\n", "spawn_agent, wait_agent, report_result, reply"));
+  writeFileSync(join(roles, "master.md"), ROLE("master", "can_spawn: [checker]\n", "spawn_agent, report_result, reply, workflow_run, workflow_status"));
+  writeFileSync(join(roles, "checker.md"), ROLE("checker", "can_spawn: [checker]\n", "spawn_agent, report_result, reply"));
   saved = process.env.METAL_CONFIG_DIR;
   process.env.METAL_CONFIG_DIR = join(base, "config");
   process.env.METAL_REGISTRY_FILE = join(base, "no-builtin-registry.toml");
@@ -249,18 +249,13 @@ test("what waits for the user from the stopped agents ends: approvals are cancel
   const master = sessions(o).get("a1.1")!;
   const dev = await child(o, master);
   const decision = o.requestApproval(dev, "Bash", { command: "cargo tree" });
-  const { answer } = o.askQuestion(dev, { kind: "user" }, "Per IP or per key?");
-  const answered = answer.then(
-    (a) => `answered: ${a}`,
-    (e) => `ended: ${(e as Error).message}`,
-  );
+  o.askQuestion(dev, { kind: "user" }, "Per IP or per key?");
   expect(o.snapshot().approvals.map((a) => a.status)).toEqual(["pending"]);
   expect(o.snapshot().questions.map((q) => q.status)).toEqual(["pending"]);
   o.newSession();
   expect(await decision).toBe("deny");
   expect(o.snapshot().approvals.map((a) => a.status)).toEqual(["cancelled"]);
   expect(o.snapshot().questions.map((q) => q.status)).toEqual(["expired"]);
-  expect(await answered).toContain("ended");
 });
 
 test("an interrupted Master and what it started are stopped; the next message starts a new Master and does not resume the old one", async () => {

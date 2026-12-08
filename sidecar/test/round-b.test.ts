@@ -214,35 +214,27 @@ describe("default account", () => {
   });
 });
 
-describe("wait cycle count", () => {
+describe("no wait cycles", () => {
   const a = { id: "a1", name: "A" };
   const b = { id: "a2", name: "B" };
 
-  test("a cycle is counted and reported, a budget refusal is not", () => {
-    const seen: number[] = [];
-    const router = new Router({ maxPerPair: 1, onCycleRefused: (n) => seen.push(n) });
-    expect(router.waitCyclesRefused).toBe(0);
+  test("two agents may ask each other at once; the budget and self-ask refusals stay", () => {
+    const router = new Router({ maxPerPair: 1 });
     router.ask(a, b, "one");
-    expect(() => router.ask(b, a, "back")).toThrow(/deadlock/);
-    expect(router.waitCyclesRefused).toBe(1);
-    expect(() => router.ask(b, a, "again")).toThrow(/deadlock/);
-    expect(seen).toEqual([1, 2]);
-    // The pair budget (1) is used up: refused for the budget, not counted.
+    expect(() => router.ask(b, a, "back")).not.toThrow(); // nothing waits for an answer, so there is no deadlock
     expect(() => router.ask(a, b, "two")).toThrow(/already asked/);
-    expect(router.waitCyclesRefused).toBe(2);
     expect(() => router.ask(a, a, "me")).toThrow(/yourself/);
-    expect(router.waitCyclesRefused).toBe(2);
     router.dispose();
   });
 
-  test("the orchestrator puts the count in the snapshot and sends router.updated", () => {
+  test("the snapshot keeps the wire field at 0 and no router.updated is sent", () => {
     o.openProject(project);
     expect(o.snapshot().waitCyclesRefused).toBe(0);
     const router = (o as any).router as Router;
     router.ask(a, b, "x");
-    expect(() => router.ask(b, a, "y")).toThrow();
-    expect(of("router.updated")).toEqual([{ event: "router.updated", waitCyclesRefused: 1 }]);
-    expect(o.snapshot().waitCyclesRefused).toBe(1);
+    router.ask(b, a, "y");
+    expect(of("router.updated")).toEqual([]);
+    expect(o.snapshot().waitCyclesRefused).toBe(0);
   });
 });
 

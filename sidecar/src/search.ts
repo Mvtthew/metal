@@ -113,6 +113,8 @@ export interface SearchDeps {
   messages(): Iterable<{ message: Message; stored: number; earlierRank: number }>;
   /** How many messages of earlier runs the app holds (the newest ones, numbered 0 to n-1 from the oldest). */
   earlierMessages(): number;
+  /** How many of those, the oldest, were dropped from the app's list since (it holds the newest 1,000 only). */
+  droppedEarlierMessages?(): number;
   agentName(id: string): string | null;
   notes(): Note[];
   readNote(note: Note): string;
@@ -253,6 +255,7 @@ export class Searcher {
     s.step = () => {
       it ??= this.deps.messages()[Symbol.iterator]();
       const held = this.deps.earlierMessages();
+      const dropped = this.deps.droppedEarlierMessages?.() ?? 0;
       for (let i = 0; i < CHUNK_ROWS; i++) {
         const r = it.next();
         if (r.done) return void (s.done = true);
@@ -262,8 +265,8 @@ export class Searcher {
           s.extra = true;
           return void (s.done = true);
         }
-        // The app numbers the earlier messages it holds 0..n-1 from the oldest; this run's keep their stored seq.
-        const seq = earlierRank < 0 ? stored : earlierRank < held ? held - 1 - earlierRank : null;
+        // The app holds the current run's messages only: it numbers the earlier ones 0..n-1 from the oldest; the ones written since keep their stored seq; those of other runs are not in the timeline.
+        const seq = earlierRank === -1 ? stored : earlierRank >= 0 && earlierRank < held - dropped ? held - 1 - earlierRank : null;
         s.hits.push({
           kind: "message",
           agentId: m.fromId,

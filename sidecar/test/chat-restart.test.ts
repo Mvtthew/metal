@@ -14,7 +14,7 @@ const updated = (id: string) => chat.events.filter((e) => e.event === "agent.upd
 
 /** The role file changes on disk: a new model, one more tool and a new prompt line. */
 function editMaster(model = "claude-opus-5-5") {
-  writeFileSync(roleFile("master"), `---\nname: master\nmodel: ${model}\neffort: high\ntools: [Read, Grep]\nmetal_tools: [spawn_agent, wait_agent, report_result, reply]\ncan_spawn: [worker]\n---\nYou are master, version two.\n`);
+  writeFileSync(roleFile("master"), `---\nname: master\nmodel: ${model}\neffort: high\ntools: [Read, Grep]\nmetal_tools: [spawn_agent, report_result, reply]\ncan_spawn: [worker]\n---\nYou are master, version two.\n`);
 }
 
 test("a changed role file marks the open agents stale; a restart clears it", async () => {
@@ -31,7 +31,7 @@ test("a changed role file marks the open agents stale; a restart clears it", asy
   o.rolesReloadRequest();
   expect(updated(id).length).toBe(n);
   // putting the old file back makes it current again
-  writeFileSync(roleFile("master"), ROLE("master", "can_spawn: [worker]\n", "spawn_agent, wait_agent, report_result, reply"));
+  writeFileSync(roleFile("master"), ROLE("master", "can_spawn: [worker]\n", "spawn_agent, report_result, reply"));
   o.rolesReloadRequest();
   expect(master.info.roleStale).toBe(false);
   editMaster();
@@ -58,7 +58,7 @@ test("restart mid-turn: the role is rebound, the session is resumed with a fresh
   expect(await approval).toBe("deny"); // pending approvals are cancelled
   expect(o.snapshot().approvals.at(-1)!.status).toBe("cancelled");
   expect(first.closed).toBe(1);
-  expect(master.info).toMatchObject({ model: "claude-opus-5-5", effort: "high", tools: ["Read", "Grep", "spawn_agent", "wait_agent", "report_result", "reply"], sessionId: "sess-1", roleStale: false });
+  expect(master.info).toMatchObject({ model: "claude-opus-5-5", effort: "high", tools: ["Read", "Grep", "spawn_agent", "report_result", "reply", "stop_agent", "message_agent", "agent_status"], sessionId: "sess-1", roleStale: false });
   await Bun.sleep(20);
   expect(chat.queries.length).toBe(2);
   const second = chat.queries.at(-1)!;

@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, statSync, watch, writeFile
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { prepareAttachments } from "./attachments";
-import { AgentSession, InputQueue, roleSignature, type AgentHost, type AskTarget, type IncomingQuestion, type Waitable } from "./agent";
+import { AgentSession, InputQueue, roleSignature, type AgentHost, type AskTarget, type OpenWork } from "./agent";
 import { buildEnv, configRoot, loadAccounts, type Account } from "./env";
 import {
   DEFAULT_LIMITS,
@@ -101,11 +101,18 @@ interface FirstMessage {
 }
 
 const MASTER_TASK = "Talk to the user and coordinate the work.";
+/** A result for the Master longer than this is cut (see `cutForMaster`). */
+export const MASTER_RESULT_LIMIT = 1500;
+/** What is kept of a cut result: at most this many characters, ending at a line end. */
+const MASTER_RESULT_HEAD = 1200;
+/** What is kept when the full text could not be saved. */
+const MASTER_FALLBACK_CHARS = 20_000;
 const RESUME_MESSAGE = "The usage limit has reset. Continue your task.";
 /** Sidecar runs whose agents are listed again after a restart. */
 const EARLIER_RUNS = 20;
 /** Messages of earlier runs kept in the log after a restart. */
-const EARLIER_MESSAGES = 500;
+/** The Timeline holds at most this many messages, the newest ones of the current run; older rows stay in the database. The app trims its own list the same way. */
+export const MAX_TIMELINE_MESSAGES = 1000;
 const MAX_TIMER_MS = 2 ** 31 - 1;
 
 const PROBE_MODEL = "claude-haiku-5-5";
@@ -158,12 +165,12 @@ export class Orchestrator implements AgentHost {
   private queue: QueuedStart[] = [];
   /** Paused agents that were never opened, with what resume needs to put them back. */
   private parked = new Map<AgentSession, ParkedStart>();
-  /** Questions an agent asked and was still waiting for when it was paused: their answer is delivered as a message. */
-  private orphanedAsks = new Set<string>();
   private refreshing = false;
   private refreshAgain = false;
   /** Non-persistent agents parked by a usage limit, resumed when the account is. */
   private suspended = new Set<AgentSession>();
+  /** The agents each spawner started whose results it has not received yet: what `deliverResult` hands over, what `openWork` lists. */
+  private awaited = new Map<AgentSession, Set<AgentSession>>();
   /** Roles whose spawns need no fan-out approval for the rest of this run. */
   private fanOutAlways = new Set<string>();
   /** Spawns past the guard but not yet created, per spawner, so parallel calls are counted. */
@@ -224,6 +231,8 @@ export class Orchestrator implements AgentHost {
   private storedNames: Map<string, string> | null = null;
   /** How many messages of earlier runs the app was given at open (`seq` 0 to n-1). */
   private earlierMessageCount = 0;
+  /** How many of those earlier messages (the oldest first) were dropped again because the list is full. */
+  private droppedEarlier = 0;
   private nextQueueItem = 1;
   private nextAttachment = 1;
   /** The background task list as last sent, to send it only when it changes. */
@@ -260,13 +269,13 @@ export class Orchestrator implements AgentHost {
       timeoutMs: opts.questionTimeoutMs,
       limits: () => this.limits,
       onResolved: (q, how, outcome) => this.questionResolved(q, how, outcome),
-      onCycleRefused: (n) => this.emit({ event: "router.updated", waitCyclesRefused: n }),
     });
     this.runs = new WorkflowRuns({
       emit: (event) => this.emit(event),
       store: () => this.store,
       startStepAgent: (parent, spec) =>
         this.startChild(parent, spec.role, spec.task, spec.message, { inWorktreeOf: spec.inWorktreeOf, fanOut: false, workflow: { run: spec.run, step: spec.step, item: spec.item, reportItems: spec.reportItems } }),
+      reportRun: (agent, runId, done) => void done.then((report) => this.deliverReport(agent, runId, report)),
       stopAgent: (agent) => this.stop(agent.info.id),
       pauseAgent: (agent) => (agent.isInterrupted ? Promise.resolve() : this.pauseSession(agent)), // an interrupted agent is not running: a pause leaves it
       resumeAgent: (agent) => {
@@ -475,6 +484,11 @@ export class Orchestrator implements AgentHost {
       if (status !== info.status) this.persist(agent);
       if (persistent && info.parentId === null) this.master = agent;
     }
+    // A child that was open when the app closed still owes its result to its parent (which is open or interrupted too).
+    for (const child of this.agents.values()) {
+      if (!child.parent || child.info.workflowRun || !child.isInterrupted) continue;
+      if (child.parent.isOpen || child.parent.isInterrupted) this.awaitResult(child.parent, child);
+    }
     // Stored seqs may repeat across runs (rows from before ids were unique): they are presented as 0, 1, 2, ... in order.
     // The run may be one the sidecar continues: ids of this run are not handed out twice, whatever was stored for it.
     const own = new RegExp(`^a${store.runNumber}\\.(\\d+)$`);
@@ -485,8 +499,9 @@ export class Orchestrator implements AgentHost {
     for (const items of queues.values()) for (const it of items) this.nextQueueItem = Math.max(this.nextQueueItem, (Number(/\.(\d+)$/.exec(it.id)?.[1]) || 0) + 1);
     this.nextApproval = store.highestId("approvals", store.runId) + 1;
     this.router.seed(store.highestId("questions", store.runId) + 1);
-    this.messages = store.loadMessages(EARLIER_MESSAGES).map((m, i) => ({ ...m, seq: i }));
+    this.messages = store.loadMessages(MAX_TIMELINE_MESSAGES, store.runId).map((m, i) => ({ ...m, seq: i })); // this run only: the Timeline starts empty with every new session
     this.earlierMessageCount = this.messages.length;
+    this.droppedEarlier = 0;
     this.nextSeq = Math.max(this.messages.length, store.maxMessageSeq() + 1);
   }
 
@@ -530,7 +545,7 @@ export class Orchestrator implements AgentHost {
       worktrees: this.worktreeList.map((w) => ({ ...w })),
       workflows: structuredClone(this.workflows),
       workflowRuns: this.runs.recent(),
-      waitCyclesRefused: this.router.waitCyclesRefused,
+      waitCyclesRefused: 0, // nothing waits for an answer any more, so no ask is refused for a cycle (the wire field stays)
       ...(this.usage ? { usage: this.usage.snapshot() } : {}),
       ...(this.lines ? { lines: this.lines.live() } : {}),
       queues: [...this.agents.values()].filter((a) => a.queueItems().length > 0).map((a) => ({ agentId: a.info.id, items: a.queueItems() })),
@@ -703,13 +718,13 @@ export class Orchestrator implements AgentHost {
     return `${agent.info.name} was interrupted when the app closed. Resume it first.`;
   }
 
-  stop(agentId: string) {
+  stop(agentId: string, reason?: string) {
     const agent = this.agent(agentId);
     // Stopping an agent stops everything it started.
     for (const child of this.agents.values()) if (child.parent === agent && (child.isOpen || child.isInterrupted)) this.stop(child.info.id);
     this.cancelApprovals(agent);
     this.parked.delete(agent);
-    agent.stop();
+    agent.stop(reason);
   }
 
   /**
@@ -766,6 +781,10 @@ export class Orchestrator implements AgentHost {
       this.nextAgent = 1;
       this.nextApproval = 1;
       this.nextHold = 1;
+      // The Timeline is the run's: what was logged before stays in the database and is dropped from memory. The app clears its list when `usage.updated` names the new run.
+      this.messages = [];
+      this.earlierMessageCount = 0;
+      this.droppedEarlier = 0;
       this.board?.startRun(next.id);
     };
     if (this.usage) this.usage.newRun(rotate);
@@ -811,8 +830,6 @@ export class Orchestrator implements AgentHost {
     if (queued) this.queue = this.queue.filter((q) => q !== queued);
     if (queued && !queued.resume) this.parked.set(agent, { kind: "queue", entry: queued });
     if (held) this.parkHeld(agent);
-    // Questions the agent is waiting for come back as a message: the call that waits for them ends with the turn.
-    for (const q of this.router.all()) if (q.status === "pending" && q.askerId === agent.info.id) this.orphanedAsks.add(q.id);
     const done = agent.pause();
     this.cancelApprovals(agent);
     return done;
@@ -1046,6 +1063,11 @@ export class Orchestrator implements AgentHost {
     // Nothing starts or is resumed from here on; every open agent is kept as interrupted, without a stop result for its spawner.
     this.queue = [];
     this.heldStarts = [];
+    // Askers still waiting for an answer are told, for when they are resumed, that the app was closed before one came. All of them first: suspending an agent expires the questions asked of it.
+    for (const q of this.router.all()) {
+      const asker = this.agents.get(q.askerId);
+      if (q.status === "pending" && asker?.isOpen) asker.receive(`No answer to ${q.id} from ${q.targetName}`, "The app was closed before an answer came. Ask again if you still need it.", "Metal", true);
+    }
     for (const agent of [...this.agents.values()]) if (agent.isOpen) this.suspendForShutdown(agent);
     this.lines?.close();
     this.usage?.close();
@@ -1253,6 +1275,7 @@ export class Orchestrator implements AgentHost {
       }
     }
     this.logMessage(parent, child, "spawn", task);
+    if (!opts.workflow) this.awaitResult(parent, child);
     if (child.info.status === "held") {
       // Waits for its holds to be released, see releaseHolds.
     } else if (child.info.status === "queued") {
@@ -1265,8 +1288,61 @@ export class Orchestrator implements AgentHost {
     return child;
   }
 
-  slotsChanged() {
-    this.refresh();
+  /** `child`'s result will reach `parent` as a message when it ends. */
+  private awaitResult(parent: AgentSession, child: AgentSession) {
+    const set = this.awaited.get(parent) ?? new Set<AgentSession>();
+    set.add(child);
+    this.awaited.set(parent, set);
+    void child.finished.then((text) => this.deliverResult(parent, child, text));
+  }
+
+  /** A child ended: its result goes to its parent as a message, which wakes the parent when it is idle. Nothing goes when the parent stopped the child or has ended itself. */
+  private deliverResult(parent: AgentSession, child: AgentSession, text: string) {
+    const set = this.awaited.get(parent);
+    if (!set?.delete(child)) return; // stopped by its parent (stopChild), or already delivered
+    if (set.size === 0) this.awaited.delete(parent);
+    if (!parent.isOpen && !parent.isInterrupted) return;
+    try {
+      const n = /#(\d+)$/.exec(child.info.name)?.[1] ?? "1";
+      parent.receive(`Result from ${child.info.name}`, this.cutForMaster(parent, child, text, `results/${child.info.id}-${child.info.role}-${n}.md`), child.info.name);
+    } catch {
+      // the parent ended meanwhile
+    }
+  }
+
+  openWork(agent: AgentSession): OpenWork[] {
+    const out: OpenWork[] = [];
+    for (const c of this.awaited.get(agent) ?? []) if (c.isOpen || c.isInterrupted) out.push({ label: c.info.name, blocks: true });
+    for (const id of this.runs.openRunsOf(agent)) out.push({ label: `run ${id}`, blocks: true });
+    for (const q of this.router.all()) if (q.status === "pending" && q.askerId === agent.info.id) out.push({ label: `an answer from ${q.targetName}`, blocks: false });
+    for (const a of this.agents.values()) if (a.parent === agent && a.info.workflowRun && (a.isOpen || a.isInterrupted)) out.push({ label: a.info.name, blocks: true });
+    return out;
+  }
+
+  /** One of `parent`'s own agents that is not over, for stop_agent and message_agent. Throws with the tool's error text. */
+  private liveChild(parent: AgentSession, name: string): AgentSession {
+    const child = this.childByName(parent, name);
+    if (!child) {
+      const names = this.childrenOf(parent).map((a) => a.name);
+      throw new Error(`you did not start an agent named "${name}". Your agents: ${names.join(", ") || "none"}.`);
+    }
+    if (!child.isOpen && !child.isInterrupted) throw new Error(`${child.info.name} has already ended.`);
+    return child;
+  }
+
+  stopChild(parent: AgentSession, name: string): string {
+    const child = this.liveChild(parent, name);
+    const set = this.awaited.get(parent);
+    set?.delete(child); // no result message follows
+    if (set?.size === 0) this.awaited.delete(parent);
+    this.stop(child.info.id, `stopped by ${parent.info.name}`);
+    return `Stopped ${child.info.name}.`;
+  }
+
+  messageChild(parent: AgentSession, name: string, text: string): string {
+    const child = this.liveChild(parent, name);
+    child.receive(`Message from ${parent.info.name}`, text, parent.info.name);
+    return `Message sent to ${child.info.name}. It reads it when its current turn ends.`;
   }
 
   suspendOnLimit(agent: AgentSession): boolean {
@@ -1280,7 +1356,7 @@ export class Orchestrator implements AgentHost {
     return [...this.agents.values()].find((a) => a.parent === parent && a.info.name.toLowerCase() === wanted);
   }
 
-  askQuestion(asker: AgentSession, target: AskTarget, text: string): { waitingFor: string; answer: Promise<string> } {
+  askQuestion(asker: AgentSession, target: AskTarget, text: string): { id: string; waitingFor: string } {
     let session: AgentSession | null = null;
     if (target.kind === "parent") {
       if (asker.parent) session = asker.parent;
@@ -1302,32 +1378,27 @@ export class Orchestrator implements AgentHost {
     if (session) this.logMessage(asker, session, "ask", text);
     else this.logMessage(asker, null, "you", `Question: ${text}`);
     if (session) {
-      session.deliverQuestion(question);
+      session.receive(`Question ${question.id} from ${asker.info.name}`, `${text}\nAnswer with the reply tool, id "${question.id}".`, asker.info.name);
     } else {
       const wire = toWireQuestion(question);
       this.store?.saveQuestion(wire);
       this.emit({ event: "question.asked", question: wire });
     }
-    return {
-      waitingFor: session ? session.info.name : "you",
-      answer: outcome.then((o) => {
-        this.keepAnswer(asker, question.id, session ? session.info.name : "the user", o);
-        if (o.ok) return o.answer;
-        throw new Error(o.reason);
-      }),
-    };
+    // The call does not wait: the outcome reaches the asker as a message, which wakes it when it is idle.
+    const who = session ? session.info.name : "the user";
+    void outcome.then((o) => this.deliverAnswer(asker, question.id, who, o));
+    return { id: question.id, waitingFor: session ? session.info.name : "you" };
   }
 
-  /**
-   * The asker was paused while it waited: the call that waited is gone, so the answer (or the failure) is delivered as
-   * a message instead, kept for its resume while it is still paused.
-   */
-  private keepAnswer(asker: AgentSession, questionId: string, who: string, o: Outcome) {
-    const orphaned = this.orphanedAsks.delete(questionId);
-    if (!asker.isOpen || !(orphaned || asker.isPaused)) return;
-    const label = o.ok ? `Answer to your question ${questionId}, from ${who}` : `Your question ${questionId} to ${who} got no answer`;
-    const text = o.ok ? o.answer : o.reason;
-    if (!asker.keepIfPaused(label, text, who)) asker.send(`${label}:\n${text}`, "Metal");
+  /** A question the agent asked is answered, or will not be: the asker gets a message. Nothing goes to an asker that has ended (or is interrupted, as at shutdown). */
+  private deliverAnswer(asker: AgentSession, questionId: string, who: string, o: Outcome) {
+    if (!asker.isOpen) return;
+    try {
+      if (o.ok) asker.receive(`Answer to ${questionId} from ${who}`, o.answer, who);
+      else asker.receive(`No answer to ${questionId} from ${who}`, o.reason, "Metal");
+    } catch {
+      // the asker ended meanwhile
+    }
   }
 
   replyQuestion(agent: AgentSession, questionId: string, answer: string): string {
@@ -1336,17 +1407,16 @@ export class Orchestrator implements AgentHost {
     return `Answer sent to ${q.askerName}.`;
   }
 
-  pendingQuestionsFor(agent: AgentSession): IncomingQuestion[] {
-    return this.router.pendingFor(agent.info.id);
-  }
-
   agentClosed(agent: AgentSession, result: string): Promise<string> | void {
     this.cancelApprovals(agent);
     this.parked.delete(agent);
     this.runs.parentClosed(agent);
     if (agent.parent) this.logMessage(agent, agent.parent, "result", result);
-    // A spawner that is paused cannot receive the result of its child (the call that waited ended with its turn): it is kept.
-    if (agent.parent && !agent.info.workflowRun) agent.parent.keepIfPaused(`Result from ${agent.info.name}`, result, agent.info.name); // saved by inputKept
+    // A parent that fails or is stopped while its children run takes them with it: nobody is left to receive their results.
+    this.awaited.delete(agent);
+    for (const child of [...this.agents.values()]) {
+      if (child.parent === agent && !child.info.workflowRun && (child.isOpen || child.isInterrupted)) this.stop(child.info.id, `stopped: ${agent.info.name} ended`);
+    }
     this.router.agentClosed(agent.info.id);
     this.suspended.delete(agent);
     this.queue = this.queue.filter((q) => q.agent !== agent);
@@ -1396,13 +1466,13 @@ export class Orchestrator implements AgentHost {
   // ---- guardrails ----------------------------------------------------------
 
   private slotView() {
-    return [...this.agents.values()].map((a) => ({ account: a.account.name, open: a.isOpen, status: a.info.status, blocked: a.waitingOnChild }));
+    return [...this.agents.values()].map((a) => ({ account: a.account.name, open: a.isOpen, status: a.info.status }));
   }
 
-  /** Agents holding a slot on an account. `except` is a spawner about to block on its new child. */
+  /** Agents holding a slot on an account. `except` is a spawner that is about to end its turn after starting its new child. */
   private activeOn(account: string, except?: AgentSession): number {
     return countActive(
-      [...this.agents.values()].map((a) => ({ account: a.account.name, open: a.isOpen, status: a.info.status, blocked: a === except || a.waitingOnChild })),
+      [...this.agents.values()].filter((a) => a !== except).map((a) => ({ account: a.account.name, open: a.isOpen, status: a.info.status })),
       account,
     );
   }
@@ -1548,7 +1618,7 @@ export class Orchestrator implements AgentHost {
       if (agent.account.name !== account) continue;
       this.suspended.delete(agent);
       // An agent the user has messaged meanwhile is already working again.
-      if (agent.isOpen && agent.info.status === "idle") agent.send(RESUME_MESSAGE, "metal");
+      if (agent.isOpen) agent.resumeAfterLimit(RESUME_MESSAGE);
     }
   }
 
@@ -2419,7 +2489,7 @@ export class Orchestrator implements AgentHost {
   }
 
   /** workflow_run: a workflow an agent wrote is first shown to the user, who allows or denies the run. */
-  async workflowRun(agent: AgentSession, name: string, input: string): Promise<Waitable> {
+  async workflowRun(agent: AgentSession, name: string, input: string): Promise<string> {
     this.requireProject();
     const w = this.workflowNamed(name);
     if (!w.review) return this.workflowStart(agent, name, input);
@@ -2429,9 +2499,7 @@ export class Orchestrator implements AgentHost {
     const now = this.reloadWorkflows().find((x) => x.name === w.name && !x.error);
     if (decision === "deny") {
       if (!now?.review) throw new Error(`the user rejected workflow ${w.name}.`); // rejected on the Workflows screen meanwhile
-
-      const said = `The user did not approve workflow ${w.name}.`;
-      return { finished: Promise.resolve(said), owns: () => false, earlyText: () => said };
+      return `The user did not approve workflow ${w.name}.`;
     }
     if (!now) throw new Error(`workflow ${w.name} is gone or not valid any more.`);
     if (now.review) {
@@ -2441,9 +2509,43 @@ export class Orchestrator implements AgentHost {
     return this.workflowStart(agent, name, input);
   }
 
-  workflowStart(agent: AgentSession, name: string, input: string): Waitable {
+  /** Starts a run under `agent` and returns the line for the tool result; the report reaches the agent as a message when the run ends. */
+  workflowStart(agent: AgentSession, name: string, input: string): string {
     this.requireProject();
-    return this.runs.start(this.workflowNamed(name), input, { agentId: agent.info.id, name: agent.info.name }, agent).waitable;
+    const { id } = this.runs.start(this.workflowNamed(name), input, { agentId: agent.info.id, name: agent.info.name }, agent);
+    return `Workflow run ${id} started. Its status and each step's result will reach you as a message when it ends.`;
+  }
+
+  /**
+   * A long result for the Master (it keeps a small context) is saved whole as a report artifact and the message carries its opening part
+   * and the artifact's name. Other agents get the full text. When the artifact cannot be written the message carries the first
+   * MASTER_FALLBACK_CHARS characters and the reason. `writer` is who the artifact is recorded as written by.
+   */
+  private cutForMaster(parent: AgentSession, writer: AgentSession, text: string, name: string): string {
+    if (!parent.isPersistent || text.length <= MASTER_RESULT_LIMIT) return text;
+    try {
+      this.artifactPut(writer, name, text, "report");
+    } catch (e) {
+      const why = (e as Error).message;
+      const shown = text.slice(0, MASTER_FALLBACK_CHARS);
+      return text.length > MASTER_FALLBACK_CHARS ? `${shown}\n\n[Could not save the full text as an artifact (${why}); this is the first ${MASTER_FALLBACK_CHARS.toLocaleString("en-US")} of ${text.length.toLocaleString("en-US")} characters.]` : `${shown}\n\n[Could not save the full text as an artifact: ${why}.]`;
+    }
+    let head = text.slice(0, MASTER_RESULT_HEAD);
+    const lineEnd = head.lastIndexOf("\n");
+    if (lineEnd > 0 && text[MASTER_RESULT_HEAD] !== "\n") head = head.slice(0, lineEnd);
+    // The worktree paragraph is at the end of the text: a cut must not lose it.
+    const note = writer !== parent && writer.closingNote && !head.includes(writer.closingNote) ? `\n\n${writer.closingNote}` : "";
+    return `${head.trimEnd()}\n\n[Cut. ${text.length.toLocaleString("en-US")} characters in all; the full text is artifact ${name} (artifact_get).]${note}`;
+  }
+
+  /** The report of a run that `agent` started: a message to it, which wakes it when it is idle. Nothing for an agent that has ended. */
+  private deliverReport(agent: AgentSession, runId: string, report: string) {
+    if (!agent.isOpen && !agent.isInterrupted) return;
+    try {
+      agent.receive(`Workflow run ${runId} ended`, this.cutForMaster(agent, agent, report, `results/run-${runId}.md`), "Metal");
+    } catch {
+      // the agent ended meanwhile
+    }
   }
 
   reportItems(agent: AgentSession, items: string[]): string {
@@ -2452,10 +2554,6 @@ export class Orchestrator implements AgentHost {
 
   workflowStatus(_agent: AgentSession, runId: string): string {
     return this.runs.statusText(runId);
-  }
-
-  workflowWaitable(_agent: AgentSession, runId: string): Waitable {
-    return this.runs.waitable(runId);
   }
 
   /** One line for the first message when valid workflows exist and the role can list them. */
@@ -2708,6 +2806,7 @@ export class Orchestrator implements AgentHost {
       events: () => this.store?.iterateEvents() ?? [],
       messages: () => this.store?.iterateMessages() ?? [],
       earlierMessages: () => this.earlierMessageCount,
+      droppedEarlierMessages: () => this.droppedEarlier,
       agentName: (id) => this.agents.get(id)?.info.name ?? (this.storedNames ??= this.store?.agentNames() ?? new Map()).get(id) ?? null,
       notes: () => (this.project ? this.notes() : []),
       readNote: (n) => readNote(this.project!, n.scope, n.role, n.path),
@@ -3294,6 +3393,10 @@ export class Orchestrator implements AgentHost {
     const b = party(to);
     const message: Message = { seq: this.nextSeq++, time: localTime(), fromId: a.id, from: a.name, toId: b.id, to: b.name, kind, text: clip(text, 300) };
     this.messages.push(message);
+    while (this.messages.length > MAX_TIMELINE_MESSAGES) {
+      const old = this.messages.shift()!;
+      if (old.seq < this.earlierMessageCount) this.droppedEarlier += 1; // the earlier ones are seq 0..n-1, oldest first
+    }
     this.store?.saveMessage(message);
     this.emit({ event: "message.logged", message });
   }

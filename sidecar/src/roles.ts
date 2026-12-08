@@ -7,7 +7,7 @@ import { z } from "zod";
 import { configRoot } from "./env";
 import { noteUpdatedAt } from "./memory";
 
-export const METAL_TOOLS = ["spawn_agent", "agent_status", "report_result", "ask_user", "ask_parent", "ask_agent", "reply", "wait_agent", "memory_read", "memory_write", "memory_search", "artifact_put", "artifact_get", "artifact_list", "task_create", "task_update", "task_list", "workflow_list", "workflow_read", "workflow_create", "workflow_update", "workflow_run", "workflow_status"] as const;
+export const METAL_TOOLS = ["spawn_agent", "agent_status", "report_result", "ask_user", "ask_parent", "ask_agent", "reply", "stop_agent", "message_agent", "memory_read", "memory_write", "memory_search", "artifact_put", "artifact_get", "artifact_list", "task_create", "task_update", "task_list", "workflow_list", "workflow_read", "workflow_create", "workflow_update", "workflow_run", "workflow_status"] as const;
 
 /** What a role name looks like; the file is `<name>.md`. */
 export const ROLE_NAME = /^[a-z][a-z0-9-]*$/;
@@ -46,7 +46,7 @@ export interface Role {
   tools: string[];
   allowedTools: string[];
   metalTools: (typeof METAL_TOOLS)[number][];
-  /** `metal_tools` as the file lists them, without the `wait_agent` added for `spawn_agent`. */
+  /** `metal_tools` as the file lists them, without the tools added for `spawn_agent` and without a `wait_agent` an old file still lists. */
   writtenMetalTools: (typeof METAL_TOOLS)[number][];
   mcpServers: { name: string; optional: boolean }[];
   settingSources: ("user" | "project" | "local")[];
@@ -61,11 +61,17 @@ export interface Role {
 export function parseRole(text: string, file: string, source: RoleSource): Role {
   const m = text.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/);
   if (!m) throw new Error(`${file}: missing YAML frontmatter`);
-  const parsed = Frontmatter.safeParse(Bun.YAML.parse(m[1]!));
+  const raw = Bun.YAML.parse(m[1]!) as unknown;
+  // wait_agent is gone: a file that still lists it (an old global or project role) loads without it.
+  if (raw && typeof raw === "object" && Array.isArray((raw as Record<string, unknown>).metal_tools)) {
+    const r = raw as Record<string, unknown[]>;
+    r.metal_tools = r.metal_tools!.filter((t) => t !== "wait_agent");
+  }
+  const parsed = Frontmatter.safeParse(raw);
   if (!parsed.success) throw new Error(`${file}: ${z.prettifyError(parsed.error)}`);
   const f = parsed.data;
-  // wait_agent goes with spawn_agent: whoever can start an agent must be able to wait for it again.
-  const metalTools = [...new Set([...f.metal_tools, ...(f.metal_tools.includes("spawn_agent") ? (["wait_agent"] as const) : [])])];
+  // stop_agent, message_agent and agent_status go with spawn_agent: whoever can start an agent can also stop it, write to it and list it.
+  const metalTools = [...new Set([...f.metal_tools, ...(f.metal_tools.includes("spawn_agent") ? (["stop_agent", "message_agent", "agent_status"] as const) : [])])];
   const seen = new Set<string>();
   for (const u of f.mcp_servers) {
     if (seen.has(u.name)) throw new Error(`${file}: mcp_servers lists "${u.name}" twice`);

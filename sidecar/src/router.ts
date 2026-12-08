@@ -1,5 +1,5 @@
 // Routes questions between agents and the user. Pure bookkeeping: no SDK, no I/O.
-// The router decides whether a question may be asked (cycles, budget), keeps its state and
+// The router decides whether a question may be asked (budget), keeps its state and
 // settles the asker's wait; delivering the question to its target is the caller's job.
 import { localTime } from "./protocol";
 
@@ -47,8 +47,6 @@ export interface RouterOptions {
   idPrefix?: () => string;
   /** Called when a question leaves the pending state, whatever the reason. */
   onResolved?: (q: RoutedQuestion, how: Resolution, outcome: Outcome) => void;
-  /** Called with the new total each time an ask is refused because it would wait in a cycle. */
-  onCycleRefused?: (total: number) => void;
 }
 
 export const DEFAULT_TIMEOUT_MS = 10 * 60_000;
@@ -74,16 +72,10 @@ export class Router {
   seed(next: number) {
     this.next = Math.max(this.next, next);
   }
-  private cyclesRefused = 0;
   private readonly now: () => string;
 
   constructor(private opts: RouterOptions = {}) {
     this.now = opts.now ?? (() => localTime());
-  }
-
-  /** Asks refused because of a wait cycle (not the budget), since this router was made. */
-  get waitCyclesRefused(): number {
-    return this.cyclesRefused;
   }
 
   private get timeoutMs(): number {
@@ -96,8 +88,8 @@ export class Router {
   }
 
   /**
-   * Registers a pending question. Throws RouterError when it would wait in a cycle or exceed the
-   * budget. `outcome` settles when the question is answered, expires, or either side closes.
+   * Registers a pending question. Throws RouterError when it exceeds the
+   * budget (nothing waits for an answer, so there is no cycle to refuse). `outcome` settles when the question is answered, expires, or either side closes.
    */
   ask(asker: Party, target: Party, text: string): { question: RoutedQuestion; outcome: Promise<Outcome> } {
     if (!text.trim()) throw new RouterError("the question is empty");
@@ -108,16 +100,6 @@ export class Router {
     if ((this.perPair.get(pair) ?? 0) >= maxPerPair) {
       throw new RouterError(
         `You have already asked ${target.name} ${maxPerPair} questions. Decide with what you know, or report what is missing.`,
-      );
-    }
-    const path = this.waitPath(target.id, asker.id);
-    if (path) {
-      this.cyclesRefused++;
-      this.opts.onCycleRefused?.(this.cyclesRefused);
-      const direct = this.pendingFor(asker.id).find((q) => q.askerId === target.id);
-      throw new RouterError(
-        `${path.slice(0, -1).join(" waits for ")} waits for an answer from you, so asking ${target.name} would deadlock.` +
-          (direct ? ` Answer its question ${direct.id} with reply instead.` : " Decide yourself or ask someone else."),
       );
     }
     this.perPair.set(pair, (this.perPair.get(pair) ?? 0) + 1);
@@ -210,29 +192,5 @@ export class Router {
     this.settle.delete(q.id);
     settle?.(outcome);
     this.opts.onResolved?.(q, how, outcome);
-  }
-
-  /** Names along a chain of pending questions from `from` to `to` (each waits on the next), or null. */
-  private waitPath(from: string, to: string): string[] | null {
-    const seen = new Set<string>();
-    const walk = (id: string, names: string[]): string[] | null => {
-      if (id === to) return names;
-      if (seen.has(id)) return null;
-      seen.add(id);
-      for (const q of this.questions.values()) {
-        if (q.status === "pending" && q.askerId === id) {
-          const found = walk(q.targetId, [...names, q.targetName]);
-          if (found) return found;
-        }
-      }
-      return null;
-    };
-    for (const q of this.questions.values()) {
-      if (q.status === "pending" && q.askerId === from) {
-        const found = walk(q.targetId, [q.askerName, q.targetName]);
-        if (found) return found;
-      }
-    }
-    return null;
   }
 }

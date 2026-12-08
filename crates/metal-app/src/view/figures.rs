@@ -156,6 +156,11 @@ pub fn merge_usage(held: Option<UsageLive>, mut new: UsageLive) -> UsageLive {
     new
 }
 
+/// True when `new` belongs to another run than the figures held: a new session started, so what is kept per run (the Timeline) starts again.
+pub fn run_changed(held: Option<&UsageLive>, new: &UsageLive) -> bool {
+    held.is_some_and(|old| old.run.id != new.run.id)
+}
+
 /// The workflow run's figure.
 pub fn workflow_usage<'a>(usage: Option<&'a UsageLive>, run_id: &str) -> Option<&'a metal_protocol::WorkflowUsage> {
     usage?.workflows.iter().find(|w| w.run_id == run_id)
@@ -654,6 +659,16 @@ mod tests {
             workflows: vec![],
             per_minute: vec![],
         }
+    }
+
+    #[test]
+    fn a_usage_event_of_another_run_is_a_new_session() {
+        let held = live(vec![], 0);
+        let mut next = live(vec![], 0);
+        assert!(!run_changed(Some(&held), &next));
+        assert!(!run_changed(None, &next)); // nothing held yet: the first figures of the project
+        next.run.id = "run-8".into();
+        assert!(run_changed(Some(&held), &next));
     }
 
     #[test]

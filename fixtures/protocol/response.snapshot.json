@@ -169,7 +169,6 @@
           "agent_status",
           "ask_agent",
           "reply",
-          "wait_agent",
           "ask_user",
           "memory_read",
           "memory_write"
@@ -211,7 +210,8 @@
         "ask_parent",
         "ask_agent",
         "reply",
-        "wait_agent",
+        "stop_agent",
+        "message_agent",
         "memory_read",
         "memory_write",
         "memory_search"

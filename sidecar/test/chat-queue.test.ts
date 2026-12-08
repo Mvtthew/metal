@@ -229,6 +229,7 @@ test("a message queued for a child that would finish keeps it going instead", as
   sdk.result(worker);
   expect(worker.info.status).toBe("running");
   expect(inputs(worker).slice(before)).toEqual(["one more thing"]);
+  worker.reportResult("done");
   sdk.result(worker);
   expect(worker.info.status).toBe("done");
 });
@@ -236,10 +237,13 @@ test("a message queued for a child that would finish keeps it going instead", as
 test("messages from other agents and notes from Metal do not go through the user queue", async () => {
   const { master } = await chat.withMaster();
   const before = inputs(master).length;
-  master.send("a note", "metal");
-  expect(inputs(master).slice(before)).toEqual(["a note"]);
+  master.receive("Message from Metal", "a note", "metal"); // the first turn is still open
+  expect(inputs(master).slice(before)).toEqual([]);
   expect(master.queueItems()).toEqual([]);
-  expect(userLines(master).at(-1)).toMatchObject({ text: "a note", from: "metal" });
+  expect(userLines(master).at(-1)).toMatchObject({ text: "Message from Metal: a note", from: "metal" });
+  sdk.result(master);
+  expect(inputs(master).slice(before)).toEqual(["[Message from Metal]\na note"]);
+  expect(master.queueItems()).toEqual([]);
 });
 
 test("several queued messages are one SDK message with a user line each; a vanished image becomes a note and nothing sticks", async () => {

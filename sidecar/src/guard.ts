@@ -245,18 +245,16 @@ export interface SlotAgent {
   account: string;
   open: boolean;
   status: AgentStatus;
-  /** Waiting in spawn_agent or wait_agent for a child. */
-  blocked: boolean;
 }
 
 const SLOT_STATUSES: readonly AgentStatus[] = ["starting", "running", "needs_approval"];
 
 /**
- * An agent holds a slot while it is open and working. A spawner blocked on a child does not,
- * otherwise a deep tree would deadlock at the cap.
+ * An agent holds a slot while it is open and working. A spawner that waits for its children is idle, so it holds none
+ * and a deep tree cannot deadlock at the cap.
  */
 export function holdsSlot(a: SlotAgent): boolean {
-  return a.open && !a.blocked && SLOT_STATUSES.includes(a.status);
+  return a.open && SLOT_STATUSES.includes(a.status);
 }
 
 export function countActive(agents: Iterable<SlotAgent>, account: string): number {

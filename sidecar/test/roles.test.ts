@@ -12,6 +12,22 @@ const ROLE = (name: string, extra = "", tools = "report_result, reply") =>
 
 const tmp = () => mkdtempSync(join(tmpdir(), "metal-roles-t-"));
 
+describe("tools that come with spawn_agent", () => {
+  test("spawn_agent brings stop_agent, message_agent and agent_status; the written list is kept as written", () => {
+    const role = parseRole(ROLE("lead", "can_spawn: [x]\n", "spawn_agent, report_result"), "lead.md", "project");
+    expect(role.writtenMetalTools).toEqual(["spawn_agent", "report_result"]);
+    expect([...role.metalTools].sort()).toEqual(["agent_status", "message_agent", "report_result", "spawn_agent", "stop_agent"]);
+    const plain = parseRole(ROLE("plain", "", "report_result"), "plain.md", "project");
+    expect(plain.metalTools).toEqual(["report_result"]);
+  });
+
+  test("a file listing wait_agent loads without it", () => {
+    const role = parseRole(ROLE("old", "can_spawn: [x]\n", "spawn_agent, wait_agent, report_result"), "old.md", "project");
+    expect(role.writtenMetalTools).toEqual(["spawn_agent", "report_result"]);
+    expect(role.metalTools).not.toContain("wait_agent");
+  });
+});
+
 describe("tolerant loading", () => {
   test("a file that cannot be loaded is listed and skipped; the lower layer stays", () => {
     const base = tmp();
@@ -234,14 +250,17 @@ describe("snapshot and loading at project.open", () => {
     expect(snap.roleOptions.models).toEqual(["claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"]);
     expect(snap.roleOptions.tools).toEqual(["Read", "Grep", "Glob", "Edit", "Write", "Bash", "WebSearch", "WebFetch", "NotebookEdit", "TodoWrite"]);
     expect(snap.roleOptions.metalTools).toContain("memory_write");
-    expect(snap.roleOptions.metalTools).toContain("wait_agent");
+    expect(snap.roleOptions.metalTools).toContain("stop_agent");
+    expect(snap.roleOptions.metalTools).toContain("message_agent");
+    expect(snap.roleOptions.metalTools).not.toContain("wait_agent");
   });
 
-  test("an explicit wait_agent stays in the written list; a model of a loaded role is offered", () => {
+  test("a file listing wait_agent loads without it; a model of a loaded role is offered", () => {
     mkdirSync(globalDir, { recursive: true });
     writeFileSync(join(globalDir, "odd.md"), ROLE("odd", "", "spawn_agent, wait_agent").replace("claude-haiku-5-5", "some-other-model"));
     const snap = o.openProject(project);
-    expect(snap.roles.find((r) => r.name === "odd")!.metalTools).toEqual(["spawn_agent", "wait_agent"]);
+    expect(snap.roleErrors).toEqual([]);
+    expect(snap.roles.find((r) => r.name === "odd")!.metalTools).toEqual(["spawn_agent"]);
     expect(snap.roleOptions.models.at(-1)).toBe("some-other-model");
   });
 

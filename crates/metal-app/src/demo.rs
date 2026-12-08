@@ -219,14 +219,14 @@ fn role_defs() -> Vec<RoleDef> {
             name: "master",
             title: "Master",
             model: OPUS,
-            effort: "high",
+            effort: "medium",
             account: "inherit",
-            description: "The one agent the user talks to. Coordinates the work and starts other agents.",
-            tools: &["Read", "Grep", "Glob"],
-            allowed: &["Read", "Grep", "Glob"],
-            metal: &["spawn_agent", "agent_status", "ask_agent", "reply", "wait_agent", "ask_user", "memory_read", "memory_write", "memory_search", "artifact_put", "artifact_get", "artifact_list", "task_list", "task_update", "task_create", "workflow_list", "workflow_read", "workflow_create", "workflow_update", "workflow_run", "workflow_status"],
+            description: "The one agent the user talks to. Hands every piece of work to other agents and reports their results.",
+            tools: &[],
+            allowed: &[],
+            metal: &["spawn_agent", "agent_status", "ask_agent", "reply", "ask_user", "memory_read", "memory_write", "memory_search", "artifact_put", "artifact_get", "artifact_list", "task_list", "task_update", "task_create", "workflow_list", "workflow_read", "workflow_create", "workflow_update", "workflow_run", "workflow_status"],
             mcp: &[],
-            can_spawn: &["leader", "explorer", "planner", "websearch", "webchrome"],
+            can_spawn: &["leader", "general-purpose", "explorer", "planner", "websearch", "webchrome"],
             isolation: "shared",
             sources: &[],
             layer: "builtin",
@@ -241,9 +241,9 @@ fn role_defs() -> Vec<RoleDef> {
             description: "Owns one piece of work from plan to verified change. Starts Planners, Developers, Reviewers and Testers and reports the outcome. Use for any task that changes files.",
             tools: &["Read", "Grep", "Glob"],
             allowed: &["Read", "Grep", "Glob"],
-            metal: &["spawn_agent", "agent_status", "report_result", "ask_parent", "ask_agent", "reply", "wait_agent", "memory_read", "memory_write", "memory_search", "artifact_put", "artifact_get", "artifact_list", "task_list", "task_update", "task_create", "workflow_list", "workflow_read", "workflow_create", "workflow_update", "workflow_run", "workflow_status"],
+            metal: &["spawn_agent", "agent_status", "report_result", "ask_parent", "ask_agent", "reply", "memory_read", "memory_write", "memory_search", "artifact_put", "artifact_get", "artifact_list", "task_list", "task_update", "task_create", "workflow_list", "workflow_read", "workflow_create", "workflow_update", "workflow_run", "workflow_status"],
             mcp: &[],
-            can_spawn: &["explorer", "planner", "developer", "reviewer", "tester", "websearch"],
+            can_spawn: &["explorer", "planner", "developer", "reviewer", "tester", "websearch", "general-purpose"],
             isolation: "shared",
             sources: &["project"],
             layer: "builtin",
@@ -299,6 +299,23 @@ fn role_defs() -> Vec<RoleDef> {
             sources: &["project"],
             layer: "global",
             prompt: include_str!("../../../roles/developer.md"),
+        },
+        RoleDef {
+            name: "general-purpose",
+            title: "General purpose",
+            model: SONNET,
+            effort: "medium",
+            account: "inherit",
+            description: "Does one small self-contained job itself: a chore (git, a pull request, config, a script), a one-file fix, or anything no other role covers. Not for work that needs a plan, several steps or a review.",
+            tools: &["Read", "Edit", "Write", "Grep", "Glob", "Bash", "WebSearch", "WebFetch"],
+            allowed: &["Read", "Grep", "Glob", "Edit", "Write", "WebSearch", "WebFetch", "Bash(git status *)", "Bash(git diff *)", "Bash(git add *)", "Bash(git commit *)", "Bash(cargo build *)", "Bash(cargo check *)", "Bash(cargo test *)", "Bash(cargo fmt *)", "Bash(cargo clippy *)", "Bash(ls *)"],
+            metal: &["spawn_agent", "agent_status", "report_result", "ask_parent", "reply", "memory_read", "memory_write", "memory_search", "artifact_put", "artifact_get", "artifact_list", "task_list", "task_update"],
+            mcp: &[],
+            can_spawn: &["explorer"],
+            isolation: "worktree",
+            sources: &["project"],
+            layer: "builtin",
+            prompt: include_str!("../../../roles/general-purpose.md"),
         },
         RoleDef {
             name: "reviewer",
@@ -728,9 +745,9 @@ fn events(c: &Clock) -> HashMap<String, Vec<AgentEvent>> {
     let leader = Log::new(c, A_LEADER)
         .user(mins(125), "Own this work from plan to verified change: per-key rate limiting, Redis counters, `429` with `Retry-After`. `/admin` stays open.", Some("Master"))
         .tool(mins(124), "spawn_agent", "spawn_agent Explorer #1 · Explorer · haiku · low")
-        .tool(mins(118), "wait_agent", "wait_agent Explorer #1")
+        .user(mins(118), "Result from Explorer #1: The limiter belongs in `src/middleware`; counters need a Redis client that is not a dependency yet.", Some("Explorer #1"))
         .tool(mins(117), "spawn_agent", "spawn_agent Planner #1 · Planner · opus · high")
-        .tool_result(mins(112), "wait_agent", "Planner #1 finished: plan.md, 4 steps.")
+        .user(mins(112), "Result from Planner #1: plan.md, 4 steps.", Some("Planner #1"))
         .tool(mins(110), "spawn_agent", "spawn_agent WebSearch #1 · WebSearch · haiku · medium")
         .tool(mins(108), "spawn_agent", "spawn_agent Developer #1 · Developer · sonnet · high")
         .tool(mins(108) - 5, "spawn_agent", "spawn_agent Developer #2 · Developer · sonnet · high · own worktree")
@@ -1614,7 +1631,7 @@ pub fn build_with_offset(now_epoch: i64, offset: i32) -> Demo {
         workflow_runs: workflow_runs(&c),
         role_options: role_options(&crew.roles),
         role_errors: vec![],
-        wait_cycles_refused: 2,
+        wait_cycles_refused: 0,
         usage: None,
         lines: None,
         git: None,
@@ -1769,7 +1786,7 @@ mod tests {
         let count = |status| s.tasks.iter().filter(|t| t.status == status).count();
         assert_eq!((count(TaskStatus::Todo), count(TaskStatus::Doing), count(TaskStatus::Blocked)), (2, 3, 1));
         assert!(count(TaskStatus::Done) >= 5);
-        assert_eq!(s.wait_cycles_refused, 2);
+        assert_eq!(s.wait_cycles_refused, 0); // nothing waits for an answer, so no ask is refused for a cycle
     }
 
     #[test]
@@ -1799,7 +1816,7 @@ mod tests {
         assert!(demo.note_versions.iter().any(|(_, v)| v.iter().any(|x| x.name == "You")));
         assert_eq!(demo.artifact_bodies.len(), s.artifacts.len());
         assert_eq!(demo.artifact_bodies["dev-2.diff"].matches("\n@@ ").count(), 2);
-        assert_eq!(demo.role_prompts.len(), 9);
+        assert_eq!(demo.role_prompts.len(), 10);
         assert!(demo.role_prompts.values().all(|p| !p.starts_with("---") && !p.is_empty()));
     }
 
@@ -1822,7 +1839,7 @@ mod tests {
         }
         assert!(s.workflows.iter().any(|w| w.name == live.name));
 
-        assert_eq!(s.roles.len(), 9);
+        assert_eq!(s.roles.len(), 10);
         assert!(s.roles.iter().any(|r| r.source == "project" && r.layers.contains(&"global".to_string())));
         assert!(s.role_errors.is_empty() && !s.role_options.models.is_empty());
         for agent in &s.agents {

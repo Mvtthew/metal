@@ -57,11 +57,12 @@ describe("roles", () => {
   const role = (name: string, extra = "") =>
     `---\nname: ${name}\nmodel: claude-haiku-5-5\n${extra}---\nPrompt for ${name}.\n`;
 
-  test("all nine built-in roles load with their spawn rights and a description", () => {
+  test("all ten built-in roles load with their spawn rights and a description", () => {
     const roles = loadRoles(null, { global: "/nonexistent" });
     const spawns: Record<string, string[]> = {
-      master: ["leader", "explorer", "planner", "websearch", "webchrome"],
-      leader: ["explorer", "planner", "developer", "reviewer", "tester", "websearch"],
+      master: ["leader", "general-purpose", "explorer", "planner", "websearch", "webchrome"],
+      leader: ["explorer", "planner", "developer", "reviewer", "tester", "websearch", "general-purpose"],
+      "general-purpose": ["explorer"],
       explorer: [],
       planner: [],
       developer: [],
@@ -258,11 +259,11 @@ describe("default roles for notes, tasks and worktrees", () => {
     for (const role of roles.values()) for (const t of ["artifact_put", "artifact_get", "artifact_list"]) expect(role.metalTools as string[], `${role.name} ${t}`).toContain(t);
     for (const name of ["planner", "explorer"]) expect(roles.get(name)!.prompt, name).toContain("artifact_put");
   });
-  test("developer works in a worktree and may use the git commands it needs; the others do not", () => {
+  test("developer and general purpose work in a worktree and developer may use the git commands it needs; the others do not", () => {
     const dev = roles.get("developer")!;
     expect(dev.isolation).toBe("worktree");
     for (const rule of ["Bash(git add *)", "Bash(git commit *)", "Bash(git status *)", "Bash(git diff *)", "Bash(git log *)"]) expect(dev.allowedTools).toContain(rule);
-    for (const r of roles.values()) if (r.name !== "developer") expect(r.isolation, r.name).not.toBe("worktree");
+    for (const r of roles.values()) if (r.name !== "developer" && r.name !== "general-purpose") expect(r.isolation, r.name).not.toBe("worktree");
     expect(roles.get("leader")!.prompt).toContain("in_worktree_of");
   });
 });

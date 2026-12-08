@@ -46,18 +46,12 @@ describe("router", () => {
     expect(() => router.reply("a1", "q1", "late")).toThrow(/expired/);
   });
 
-  test("a wait cycle is refused, directly and through a third agent", () => {
+  test("agents may ask each other at the same time, also through a third agent: nothing waits for an answer", () => {
     const { router } = make();
     router.ask(explorer, master, "from explorer");
-    expect(() => router.ask(master, explorer, "back")).toThrow(RouterError);
-    expect(() => router.ask(master, explorer, "back")).toThrow(/q1 with reply/);
-    // A (a3) waits on explorer (a2), which waits on master (a1): master asking a3 closes the loop.
+    expect(() => router.ask(master, explorer, "back")).not.toThrow();
     router.ask(other, explorer, "chain");
-    expect(() => router.ask(master, other, "loop")).toThrow(/deadlock/);
-    // An answered question no longer blocks.
-    router.reply("a1", "q1", "ok");
-    router.reply("a2", "q2", "ok");
-    expect(() => router.ask(master, explorer, "now fine")).not.toThrow();
+    expect(() => router.ask(master, other, "loop")).not.toThrow();
     router.dispose();
   });
 

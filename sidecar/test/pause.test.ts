@@ -189,6 +189,9 @@ test("a queued agent is taken out of the queue; resume puts it back and it start
   await o.pauseAgent(second.info.id);
   expect(second.info).toMatchObject({ status: "paused", now: "paused by you" });
   await end(first); // the slot frees, but the paused agent does not take it
+  // The result woke Master, which holds a slot while it works; its turn ends again.
+  (master as any).turnOpen = false;
+  (master as any).setStatus("idle", "waiting for a message");
   await Bun.sleep(5);
   expect(started.map((s) => s.agent)).toEqual(["Master", "Checker #1"]);
   expect(second.wasOpened).toBe(false);
@@ -242,57 +245,52 @@ test("a question and a child's result are kept while paused and delivered in ord
   const master = await setup();
   const c = await child(master);
   const other = await child(master, "other");
-  open(master); // the Master works
-  // Master waits for its child in a spawn_agent call, then is paused.
-  (master as any).blockedOnChild.push({ target: { finished: c.finished, owns: () => true, earlyText: () => "" }, wake: () => {} });
+  open(master); // the Master works, then is paused
   await o.pauseAgent(master.info.id);
   expect(master.info.status).toBe("paused");
 
-  const asked = o.askQuestion(other, { kind: "parent" }, "Which file?");
-  asked.answer.catch(() => {});
+  o.askQuestion(other, { kind: "parent" }, "Which file?");
   expect(master.info.status).toBe("paused");
   await end(c, "The report.");
   expect(inputs(master)).toEqual([]);
-  expect(master.events.filter((e) => e.kind === "user").map((e) => e.text)).toEqual(["Question q1.1: Which file?", "Result from Checker #1: The report."]);
+  expect(master.events.filter((e) => e.kind === "user").map((e) => e.text)).toEqual(["Question q1.1 from Other #1: Which file?\nAnswer with the reply tool, id \"q1.1\".", "Result from Checker #1: The report."]);
 
   await o.resumeAgent(master.info.id);
   expect(status(master)).toBe("running");
-  // One child is done, the other (which asked) is not: the Master is told to wait for it.
+  // One child is done, the other (which asked) is not: the Master is told that agents are still open.
   expect(inputs(master)).toEqual([
-    "You were paused by the user. Continue where you stopped. Call wait_agent for the agents you started.\n\n[Question q1.1 from Other #1]\nWhich file?\nAnswer with the reply tool, id \"q1.1\".\n\n[Result from Checker #1]\nThe report.",
+    "You were paused by the user. Continue where you stopped. Agents you started are still open; their results will arrive as messages.\n\n[Question q1.1 from Other #1]\nWhich file?\nAnswer with the reply tool, id \"q1.1\".\n\n[Result from Checker #1]\nThe report.",
   ]);
 });
 
-test("the resume message tells a spawner that was waiting to call wait_agent while it has open children", async () => {
+test("the resume message tells a spawner with open children that their results will arrive as messages", async () => {
   const master = await setup();
   const c = await child(master);
   open(master);
-  (master as any).blockedOnChild.push({ target: { finished: c.finished, owns: () => true, earlyText: () => "" }, wake: () => {} });
-  expect(master.waitingOnChild).toBe(true);
   await o.pauseAgent(master.info.id);
-  expect(master.waitingOnChild).toBe(false);
   expect(c.isOpen).toBe(true); // its children are not touched
   await o.resumeAgent(master.info.id);
-  expect(inputs(master)).toEqual(["You were paused by the user. Continue where you stopped. Call wait_agent for the agents you started."]);
+  expect(inputs(master)).toEqual(["You were paused by the user. Continue where you stopped. Agents you started are still open; their results will arrive as messages."]);
 });
 
-test("a question to a paused agent keeps timing out, and the answer to a paused asker is kept", async () => {
+test("a question to a paused agent is kept for its resume, and the answer to a paused asker is kept", async () => {
   const master = await setup();
   const asker = open(await child(master));
   const target = open(await child(master, "other"));
   await o.pauseAgent(target.info.id);
-  const waiting = o.askQuestion(asker, { kind: "agent", name: target.info.name }, "Ready?");
-  expect(target.events.filter((e) => e.kind === "user").map((e) => e.text)).toEqual(["Question q1.1: Ready?"]);
+  o.askQuestion(asker, { kind: "agent", name: target.info.name }, "Ready?");
+  expect(target.events.filter((e) => e.kind === "user").map((e) => e.text)).toEqual(["Question q1.1 from Checker #1: Ready?\nAnswer with the reply tool, id \"q1.1\"."]);
   // The asker is paused while it waits; the user then answers a question it had asked.
   const fromUser = o.askQuestion(asker, { kind: "user" }, "Which?");
+  expect(fromUser).toEqual({ id: "q1.2", waitingFor: "you" });
   await o.pauseAgent(asker.info.id);
   const q = events.find((e) => e.event === "question.asked");
   if (q?.event !== "question.asked") throw new Error("no question");
   o.answerQuestion(q.question.id, "That one.");
-  expect(await fromUser.answer).toBe("That one.");
+  await Bun.sleep(1);
+  expect(inputs(asker)).toEqual([]); // paused: the answer is kept
   await o.resumeAgent(asker.info.id);
-  expect(inputs(asker)).toEqual(["You were paused by the user. Continue where you stopped.\n\n[Answer to your question q1.2, from the user]\nThat one."]);
-  void waiting.answer.catch(() => {});
+  expect(inputs(asker)).toEqual(["You were paused by the user. Continue where you stopped.\n\n[Answer to q1.2 from the user]\nThat one."]);
 });
 
 test("stopping a paused agent works", async () => {
@@ -487,13 +485,12 @@ test("stop works on a paused run: the flags are cleared and the paused agents st
   expect(explorer.info.status).toBe("stopped");
 });
 
-test("workflow_status says paused for the run and a paused step; a waiting caller keeps waiting", async () => {
+test("workflow_status says paused for the run and a paused step; the run does not end", async () => {
   projectFile("chain", CHAIN);
   const master = await setup();
   await o.workflowStartRequest("chain", "go");
-  const caller = o.workflowWaitable(master, "w1");
   let ended = false;
-  void caller.finished.then(() => (ended = true));
+  (o as any).runs.live.get("w1").done.then(() => (ended = true));
   await o.workflowPauseRequest("w1", "build");
   await o.workflowPauseRequest("w1", null);
   const text = o.workflowStatus(master, "w1");

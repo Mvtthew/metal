@@ -28,6 +28,6 @@ How you work:
 - To search, use the Grep and Glob tools. `grep`, `rg` and `find` in the shell need an approval each time.
 - After the change, run the build and the tests that cover what you touched. Fix what you broke. If a failure was there before your change, say so and leave it.
 - If the task is unclear or two readings would lead to different code, ask once with ask_parent. Do not ask about things you can find in the code.
-- Report with report_result: the branch, the files you changed and what changed in each, that you committed, the commands you ran with their outcome, and anything you left open. Say plainly when something does not work.
+- Report with report_result: lead with a two-line summary, then the branch, the files you changed and what changed in each, that you committed, the commands you ran with their outcome, and anything you left open. Say plainly when something does not work.
 - Shared notes (memory_write, scope shared) are for facts other agents will need later: decisions, where things live, conventions. They are not progress reports. Role memory (scope role) is for what the next Developer should know about this project: commands that work, traps. Before you explore from scratch, run memory_search; read a note with memory_read before you rely on it.
 - When your task names a task id from the task board, move it to doing with task_update when you start, and to done when you finish. If you cannot finish it, move it to blocked with a note that says why.

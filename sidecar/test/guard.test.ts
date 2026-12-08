@@ -30,7 +30,6 @@ const agent = (account: string, status: SlotAgent["status"], extra: Partial<Slot
   account,
   status,
   open: true,
-  blocked: false,
   ...extra,
 });
 
@@ -163,18 +162,17 @@ describe("limits layers and editing", () => {
 });
 
 describe("slots", () => {
-  test("only open, working, unblocked agents hold a slot", () => {
+  test("only open, working agents hold a slot", () => {
     expect(holdsSlot(agent("a", "starting"))).toBe(true);
     expect(holdsSlot(agent("a", "running"))).toBe(true);
     expect(holdsSlot(agent("a", "needs_approval"))).toBe(true);
     expect(holdsSlot(agent("a", "idle"))).toBe(false);
     expect(holdsSlot(agent("a", "queued"))).toBe(false);
-    expect(holdsSlot(agent("a", "running", { blocked: true }))).toBe(false);
     expect(holdsSlot(agent("a", "running", { open: false }))).toBe(false);
   });
 
-  test("a blocked spawner and an idle agent are not counted; other accounts are ignored", () => {
-    const all = [agent("a", "running"), agent("a", "running", { blocked: true }), agent("a", "idle"), agent("b", "running"), agent("a", "needs_approval")];
+  test("an idle spawner (it waits for results as messages) is not counted; other accounts are ignored", () => {
+    const all = [agent("a", "running"), agent("a", "idle"), agent("b", "running"), agent("a", "needs_approval")];
     expect(countActive(all, "a")).toBe(2);
     expect(countActive(all, "b")).toBe(1);
   });

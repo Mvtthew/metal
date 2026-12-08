@@ -160,7 +160,7 @@ export const RoleSummary = z.object({
   tools: z.array(z.string()).optional(),
   /** Pre-approved tool patterns. */
   allowedTools: z.array(z.string()).optional(),
-  /** `metal_tools` as written in the file, without the automatic `wait_agent`. */
+  /** `metal_tools` as written in the file, without the tools that come with `spawn_agent`. */
   metalTools: z.array(z.string()).optional(),
   mcpServers: z.array(z.object({ name: z.string(), optional: z.boolean() })).optional(),
   settingSources: z.array(z.string()).optional(),
@@ -1002,7 +1002,7 @@ export const Snapshot = z.object({
   workflows: z.array(Workflow),
   /** The 20 newest runs of the project, newest first. */
   workflowRuns: z.array(WorkflowRun),
-  /** Asks the router refused because they would wait in a cycle, since this sidecar started. */
+  /** Always 0 since asks stopped waiting: nothing is refused for a wait cycle. Kept for the wire. */
   waitCyclesRefused: z.number().int(),
   /** Always sent once a project is open; optional when parsing. */
   usage: UsageLive.optional(),
@@ -1319,7 +1319,7 @@ export const Event = z.discriminatedUnion("event", [
   z.object({ event: z.literal("tasks.removed"), ids: z.array(z.number().int()) }),
   /** The project's default account changed. */
   z.object({ event: z.literal("project.updated"), defaultAccount: z.string().nullable() }),
-  /** The router's count of asks refused because of a wait cycle changed. */
+  /** No longer sent: the count of asks refused for a wait cycle is always 0. */
   z.object({ event: z.literal("router.updated"), waitCyclesRefused: z.number().int() }),
   /** The whole worktree list. */
   z.object({ event: z.literal("worktrees.updated"), worktrees: z.array(Worktree) }),

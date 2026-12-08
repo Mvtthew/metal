@@ -45,14 +45,12 @@ export class InputQueue implements AsyncIterable<SDKUserMessage> {
   }
 }
 
-/** Something a call can block on: an agent it started, or a workflow run. */
-export interface Waitable {
-  /** Resolves with the text the call returns. Never rejects. */
-  finished: Promise<string>;
-  /** True when a question from this agent id concerns what is waited for. */
-  owns(askerId: string): boolean;
-  /** What the call returns early when `q` arrives for the waiting agent. */
-  earlyText(q: IncomingQuestion): string;
+/** One thing an agent started that is not over: what `report_result` is refused for and what its idle line says it waits for. */
+export interface OpenWork {
+  /** "Developer #2", "run w3", "an answer from Explorer #1". */
+  label: string;
+  /** An agent or a workflow run it started: `report_result` is refused while one is open. A question it asked does not block the report. */
+  blocks: boolean;
 }
 
 /** What an agent needs from the orchestrator. */
@@ -62,19 +60,23 @@ export interface AgentHost {
   /** Resolves when the user decides. */
   requestApproval(agent: AgentSession, toolName: string, input: Record<string, unknown>, reason?: string): Promise<"allow" | "deny">;
   rulesFor(role: Role): readonly string[];
-  /** Starts a child and returns it; the caller waits for `child.finished`. */
+  /** Starts a child and returns it at once; its result reaches the parent as a message when it ends (see Orchestrator.deliverResult). */
   spawnChild(parent: AgentSession, roleName: string, task: string, inWorktreeOf?: string): Promise<AgentSession>;
   /** The description of a role from the role map; "" when it has none or the role is unknown. */
   roleDescription(roleName: string): string;
   childrenOf(agent: AgentSession): AgentInfo[];
   /** One of the agents `parent` started, by display name. */
   childByName(parent: AgentSession, name: string): AgentSession | undefined;
-  /** Registers a question and delivers it. Throws with a message for the asker when it is refused. */
-  askQuestion(asker: AgentSession, target: AskTarget, text: string): { waitingFor: string; answer: Promise<string> };
+  /** What `agent` started that is not over: agents whose results are awaited, workflow runs, questions it asked, workflow step agents. */
+  openWork(agent: AgentSession): OpenWork[];
+  /** stop_agent: stops an agent `parent` started, with everything it started, and sends no result. Throws an Error with the tool's error text. Returns the line for the tool result. */
+  stopChild(parent: AgentSession, name: string): string;
+  /** message_agent: a note for an agent `parent` started. Throws an Error with the tool's error text. Returns the line for the tool result. */
+  messageChild(parent: AgentSession, name: string, text: string): string;
+  /** Registers a question, delivers it and returns at once; the outcome reaches the asker as a message. Throws with a message for the asker when it is refused. */
+  askQuestion(asker: AgentSession, target: AskTarget, text: string): { id: string; waitingFor: string };
   /** Answers a question addressed to `agent`. Returns a line for the tool result. */
   replyQuestion(agent: AgentSession, questionId: string, answer: string): string;
-  /** Questions addressed to `agent` that nobody has answered yet. */
-  pendingQuestionsFor(agent: AgentSession): IncomingQuestion[];
   /**
    * Called once when the agent has finished, failed or been stopped; `result` is what its spawner gets.
    * May return a paragraph that is added to that result (the state of the agent's worktree).
@@ -82,7 +84,7 @@ export interface AgentHost {
   agentClosed(agent: AgentSession, result: string): Promise<string> | void;
   /** An agent's turn ended (it is idle again, or closed). */
   turnEnded(agent: AgentSession): void;
-  /** Input was kept or held for `agent` (it is paused, interrupted or not opened yet): what survives a restart changed. */
+  /** Input was kept or held for `agent` (its inbox or held input changed): what survives a restart changed. */
   inputKept?(agent: AgentSession): void;
   /** Input arrived for a dormant agent (see AgentSpec.dormant): the host prepares it and starts its session. */
   wakeRequested(agent: AgentSession): void;
@@ -104,17 +106,12 @@ export interface AgentHost {
   workflowWrite(agent: AgentSession, mode: "create" | "update", name: string, yaml: string): string;
   /** The names of the loaded roles, for the description of the tools that write workflows. */
   roleNames(): string[];
-  /** Starts a run with `agent` as the parent of its agents and returns what to wait for. */
-  workflowStart(agent: AgentSession, name: string, input: string): Waitable;
-  /** The workflow_run call: like `workflowStart`, but a workflow the user has not approved yet first waits for their approval. */
-  workflowRun(agent: AgentSession, name: string, input: string): Promise<Waitable>;
+  /** The workflow_run call: starts a run with `agent` as the parent of its agents and returns the line for the tool result at once; a workflow the user has not approved yet first waits for their approval. The run's report reaches the agent as a message. */
+  workflowRun(agent: AgentSession, name: string, input: string): Promise<string>;
   workflowStatus(agent: AgentSession, runId: string): string;
-  workflowWaitable(agent: AgentSession, runId: string): Waitable;
   /** The agent of a source step reports its items. Throws an Error whose message is the tool's error text. Returns the line for the tool result. */
   reportItems(agent: AgentSession, items: string[]): string;
   rateLimit(account: Account, info: unknown): void;
-  /** `agent` blocked on or woke up from a child, so the number of agents holding a slot changed. */
-  slotsChanged(): void;
   /**
    * A turn of a non-persistent agent ended in failure. True when the account is paused by a usage
    * limit: the agent then stays open and idle, and the host sends it a message when the limit resets.
@@ -151,6 +148,8 @@ export function roleSignature(role: Role, model: string): string {
 
 /** At most this many `agent.delta` events a second per agent. */
 const DELTA_MS = 1000 / 30;
+/** What an agent that ended its turn without a result is told, once. */
+export const NUDGE = "Your turn ended without a result. If the task is complete, call report_result. If not, say in one line what you are waiting for and carry on.";
 /** The first message of a session restarted mid-turn. */
 export const ROLE_RESTART_NOTE = "Your role settings were updated and your session was restarted. Continue where you stopped.";
 
@@ -223,13 +222,6 @@ export class AgentSession {
 
   private input = new InputQueue();
   private q: Query | null = null;
-  // Messages pushed since the last turn ended, and model replies seen since the last push.
-  // The CLI may fold a message that arrives mid-turn into the running turn (one result for two
-  // messages) or answer it in a turn of its own (two results), so results cannot be counted
-  // against messages. See endOfTurn.
-  private pushesSinceResult = 0;
-  private repliesSincePush = 0;
-  private graceTimer: ReturnType<typeof setTimeout> | null = null;
   private reported: string | null = null;
   private lastText = "";
   private settled = false;
@@ -239,12 +231,20 @@ export class AgentSession {
   private interrupted = false;
   /** A turn is in progress (a message was delivered and its result has not come). */
   private turnOpen = false;
-  /** Input that arrived while the agent was paused or waiting for a slot to continue, already recorded; delivered in one message by `continueAfterPause`. */
-  private kept: string[] = [];
+  /**
+   * Input from other agents and from Metal (results, questions, notes) that arrived while the agent could not take it, already
+   * recorded, in the form it is sent. It goes out in one message, with the user's queued messages, when the agent is idle
+   * (`receive`, `flushQueue`): at once for an idle agent, at the end of the turn for a busy one, after the resume for a paused one.
+   */
+  private inbox: string[] = [];
+  /** The nudge to report was sent and no other message since: a second turn end without a report settles the agent. */
+  /** The paragraph Metal added to the result when the agent closed (the state of its worktree); null without one. */
+  closingNote: string | null = null;
+  private nudged = false;
+  /** Idle because the account's usage limit failed its turn: the inbox is kept until `resumeAfterLimit`. */
+  private limitParked = false;
   /** An opened agent that was resumed and waits for a slot: new input is kept, not delivered. */
   private resuming = false;
-  /** The agent was blocked on its children when it was paused; its resume message says to wait for them again. */
-  private pausedWhileWaiting = false;
   /** Called by the result of an interrupted turn; `pause` waits for it. */
   private interruptResult: (() => void) | null = null;
   private pauseDone: Promise<void> = Promise.resolve();
@@ -252,8 +252,6 @@ export class AgentSession {
   private pausing = false;
   /** Summaries of the calls waiting for the user, oldest first. */
   private waitingApprovals: string[] = [];
-  /** Calls blocked until a child has finished or a run has ended: spawn_agent, wait_agent, workflow_run. */
-  private blockedOnChild: { target: Waitable; wake: (text: string) => void }[] = [];
   private resolveFinished!: (text: string) => void;
   /** Registry servers that were connected when the agent was cleared to start, with their secrets filled in. */
   private mcpConfigs: Record<string, McpServerConfig> = {};
@@ -364,7 +362,7 @@ export class AgentSession {
 
   /** The input that was not delivered yet, in the form it is sent to the session. */
   pendingInput(): string[] {
-    return [...this.kept, ...this.held];
+    return [...this.inbox, ...this.held];
   }
 
   get isPaused(): boolean {
@@ -397,11 +395,6 @@ export class AgentSession {
   hold(now: string) {
     if (this.settled || this.started || this.info.status === "paused") return;
     this.setStatus("held", now);
-  }
-
-  /** True while a call is blocked waiting for a child (spawn_agent, wait_agent). */
-  get waitingOnChild(): boolean {
-    return this.blockedOnChild.length > 0;
   }
 
   /** Keeps the `now` line of a queued agent current. */
@@ -479,16 +472,26 @@ export class AgentSession {
     void this.pump(this.q);
     // A dormant agent woken by an input has no first message: that input, held until now, is its first one.
     if (firstMessage === null && this.held.length > 0) this.held[0] = this.firstMessage(this.held[0]!);
+    // Everything that is waiting goes out as one message: the first message, what arrived before the session opened, what the user queued.
+    const before: string[] = [];
+    let attachments: Attachment[] = [];
     if (firstMessage !== null) {
       const full = this.firstMessage(firstMessage);
       // The user's own message is shown as typed; the start notes go to the agent only.
-      if (from === "you") this.push(firstMessage, from, full, this.firstAttachments.splice(0));
-      else this.send(full, from);
+      if (from === "you") {
+        attachments = this.firstAttachments.splice(0);
+        this.record("user", firstMessage, { from, attachments });
+        before.push(full);
+      } else {
+        this.record("user", full, { from });
+        before.push(this.parent ? `[Message from ${from}]\n${full}` : full);
+      }
     }
     const noteFor = firstMessage === null && this.held.length === 0 ? this.startNoteList() : [];
-    for (const text of this.held.splice(0)) this.deliver(text);
-    // What the user wrote while the agent was starting or waiting for a slot (or woke it) is its next message; a woken agent's start notes go with it.
-    if (this.queue.length > 0) this.flushQueue([], noteFor);
+    before.push(...this.held.splice(0));
+    // What the user wrote while the agent was starting or waiting for a slot (or woke it) is part of it; a woken agent's start notes go with it.
+    if (this.queue.length > 0 || this.inbox.length > 0) this.flushQueue(before, noteFor, undefined, attachments);
+    else if (before.length > 0) this.deliver(before.join("\n\n"), attachments);
   }
 
   private startNoteList(): string[] {
@@ -523,7 +526,7 @@ export class AgentSession {
 
   /**
    * Opens the session of a resumed agent that had one: the SDK option `resume` continues it. The first message is
-   * "The app was restarted. A command that was running at that moment was cut off: run it again if you still need its result. Continue where you stopped." (with the wait_agent hint when children are not closed),
+   * "The app was restarted. A command that was running at that moment was cut off: run it again if you still need its result. Continue where you stopped." (with a hint that the agents it started are still open, when they are),
    * followed by what was kept (results of children, messages). When the user's message resumed the agent, that
    * message replaces the first line.
    */
@@ -537,15 +540,12 @@ export class AgentSession {
     const options = this.buildOptions();
     this.q = this.openSession(options);
     void this.pump(this.q);
-    const open = this.host.childrenOf(this).some((c) => !CLOSED.includes(c.status));
-    const hint = (this.role.metalTools as string[]).includes("wait_agent") && open ? " Call wait_agent for the agents you started." : "";
+    const hint = this.openChildrenHint();
     if (roleRestart) {
       // A restart with the current role: an agent that was mid-turn or paused is told; an idle one gets nothing and stays idle.
-      const waiting = this.pausedWhileWaiting;
-      this.pausedWhileWaiting = false;
       const note = roleRestart.busy ? ROLE_RESTART_NOTE : roleRestart.wasPaused ? `You were paused by the user. ${ROLE_RESTART_NOTE}` : null;
-      const head = note === null ? [] : [`${note}${waiting ? hint : ""}`];
-      const input = [...this.held.splice(0), ...this.kept.splice(0)];
+      const head = note === null ? [] : [`${note}${hint}`];
+      const input = [...this.held.splice(0), ...this.inbox.splice(0)];
       if (head.length > 0 || input.length > 0) {
         const notes = head.length > 0 ? this.mcpUnavailable.map(unavailableNote) : [];
         // The user's message that resumed a paused agent goes with it; messages queued before the restart wait for the end of the turn.
@@ -560,9 +560,16 @@ export class AgentSession {
     }
     const head = fromUser ? (hint ? `The app was restarted.${hint}` : null) : `The app was restarted. A command that was running at that moment was cut off: run it again if you still need its result. Continue where you stopped.${hint}`;
     const notes = this.mcpUnavailable.map(unavailableNote);
-    const before = [...(head === null ? [] : [head]), ...this.held.splice(0)];
+    const before = [...(head === null ? [] : [head]), ...this.held.splice(0), ...this.inbox.splice(0)];
     if (this.queue.length > 0) this.flushQueue(before, notes);
     else this.deliver([...before, ...notes].join("\n\n"));
+  }
+
+  /** " Agents you started are still open; their results will arrive as messages." when the role can start agents and some of them are not closed. */
+  private openChildrenHint(): string {
+    if (!(this.role.metalTools as string[]).includes("spawn_agent")) return "";
+    const open = this.host.childrenOf(this).some((c) => !CLOSED.includes(c.status));
+    return open ? " Agents you started are still open; their results will arrive as messages." : "";
   }
 
   /**
@@ -572,7 +579,6 @@ export class AgentSession {
   suspend() {
     if (this.settled) return;
     this.record("system", "interrupted when the app closed");
-    this.clearGrace();
     this.dropStream();
     this.settled = true;
     this.resuming = false;
@@ -589,54 +595,31 @@ export class AgentSession {
     this.setStatus("interrupted", "interrupted when the app closed");
   }
 
-  /** Delivers a message into the running session. */
-  send(text: string, from: string) {
-    if (from === "you") {
-      this.sendFromUser(text, [], false);
-      return;
-    }
-    this.push(text, from, from === "you" || this.info.parentId === null ? text : `[Message from ${from}]\n${text}`);
-  }
-
   /**
-   * Delivers a question from another agent. A call blocked on a child (spawn_agent, wait_agent)
-   * cannot see new input until it returns, so it returns early with the question instead and
-   * the input is left alone. Any other agent gets the question as a tagged message.
+   * The one way input from another agent or from Metal reaches this agent: a result, a question, a note. It is recorded now.
+   * A dormant agent is woken by it and an agent that is not opened yet holds it for its first message. Otherwise it goes
+   * into the inbox: an idle agent gets it at once (this is what wakes it), a busy one at the end of its turn, a paused one
+   * when it is resumed, one parked by a usage limit when the limit has reset. It never goes into the session in the middle of a turn.
+   * The message the agent reads is "[label]" and the text on the next line. Throws when the agent has finished.
    */
-  deliverQuestion(q: IncomingQuestion) {
+  receive(label: string, text: string, from: string, hold = false) {
     if (this.settled) throw new Error(`${this.info.name} has finished`);
-    const slot = this.blockedOnChild.find((b) => b.target.owns(q.askerId)) ?? this.blockedOnChild[0];
-    if (slot && this.info.status !== "paused" && !this.resuming) {
-      this.blockedOnChild.splice(this.blockedOnChild.indexOf(slot), 1);
-      this.record("user", `Question ${q.id}: ${q.text}`, { from: q.askerName });
-      slot.wake(slot.target.earlyText(q));
-      return;
-    }
-    this.push(`Question ${q.id}: ${q.text}`, q.askerName, `[Question ${q.id} from ${q.askerName}]\n${q.text}\nAnswer with the reply tool, id "${q.id}".`);
-  }
-
-  private push(recordText: string, from: string, inputText: string, attachments: Attachment[] = []) {
-    if (this.settled) throw new Error(`${this.info.name} has finished`);
-    this.record("user", recordText, { from, attachments });
+    const input = `[${label}]\n${text}`;
+    this.record("user", `${label}: ${text}`, { from });
     if (this.dormant) {
       const first = this.held.length === 0;
-      this.held.push(inputText);
+      this.held.push(input);
       if (first) this.host.wakeRequested(this);
       return;
     }
-    if (this.started && (this.info.status === "paused" || this.resuming)) {
-      this.kept.push(inputText); // paused: recorded now, delivered with the resume message
-      this.host.inputKept?.(this);
-      return;
-    }
     if (!this.started) {
-      this.held.push(inputText); // queued, paused or interrupted before it was opened: recorded now, delivered at the start
+      this.held.push(input); // queued, paused or interrupted before it was opened: recorded now, delivered at the start
       this.host.inputKept?.(this);
       return;
     }
-    // Input left in the queue by a usage limit goes out with the next message.
-    if (this.queue.length > 0 && this.canTakeInput) this.flushQueue([inputText]);
-    else this.deliver(inputText, attachments);
+    this.inbox.push(input); // saved by inputKept: what survives a restart
+    this.host.inputKept?.(this);
+    if (this.canTakeInput && !this.limitParked && !hold) this.flushQueue(); // `hold`: kept for the next start, as when the app closes
   }
 
   // ---- messages from the user: the queue ---------------------------------------
@@ -664,7 +647,7 @@ export class AgentSession {
   sendFromUser(text: string, attachments: Attachment[], now: boolean): QueuedMessage {
     if (this.settled) throw new Error(`${this.info.name} has finished`);
     const item: QueuedMessage = { id: this.host.newQueueId?.() ?? `q${++this.localQueueId}`, text, attachments: attachments.map((a) => ({ ...a })), time: localTime() };
-    if (!this.dormant && this.queue.length === 0 && this.canTakeInput) {
+    if (!this.dormant && this.queue.length === 0 && this.inbox.length === 0 && this.canTakeInput) {
       // Nothing waits for it: no trip through the queue (the app would show the message in its tray for an instant).
       this.record("user", text, { from: "you", attachments: item.attachments });
       this.deliver(text, item.attachments);
@@ -714,35 +697,36 @@ export class AgentSession {
   }
 
   /**
-   * Delivers everything that is queued as one message, in order, with `before` and `after` around it, and records a `user` line per
-   * item now. Nothing queued and nothing around it: `fallback` is sent instead (when given).
+   * Delivers everything that waits as one message, in order: `before`, the inbox (results, questions, notes), the user's queued
+   * messages, `after`. Records a `user` line per queued item now. Nothing to send: `fallback` is sent instead (when given).
+   * Only called between turns.
    */
-  private flushQueue(before: string[] = [], after: string[] = [], fallback?: string) {
+  private flushQueue(before: string[] = [], after: string[] = [], fallback?: string, extra: Attachment[] = []) {
     const items = this.queue.splice(0);
     for (const it of items) this.record("user", it.text, { from: "you", attachments: it.attachments });
     if (items.length > 0) this.queueChanged();
-    const text = [...before, ...items.map((i) => i.text), ...after].filter((t) => t !== "").join("\n\n");
-    const attachments = items.flatMap((i) => i.attachments);
+    const text = [...before, ...this.inbox.splice(0), ...items.map((i) => i.text), ...after].filter((t) => t !== "").join("\n\n");
+    const attachments = [...extra, ...items.flatMap((i) => i.attachments)];
     if (text === "" && attachments.length === 0 && fallback) this.deliver(fallback);
     else this.deliver(text, attachments);
   }
 
-  /** Keeps a delivery (a child's result, an answer) for the resume of a paused or interrupted agent. False when the agent is neither. */
-  keepIfPaused(label: string, text: string, from: string): boolean {
-    if (this.settled || !(this.info.status === "paused" || this.resuming || this.info.status === "interrupted" || this.restarting)) return false;
-    this.push(`${label}: ${text}`, from, `[${label}]\n${text}`);
-    return true;
-  }
-
-  private deliver(inputText: string, attachments: Attachment[] = []) {
-    this.pushesSinceResult += 1;
-    this.repliesSincePush = 0;
-    this.clearGrace();
+  /** Puts a message into the session: the start of a turn. Never called while a turn is open. The nudge is the one message that leaves `nudged` set. */
+  private deliver(inputText: string, attachments: Attachment[] = [], nudge = false) {
+    if (!nudge) this.nudged = false;
+    this.limitParked = false;
     this.interrupted = false;
     this.turnOpen = true;
     this.input.push(inputText, attachments);
     // A message does not unblock a call that waits for the user's approval.
     if (this.waitingApprovals.length === 0) this.setStatus("running", "thinking");
+  }
+
+  /** The account's usage limit has reset: an agent parked by it gets `message`, then what its inbox and queue hold, as one message. */
+  resumeAfterLimit(message: string) {
+    if (this.settled || !this.limitParked) return;
+    this.limitParked = false;
+    if (this.canTakeInput) this.flushQueue([message]);
   }
 
   async interrupt() {
@@ -763,12 +747,8 @@ export class AgentSession {
     this.resuming = false;
     this.setStatus("paused", "paused by you");
     if (!this.started) return Promise.resolve();
-    this.pausedWhileWaiting ||= this.blockedOnChild.length > 0;
-    this.blockedOnChild.splice(0); // the interrupted calls are gone; the agent holds no slot while paused anyway
     this.interrupted = true;
     this.pausing = this.turnOpen;
-    this.clearGrace();
-    this.pushesSinceResult = 0;
     this.pauseDone = this.endTurnForPause();
     return this.pauseDone;
   }
@@ -813,11 +793,9 @@ export class AgentSession {
   continueAfterPause(fromUser: boolean) {
     if (this.settled || !this.resuming) return;
     this.resuming = false;
-    const open = this.host.childrenOf(this).some((c) => !["done", "error", "stopped"].includes(c.status));
-    const hint = this.pausedWhileWaiting && (this.role.metalTools as string[]).includes("wait_agent") && open ? " Call wait_agent for the agents you started." : "";
-    this.pausedWhileWaiting = false;
+    const hint = this.openChildrenHint();
     const head = fromUser ? (hint ? `You were paused by the user.${hint}` : null) : `You were paused by the user. Continue where you stopped.${hint}`;
-    this.flushQueue([...(head === null ? [] : [head]), ...this.kept.splice(0)], [], "You were paused by the user. Continue where you stopped.");
+    this.flushQueue(head === null ? [] : [head], [], "You were paused by the user. Continue where you stopped.");
   }
 
   stop(reason = "stopped by the user") {
@@ -944,16 +922,16 @@ export class AgentSession {
       `You are ${this.info.name}, an agent with the role "${this.role.title}" in the Metal orchestrator.`,
       this.parent ? `You were started by ${this.parent.info.name}.` : "You were started by the user and talk to them directly.",
       this.role.canSpawn.length
-        ? `You can start agents with these roles through the spawn_agent tool: ${this.role.canSpawn.join(", ")}. A spawned agent starts with no context, so give it a complete task. The tool returns when that agent has finished, with its result.${has("wait_agent") ? " It returns early, saying the agent has not finished, when that agent or another one asks you a question; answer it with reply, then call wait_agent with the agent's name to get its result." : ""}`
+        ? `You can start agents with these roles through spawn_agent: ${this.role.canSpawn.join(", ")}. A started agent has no context, so give it a complete task. spawn_agent returns at once. The agent's result reaches you later as a message "[Result from <name>]". After starting agents, end your turn unless you have other work; you are woken when a result arrives. stop_agent stops one of them, message_agent sends one a note, agent_status lists them.`
         : "You cannot start other agents.",
       this.parent
-        ? "When your task is complete, call report_result once with everything your spawner needs. They see only that text."
+        ? "You finish only by calling report_result, once, with everything your spawner needs; they see only that text. Lead with a two-line summary. It is refused while agents you started are still open."
         : "",
       has("ask_user") || has("ask_parent") || has("ask_agent")
-        ? `Ask a question (${["ask_user", "ask_parent", "ask_agent"].filter(has).join(", ")}) only when you are blocked on a decision or a missing fact that you cannot find out yourself, never for progress updates. The tool waits for the answer, so ask once and be specific.`
+        ? `Ask (${["ask_user", "ask_parent", "ask_agent"].filter(has).join(", ")}) only when blocked on a decision or a fact you cannot find out yourself. The call returns at once; the answer reaches you as a message "[Answer to qN from <name>]". Until then do work that does not depend on it, or end your turn.`
         : "",
       has("reply")
-        ? 'Questions from other agents reach you as "[Question qN from <name>]". Answer each with the reply tool, using its id, as soon as you can; the asker is waiting.'
+        ? 'Questions from other agents reach you as "[Question qN from <name>]". Answer each with the reply tool, using its id, as soon as you can; the asker may be idle until you answer.'
         : "",
       "A tool call that your role does not pre-approve waits for the user's decision. If one is denied, do not retry it.",
       this.shellGuidance(),
@@ -983,7 +961,7 @@ export class AgentSession {
       tools.push(
         tool(
           "spawn_agent",
-          `Start another agent and wait for its result. If the agent asks you a question before it has finished, this returns early with the question; answer it with reply and call wait_agent. Roles you may start:\n${this.spawnableRoles()}\nThe agent has no context beyond the task you write. To run several agents side by side, call this tool several times in one message.`,
+          `Start another agent. Returns at once with its name and id; its result reaches you later as a message. Roles you may start:\n${this.spawnableRoles()}\nThe agent has no context beyond the task you write. Start several in one message to run them side by side.`,
           {
             role: z.string().describe("Role name"),
             task: z.string().describe("Complete, self-contained task description"),
@@ -992,7 +970,7 @@ export class AgentSession {
           async (args) => {
             try {
               const child = await this.host.spawnChild(this, args.role, args.task, args.in_worktree_of?.trim() || undefined);
-              return text(await this.awaitChild(child));
+              return text(`Started ${child.info.name} (id ${child.info.id}). Its result will reach you as a message.`);
             } catch (e) {
               return { ...text(`spawn_agent failed: ${(e as Error).message}`), isError: true };
             }
@@ -1037,11 +1015,11 @@ export class AgentSession {
       tools.push(
         tool(
           "workflow_run",
-          "Run a workflow (see workflow_list) and wait for it to end. Its agents work under you; steps that wait for the user's approval hold the run until the user answers. Returns the run's status, the result of each agent step that finished and notes of the steps that did not. If one of its agents asks you a question first, this returns early with the question; answer it with reply, then call workflow_status with the run id and wait true.",
+          "Start a workflow (see workflow_list). Returns the run id at once. When the run ends, its status and each step's result reach you as a message. workflow_status shows it meanwhile.",
           { name: z.string().describe("Workflow name from workflow_list"), input: z.string().optional().describe("Free text the steps get as input for this run: the goal, the task, what to look at") },
           async (args) => {
             try {
-              return text(await this.awaitTarget(await this.host.workflowRun(this, args.name.trim(), args.input ?? "")));
+              return text(await this.host.workflowRun(this, args.name.trim(), args.input ?? ""));
             } catch (e) {
               return { ...text(`workflow_run failed: ${(e as Error).message}`), isError: true };
             }
@@ -1054,13 +1032,11 @@ export class AgentSession {
       tools.push(
         tool(
           "workflow_status",
-          "Show a workflow run: its status, each step's state and note, and the results of the steps that are done (cut to 2000 characters each). With wait true it waits for the run to end instead and returns what workflow_run returns; use that after answering a question that workflow_run returned early with.",
-          { run_id: z.string().describe('Run id, for example "w3"'), wait: z.boolean().optional() },
+          "Show a workflow run: its status, each step's state and note, and the results of the steps that are done (cut to 2000 characters each).",
+          { run_id: z.string().describe('Run id, for example "w3"') },
           async (args) => {
             try {
-              const id = args.run_id.trim();
-              if (args.wait) return text(await this.awaitTarget(this.host.workflowWaitable(this, id)));
-              return text(this.host.workflowStatus(this, id));
+              return text(this.host.workflowStatus(this, args.run_id.trim()));
             } catch (e) {
               return { ...text(`workflow_status failed: ${(e as Error).message}`), isError: true };
             }
@@ -1077,19 +1053,35 @@ export class AgentSession {
         }),
       );
     }
-    if (has("wait_agent")) {
+    if (has("stop_agent")) {
       tools.push(
         tool(
-          "wait_agent",
-          "Wait for the result of an agent you started, by its name (for example \"Explorer #1\"). Returns at once if it has finished. Returns early when it, or another agent, asks you a question.",
+          "stop_agent",
+          "Stop an agent you started, by name, with everything it started. Its work so far stays where it is. No result message follows.",
           { agent: z.string().describe('Display name, for example "Explorer #1"') },
           async (args) => {
-            const child = this.host.childByName(this, args.agent);
-            if (!child) {
-              const names = this.host.childrenOf(this).map((a) => a.name);
-              return { ...text(`wait_agent failed: you did not start an agent named "${args.agent}". Your agents: ${names.join(", ") || "none"}.`), isError: true };
+            try {
+              return text(this.host.stopChild(this, args.agent));
+            } catch (e) {
+              return { ...text(`stop_agent failed: ${(e as Error).message}`), isError: true };
             }
-            return text(await this.awaitChild(child));
+          },
+          PARALLEL,
+        ),
+      );
+    }
+    if (has("message_agent")) {
+      tools.push(
+        tool(
+          "message_agent",
+          "Send a note to a running agent you started. It reads it when its current turn ends. No answer comes back; use ask_agent for a question.",
+          { agent: z.string().describe('Display name, for example "Explorer #1"'), message: z.string() },
+          async (args) => {
+            try {
+              return text(this.host.messageChild(this, args.agent, args.message));
+            } catch (e) {
+              return { ...text(`message_agent failed: ${(e as Error).message}`), isError: true };
+            }
           },
           PARALLEL,
         ),
@@ -1097,7 +1089,7 @@ export class AgentSession {
     }
     if (has("ask_user")) {
       tools.push(
-        tool("ask_user", "Ask the user a question and wait for the answer. Use it only when blocked on a decision or a fact only the user has.", { question: z.string() }, (args) =>
+        tool("ask_user", "Ask the user a question. Use it only when blocked on a decision or a fact only the user has. Returns at once; the answer reaches you as a message.", { question: z.string() }, (args) =>
           this.ask({ kind: "user" }, args.question),
         ),
       );
@@ -1106,7 +1098,7 @@ export class AgentSession {
       tools.push(
         tool(
           "ask_parent",
-          "Ask the agent that started you a question and wait for the answer. Use it only when blocked on a decision or a fact your task does not give you. Without a parent, this asks the user.",
+          "Ask the agent that started you a question. Use it only when blocked on a decision or a fact your task does not give you. Without a parent, this asks the user. Returns at once; the answer reaches you as a message.",
           { question: z.string() },
           (args) => this.ask({ kind: "parent" }, args.question),
         ),
@@ -1116,7 +1108,7 @@ export class AgentSession {
       tools.push(
         tool(
           "ask_agent",
-          'Ask another open agent a question, by display name (for example "Explorer #1"), and wait for the answer. Use it only when blocked on something that agent knows.',
+          'Ask another open agent a question, by display name (for example "Explorer #1"). Use it only when blocked on something that agent knows. Returns at once; the answer reaches you as a message.',
           { agent: z.string().describe("Display name of the agent"), question: z.string() },
           (args) => this.ask({ kind: "agent", name: args.agent }, args.question),
         ),
@@ -1126,7 +1118,7 @@ export class AgentSession {
       tools.push(
         tool(
           "reply",
-          "Answer a question you received (it arrives as [Question qN from ...]). The asker is waiting for it.",
+          "Answer a question you received (it arrives as [Question qN from ...]). The answer reaches the asker as a message.",
           { id: z.string().describe('Question id, for example "q3"'), answer: z.string() },
           async (args) => {
             try {
@@ -1260,11 +1252,11 @@ export class AgentSession {
       tools.push(
         tool(
           "report_result",
-          "Hand your final result to the agent that started you. Call it once, when the task is complete.",
+          "Hand your final result to the agent that started you and finish. Lead with a two-line summary. Refused while agents you started are still open.",
           { result: z.string().describe("Everything the spawner needs to know") },
           async (args) => {
-            this.reported = args.result;
-            return text("Result recorded. End your turn now.");
+            const answer = this.reportResult(args.result);
+            return answer.startsWith("Not recorded") ? { ...text(answer), isError: true } : text(answer);
           },
         ),
       );
@@ -1275,57 +1267,23 @@ export class AgentSession {
   // ---- questions and waiting -----------------------------------------------
 
   private async ask(target: AskTarget, question: string) {
-    const fail = (message: string) => ({ content: [{ type: "text" as const, text: message }], isError: true });
-    let asked: { waitingFor: string; answer: Promise<string> };
     try {
-      asked = this.host.askQuestion(this, target, question);
+      const asked = this.host.askQuestion(this, target, question);
+      return { content: [{ type: "text" as const, text: `Question ${asked.id} sent to ${asked.waitingFor === "you" ? "the user" : asked.waitingFor}. The answer will reach you as a message. Go on with work that does not need it, or end your turn.` }] };
     } catch (e) {
-      return fail(`Question not sent: ${(e as Error).message}`);
-    }
-    const before = this.info.now;
-    const waiting = `waiting for an answer from ${asked.waitingFor}`;
-    this.setNow(waiting);
-    try {
-      return { content: [{ type: "text" as const, text: await asked.answer }] };
-    } catch (e) {
-      return fail((e as Error).message);
-    } finally {
-      if (this.info.now === waiting) this.setNow(before);
+      return { content: [{ type: "text" as const, text: `Question not sent: ${(e as Error).message}` }], isError: true };
     }
   }
 
-  /** Waits for a child's result. Returns early, with the question, when someone asks this agent something. */
-  private awaitChild(child: AgentSession): Promise<string> {
-    return this.awaitTarget({
-      finished: child.finished,
-      owns: (askerId) => askerId === child.info.id,
-      earlyText: (q) => this.earlyReturnText(child, q),
-    });
-  }
-
-  /** The same for anything with a result: a child, or a workflow run. */
-  private async awaitTarget(target: Waitable): Promise<string> {
-    const open = this.host.pendingQuestionsFor(this).find((q) => target.owns(q.askerId));
-    if (open) return target.earlyText(open);
-    let slot!: { target: Waitable; wake: (text: string) => void };
-    const early = new Promise<{ early: string }>((resolve) => {
-      slot = { target, wake: (t) => resolve({ early: t }) };
-    });
-    this.blockedOnChild.push(slot);
-    this.host.slotsChanged();
-    try {
-      const r = await Promise.race([target.finished.then((done) => ({ done })), early]);
-      return "done" in r ? r.done : r.early;
-    } finally {
-      const i = this.blockedOnChild.indexOf(slot);
-      if (i >= 0) this.blockedOnChild.splice(i, 1);
-      this.host.slotsChanged();
-    }
-  }
-
-  private earlyReturnText(child: AgentSession, q: IncomingQuestion): string {
-    const who = q.askerId === child.info.id ? "It asks" : `Meanwhile ${q.askerName} asks`;
-    return `${child.info.name} has not finished. ${who} (question ${q.id}): ${q.text}\nAnswer with reply (id "${q.id}"), then call wait_agent("${child.info.name}") to get its result.`;
+  /**
+   * report_result: records the agent's final result; the agent finishes when its turn ends. Refused, with names, while an agent
+   * or a workflow run it started is still open: their results would have nowhere to go.
+   */
+  reportResult(result: string): string {
+    const open = this.host.openWork(this).filter((w) => w.blocks);
+    if (open.length > 0) return `Not recorded: still open: ${open.map((w) => w.label).join(", ")}. Stop them with stop_agent or end your turn and wait for their results.`;
+    this.reported = result;
+    return "Result recorded. End your turn now.";
   }
 
   // ---- message loop --------------------------------------------------------
@@ -1371,8 +1329,6 @@ export class AgentSession {
         return;
       case "assistant": {
         if (m.parent_tool_use_id) return;
-        this.repliesSincePush += 1;
-        this.clearGrace();
         this.host.usageSeen?.(this, String(m.message?.id ?? m.uuid ?? ""), m.message?.usage, typeof m.message?.model === "string" ? m.message.model : null);
         this.flushDeltas(); // what was streamed arrives before the finished line that replaces it
         for (const block of m.message?.content ?? []) {
@@ -1433,17 +1389,7 @@ export class AgentSession {
         } else {
           this.record("result", this.interrupted ? "interrupted" : "turn finished");
         }
-        // A message that arrived during this turn's last model call was not seen by it and gets
-        // a turn of its own. Fewer than two replies since the push means that may be the case.
-        const maybeUnanswered = this.pushesSinceResult >= 2 && this.repliesSincePush < 2 && !this.interrupted;
-        const failed = m.subtype !== "success";
-        if (maybeUnanswered) {
-          this.pushesSinceResult = 1;
-          // If no further turn starts, the message was answered after all.
-          this.graceTimer = setTimeout(() => this.endOfTurn(failed, m.subtype), 20_000);
-          return;
-        }
-        this.endOfTurn(failed, m.subtype);
+        this.endOfTurn(m.subtype !== "success", m.subtype);
         return;
       }
     }
@@ -1590,8 +1536,8 @@ export class AgentSession {
   }
 
   /**
-   * Stops a background task. With `notify` the agent is told, like any note from Metal: a running turn gets it folded in, an idle agent
-   * gets it at once (and starts a turn), a paused agent keeps it until it is resumed.
+   * Stops a background task. With `notify` the agent is told, like any note from Metal (see `receive`): an idle agent gets it at once
+   * (and starts a turn), a busy one at the end of its turn, a paused agent when it is resumed.
    */
   async stopBackgroundTask(taskId: string, notify: boolean) {
     const task = this.background.get(taskId);
@@ -1603,7 +1549,7 @@ export class AgentSession {
     this.record("system", `background task stopped by you: ${clip(task.description, 120)}`);
     if (!notify) return;
     const note = `The user stopped your background task '${task.description}'. Do not start it again unless asked.`;
-    this.push(note, "metal", note); // a running or idle agent gets it now (an idle one starts a turn); a paused one when it is resumed
+    this.receive("Message from Metal", note, "metal"); // an idle agent gets it now (and starts a turn), a busy one at the end of its turn, a paused one when it is resumed
   }
 
   // ---- role restart ------------------------------------------------------------
@@ -1632,14 +1578,9 @@ export class AgentSession {
     this.info.tools = [...role.tools, ...role.metalTools];
     this.roleSig = roleSignature(role, model);
     this.info.roleStale = false;
-    this.clearGrace();
     this.flushDeltas();
     this.dropStream();
-    this.pausedWhileWaiting ||= this.blockedOnChild.length > 0;
-    this.blockedOnChild.splice(0); // the calls that waited went with the session
     this.turnOpen = false;
-    this.pushesSinceResult = 0;
-    this.repliesSincePush = 0;
     this.interrupted = false;
     this.resuming = false;
     this.pausing = false;
@@ -1665,14 +1606,13 @@ export class AgentSession {
 
   // ---- bookkeeping ---------------------------------------------------------
 
-  private clearGrace() {
-    if (this.graceTimer) clearTimeout(this.graceTimer);
-    this.graceTimer = null;
-  }
-
+  /**
+   * A turn is over. In this order: a paused agent stays paused; what waits (inbox, user queue) goes out as one message;
+   * a persistent or interrupted agent idles; one that failed on a usage limit idles parked, else it fails; one that reported
+   * is done; one that waits for agents or runs it started idles; one whose role cannot report is done with its last text;
+   * any other is nudged once, then done with its last text.
+   */
   private endOfTurn(failed: boolean, subtype: string) {
-    this.clearGrace();
-    this.pushesSinceResult = 0;
     this.turnOpen = false;
     this.flushDeltas();
     if (this.settled) return;
@@ -1681,8 +1621,9 @@ export class AgentSession {
       this.host.turnEnded(this);
       return;
     }
-    if (this.queue.length > 0 && (this.persistent || this.interrupted || !failed)) {
-      // Where the agent would become idle (or finish), what the user queued meanwhile goes in instead.
+    const queued = this.queue.length > 0;
+    if ((queued || this.inbox.length > 0) && (this.persistent || this.interrupted || !failed) && !(this.reported !== null && !queued)) {
+      // Where the agent would become idle (or finish), what waits for it goes in instead, as one message.
       this.host.turnEnded(this);
       this.flushQueue();
       return;
@@ -1693,16 +1634,41 @@ export class AgentSession {
       return;
     }
     if (failed && this.host.suspendOnLimit(this)) {
+      this.limitParked = true;
       this.setStatus("idle", "paused: usage limit");
       this.host.turnEnded(this);
       return;
     }
-    this.settle(failed ? "error" : "done", this.reported ?? this.lastText ?? "", failed ? `ended: ${subtype}` : "finished");
+    if (failed) {
+      this.settle("error", this.reported ?? this.lastText ?? "", `ended: ${subtype}`);
+      return;
+    }
+    if (this.reported !== null) {
+      this.settle("done", this.reported, "finished");
+      return;
+    }
+    const open = this.host.openWork(this);
+    if (open.length > 0) {
+      this.setStatus("idle", `waiting for ${open.map((w) => w.label).join(", ")}`);
+      this.host.turnEnded(this);
+      return;
+    }
+    if (!(this.role.metalTools as string[]).includes("report_result")) {
+      this.settle("done", this.lastText ?? "", "finished");
+      return;
+    }
+    if (!this.nudged) {
+      this.nudged = true;
+      this.host.turnEnded(this);
+      this.record("user", NUDGE, { from: "Metal" });
+      this.deliver(NUDGE, [], true);
+      return;
+    }
+    this.settle("done", this.lastText ?? "", "finished without a report");
   }
 
   private settle(status: AgentStatus, result: string, now: string) {
     if (this.settled) return;
-    this.clearGrace();
     this.flushDeltas();
     this.settled = true;
     this.resuming = false;
@@ -1724,7 +1690,14 @@ export class AgentSession {
     this.setStatus(status, now);
     const text = result || `${this.info.name} finished without a result.`;
     const extra = this.host.agentClosed(this, text);
-    if (extra) extra.then((note) => this.resolveFinished(note ? `${text}\n\n${note}` : text), () => this.resolveFinished(text));
+    if (extra)
+      extra.then(
+        (note) => {
+          this.closingNote = note || null;
+          this.resolveFinished(note ? `${text}\n\n${note}` : text);
+        },
+        () => this.resolveFinished(text),
+      );
     else this.resolveFinished(text);
   }
 

@@ -559,49 +559,82 @@ test("workflow_list, workflow_status and the first-message line", async () => {
   expect(() => o.workflowStatus(boss, "w9")).toThrow(/no workflow run/);
 });
 
-test("workflow_run: an agent starts a run under itself and waits for the report; a question returns early", async () => {
+test("workflow_run: an agent starts a run under itself; a question and the report reach it as messages at the end of its turn", async () => {
   projectFile("two", `steps:\n${AGENT("a", "one")}  - {id: b, title: Second, role: checker, prompt: two, needs: [a]}\n`);
   await open();
   const boss = caller();
-  const waitable = o.workflowStart(boss, "two", "the input");
+  expect(o.workflowStart(boss, "two", "the input")).toBe("Workflow run w1 started. Its status and each step's result will reach you as a message when it ends.");
   expect(run()).toMatchObject({ startedBy: { agentId: "a0", name: "Boss" }, parentAgentId: "a0" });
   expect(run().changes[0]!.text).toBe("Boss started run 1 from the project workflow two");
-  const waiting = (boss as any).awaitTarget(waitable) as Promise<string>;
-  expect(boss.waitingOnChild).toBe(true);
 
   const a = await agentOf("a");
   expect(a.parent).toBe(boss);
-  // The step's agent asks its parent: the call returns early with the question and the run goes on.
-  const { answer } = o.askQuestion(a, { kind: "parent" }, "Which file?");
-  const early = await waiting;
-  expect(early).toContain("Workflow run w1 has not ended. Checker #1 (step a) asks (question q1.1): Which file?");
-  expect(early).toContain('workflow_status with run_id "w1" and wait true');
-  expect(boss.waitingOnChild).toBe(false);
+  // The step's agent asks its parent: the question is in the parent's inbox for the end of its turn.
+  o.askQuestion(a, { kind: "parent" }, "Which file?");
+  expect(boss.pendingInput()).toEqual(['[Question q1.1 from Checker #1]\nWhich file?\nAnswer with the reply tool, id "q1.1".']);
   expect(run().status).toBe("running");
   o.replyQuestion(boss, "q1.1", "cli.py");
-  expect(await answer).toBe("cli.py");
+  await Bun.sleep(1);
+  expect(a.pendingInput()).toEqual(["[Answer to q1.1 from Boss]\ncli.py"]); // the answer is a message to the step agent too
 
-  // workflow_status wait:true waits again, and ends with the report.
-  const again = (boss as any).awaitTarget(o.workflowWaitable(boss, "w1")) as Promise<string>;
   await end(a, "done", "found it");
   const b = await agentOf("b");
   await end(b, "done", "checked it");
-  const report = await again;
-  expect(report).toContain("Workflow two, run w1: done.");
+  await Bun.sleep(1);
+  const pending = boss.pendingInput();
+  expect(pending).toHaveLength(2);
+  const report = pending[1]!;
+  expect(report).toStartWith("[Workflow run w1 ended]\nWorkflow two, run w1: done.");
   expect(report).toContain("## a\nfound it");
   expect(report).toContain("## Second\nchecked it");
-  // Waiting for a run that has ended returns the report at once.
-  expect(await (boss as any).awaitTarget(o.workflowWaitable(boss, "w1"))).toBe(report);
-  expect(boss.waitingOnChild).toBe(false);
+});
+
+test("a run's report wakes an idle starter; report_result is refused while the run runs", async () => {
+  projectFile("two", `steps:\n${AGENT("a", "one")}`);
+  await open();
+  const boss = caller();
+  o.workflowStart(boss, "two", "");
+  expect(boss.reportResult("early")).toBe("Not recorded: still open: run w1. Stop them with stop_agent or end your turn and wait for their results.");
+  const a = await agentOf("a");
+  // the starter is idle: its turn ended while the run goes on
+  (boss as any).started = true;
+  (boss as any).turnOpen = false;
+  (boss as any).setStatus("idle", "waiting for run w1");
+  const before = ((boss as any).input.items as unknown[]).length;
+  await end(a, "done", "all linted");
+  await Bun.sleep(1);
+  expect(boss.info.status).toBe("running");
+  const sent = ((boss as any).input.items as { message: { content: string } }[]).slice(before).map((m) => m.message.content);
+  expect(sent).toHaveLength(1);
+  expect(sent[0]).toStartWith("[Workflow run w1 ended]\nWorkflow two, run w1: done.");
+  expect(boss.reportResult("late")).toBe("Result recorded. End your turn now.");
+});
+
+test("a step agent's ask_parent wakes an idle starter of the run", async () => {
+  projectFile("two", `steps:\n${AGENT("a", "one")}`);
+  await open();
+  const boss = caller();
+  o.workflowStart(boss, "two", "");
+  const a = await agentOf("a");
+  (boss as any).started = true;
+  (boss as any).turnOpen = false;
+  (boss as any).setStatus("idle", "waiting for run w1");
+  const before = ((boss as any).input.items as unknown[]).length;
+  o.askQuestion(a, { kind: "parent" }, "Which file?");
+  const sent = ((boss as any).input.items as { message: { content: string } }[]).slice(before).map((m) => m.message.content);
+  expect(sent).toEqual(['[Question q1.1 from Checker #1]\nWhich file?\nAnswer with the reply tool, id "q1.1".']);
+  expect(boss.info.status).toBe("running");
 });
 
 test("workflow_run reports a failed run with the notes of the steps that failed", async () => {
   projectFile("two", `steps:\n${AGENT("a", "one")}  - {id: b, role: checker, prompt: two, needs: [a]}\n`);
   await open();
   const boss = caller();
-  const waiting = (boss as any).awaitTarget(o.workflowStart(boss, "two", "")) as Promise<string>;
+  o.workflowStart(boss, "two", "");
   await end(await agentOf("a"), "error", "x");
-  const report = await waiting;
+  await Bun.sleep(1);
+  const report = boss.pendingInput()[0]!;
+  expect(report).toStartWith("[Workflow run w1 ended]\n");
   expect(report).toContain("Workflow two, run w1: failed (a failed).");
   expect(report).toContain("## Steps that did not finish");
   expect(report).toContain("- a (failed): Checker #1 failed: ended: error_max_turns");
@@ -672,11 +705,9 @@ test("a fan-out approval of a parent that is stopped is cancelled, and a questio
   const master = await open();
   const session = sessions().get(master.id)!;
   void o.requestApproval(session, "spawn_agent", { role: "checker", task: "x" }, "fan-out");
-  const { answer } = o.askQuestion(session, { kind: "user" }, "Which file?");
-  const caught = answer.catch((e) => (e as Error).message);
+  o.askQuestion(session, { kind: "user" }, "Which file?");
   o.stop(master.id);
   expect(resolvedApprovals().map((a) => a.status)).toEqual(["cancelled"]);
-  expect(await caught).toContain("has finished");
   const q = o.snapshot().questions[0]!;
   expect(q.status).toBe("expired");
 });
@@ -1179,15 +1210,15 @@ test("workflow_run by an agent on a workflow in review raises an approval; Allow
   expect(boss.info.status).toBe("needs_approval");
   expect(o.snapshot().workflowRuns).toEqual([]);
   o.resolveApproval(approval!.id, "allow");
-  const waitable = await pending;
+  expect(await pending).toStartWith("Workflow run w1 started.");
   expect(boss.info.status).not.toBe("needs_approval");
   expect(library("lint")!.review).toBeNull();
   expect(reviewRows()).toEqual([]);
   expect(run()).toMatchObject({ id: "w1", name: "lint", input: "the input", startedBy: { agentId: "a0" } });
   expect(o.snapshot().approvals.map((a) => a.status)).toEqual(["allowed"]);
-  const waiting = (boss as any).awaitTarget(waitable) as Promise<string>;
   await end(await agentOf("a"), "done", "linted");
-  expect(await waiting).toContain("## a\nlinted");
+  await Bun.sleep(1);
+  expect(boss.pendingInput().join("\n")).toContain("## a\nlinted");
   // Workflow already approved: no second approval.
   await o.workflowRun(boss, "lint", "");
   expect(o.snapshot().approvals).toHaveLength(1);
@@ -1200,8 +1231,7 @@ test("workflow_run: Allow always is no more than Allow; Deny leaves the workflow
   const denied = o.workflowRun(boss, "lint", "");
   const [first] = await waitFor("the approval", () => pendingApprovals().length > 0 && pendingApprovals());
   o.resolveApproval(first!.id, "deny");
-  const waitable = await denied;
-  expect(await waitable.finished).toBe("The user did not approve workflow lint.");
+  expect(await denied).toBe("The user did not approve workflow lint.");
   expect(library("lint")!.review).not.toBeNull();
   expect(o.snapshot().workflowRuns).toEqual([]);
   expect(o.snapshot().approvals.map((a) => a.status)).toEqual(["denied"]);

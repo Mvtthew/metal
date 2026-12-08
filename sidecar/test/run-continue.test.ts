@@ -59,8 +59,8 @@ beforeEach(() => {
   mkdirSync(join(base, "config", "workflows"), { recursive: true });
   writeFileSync(join(base, "config", "accounts.toml"), `[accounts.me]\nconfig_dir = "${base}"\n`);
   const roles = join(project, ".metal", "roles");
-  writeFileSync(join(roles, "master.md"), ROLE("master", "can_spawn: [checker, dev]\n", "spawn_agent, wait_agent, report_result, reply"));
-  writeFileSync(join(roles, "checker.md"), ROLE("checker", "can_spawn: [checker]\n", "spawn_agent, wait_agent, report_result, reply"));
+  writeFileSync(join(roles, "master.md"), ROLE("master", "can_spawn: [checker, dev]\n", "spawn_agent, report_result, reply"));
+  writeFileSync(join(roles, "checker.md"), ROLE("checker", "can_spawn: [checker]\n", "spawn_agent, report_result, reply"));
   writeFileSync(join(roles, "dev.md"), ROLE("dev", "isolation: worktree\n"));
   saved = process.env.METAL_CONFIG_DIR;
   process.env.METAL_CONFIG_DIR = join(base, "config");
@@ -172,8 +172,7 @@ test("restart with an interrupted Master: ids of approvals and questions continu
   await o1.sendToMaster("hello");
   const master = sessions(o1).get("a1.1")!;
   const pending = o1.requestApproval(master, "Bash", { command: "ls" });
-  const q = o1.askQuestion(master, { kind: "user" }, "Which file?");
-  q.answer.catch(() => {});
+  o1.askQuestion(master, { kind: "user" }, "Which file?");
   expect(o1.snapshot().approvals[0]!.id).toBe("ap1.1");
   o1.shutdown();
   all.pop();
@@ -182,8 +181,7 @@ test("restart with an interrupted Master: ids of approvals and questions continu
   o2.openProject(project);
   const m2 = sessions(o2).get("a1.1")!;
   void o2.requestApproval(m2, "Bash", { command: "pwd" });
-  const q2 = o2.askQuestion(m2, { kind: "user" }, "Which dir?");
-  q2.answer.catch(() => {});
+  o2.askQuestion(m2, { kind: "user" }, "Which dir?");
   expect(o2.snapshot().approvals.map((a) => a.id)).toEqual(["ap1.2"]);
   expect(o2.snapshot().questions.map((x) => x.id)).toEqual(["q1.2"]);
   expect(dbRows<{ id: string }>("SELECT id FROM approvals ORDER BY id")).toEqual([{ id: "ap1.1" }, { id: "ap1.2" }]);

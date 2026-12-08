@@ -62,8 +62,8 @@ beforeEach(() => {
   mkdirSync(join(base, "config", "workflows"), { recursive: true });
   writeFileSync(join(base, "config", "accounts.toml"), `[accounts.me]\nconfig_dir = "${base}"\n`);
   const roles = join(project, ".metal", "roles");
-  writeFileSync(join(roles, "master.md"), ROLE("master", "can_spawn: [checker, dev]\n", "spawn_agent, wait_agent, report_result, reply"));
-  writeFileSync(join(roles, "checker.md"), ROLE("checker", "can_spawn: [checker]\n", "spawn_agent, wait_agent, report_result, reply"));
+  writeFileSync(join(roles, "master.md"), ROLE("master", "can_spawn: [checker, dev]\n", "spawn_agent, report_result, reply"));
+  writeFileSync(join(roles, "checker.md"), ROLE("checker", "can_spawn: [checker]\n", "spawn_agent, report_result, reply"));
   writeFileSync(join(roles, "dev.md"), ROLE("dev", "isolation: worktree\n"));
   saved = process.env.METAL_CONFIG_DIR;
   process.env.METAL_CONFIG_DIR = join(base, "config");
@@ -125,8 +125,7 @@ test("shutdown saves open agents as interrupted, with no stop result for their s
   const c = await child(o, master);
   const pending = o.requestApproval(c, "Bash", { command: "ls" });
   expect(o.snapshot().approvals.find((a) => a.status === "pending")?.id).toMatch(/^ap1\.\d+$/);
-  const q = o.askQuestion(c, { kind: "user" }, "Which file?");
-  q.answer.catch(() => {});
+  o.askQuestion(c, { kind: "user" }, "Which file?");
   expect(o.snapshot().questions[0]!.id).toBe("q1.1");
   o.shutdown();
   expect(await pending).toBe("deny");
@@ -201,7 +200,7 @@ test("a stored row of an earlier run keeps working: ids are mapped in one place,
   expect(a.info.run).toBe("run-1");
 });
 
-test("messages of two earlier runs that both stored seq 0 and 1 are presented with unique consecutive seq, and new ones continue", async () => {
+test("messages of earlier runs are not presented (the Timeline is the current run's); new ones continue after the highest stored seq", async () => {
   for (let run = 1; run <= 2; run++) {
     const store = new Store(project);
     for (let seq = 0; seq < 2; seq++) store.saveMessage({ seq, time: "t", fromId: null, from: "You", toId: null, to: "Master", kind: "you", text: `run ${run} message ${seq}` });
@@ -209,10 +208,11 @@ test("messages of two earlier runs that both stored seq 0 and 1 are presented wi
   }
   const o = makeOrchestrator();
   const snap = o.openProject(project);
-  expect(snap.messages.map((m) => [m.seq, m.text])).toEqual([[0, "run 1 message 0"], [1, "run 1 message 1"], [2, "run 2 message 0"], [3, "run 2 message 1"]]);
+  expect(snap.messages).toEqual([]);
   await o.sendToMaster("hello");
   const logged = events.find((e) => e.event === "message.logged");
-  expect(logged?.event === "message.logged" && logged.message.seq).toBe(4);
+  expect(logged?.event === "message.logged" && logged.message.seq).toBe(2);
+  expect(new Database(join(project, ".metal", "state.db")).query("SELECT run_id, seq FROM messages ORDER BY run_id, seq").all()).toEqual([{ run_id: "run-1", seq: 0 }, { run_id: "run-1", seq: 1 }, { run_id: "run-2", seq: 0 }, { run_id: "run-2", seq: 1 }, { run_id: "run-3", seq: 2 }]); // nothing of the earlier runs is deleted
 });
 
 test("resume opens the stored session with the option resume; an agent that never started starts fresh with its task", async () => {
@@ -233,7 +233,7 @@ test("resume opens the stored session with the option resume; an agent that neve
   await waitFor("the session of a1.2", () => opened.find((x) => x.id === "a1.2"));
   expect(opened.find((x) => x.id === "a1.2")!.options.resume).toBe("sess-child");
   expect(c.info.status).toBe("running");
-  expect(inputs(c)).toEqual(["The app was restarted. A command that was running at that moment was cut off: run it again if you still need its result. Continue where you stopped. Call wait_agent for the agents you started."]); // its own child is not closed
+  expect(inputs(c)).toEqual(["The app was restarted. A command that was running at that moment was cut off: run it again if you still need its result. Continue where you stopped. Agents you started are still open; their results will arrive as messages."]); // its own child is not closed
   expect(c.events.at(-1)!.seq).toBe(o.eventsOf("a1.2").at(-1)!.seq);
 
   // Never started: no session id, so it starts like a new agent with its task.
@@ -254,7 +254,7 @@ test("resuming an agent resumes its interrupted descendants; closed ones stay cl
   await waitFor("all three sessions", () => opened.length === 3);
   expect(Object.fromEntries(opened.map((x) => [x.id, x.options.resume]))).toEqual({ "a1.1": "sess-master", "a1.2": "sess-child", "a1.3": "sess-grand" });
   // The user's text replaces the first line; the hint is added because children are not closed.
-  expect(inputs(master)).toEqual(["The app was restarted. Call wait_agent for the agents you started.\n\ncarry on"]);
+  expect(inputs(master)).toEqual(["The app was restarted. Agents you started are still open; their results will arrive as messages.\n\ncarry on"]);
   expect(inputs(sessions(o).get("a1.3")!)).toEqual(["The app was restarted. A command that was running at that moment was cut off: run it again if you still need its result. Continue where you stopped."]);
   expect([...sessions(o).values()].map((a) => a.info.status)).toEqual(["running", "running", "running"]);
   // The run continues: its ids are not handed out twice, and no run was started.
@@ -286,7 +286,7 @@ test("a result that arrives for an interrupted parent is kept, survives another 
   await o.resumeAgent("a1.2");
   await waitFor("its session", () => opened.find((x) => x.id === "a1.2"));
   expect(opened.find((x) => x.id === "a1.2")!.options.resume).toBe("sess-child");
-  // Its child is closed now, so there is no wait_agent hint; the kept result follows the first line.
+  // Its child is closed now, so there is no hint about open agents; the kept result follows the first line.
   expect(inputs(again)).toEqual(["The app was restarted. A command that was running at that moment was cut off: run it again if you still need its result. Continue where you stopped.\n\n[Result from Checker #2]\nthe sub report"]);
   expect(again.pendingInput()).toEqual([]);
 });

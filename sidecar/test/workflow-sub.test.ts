@@ -500,15 +500,17 @@ test("the snapshot holds the 20 newest top-level runs with all their children, p
   expect(o.openProject(project).workflowRuns.map((r) => r.id)).toEqual(ids);
 });
 
-test("a question from an agent of a child run returns the caller's wait early", async () => {
+test("a question from an agent of a child run reaches the run's caller as a message", async () => {
   projectFile("fix-one", FIX_ONE);
   projectFile("fix-all", FIX_ALL);
-  const master = await begin();
+  await begin();
   const boss = caller();
-  const waitable = o.workflowStart(boss, "fix-all", "");
+  o.workflowStart(boss, "fix-all", "");
   await end(await agentOf("find"));
   const build = await agentOf("build", "w2");
-  expect(waitable.owns(build.info.id)).toBe(true);
-  expect(waitable.earlyText({ id: "q1", askerId: build.info.id, askerName: build.info.name, text: "Which?" } as any)).toContain(`${build.info.name} (step Build, run w2) asks (question q1): Which?`);
-  expect(waitable.owns(master.id)).toBe(false);
+  expect(build.parent).toBe(boss);
+  o.askQuestion(build, { kind: "parent" }, "Which?");
+  expect(boss.pendingInput()).toHaveLength(1);
+  expect(boss.pendingInput()[0]).toStartWith(`[Question q`);
+  expect(boss.pendingInput()[0]).toContain(`from ${build.info.name}]\nWhich?`);
 });

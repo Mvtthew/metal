@@ -157,6 +157,16 @@ pub fn asks_by_pair(messages: &[Message]) -> Vec<PairCount> {
     pairs
 }
 
+/// The Timeline holds at most this many messages, the newest ones of the current run (the sidecar keeps the same number).
+pub const MAX_TIMELINE_MESSAGES: usize = 1000;
+
+/// Drops the oldest messages beyond `max`. True when any were dropped.
+pub fn trim_messages(messages: &mut Vec<Message>, max: usize) -> bool {
+    let extra = messages.len().saturating_sub(max);
+    messages.drain(..extra);
+    extra > 0
+}
+
 /// The largest number of `ask` messages between one pair of agents, either direction, the user excluded.
 #[cfg(test)]
 pub fn max_asks_per_pair(messages: &[Message]) -> usize {
@@ -362,7 +372,6 @@ impl AppView {
             } else {
                 div().flex().flex_col().gap(px(8.)).children(guard_rows).into_any_element()
             })
-            .child(figure_card("Wait cycles refused", self.wait_cycles_refused.to_string(), "A waits on B waits on A", cx))
             .child(figure_card("An ask waits", format!("{} min", self.limits.ask_timeout_minutes), "then it expires", cx))
             .child(
                 div()
@@ -389,7 +398,11 @@ impl AppView {
         let query = query_box.read(cx).value(cx);
         let shown: Vec<&Message> = self.messages.iter().filter(|m| self.timeline_filter.matches(m.kind) && matches_query(m, &query)).collect();
         let rows: Vec<AnyElement> = shown.iter().rev().enumerate().map(|(ix, m)| self.render_message(m, ix, compact, cx)).collect();
-        let footer = format!("{} of {} messages in this run", shown.len(), self.messages.len());
+        let footer = if self.messages.len() >= MAX_TIMELINE_MESSAGES {
+            format!("{} of {} messages in this run (older ones not shown)", shown.len(), self.messages.len())
+        } else {
+            format!("{} of {} messages in this run", shown.len(), self.messages.len())
+        };
         // The row above the table: the kinds, and the box (the box alone in the run panel).
         let filter_row = div()
             .flex()
@@ -470,8 +483,19 @@ impl AppView {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: that would bring GPUI's `test` macro in and shadow the built-in attribute.
-    use super::{Filter, GuardLevel, asks_by_pair, clock_seconds, counts, guard_level, is_at_top, matches_query, max_asks_per_pair, pair_counts};
+    use super::{Filter, GuardLevel, asks_by_pair, clock_seconds, counts, guard_level, is_at_top, matches_query, max_asks_per_pair, pair_counts, trim_messages};
     use metal_protocol::{Message, MessageKind};
+
+    #[test]
+    fn the_list_keeps_the_newest_messages_only() {
+        let mut list: Vec<Message> = (0..1001).map(|i| msg(i, None, None, MessageKind::You)).collect();
+        assert!(trim_messages(&mut list, 1000));
+        assert_eq!((list.len(), list[0].seq, list[999].seq), (1000, 1, 1000));
+        // Within the limit nothing is dropped.
+        assert!(!trim_messages(&mut list, 1000));
+        assert_eq!(list.len(), 1000);
+        assert!(!trim_messages(&mut Vec::new(), 1000));
+    }
 
     #[test]
     fn the_filter_box_matches_names_and_text_in_any_case() {

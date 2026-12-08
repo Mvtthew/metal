@@ -72,11 +72,10 @@ test("questions and approvals reach the message log", async () => {
   o.openProject(project);
   const agent = Object.assign(Object.create(AgentSession.prototype), { info: { id: "a2", name: "Explorer #1" }, role: { title: "Explorer", name: "explorer" } });
 
-  const { answer } = o.askQuestion(agent, { kind: "user" }, "Which\nfile?");
+  o.askQuestion(agent, { kind: "user" }, "Which\nfile?");
   const q = events.find((e) => e.event === "question.asked");
   if (q?.event !== "question.asked") throw new Error("no question");
-  o.answerQuestion(q.question.id, "README.md");
-  expect(await answer).toBe("README.md");
+  o.answerQuestion(q.question.id, "README.md"); // the (fake) asker cannot receive the answer; the log has it
 
   const decision = o.requestApproval(agent, "Bash", { command: "cargo tree" });
   const ap = events.find((e) => e.event === "approval.requested");

@@ -317,19 +317,35 @@ test("Store.iterateEvents: newest first across pages and runs, ids presented, ba
   expect(got.at(-1)!.text).toBe("line 0");
 });
 
-test("Store.iterateMessages: the order of loadMessages, with the rank among earlier runs' messages", () => {
+test("Store.iterateMessages: the app holds only the current run's messages; the rest is rank -2", () => {
   const first = new Store(project);
   for (let i = 0; i < 700; i++) first.saveMessage(message(i, `m${i}`, { fromId: "a1", toId: "a2" }));
   first.close();
-  const second = new Store(project);
-  const loaded = second.loadMessages(500); // what the app is given at open
+  const second = new Store(project); // a new run: nothing of run-1 is loaded
+  expect(second.loadMessages(500, second.runId)).toEqual([]);
+  second.saveMessage(message(700, "mine"));
+  const got = [...second.iterateMessages()];
+  expect(got[0]).toMatchObject({ stored: 700, earlierRank: -1 });
+  expect(got[1]).toMatchObject({ stored: 699, earlierRank: -2 });
+  expect(got[1]!.message).toMatchObject({ fromId: "a1.1", toId: "a1.2" });
+  expect(got.at(-1)).toMatchObject({ stored: 0, earlierRank: -2 });
+  expect(got).toHaveLength(701);
+  second.close();
+});
+
+test("Store.iterateMessages: a continued run is loaded whole (newest 500) and ranked from the newest", () => {
+  const first = new Store(project);
+  first.saveAgent({ id: "a1", name: "Master", role: "master", account: "me", status: "running", task: "t", now: "", parentId: null, depth: 0, cwd: project, branch: null, model: "m", run: "run-1", tools: [] } as any);
+  for (let i = 0; i < 700; i++) first.saveMessage(message(i, `m${i}`, { fromId: "a1", toId: "a2" }));
+  first.close();
+  const second = new Store(project); // the Master is open: run-1 continues
+  expect(second.runId).toBe("run-1");
+  const loaded = second.loadMessages(500, second.runId); // what the app is given at open
   second.saveMessage(message(700, "mine"));
   const got = [...second.iterateMessages()];
   expect(got[0]).toMatchObject({ stored: 700, earlierRank: -1 });
   expect(got[1]).toMatchObject({ stored: 699, earlierRank: 0 });
-  expect(got[1]!.message).toMatchObject({ fromId: "a1.1", toId: "a1.2" });
   expect(got.at(-1)).toMatchObject({ stored: 0, earlierRank: 699 });
-  expect(got).toHaveLength(701);
   // The same order and window as loadMessages: the app numbers its newest 500 earlier messages 0..499.
   expect(loaded.map((m) => m.text)).toEqual(got.filter((g) => g.earlierRank >= 0 && g.earlierRank < 500).map((g) => g.message.text).reverse());
   second.close();
@@ -360,11 +376,12 @@ test("search.query on a project: transcripts, messages (with the app's seq), not
     ["Tester #1", "The Redis server runs on 6380"],
   ]);
   expect(by("activity")[1]).toMatchObject({ agentId: "a1.2", seq: 5, title: "Tester #1 says" });
-  // The earlier run's three messages are the app's messages 0..2.
-  expect(by("message").map((h) => [h.seq, h.title])).toEqual([[3, "You to Master (you)"], [1, "Leader #1 to Developer #2 (spawn)"]]);
+  // The earlier run's messages are not in the app's Timeline (it holds the current run's only): a hit has no seq to jump to.
+  expect(by("message").map((h) => [h.seq, h.title])).toEqual([[3, "You to Master (you)"], [null, "Leader #1 to Developer #2 (spawn)"]]);
   expect(by("note")[0]).toMatchObject({ path: "notes/redis-setup.md", count: 3, scope: "shared", agentName: null });
   expect(by("artifact")[0]).toMatchObject({ path: "dev/store.diff", count: 1 });
-  expect(o.snapshot().messages.find((m) => m.text === "start redis please")!.seq).toBe(by("message")[1]!.seq!);
+  expect(o.snapshot().messages.find((m) => m.text === "start redis please")).toBeUndefined();
+  expect(o.snapshot().messages.find((m) => m.text === "please use redis for the counter")!.seq).toBe(by("message")[0]!.seq!);
   // A note changed on disk is found at once.
   writeFileSync(join(project, ".metal", "memory", "shared", "notes", "redis-setup.md"), "changed: nothing");
   await Bun.sleep(5);
