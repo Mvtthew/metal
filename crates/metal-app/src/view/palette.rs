@@ -372,6 +372,7 @@ impl AppView {
             can_save: self.palette_can_save(cx),
             notes_editable: self.route == Route::Notes && self.note_editable(),
             can_new_session: self.can_new_session(),
+            background_tasks: self.background.count(),
         }
     }
 
@@ -590,6 +591,8 @@ impl AppView {
             Cmd::StopAgent(id) => {
                 self.shell.stop_confirm = Some(id);
             }
+            Cmd::RestartAgent(id) => self.ask_restart(vec![id], cx),
+            Cmd::ShowBackground => self.open_background(cx),
             Cmd::PauseAll => {
                 let running: Vec<String> = self.agents.iter().filter(|a| a.status == AgentStatus::Running).map(|a| a.id.clone()).collect();
                 for agent_id in running {

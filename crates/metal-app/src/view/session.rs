@@ -239,6 +239,8 @@ mod tests {
             workflow_item: None,
             run: Some(run.into()),
             created_at: Some("2026-12-07T21:52:00.000+01:00".into()),
+            now_since: None,
+            role_stale: false,
         }
     }
 

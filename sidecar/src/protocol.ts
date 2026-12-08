@@ -18,6 +18,14 @@ export const AgentStatus = z.enum([
 ]);
 export type AgentStatus = z.infer<typeof AgentStatus>;
 
+/** An image attached to a message: a file on disk the app copied or referenced. */
+export const Attachment = z.object({
+  path: z.string(),
+  name: z.string(),
+  mediaType: z.string(),
+});
+export type Attachment = z.infer<typeof Attachment>;
+
 export const AgentInfo = z.object({
   id: z.string(),
   parentId: z.string().nullable(),
@@ -45,6 +53,10 @@ export const AgentInfo = z.object({
   run: z.string().nullable().optional(),
   /** Local ISO time (see localTime) of creation; null for rows stored before this field existed. Always sent; optional when parsing. */
   createdAt: z.string().nullable().optional(),
+  /** Local time (see localTime) when `now` last changed; null when unknown. Optional when parsing (default null). */
+  nowSince: z.string().nullable().default(null),
+  /** True when the role file changed since this agent's session was opened (agent.restart picks the change up). Optional when parsing (default false). */
+  roleStale: z.boolean().default(false),
 });
 export type AgentInfo = z.infer<typeof AgentInfo>;
 
@@ -62,6 +74,12 @@ export const AgentEvent = z.object({
   tool: z.string().nullable(),
   /** Who sent a `user` line: "you", or another agent's name. */
   from: z.string().nullable(),
+  /** Set on `assistant` lines: the block this text belongs to. `agent.delta` chunks with the same id build it up; this line replaces them. Optional when parsing (default null: rows stored before it existed). */
+  blockId: z.string().nullable().default(null),
+  /** Set on `tool`, `tool_result` and tool `error` lines: the SDK's tool_use id; `agent.toolDetail` takes it. Optional when parsing (default null). */
+  callId: z.string().nullable().default(null),
+  /** Set on `user` lines that carried images. Optional when parsing (default []). */
+  attachments: z.array(Attachment).default([]),
 });
 export type AgentEvent = z.infer<typeof AgentEvent>;
 
@@ -919,6 +937,45 @@ export type GitPushResult = z.infer<typeof GitPushResult>;
 export const GitPrResult = z.object({ url: z.string(), existed: z.boolean(), pushed: z.boolean() });
 export type GitPrResult = z.infer<typeof GitPrResult>;
 
+/** A message waiting for an agent (sent while it was busy): editable, removable or sendable at once until it is delivered. */
+export const QueuedMessage = z.object({
+  id: z.string(),
+  text: z.string(),
+  attachments: z.array(Attachment),
+  /** Local time (see localTime) when the message was queued. */
+  time: z.string(),
+});
+export type QueuedMessage = z.infer<typeof QueuedMessage>;
+
+/** One agent's waiting messages, oldest first. */
+export const AgentQueue = z.object({ agentId: z.string(), items: z.array(QueuedMessage) });
+export type AgentQueue = z.infer<typeof AgentQueue>;
+
+/** A task an agent started in the background (a shell command or a sub-agent run) that is still running. */
+export const BackgroundTask = z.object({
+  agentId: z.string(),
+  taskId: z.string(),
+  description: z.string(),
+  /** For example "local_bash" or "local_agent"; null when the SDK gave none. */
+  taskType: z.string().nullable(),
+  /** Local time (see localTime) when the task started. */
+  startedAt: z.string(),
+});
+export type BackgroundTask = z.infer<typeof BackgroundTask>;
+
+/** The answer to `agent.toolDetail`. */
+export const ToolDetail = z.object({
+  tool: z.string(),
+  /** The call's input, pretty-printed JSON. */
+  input: z.string(),
+  /** The call's output; null while the call is still running. */
+  result: z.string().nullable(),
+  isError: z.boolean(),
+  /** The result was cut because it was too long. */
+  truncated: z.boolean(),
+});
+export type ToolDetail = z.infer<typeof ToolDetail>;
+
 export const Snapshot = z.object({
   project: z.string().nullable(),
   defaultAccount: z.string().nullable(),
@@ -951,6 +1008,10 @@ export const Snapshot = z.object({
   usage: UsageLive.optional(),
   lines: LinesLive.optional(),
   git: GitSummary.optional(),
+  /** Messages waiting for their agent, per agent; agents with none are left out. Optional when parsing (default []). */
+  queues: z.array(AgentQueue).default([]),
+  /** Background tasks still running in the current run. Optional when parsing (default []). */
+  backgroundTasks: z.array(BackgroundTask).default([]),
 });
 export type Snapshot = z.infer<typeof Snapshot>;
 
@@ -1016,7 +1077,11 @@ export const Request = z.discriminatedUnion("method", [
   req("hello", z.object({})),
   req("project.open", z.object({ path: z.string() })),
   req("snapshot", z.object({})),
-  req("master.send", z.object({ text: z.string().min(1) })),
+  /**
+   * Sends a message to Master (creating or resuming it). `attachments` are absolute paths of image files (default none). `now: true`
+   * interrupts the running turn and delivers at once; otherwise a message sent during a turn is queued (`agent.queue`). Result: the Master's AgentInfo.
+   */
+  req("master.send", z.object({ text: z.string().min(1), attachments: z.array(z.string()).default([]), now: z.boolean().default(false) })),
   /**
    * "New session". Stops Master (open or interrupted) and every agent of the current run that is open, children before parents,
    * with what waits on them: approvals are cancelled, questions end, held spawns are dropped and the workflow runs they started
@@ -1026,7 +1091,20 @@ export const Request = z.discriminatedUnion("method", [
    * Errors only while Master is still being created.
    */
   req("session.new", z.object({})),
-  req("agent.send", z.object({ agentId: z.string(), text: z.string().min(1) })),
+  /** Sends a message to an agent; `attachments` and `now` as for `master.send`. Result: null. */
+  req("agent.send", z.object({ agentId: z.string(), text: z.string().min(1), attachments: z.array(z.string()).default([]), now: z.boolean().default(false) })),
+  /** The full input and output of one tool call of an agent's transcript, found by `AgentEvent.callId`. Result: ToolDetail. Errors for an unknown call. */
+  req("agent.toolDetail", z.object({ agentId: z.string(), callId: z.string() })),
+  /** Changes the text of a queued message. Result: {}. Errors if the item is no longer queued (it was delivered or removed). */
+  req("queue.edit", z.object({ agentId: z.string(), id: z.string(), text: z.string().min(1) })),
+  /** Removes a queued message. Result: {}. Errors if the item is no longer queued. */
+  req("queue.remove", z.object({ agentId: z.string(), id: z.string() })),
+  /** Interrupts the agent's running turn and delivers this queued message at once. Result: {}. Errors if the item is no longer queued. */
+  req("queue.sendNow", z.object({ agentId: z.string(), id: z.string() })),
+  /** Stops a background task. `notify: true` also tells the agent the user stopped it. Result: {}. Errors for an unknown or finished task. */
+  req("background.stop", z.object({ agentId: z.string(), taskId: z.string(), notify: z.boolean() })),
+  /** Closes the agent's session and resumes the same conversation with the role's current settings. Result: {}. */
+  req("agent.restart", z.object({ agentId: z.string() })),
   req("agent.events", z.object({ agentId: z.string() })),
   req("agent.interrupt", z.object({ agentId: z.string() })),
   req("agent.stop", z.object({ agentId: z.string() })),
@@ -1213,6 +1291,12 @@ export const Event = z.discriminatedUnion("event", [
   z.object({ event: z.literal("agent.created"), agent: AgentInfo }),
   z.object({ event: z.literal("agent.updated"), agent: AgentInfo }),
   z.object({ event: z.literal("agent.event"), entry: AgentEvent }),
+  /** A chunk of streamed assistant text to append to the block `blockId` of that agent. Never stored. The finished `agent.event` with the same `blockId` replaces the accumulated text. */
+  z.object({ event: z.literal("agent.delta"), agentId: z.string(), blockId: z.string(), text: z.string() }),
+  /** One agent's waiting messages, replacing its list (empty: nothing waiting). */
+  z.object({ event: z.literal("agent.queue"), agentId: z.string(), items: z.array(QueuedMessage) }),
+  /** The whole list of running background tasks for the run, replacing the previous one. */
+  z.object({ event: z.literal("background.changed"), tasks: z.array(BackgroundTask) }),
   z.object({ event: z.literal("approval.requested"), approval: Approval }),
   z.object({ event: z.literal("approval.resolved"), approval: Approval }),
   z.object({ event: z.literal("question.asked"), question: Question }),

@@ -490,6 +490,8 @@ impl Crew {
             workflow_item: None,
             run: None,
             created_at: None,
+            now_since: None,
+            role_stale: false,
         }
     }
 }
@@ -589,7 +591,7 @@ impl<'a> Log<'a> {
 
     fn push(mut self, ago: i64, kind: EventKind, text: &str, tool: Option<&str>, from: Option<&str>) -> Self {
         let seq = self.events.len() as u32 + 1;
-        self.events.push(AgentEvent { agent_id: s(self.id), seq, time: self.c.ago(ago), kind, text: s(text), tool: tool.map(String::from), from: from.map(String::from) });
+        self.events.push(AgentEvent { agent_id: s(self.id), seq, time: self.c.ago(ago), kind, text: s(text), tool: tool.map(String::from), from: from.map(String::from), block_id: None, call_id: None, attachments: vec![] });
         self
     }
 
@@ -615,9 +617,58 @@ impl<'a> Log<'a> {
     fn error(self, ago: i64, text: &str) -> Self {
         self.push(ago, EventKind::Error, text, None, None)
     }
+    /// Gives the last line the id of its tool call.
+    fn with_call(mut self, call: &str) -> Self {
+        if let Some(last) = self.events.last_mut() {
+            last.call_id = Some(s(call));
+        }
+        self
+    }
+    /// A tool call with its id.
+    fn call(self, ago: i64, call: &str, tool: &str, text: &str) -> Self {
+        self.tool(ago, tool, text).with_call(call)
+    }
+    /// The result of the call with that id.
+    fn answer(self, ago: i64, call: &str, tool: &str, text: &str) -> Self {
+        self.tool_result(ago, tool, text).with_call(call)
+    }
+    /// The call with that id failed.
+    fn fail(self, ago: i64, call: &str, tool: &str, text: &str) -> Self {
+        self.push(ago, EventKind::Error, text, Some(tool), None).with_call(call)
+    }
+    /// A message of the user's with an image.
+    fn user_image(mut self, ago: i64, text: &str, path: &str, name: &str) -> Self {
+        self = self.user(ago, text, None);
+        if let Some(last) = self.events.last_mut() {
+            last.attachments = vec![Attachment { path: s(path), name: s(name), media_type: s("image/png") }];
+        }
+        self
+    }
     fn done(self) -> (String, Vec<AgentEvent>) {
         (s(self.id), self.events)
     }
+}
+
+/// A small PNG for the user's message with an image; written to the temp folder on first use.
+const DEMO_IMAGE: &[u8] = include_bytes!("demo_image.png");
+
+/// Where the sample image lives on disk (the chat draws and opens it from there).
+pub fn demo_image_path() -> String {
+    let dir = std::env::temp_dir().join("metal-demo");
+    let path = dir.join("429-body.png");
+    if std::fs::metadata(&path).map(|m| m.len() as usize).ok() != Some(DEMO_IMAGE.len()) {
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(&path, DEMO_IMAGE);
+    }
+    path.to_string_lossy().into_owned()
+}
+
+/// The message waiting for Master, which is busy.
+fn queues(c: &Clock) -> Vec<AgentQueue> {
+    vec![AgentQueue {
+        agent_id: s(A_MASTER),
+        items: vec![QueuedMessage { id: s("q1"), text: s("Also add the `X-RateLimit-Remaining` header to every response, not only to the 429s."), attachments: vec![], time: c.ago(mins(3)) }],
+    }]
 }
 
 fn events(c: &Clock) -> HashMap<String, Vec<AgentEvent>> {
@@ -625,14 +676,33 @@ fn events(c: &Clock) -> HashMap<String, Vec<AgentEvent>> {
     let paused_at = c.clock_ahead(-mins(26));
     let master = Log::new(c, A_MASTER)
         .user(mins(128), "Add per-key rate limiting to the public API. Counters in Redis, 60 requests a minute per API key, `429` with `Retry-After` when it is exceeded. Leave `/admin` alone.", None)
-        .tool(mins(127), "read_file", "read_file docs/api.md")
-        .tool(mins(127) - 20, "read_file", "read_file src/http/mod.rs")
+        .call(mins(127), "toolu_m01", "read_file", "read_file docs/api.md")
+        .answer(mins(127) - 4, "toolu_m01", "read_file", "docs/api.md \u{b7} 212 lines")
+        .call(mins(127) - 20, "toolu_m02", "read_file", "read_file src/http/mod.rs")
+        .answer(mins(127) - 24, "toolu_m02", "read_file", "src/http/mod.rs \u{b7} 148 lines")
         .said(
             mins(126),
             "Here is the plan. I will hand it to a **Leader** and keep you posted:\n\n1. Map the middleware stack in `src/http` and where API keys are checked.\n2. Write `plan.md` with the key scheme and the crate choice.\n3. Build the Redis counter store behind `trait CounterStore`, then the keyed middleware.\n4. Test against a local Redis and review the diff.\n\nDevelopers run on `personal`. Tester and Reviewer run on `work`, so `personal` keeps its headroom.",
         )
-        .tool(mins(125) + 10, "spawn_agent", "spawn_agent Leader #1 · Leader · sonnet · high")
+        .call(mins(125) + 10, "toolu_m03", "spawn_agent", "spawn_agent Leader #1 · Leader · sonnet · high")
+        .answer(mins(125) + 8, "toolu_m03", "spawn_agent", "Leader #1 started")
         .turn(mins(125), "Turn 1 · 18k tokens · 42s")
+        .user_image(mins(100), "The 429 body in this screenshot is what the docs should show. Match it.", &demo_image_path(), "429-body.png")
+        .call(mins(99), "toolu_m04", "Read", "Read src/http/errors.rs")
+        .answer(mins(99) - 3, "toolu_m04", "Read", "src/http/errors.rs \u{b7} 96 lines")
+        .call(mins(98), "toolu_m05", "Grep", "Grep: Retry-After in src")
+        .answer(mins(98) - 3, "toolu_m05", "Grep", "2 matches in 1 file")
+        .call(mins(97), "toolu_m06", "Read", "Read docs/errors.md")
+        .answer(mins(97) - 3, "toolu_m06", "Read", "docs/errors.md \u{b7} 54 lines")
+        .call(mins(96), "toolu_m07", "Bash", "Bash: cargo test -p harbor-http errors::")
+        .fail(mins(96) - 20, "toolu_m07", "Bash", "error: could not compile `harbor-http`: expected `;`, found `}` in src/http/errors.rs:41")
+        .call(mins(95), "toolu_m08", "Bash", "Bash: git diff --stat")
+        .answer(mins(95) - 3, "toolu_m08", "Bash", "2 files changed, 18 insertions(+), 3 deletions(-)")
+        .call(mins(94), "toolu_m09", "Grep", "Grep: 429 in docs")
+        .answer(mins(94) - 3, "toolu_m09", "Grep", "5 matches in 2 files")
+        .call(mins(93), "toolu_m10", "Read", "Read docs/api.md")
+        .answer(mins(93) - 3, "toolu_m10", "Read", "docs/api.md \u{b7} 212 lines")
+        .said(mins(92), "The docs already show a `429` with a `Retry-After` header; your screenshot adds a JSON body. I will have the Leader match it in `src/http/errors.rs` and in `docs/errors.md`.")
         .said(
             mins(62),
             "Status after an hour:\n\n1. **Developer #2** has the Redis store compiling; the counter and its expiry go through one `MULTI`.\n2. **Developer #1** waits on you: it wants to run `cargo add governor@0.6 --features dashmap`.\n3. **WebSearch #1** is still comparing `governor` and `tower-governor`.\n\nNothing needs a decision from me.",
@@ -641,16 +711,18 @@ fn events(c: &Clock) -> HashMap<String, Vec<AgentEvent>> {
             mins(35),
             &format!("`work` reached its 5-hour limit at {paused_at}. **Tester #1** is paused and **Reviewer #1** is queued. I won't switch accounts. They resume at {resume}, or resume `work` now from the run panel."),
         )
-        .tool(mins(33), "ask_agent", "ask_agent Tester #1 · \"status of limits:: integration run?\"")
+        .call(mins(33), "toolu_m11", "ask_agent", "ask_agent Tester #1 · \"status of limits:: integration run?\"")
+        .answer(mins(33) - 6, "toolu_m11", "ask_agent", "Tester #1: paused, the `work` account reached its limit; the integration run has not started.")
         .error(mins(30), "WebChrome #1 failed: localhost:8080/docs refused the connection.")
         .system(mins(20), "Explorer #2 is held: tool server `linear` needs sign-in on `work`. It's in Needs you.")
         .user(mins(12), "Which crate did you pick for the limiter?", None)
-        .tool(mins(12) - 15, "agent_status", "agent_status WebSearch #1")
+        .call(mins(12) - 15, "toolu_m12", "agent_status", "agent_status WebSearch #1")
+        .answer(mins(12) - 18, "toolu_m12", "agent_status", "WebSearch #1 \u{b7} running \u{b7} comparing governor and tower-governor")
         .said(
             mins(11),
             "Not decided yet. **WebSearch #1** is comparing two options:\n\n1. `governor`: a keyed limiter on `dashmap`, no global lock.\n2. `tower-governor`: the same, as a `tower` layer.\n\nLeader #1 will ask you first when `cargo add` needs approval.",
         )
-        .tool(30, "spawn_agent", "spawn_agent WebSearch #2 · WebSearch · haiku · medium")
+        .call(30, "toolu_m13", "spawn_agent", "spawn_agent WebSearch #2 · WebSearch · haiku · medium")
         .done();
 
     let leader = Log::new(c, A_LEADER)
@@ -1499,6 +1571,16 @@ fn workflow_runs(c: &Clock) -> Vec<WorkflowRun> {
     vec![live, finished]
 }
 
+// ---- background tasks ------------------------------------------------------------------------
+
+/// Two processes that agents of the live run left in the background.
+fn background_tasks(c: &Clock) -> Vec<BackgroundTask> {
+    vec![
+        BackgroundTask { agent_id: s(A_DEV2), task_id: s("bg_1"), description: s("bun run dev"), task_type: Some(s("local_bash")), started_at: c.ago(mins(14)) },
+        BackgroundTask { agent_id: s(A_LEADER), task_id: s("bg_2"), description: s("sleep 600 # wait for CI"), task_type: Some(s("local_bash")), started_at: c.ago(mins(2)) },
+    ]
+}
+
 // ---- the whole sample ------------------------------------------------------------------------
 
 /// [`build`] with the UTC offset given, for tests.
@@ -1536,8 +1618,18 @@ pub fn build_with_offset(now_epoch: i64, offset: i32) -> Demo {
         usage: None,
         lines: None,
         git: None,
+        queues: queues(&c),
+        background_tasks: background_tasks(&c),
     };
     let mut snapshot = snapshot;
+    // Developer #2's role was edited after it started.
+    if let Some(agent) = snapshot.agents.iter_mut().find(|a| a.id == A_DEV2) {
+        agent.role_stale = true;
+    }
+    // Master has been on its current step for a little over two minutes (the working row's clock).
+    if let Some(agent) = snapshot.agents.iter_mut().find(|a| a.id == A_MASTER) {
+        agent.now_since = Some(c.ago(125));
+    }
     let workflow_lines = demo_usage::workflow_lines();
     let members: [(&str, Vec<&str>, LinesFigure); 2] = [
         (workflow_lines[0].0, vec![A_EXPLORER1, A_PLANNER, A_DEV1, A_DEV2, A_SEARCH1], workflow_lines[0].1.clone()),
@@ -1756,11 +1848,23 @@ mod tests {
         use metal_protocol::EventKind::*;
         let demo = demo();
         let chat = &demo.events["a14"];
-        for kind in [User, Assistant, Tool, Error] {
+        for kind in [User, Assistant, Tool, ToolResult, System, Result, Error] {
             assert!(chat.iter().any(|e| e.kind == kind), "{kind:?}");
         }
         assert!(chat.windows(2).all(|w| w[0].seq < w[1].seq));
         assert!(chat.iter().any(|e| e.kind == Assistant && e.text.contains("1. ") && e.text.contains("**") && e.text.contains('`')));
+        // 1.1.0: calls have ids that pair them with their results, one call failed, one is still running, a message carries an image.
+        assert!(chat.iter().filter(|e| e.kind == Tool).all(|e| e.call_id.is_some()));
+        assert!(chat.iter().any(|e| e.kind == Error && e.call_id.is_some()), "a failed call");
+        assert!(chat.iter().any(|e| e.kind == User && !e.attachments.is_empty()), "an image on a message");
+        use crate::view::chat::{Row, build_rows};
+        let rows = build_rows(chat, false);
+        assert!(rows.iter().any(|r| matches!(r, Row::Fold(calls) if calls.len() >= 7)), "a long run of tool calls folds");
+        assert!(rows.iter().any(|r| matches!(r, Row::Tool(t) if t.result.is_none())), "a call without a result yet");
+        assert!(rows.iter().any(|r| matches!(r, Row::Error(_))), "an error without a call stays a notice");
+        let queued = demo.snapshot.queues.iter().find(|q| q.agent_id == "a14").expect("Master has a queue");
+        assert_eq!(queued.items.len(), 1);
+        assert!(demo.snapshot.agents.iter().find(|a| a.id == "a14").is_some_and(|a| a.now_since.is_some()), "the working row has its clock");
     }
 
     #[test]

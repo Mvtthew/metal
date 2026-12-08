@@ -14,6 +14,7 @@ use crate::ui::feedback::close_top;
 use super::shell::{
     Drag, HEADER_HEIGHT, Route, SHEET_WIDTH, STRIP_HEIGHT, SidebarMode, clamp_panel, run_panel_docked, run_panel_width, sidebar_width,
 };
+use super::background::role_changed_tag;
 use super::{AppView, memory, resume_time};
 use crate::ui::components::{Btn, BtnKind, BtnSize, ConfirmTone, IconBtn, Notice, NoticeKind, confirmation, resize_gutter};
 use crate::ui::glyph::{Status, glyph_for};
@@ -91,10 +92,16 @@ impl AppView {
             let master = self.master();
             let status = master.map(|m| Status::from(m.status)).unwrap_or(Status::Idle);
             let now = master.map(|m| m.now.clone()).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| "Ready for your first message".into());
-            let chip = master.map(|m| {
+            // The centre between the sidebar and the run panel: the model chip gives way before the title is squeezed.
+            let side = sidebar_width(self.shell.sidebar_mode(), self.shell.prefs.sidebar.width);
+            let panel = if self.shell.run_panel_visible(Route::Master) { run_panel_width(self.shell.prefs.run_panel.width, self.shell.run_tab) + 6. } else { 0. };
+            let centre = self.shell.window_width - side - panel;
+            let chip = master.filter(|_| centre >= 700.).map(|m| {
                 let mut parts = vec![m.model.clone()];
-                parts.extend(m.effort.clone());
-                if super::shell::run_panel_docked(self.shell.window_width) {
+                if centre >= 780. {
+                    parts.extend(m.effort.clone());
+                }
+                if centre >= 880. {
                     parts.push(m.account.clone());
                 }
                 parts.join(" \u{b7} ")
@@ -105,6 +112,9 @@ impl AppView {
             let interrupt_enabled = master.is_some_and(|m| m.status == AgentStatus::Running);
             let panel_shown = self.shell.run_panel_visible(Route::Master) || self.shell.sheet_visible(Route::Master);
             let demo = self.demo_tag(cx);
+            let background = self.background_button(cx);
+            let stale = master.is_some_and(|m| m.role_stale && m.status.is_open());
+            let restart = master.and_then(|m| self.restart_button("restart-master", m, "Restart Master with current role settings".into(), false, cx));
             return self.header_frame(
                 t.line,
                 None,
@@ -114,14 +124,16 @@ impl AppView {
                     .flex_col()
                     .flex_1()
                     .min_w_0()
+                    .overflow_hidden()
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap(px(8.))
-                            .child(div().text_size(px(15.)).font_weight(FontWeight::BOLD).text_color(t.tx).child("Master"))
+                            .child(div().flex_none().text_size(px(15.)).font_weight(FontWeight::BOLD).text_color(t.tx).child("Master"))
                             .child(glyph_for("master-head-g", status, 14.))
-                            .child(div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(t.status(status)).child(status.label())),
+                            .child(div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(t.status(status)).child(status.label()))
+                            .when(stale, |row| row.child(role_changed_tag("master-role-changed", cx))),
                     )
                     .child(div().truncate().text_size(px(12.)).text_color(t.mu).child(now))
                     .into_any_element(),
@@ -129,6 +141,8 @@ impl AppView {
                     demo,
                     Some(self.new_session_button(cx)),
                     chip.map(|c| div().flex_none().px(px(7.)).py(px(2.)).rounded(px(6.)).border_1().border_color(t.line2).text_size(px(11.)).text_color(t.mu).child(c).into_any_element()),
+                    background,
+                    restart,
                     Some(
                         IconBtn::new("pause-master", if pause_label == "Resume" { "play" } else { "pause" }, if pause_label == "Resume" { "Resume Master" } else { "Pause Master" })
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -193,7 +207,7 @@ impl AppView {
             )
             .when(self.shell.window_width >= super::shell::NARROW_BELOW, |col| col.child(div().truncate().text_size(px(12.)).text_color(t.mu).child(subtitle_text)))
             .into_any_element();
-        let mut row = vec![self.demo_tag(cx)];
+        let mut row = vec![self.demo_tag(cx), self.background_button(cx)];
         row.extend(controls);
         self.header_frame(t.line, back_button, tile, title, row)
     }
@@ -472,6 +486,7 @@ impl AppView {
 
         let stop = self.shell.stop_confirm.clone().and_then(|id| self.render_stop_confirmation(&id, cx));
         let new_session = self.render_new_session_confirmation(cx);
+        let restart = self.render_restart_confirmation(cx);
         let sheet = sheet_shown.then(|| {
             // The sheet slides in from the right edge: its width eases open and its content fades in last.
             let fade = motion::panel_fade(sheet_anim / SHEET_WIDTH);
@@ -503,7 +518,8 @@ impl AppView {
             .when(!panel_visible, |col| col.child(self.render_run_strip(cx)))
             .children(sheet)
             .children(stop)
-            .children(new_session);
+            .children(new_session)
+            .children(restart);
 
         // Collapsing or expanding the sidebar: the width eases, the content fades out first and the other
         // form fades in once the width has crossed the middle.

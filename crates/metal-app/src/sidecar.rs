@@ -64,10 +64,12 @@ impl Sidecar {
         Ok((Self { child: Some(child), tx, next_id: 1, demo: None }, line_rx))
     }
 
-    /// A sidecar that is none: `handler` answers every request. Used by `METAL_DEMO=1`.
-    pub fn demo(handler: DemoHandler) -> (Self, async_channel::Receiver<String>) {
+    /// A sidecar that is none: the handler `make` builds answers every request. It gets the sender of the
+    /// stream the view reads, so a reply can arrive over time, as events do. Used by `METAL_DEMO=1`.
+    pub fn demo(make: impl FnOnce(async_channel::Sender<String>) -> DemoHandler) -> (Self, async_channel::Receiver<String>) {
         let (line_tx, line_rx) = async_channel::unbounded::<String>();
         let (tx, _) = mpsc::channel::<String>();
+        let handler = make(line_tx.clone());
         (Self { child: None, tx, next_id: 1, demo: Some((line_tx, handler)) }, line_rx)
     }
 

@@ -762,6 +762,8 @@ pub struct State {
     /// The roles changed on disk; the editor reads again when it holds no unsaved changes.
     stale: bool,
     saving: bool,
+    /// The role that was just saved: the running agents that use it can be restarted to apply it.
+    restart_offer: Option<String>,
     leave: Option<Leave>,
     confirm_remove: bool,
     /// The last error of a request, shown above the screen.
@@ -791,6 +793,7 @@ impl Default for State {
             read_error: None,
             stale: false,
             saving: false,
+            restart_offer: None,
             leave: None,
             confirm_remove: false,
             error: None,
@@ -1336,6 +1339,7 @@ impl AppView {
                 } else if let Some(editor) = self.roles.editor.as_mut().filter(|e| e.name == name) {
                     editor.base = input;
                     editor.conflict = None;
+                    self.roles.restart_offer = Some(name);
                     // The new version of the file is read again, so the next save starts from it.
                     self.roles.stale = true;
                 }
@@ -1488,7 +1492,29 @@ impl AppView {
                 .into_any_element(),
             );
         }
+        if let Some(role) = self.roles.restart_offer.clone() {
+            let count = super::background::agents_using_role(&self.agents, &role).len();
+            if count > 0 {
+                let role_for_click = role.clone();
+                items.push(
+                    Notice::new("roles-restart", NoticeKind::Info, super::background::role_users_text(count))
+                        .action(Btn::new("roles-restart-them", if count == 1 { "Restart it" } else { "Restart them" }).size(BtnSize::Small).icon("refresh-cw").on_click(
+                            cx.listener(move |this, _: &ClickEvent, _, cx| this.ask_restart_role_users(&role_for_click, cx)),
+                        ))
+                        .on_dismiss(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.roles.restart_offer = None;
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                );
+            }
+        }
         (!items.is_empty()).then(|| v_flex().flex_none().gap(px(6.)).px(px(14.)).pt(px(10.)).children(items))
+    }
+
+    /// Takes the "restart them" notice away once the restart was confirmed.
+    pub(super) fn clear_restart_offer(&mut self) {
+        self.roles.restart_offer = None;
     }
 
     /// The confirmations over the screen: Remove and leaving with unsaved changes.

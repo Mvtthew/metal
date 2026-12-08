@@ -21,6 +21,8 @@ pub enum Cmd {
     PauseResumeAgent(String),
     InterruptAgent(String),
     StopAgent(String),
+    RestartAgent(String),
+    ShowBackground,
     PauseAll,
     AllowOnce,
     AlwaysAllow,
@@ -149,6 +151,10 @@ fn session_to_leave(f: &Facts) -> Applicable {
     yes_if(f.can_new_session)
 }
 
+fn background_tasks_exist(f: &Facts) -> Applicable {
+    yes_if(f.background_tasks > 0)
+}
+
 fn open_pr(f: &Facts) -> Applicable {
     yes_if(f.has_repo() && f.pr_branch.is_some())
 }
@@ -161,6 +167,7 @@ pub static SPECS: &[Spec] = &[
     Spec { id: "focus-master", title: "Focus Master\u{2019}s message box", group: Group::CmdPanels, icon: "bot", keywords: "message write chat composer", keys: Some("\u{2318}L"), description: "", cmd: Cmd::Shell(ShellCmd::FocusMaster), enabled: always },
     Spec { id: "pause-all", title: "Pause every agent in this run", group: Group::CmdAgents, icon: "pause", keywords: "stop running all", keys: None, description: "sends Pause to each running agent", cmd: Cmd::PauseAll, enabled: several_running },
     Spec { id: "new-session", title: "New session", group: Group::CmdAgents, icon: "plus", keywords: "start over fresh reset master clear stop agents", keys: None, description: "stops Master and the open agents; asks first", cmd: Cmd::Shell(ShellCmd::NewSession), enabled: session_to_leave },
+    Spec { id: "show-background", title: "Show background tasks", group: Group::CmdAgents, icon: "terminal", keywords: "background processes running tasks", keys: None, description: "lists what agents left running; stop or kill them", cmd: Cmd::ShowBackground, enabled: background_tasks_exist },
     Spec { id: "allow-once", title: "Allow once", group: Group::CmdNeeds, icon: "check", keywords: "approve approval permission", keys: Some("\u{2318}\u{21b5}"), description: "the oldest waiting approval", cmd: Cmd::AllowOnce, enabled: approval_waits },
     Spec { id: "always-allow", title: "Always allow for this role", group: Group::CmdNeeds, icon: "shield-check", keywords: "approve approval permission", keys: Some("\u{2325}\u{2318}\u{21b5}"), description: "the oldest waiting approval", cmd: Cmd::AlwaysAllow, enabled: approval_waits },
     Spec { id: "deny", title: "Deny", group: Group::CmdNeeds, icon: "ban", keywords: "refuse reject approval permission", keys: Some("\u{2318}\u{232b}"), description: "the oldest waiting approval", cmd: Cmd::Deny, enabled: approval_waits },
@@ -309,6 +316,17 @@ pub fn commands(f: &Facts) -> Vec<Item> {
             Cmd::StopAgent(agent.id.clone()),
             yes_if(agent.parent_id.is_some()),
         ));
+        add(item(
+            format!("restart:{}", agent.id),
+            format!("Restart {} with current role settings", agent.name),
+            Group::CmdAgents,
+            IconSpec::Icon("refresh-cw"),
+            &[&agent.role, "reload role reset session"],
+            None,
+            if agent.role_stale { "its role changed since it started; asks first" } else { "interrupts the turn, keeps the conversation; asks first" },
+            Cmd::RestartAgent(agent.id.clone()),
+            Applicable::Yes,
+        ));
     }
     for spec in SPECS {
         let applicable = (spec.enabled)(f);
@@ -399,6 +417,17 @@ mod tests {
             fetched_at: None,
             gh_installed: true,
         }
+    }
+
+    #[test]
+    fn background_tasks_are_listed_only_while_there_are_some_and_open_agents_can_restart() {
+        assert!(!has(&commands(&facts()), "show-background"));
+        assert!(has(&commands(&Facts { background_tasks: 2, ..facts() }), "show-background"));
+        let agents = [agent("a1", "Master", "master", AgentStatus::Idle, None), agent("a2", "Developer #1", "developer", AgentStatus::Running, Some("a1")), agent("a3", "Planner #1", "planner", AgentStatus::Done, Some("a1"))];
+        let all = commands(&Facts { agents: &agents, ..facts() });
+        assert!(has(&all, "restart:a1") && has(&all, "restart:a2") && !has(&all, "restart:a3"));
+        let titles: Vec<&str> = all.iter().filter(|i| i.key.starts_with("cmd:restart:")).map(|i| i.title.as_str()).collect();
+        assert_eq!(titles, ["Restart Master with current role settings", "Restart Developer #1 with current role settings"]);
     }
 
     #[test]
@@ -705,6 +734,9 @@ mod tests {
         assert!(!found.contains(&"interrupt:a1".to_string()), "interrupt says 'ends the current turn only', not stop");
         // Words may be spread over the title and the other fields: "dev stop".
         let r = rank(commands(&f), "stop dev", &COMMAND_ORDER, usize::MAX, NOW);
-        assert_eq!(ids(&r.rows().cloned().collect::<Vec<_>>()), ["stop:a1"]);
+        // "Restart Developer #1 with current role settings" holds s-t-o-p in order, the weakest kind of match: it comes after the Stop row.
+        let found = ids(&r.rows().cloned().collect::<Vec<_>>());
+        assert_eq!(found.first().map(String::as_str), Some("stop:a1"));
+        assert!(found.iter().all(|id| id == "stop:a1" || id.starts_with("restart:")), "{found:?}");
     }
 }

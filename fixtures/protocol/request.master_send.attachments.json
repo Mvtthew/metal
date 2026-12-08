@@ -1,0 +1,9 @@
+{
+  "id": 200,
+  "method": "master.send",
+  "params": {
+    "text": "What is wrong with this layout?",
+    "attachments": ["/Users/me/Desktop/layout.png"],
+    "now": true
+  }
+}

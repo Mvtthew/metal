@@ -308,7 +308,8 @@ test("a later master.send reaches the Master made for the run and opens its sess
   expect(masters()).toHaveLength(1);
   expect(sessions().get(master!.id)!.isDormant).toBe(false);
   expect(o.snapshot().messages.some((m) => m.text === "how is it going?")).toBe(true);
-  expect(sessions().get(master!.id)!.events.map((e) => e.text)).toContain("how is it going?");
+  // start is faked here: the message waits in the queue and is delivered, and recorded, by the real start.
+  expect(sessions().get(master!.id)!.queueItems().map((i) => i.text)).toEqual(["how is it going?"]);
 });
 
 test("a user start while a Master is open uses that one; two quick starts make one Master", async () => {

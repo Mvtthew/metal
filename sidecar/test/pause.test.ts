@@ -233,7 +233,9 @@ test("a message to a paused agent that was never opened is delivered at its star
   await o.pauseAgent(queued.info.id);
   o.sendToAgent(queued.info.id, "hi");
   await waitFor("the agent to be queued again", () => queued.info.status === "queued"); // a message resumes it; it waits for the slot
-  expect(queued.events.filter((e) => e.kind === "user").map((e) => e.text)).toEqual(["hi"]);
+  // The message is queued; its `user` line is recorded when it is delivered, at the start.
+  expect(queued.queueItems().map((i) => i.text)).toEqual(["hi"]);
+  expect(queued.events.filter((e) => e.kind === "user")).toEqual([]);
 });
 
 test("a question and a child's result are kept while paused and delivered in order on resume", async () => {

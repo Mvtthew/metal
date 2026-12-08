@@ -23,6 +23,9 @@ use crate::sidecar::Sidecar;
 use crate::ui::components::{seg_group, seg_item};
 use shell::{Route, Shell};
 
+mod background;
+pub(crate) mod chat;
+mod chat_ui;
 mod chrome;
 mod figure_views;
 pub(crate) mod figures;
@@ -144,6 +147,8 @@ pub struct AppView {
     agent_input: Entity<TextareaState>,
     master_scroll: ScrollHandle,
     agent_scroll: ScrollHandle,
+    /// Streamed replies, opened rows, queues, pending images and the scroll follow of the two chats.
+    chat: chat_ui::ChatState,
     /// The screen the last frame drew. A box focused on a screen that has just gone (the filter of
     /// Notes or the Timeline) must not keep the keyboard: shortcuts reach the window through the focus.
     last_route: Route,
@@ -167,6 +172,8 @@ pub struct AppView {
     notifications: proto::Notifications,
     /// Posts the Mac notifications and knows whether the window is in front.
     notifier: notify::Notifier,
+    /// Background tasks of the run, their popover and the restart confirmation.
+    background: background::State,
     /// The ⌘K palette, while it is open.
     palette: Option<palette::PaletteState>,
     /// When the palette started to close (ms on the motion clock): it stays drawn, inert, while it fades out.
@@ -189,7 +196,7 @@ impl AppView {
 
         let mut notice = None;
         let demo = crate::demo::enabled() && project == crate::demo::PROJECT;
-        let started = if demo { Ok(Sidecar::demo(crate::demo_server::handler(resume_time::now_epoch()))) } else { Sidecar::start() };
+        let started = if demo { Ok(Sidecar::demo(|stream| crate::demo_server::handler(resume_time::now_epoch(), stream))) } else { Sidecar::start() };
         let sidecar = match started {
             Ok((mut sidecar, lines)) => {
                 sidecar.send(Command::ProjectOpen { path: project.clone() });
@@ -275,6 +282,7 @@ impl AppView {
             agent_input,
             master_scroll: ScrollHandle::new(),
             agent_scroll: ScrollHandle::new(),
+            chat: chat_ui::ChatState::default(),
             last_route: Route::Master,
             agent_focus_seq: std::cell::RefCell::new(None),
             events_requested: HashSet::new(),
@@ -285,6 +293,7 @@ impl AppView {
             reports: reports::ReportState::default(),
             notifications: proto::Notifications::default(),
             notifier,
+            background: background::State::default(),
             palette: None,
             palette_closing: None,
             palette_pending: HashMap::new(),
@@ -314,6 +323,10 @@ impl AppView {
                 }
                 if let Some(agent_id) = u64::try_from(response.id).ok().and_then(|id| self.events_pending.remove(&id)) {
                     self.finish_events_call(agent_id, response);
+                    cx.notify();
+                    return;
+                }
+                if self.finish_tool_detail(response.id, &response) {
                     cx.notify();
                     return;
                 }
@@ -386,6 +399,8 @@ impl AppView {
         self.usage = snapshot.usage;
         self.lines = snapshot.lines;
         self.git = snapshot.git;
+        self.chat.set_queues(snapshot.queues);
+        self.background.set_tasks(snapshot.background_tasks);
         self.timeline_to_newest();
         // Master's chat is in view from the start, and an interrupted Master of an earlier run has no streamed events.
         if let Some(master) = self.master().map(|m| m.id.clone()) {
@@ -433,6 +448,9 @@ impl AppView {
             *self.agent_focus_seq.borrow_mut() = None;
             self.agent_scroll.scroll_to_bottom();
         }
+        if self.selected.as_deref() != Some(agent_id.as_str()) {
+            self.chat.reset_follow(chat_ui::ChatKind::Agent);
+        }
         self.selected = Some(agent_id);
     }
 
@@ -441,7 +459,7 @@ impl AppView {
         self.agent_focus_seq.borrow().as_ref().is_some_and(|(id, _)| id == agent_id)
     }
 
-    fn on_event(&mut self, event: proto::Event, cx: &App) {
+    fn on_event(&mut self, event: proto::Event, cx: &mut Context<Self>) {
         // Decided on what was known before the event; retracting does not wait for the window.
         let plan = notify::decide(
             &notify::Known {
@@ -466,18 +484,11 @@ impl AppView {
                 self.events_requested.insert(agent.id.clone());
                 self.upsert_agent(agent);
             }
-            proto::Event::AgentUpdated { agent } => self.upsert_agent(agent),
-            proto::Event::AgentEvent { entry } => {
-                let is_master = self.master().is_some_and(|m| m.id == entry.agent_id);
-                let is_selected = self.selected.as_deref() == Some(entry.agent_id.as_str());
-                self.events.entry(entry.agent_id.clone()).or_default().push(entry);
-                if is_master {
-                    self.master_scroll.scroll_to_bottom();
-                }
-                if is_selected {
-                    self.agent_scroll.scroll_to_bottom();
-                }
+            proto::Event::AgentUpdated { agent } => {
+                self.on_agent_status(&agent, cx);
+                self.upsert_agent(agent);
             }
+            proto::Event::AgentEvent { entry } => self.on_agent_event(entry, cx),
             proto::Event::ApprovalRequested { approval } | proto::Event::ApprovalResolved { approval } => {
                 match self.approvals.iter_mut().find(|a| a.id == approval.id) {
                     Some(existing) => *existing = approval,
@@ -549,6 +560,9 @@ impl AppView {
                 self.workflows.set_roles(roles.clone());
                 self.apply_roles(roles, role_errors);
             }
+            proto::Event::AgentDelta { agent_id, block_id, text } => self.on_delta(agent_id, block_id, text, cx),
+            proto::Event::AgentQueue { agent_id, items } => self.chat.set_queue(agent_id, items),
+            proto::Event::BackgroundChanged { tasks } => self.background.set_tasks(tasks),
             proto::Event::Log { level, message } => {
                 if level != proto::LogLevel::Info {
                     self.notice = Some(message);
@@ -610,25 +624,11 @@ impl AppView {
     // ---- actions -----------------------------------------------------------
 
     fn send_to_master(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.master_input.read(cx).value().trim().to_string();
-        if text.is_empty() {
-            return;
-        }
-        self.request(Command::MasterSend { text });
-        self.master_input.update(cx, |input, cx| input.set_value("", window, cx));
-        cx.notify();
+        self.send_composer(chat_ui::ChatKind::Master, false, window, cx);
     }
 
     fn send_to_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.agent_input.read(cx).value().trim().to_string();
-        let Some(agent) = self.selected_agent() else { return };
-        if text.is_empty() || !agent.status.is_open() {
-            return;
-        }
-        let agent_id = agent.id.clone();
-        self.request(Command::AgentSend { agent_id, text });
-        self.agent_input.update(cx, |input, cx| input.set_value("", window, cx));
-        cx.notify();
+        self.send_composer(chat_ui::ChatKind::Agent, false, window, cx);
     }
 
     fn answer_question(&mut self, question_id: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -687,6 +687,7 @@ impl Render for AppView {
         self.sync_roles(window, cx);
         self.sync_registry(window, cx);
         self.sync_composers(window, cx);
+        self.ensure_chat_clock(cx);
         self.sync_code_inputs(window, cx);
         // Keys and menu items reach the window through the focused element; keep one focused.
         if window.focused(cx).is_none() || self.route != self.last_route {
@@ -764,6 +765,9 @@ mod tests {
             text: String::new(),
             tool: None,
             from: None,
+            block_id: None,
+            call_id: None,
+            attachments: vec![],
         }
     }
 

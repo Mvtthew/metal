@@ -1,0 +1,18 @@
+{
+  "event": "agent.queue",
+  "agentId": "a2",
+  "items": [
+    {
+      "id": "q3",
+      "text": "Also count the tests.",
+      "attachments": [],
+      "time": "2026-12-07T09:01:00.000+01:00"
+    },
+    {
+      "id": "q4",
+      "text": "See this screenshot.",
+      "attachments": [{ "path": "/Users/me/Desktop/shot1.png", "name": "shot1.png", "mediaType": "image/png" }],
+      "time": "2026-12-07T09:01:30.000+01:00"
+    }
+  ]
+}

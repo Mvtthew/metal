@@ -1,0 +1,6 @@
+{
+  "event": "agent.delta",
+  "agentId": "a2",
+  "blockId": "msg_01:0",
+  "text": "The auth module has "
+}

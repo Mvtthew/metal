@@ -1,0 +1,1 @@
+{ "id": 207, "method": "agent.restart", "params": { "agentId": "a2" } }

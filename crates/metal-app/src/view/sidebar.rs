@@ -315,6 +315,7 @@ impl AppView {
             .child(glyph_for(SharedString::from(format!("crew-g-{}", agent.id)), Status::from(agent.status), 14.))
             .child(div().min_w_0().truncate().text_color(if closed { t.fa } else if selected { t.tx } else { t.tx2 }).child(agent.name.clone()))
             .when(agent_waits(needs, &agent.id), |row| row.child(div().flex_none().size(px(6.)).rounded_full().bg(t.amb)))
+            .when(agent.role_stale && !closed, |row| row.child(super::background::role_changed_tag(SharedString::from(format!("crew-stale-{}", agent.id)), cx)))
             .child(div().flex_1())
             .children(started.map(|text| div().flex_none().text_size(px(10.5)).text_color(t.fa).child(text)))
             .children((live && self.usage.is_some()).then(|| div().flex_none().text_size(px(10.5)).text_color(t.fa).child(self.agent_tokens_text(&agent.id))))

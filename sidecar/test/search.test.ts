@@ -11,7 +11,7 @@ import { Store } from "../src/store";
 // Palette search over stored text: folding, matching, snippets, caps, the budget, cancellation, the caches, the store iterators and the request.
 
 const T = "2026-12-07T22:00:00.000+01:00";
-const event = (n: number, text: string, extra: Partial<AgentEvent> = {}): AgentEvent => ({ agentId: "a1.1", seq: n, time: T, kind: "assistant", text, tool: null, from: null, ...extra });
+const event = (n: number, text: string, extra: Partial<AgentEvent> = {}): AgentEvent => ({ agentId: "a1.1", seq: n, time: T, kind: "assistant", text, tool: null, from: null, blockId: null, callId: null, attachments: [], ...extra });
 const message = (seq: number, text: string, extra: Partial<Message> = {}): Message => ({ seq, time: T, fromId: "a1.1", from: "Leader #1", toId: "a1.2", to: "Developer #2", kind: "spawn", text, ...extra });
 const note = (path: string, extra: Partial<Note> = {}): Note => ({ scope: "shared", role: null, path, title: path, size: 10, updatedAt: T, writers: [], readers: [], ...extra });
 const artifact = (name: string, extra: Partial<Artifact> = {}): Artifact => ({ name, kind: "other", size: 10, createdAt: T, updatedAt: T, writers: [], readers: [], ...extra });

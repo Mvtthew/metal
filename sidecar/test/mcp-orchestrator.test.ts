@@ -169,8 +169,9 @@ test("messages sent to a held agent are kept for the start", async () => {
   await open();
   const child = await o.spawnChild(parent(), "worker", "task");
   o.sendToAgent(child.info.id, "also check the tests");
-  expect(child.events.map((e) => `${e.kind}:${e.text}`)).toEqual(["user:also check the tests"]);
-  expect((child as any).held).toEqual(["also check the tests"]);
+  // The user's message waits in the queue; its `user` line is recorded when it is delivered at the start.
+  expect(child.events).toEqual([]);
+  expect(child.queueItems().map((i) => i.text)).toEqual(["also check the tests"]);
   expect(child.info.status).toBe("held");
 });
 
@@ -239,7 +240,7 @@ test("Master is held too, keeps what the user sends meanwhile, and starts with t
   expect(started).toEqual([]);
   await signIn();
   expect(started).toEqual([{ agent: "Master", text: "first question", from: "you" }]);
-  expect(((o as any).master as any).held).toEqual(["second question"]);
+  expect(((o as any).master as any).queueItems().map((i: any) => i.text)).toEqual(["second question"]);
 });
 
 test("a hold is released by any check, and a failing check keeps it", async () => {

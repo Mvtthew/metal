@@ -122,12 +122,18 @@ pub struct PopoverConfirm {
     trigger: AnyElement,
     dialog: Option<Div>,
     on_dismiss: ClickFn,
+    width: f32,
 }
 
 impl PopoverConfirm {
     /// A trigger that carries a popover; `id` must be unique among siblings.
     pub fn new(id: impl Into<ElementId>, trigger: impl IntoElement, on_dismiss: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Self {
-        Self { id: id.into(), trigger: trigger.into_any_element(), dialog: None, on_dismiss: Rc::new(on_dismiss) }
+        Self { id: id.into(), trigger: trigger.into_any_element(), dialog: None, on_dismiss: Rc::new(on_dismiss), width: POPOVER_WIDTH }
+    }
+    /// A width other than [`POPOVER_WIDTH`], for a popover that holds a list instead of a confirmation.
+    pub fn width(mut self, width: f32) -> Self {
+        self.width = width;
+        self
     }
     /// The confirmation to show; `None` shows only the trigger.
     pub fn dialog(mut self, dialog: Option<Div>) -> Self {
@@ -146,6 +152,7 @@ impl RenderOnce for PopoverConfirm {
         let trigger = div().relative().child(self.trigger).child(canvas(move |bounds, _, _| measure.set(Some(bounds)), |_, _, _, _| {}).absolute().top_0().left_0().size_full());
         let Some(dialog) = self.dialog else { return trigger.into_any_element() };
         let dismiss = self.on_dismiss;
+        let width = self.width;
         register_escape(cx, dismiss.clone());
         let shadow = BoxShadow {
             color: hsla(0., 0., 0., if cx.theme().is_dark() { 0.55 } else { 0.18 }),
@@ -168,7 +175,7 @@ impl RenderOnce for PopoverConfirm {
                     outside(&ClickEvent::default(), window, cx);
                 }
             })
-            .child(dialog.w(px(POPOVER_WIDTH)));
+            .child(dialog.w(px(width)));
         let anchor = bounds.read(cx).get();
         match anchor {
             Some(target) => trigger.child(deferred(anchored().anchor(Anchor::TopRight).attach(target, Anchor::BottomRight).offset(point(px(0.), px(6.))).child(Appear::content((appear_id, "appear"), spec::MENU, super::motion::MENU_SLIDE, panel))).with_priority(1)).into_any_element(),

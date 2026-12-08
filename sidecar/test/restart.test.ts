@@ -163,12 +163,14 @@ test("a stored row of an earlier run keeps working: ids are mapped in one place,
     sessionId: id === "a3" ? null : `s-${id}`,
     tools: [],
     branch: null,
+    nowSince: null,
+    roleStale: false,
   });
   store.saveAgent(old("a1", null, "running"));
   store.saveAgent(old("a2", "a1", "done"));
   store.saveAgent(old("a3", "a1", "needs_approval"));
-  store.saveEvent({ agentId: "a3", seq: 1, time: "t", kind: "user", text: "first", tool: null, from: "you" });
-  store.saveEvent({ agentId: "a3", seq: 2, time: "t", kind: "assistant", text: "second", tool: null, from: null });
+  store.saveEvent({ agentId: "a3", seq: 1, time: "t", kind: "user", text: "first", tool: null, from: "you", blockId: null, callId: null, attachments: [] });
+  store.saveEvent({ agentId: "a3", seq: 2, time: "t", kind: "assistant", text: "second", tool: null, from: null, blockId: null, callId: null, attachments: [] });
   store.saveMessage({ seq: 0, time: "t", fromId: null, from: "You", toId: "a1", to: "Master", kind: "you", text: "hi" });
   store.saveMessage({ seq: 1, time: "t", fromId: "a1", from: "Master", toId: "a3", to: "Checker #3", kind: "spawn", text: "go" });
   store.saveWorktree({ branch: "metal/run-1/checker-3", path: join(project, ".metal", "worktrees", "none"), base: "main", agent: "Checker #3", runId: "run-1", agentId: "a3" });

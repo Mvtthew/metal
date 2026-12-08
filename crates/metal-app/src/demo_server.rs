@@ -9,6 +9,7 @@ use proto::{AgentInfo, AgentStatus, ApprovalDecision, ApprovalStatus, Command, E
 use serde_json::{Value, json};
 
 use crate::demo::{self, Demo};
+use crate::demo_chat::DemoChat;
 use crate::demo_git::DemoGit;
 use crate::demo_usage;
 
@@ -20,9 +21,11 @@ pub fn is_demo_notice(text: &str) -> bool {
     text == NOTHING_SENT
 }
 
-/// The handler `Sidecar::demo` runs for every request.
-pub fn handler(now: i64) -> crate::sidecar::DemoHandler {
+/// The handler `Sidecar::demo` runs for every request. `stream` is where the window reads lines from, so
+/// a reply can arrive over time.
+pub fn handler(now: i64, stream: async_channel::Sender<String>) -> crate::sidecar::DemoHandler {
     let mut server = DemoServer::new(demo::build(now), now);
+    server.chat = DemoChat::new(Some(stream));
     Box::new(move |id, command| server.handle(id, command))
 }
 
@@ -30,6 +33,8 @@ pub fn handler(now: i64) -> crate::sidecar::DemoHandler {
 pub struct DemoServer {
     demo: Demo,
     now: i64,
+    /// When the sample was built: what happens later is stamped with the time that has passed since.
+    started: std::time::Instant,
     next_seq: u32,
     /// How many times the clock has ticked (`Hello`, once per 30 seconds of the window).
     ticks: usize,
@@ -37,6 +42,8 @@ pub struct DemoServer {
     git: DemoGit,
     /// A New session ended the live run: nothing runs, so the figures stop growing.
     quiet: bool,
+    /// Messages to agents, their queues and streamed replies.
+    chat: DemoChat,
 }
 
 fn line(value: Value) -> String {
@@ -72,7 +79,7 @@ impl DemoServer {
     pub fn new(demo: Demo, now: i64) -> Self {
         let next_seq = demo.events.values().flatten().map(|e| e.seq).max().unwrap_or(0) + 1;
         let git = DemoGit::new(now, demo::local_offset_of(&demo));
-        Self { demo, now, next_seq, ticks: 0, git, quiet: false }
+        Self { demo, now, started: std::time::Instant::now(), next_seq, ticks: 0, git, quiet: false, chat: DemoChat::new(None) }
     }
 
     /// After a change to the project folder or a worktree: the summary and the folder's lines move,
@@ -94,7 +101,7 @@ impl DemoServer {
 
     /// The time of a change, now, as the sample writes times.
     fn time(&self) -> String {
-        demo::iso_at(self.now, demo::local_offset())
+        demo::iso_at(self.now + self.started.elapsed().as_secs() as i64, demo::local_offset())
     }
 
     fn agent_mut(&mut self, id: &str) -> Option<&mut AgentInfo> {
@@ -111,10 +118,18 @@ impl DemoServer {
 
     /// Adds a line to an agent's transcript and reports it.
     fn say(&mut self, agent_id: &str, kind: proto::EventKind, text: String, out: &mut Vec<String>) {
-        let entry = proto::AgentEvent { agent_id: agent_id.to_string(), seq: self.next_seq, time: self.time(), kind, text, tool: None, from: None };
+        let entry = proto::AgentEvent { agent_id: agent_id.to_string(), seq: self.next_seq, time: self.time(), kind, text, tool: None, from: None, block_id: None, call_id: None, attachments: vec![] };
         self.next_seq += 1;
         self.demo.events.entry(agent_id.to_string()).or_default().push(entry.clone());
         out.push(event(&Event::AgentEvent { entry }));
+    }
+
+    /// The answer to a queue request: the response, then the events it caused.
+    fn chat_answer(id: u64, result: Result<Vec<String>, String>) -> Vec<String> {
+        match result {
+            Ok(lines) => std::iter::once(ok(id, Value::Null)).chain(lines).collect(),
+            Err(error) => vec![failed(id, &error)],
+        }
     }
 
     /// The versions of a note, newest first.
@@ -263,6 +278,12 @@ impl DemoServer {
         if held {
             out.push(event(&Event::HoldsUpdated { holds: self.demo.snapshot.holds.clone() }));
         }
+        // What the stopped agents left in the background ends with them.
+        let tasks_before = self.demo.snapshot.background_tasks.len();
+        self.demo.snapshot.background_tasks.retain(|t| !mine(&t.agent_id));
+        if self.demo.snapshot.background_tasks.len() != tasks_before {
+            out.push(event(&Event::BackgroundChanged { tasks: self.demo.snapshot.background_tasks.clone() }));
+        }
         let mut stopped_runs = Vec::new();
         for run in self.demo.snapshot.workflow_runs.iter_mut().filter(|r| matches!(r.status, proto::RunStatus::Running | proto::RunStatus::Interrupted)) {
             if !run.parent_agent_id.as_deref().is_some_and(mine) {
@@ -334,18 +355,33 @@ impl DemoServer {
                 let reset = self.new_session(&mut out);
                 out.push(ok(id, serde_json::to_value(reset).expect("a reset serializes")));
             }
-            Command::MasterSend { text } => {
+            Command::MasterSend { text, attachments, now } => {
                 // Only an open Master takes a message; after a New session the next real one would start a new Master.
-                if let Some(master) = self.master_id().filter(|m| self.demo.snapshot.agents.iter().any(|a| &a.id == m && a.status.is_open())) {
-                    self.say(&master, proto::EventKind::User, text, &mut out);
+                match self.master_id().filter(|m| self.demo.snapshot.agents.iter().any(|a| &a.id == m && a.status.is_open())) {
+                    Some(master) => {
+                        out.push(ok(id, json!({})));
+                        let time = self.time();
+                        out.extend(self.chat.send(&mut self.demo, &mut self.next_seq, &time, &master, text, attachments, now));
+                    }
+                    None => {
+                        out.push(ok(id, json!({})));
+                        out.push(event(&Event::Log { level: proto::LogLevel::Warn, message: NOTHING_SENT.into() }));
+                    }
                 }
-                out.push(ok(id, json!({})));
-                out.push(event(&Event::Log { level: proto::LogLevel::Warn, message: NOTHING_SENT.into() }));
             }
-            Command::AgentSend { agent_id, text } => {
-                self.say(&agent_id, proto::EventKind::User, text, &mut out);
+            Command::AgentSend { agent_id, text, attachments, now } => {
                 out.push(ok(id, json!({})));
+                let time = self.time();
+                out.extend(self.chat.send(&mut self.demo, &mut self.next_seq, &time, &agent_id, text, attachments, now));
             }
+            Command::QueueEdit { agent_id, id: queued, text } => out.extend(Self::chat_answer(id, self.chat.queue_edit(&mut self.demo, &agent_id, &queued, text))),
+            Command::QueueRemove { agent_id, id: queued } => out.extend(Self::chat_answer(id, self.chat.queue_remove(&mut self.demo, &agent_id, &queued))),
+            Command::QueueSendNow { agent_id, id: queued } => {
+                let time = self.time();
+                let sent = self.chat.queue_send_now(&mut self.demo, &mut self.next_seq, &time, &agent_id, &queued);
+                out.extend(Self::chat_answer(id, sent));
+            }
+            Command::AgentToolDetail { agent_id, call_id } => out.push(answer(id, DemoChat::tool_detail(&self.demo, &agent_id, &call_id))),
             Command::AgentPause { agent_id } => {
                 self.set_status(&agent_id, AgentStatus::Paused, &mut out);
                 out.push(ok(id, Value::Null));
@@ -362,6 +398,39 @@ impl DemoServer {
                 self.set_status(&agent_id, AgentStatus::Stopped, &mut out);
                 out.push(ok(id, Value::Null));
             }
+            Command::BackgroundStop { agent_id, task_id, notify } => {
+                let tasks = &mut self.demo.snapshot.background_tasks;
+                match tasks.iter().position(|t| t.agent_id == agent_id && t.task_id == task_id) {
+                    Some(at) => {
+                        let task = tasks.remove(at);
+                        let left = tasks.clone();
+                        out.push(ok(id, Value::Null));
+                        // The real task takes a moment to end: the row says "stopping\u{2026}" until then.
+                        self.chat.after(1200, vec![event(&Event::BackgroundChanged { tasks: left })], &mut out);
+                        if notify {
+                            let note = format!("You stopped my background task \u{2018}{}\u{2019}.", task.description);
+                            self.say(&agent_id, proto::EventKind::System, note, &mut out);
+                        }
+                    }
+                    None => out.push(failed(id, "That background task has already ended.")),
+                }
+            }
+            Command::AgentRestart { agent_id } => match self.demo.snapshot.agents.iter().find(|a| a.id == agent_id) {
+                Some(agent) if agent.status.is_open() => {
+                    if let Some(agent) = self.agent_mut(&agent_id) {
+                        agent.role_stale = false;
+                        out.push(event(&Event::AgentUpdated { agent: agent.clone() }));
+                    }
+                    // The session ends and starts again: what it started in the background ends with it.
+                    let before = self.demo.snapshot.background_tasks.len();
+                    self.demo.snapshot.background_tasks.retain(|t| t.agent_id != agent_id);
+                    out.push(ok(id, Value::Null));
+                    if self.demo.snapshot.background_tasks.len() != before {
+                        out.push(event(&Event::BackgroundChanged { tasks: self.demo.snapshot.background_tasks.clone() }));
+                    }
+                }
+                _ => out.push(failed(id, "Only an open agent can be restarted.")),
+            },
             Command::ApprovalResolve { approval_id, decision } => {
                 let status = if decision == ApprovalDecision::Deny { ApprovalStatus::Denied } else { ApprovalStatus::Allowed };
                 let found = self.demo.snapshot.approvals.iter_mut().find(|a| a.id == approval_id).map(|a| {
@@ -672,7 +741,7 @@ mod tests {
         assert!(after.workflow_runs.iter().all(|r| !matches!(r.status, RunStatus::Running)));
         // A message to Master is no longer added to the old one, and the figures stay at zero.
         let events_before = server.demo.events.values().map(Vec::len).sum::<usize>();
-        server.handle(51, Command::MasterSend { text: "hello".into() });
+        server.handle(51, Command::MasterSend { text: "hello".into(), attachments: vec![], now: false });
         assert_eq!(server.demo.events.values().map(Vec::len).sum::<usize>(), events_before);
         assert!(server.tick(server.now).is_empty());
         // Asking again changes nothing.
@@ -726,6 +795,42 @@ mod tests {
             assert!(lines[0].contains(NOTHING_SENT) && lines[0].contains("\"ok\":false"));
         }
         assert!(git_answer(&server.handle(31, Command::GitRefresh {})).ok);
+    }
+
+    #[test]
+    fn the_sample_has_two_background_tasks_on_two_agents_and_one_stale_role() {
+        let server = server();
+        let tasks = &server.demo.snapshot.background_tasks;
+        assert_eq!(tasks.len(), 2);
+        assert_ne!(tasks[0].agent_id, tasks[1].agent_id);
+        assert_eq!(server.demo.snapshot.agents.iter().filter(|a| a.role_stale).count(), 1);
+    }
+
+    #[test]
+    fn stopping_a_background_task_removes_it_and_says_so() {
+        let mut server = server();
+        let task = server.demo.snapshot.background_tasks[0].clone();
+        let lines = server.handle(60, Command::BackgroundStop { agent_id: task.agent_id.clone(), task_id: task.task_id.clone(), notify: false });
+        assert!(lines[0].contains("\"ok\":true"));
+        assert!(lines.iter().any(|l| l.contains("background.changed")));
+        assert_eq!(server.demo.snapshot.background_tasks.len(), 1);
+        // A task that is gone cannot be stopped again.
+        let again = server.handle(61, Command::BackgroundStop { agent_id: task.agent_id, task_id: task.task_id, notify: true });
+        assert!(again[0].contains("\"ok\":false"));
+    }
+
+    #[test]
+    fn a_restart_clears_the_stale_role_and_ends_the_background_tasks_of_that_agent() {
+        let mut server = server();
+        let stale = server.demo.snapshot.agents.iter().find(|a| a.role_stale).map(|a| a.id.clone()).unwrap();
+        let lines = server.handle(62, Command::AgentRestart { agent_id: stale.clone() });
+        assert!(lines.iter().any(|l| l.contains("agent.updated") && l.contains("\"roleStale\":false")));
+        assert!(lines.iter().any(|l| l.contains("background.changed")));
+        assert!(server.demo.snapshot.agents.iter().all(|a| !a.role_stale));
+        assert!(server.demo.snapshot.background_tasks.iter().all(|t| t.agent_id != stale));
+        // An agent that is over cannot restart.
+        let done = server.demo.snapshot.agents.iter().find(|a| !a.status.is_open()).map(|a| a.id.clone()).unwrap();
+        assert!(server.handle(63, Command::AgentRestart { agent_id: done })[0].contains("\"ok\":false"));
     }
 
     #[test]

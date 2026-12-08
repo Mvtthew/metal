@@ -1,0 +1,15 @@
+{
+  "event": "agent.event",
+  "entry": {
+    "agentId": "a2",
+    "seq": 2,
+    "time": "2026-12-07T09:00:00.500+01:00",
+    "kind": "assistant",
+    "text": "The auth module has three files.",
+    "tool": null,
+    "from": null,
+    "blockId": "msg_01:0",
+    "callId": null,
+    "attachments": []
+  }
+}

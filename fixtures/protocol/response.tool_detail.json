@@ -1,0 +1,11 @@
+{
+  "id": 202,
+  "ok": true,
+  "result": {
+    "tool": "Grep",
+    "input": "{\n  \"pattern\": \"fn login\",\n  \"path\": \"src\"\n}",
+    "result": "src/auth.rs:12: fn login(user: &str) -> Session {",
+    "isError": false,
+    "truncated": false
+  }
+}

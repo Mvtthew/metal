@@ -1,0 +1,1 @@
+{ "id": 206, "method": "background.stop", "params": { "agentId": "a2", "taskId": "bg_7", "notify": true } }

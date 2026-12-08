@@ -21,11 +21,11 @@ async function dispatch(req: Request): Promise<unknown> {
     case "snapshot":
       return orchestrator.snapshot();
     case "master.send":
-      return orchestrator.sendToMaster(req.params.text);
+      return orchestrator.sendToMaster(req.params.text, req.params.attachments, req.params.now);
     case "session.new":
       return orchestrator.newSession();
     case "agent.send":
-      return orchestrator.sendToAgent(req.params.agentId, req.params.text);
+      return orchestrator.sendToAgent(req.params.agentId, req.params.text, req.params.attachments, req.params.now);
     case "agent.events":
       return orchestrator.eventsOf(req.params.agentId);
     case "agent.interrupt":
@@ -164,6 +164,18 @@ async function dispatch(req: Request): Promise<unknown> {
       return orchestrator.git().refresh();
     case "search.query":
       return orchestrator.searchRequest(req.params);
+    case "agent.toolDetail":
+      return orchestrator.toolDetailRequest(req.params.agentId, req.params.callId);
+    case "queue.edit":
+      return orchestrator.queueEditRequest(req.params.agentId, req.params.id, req.params.text);
+    case "queue.remove":
+      return orchestrator.queueRemoveRequest(req.params.agentId, req.params.id);
+    case "queue.sendNow":
+      return orchestrator.queueSendNowRequest(req.params.agentId, req.params.id);
+    case "background.stop":
+      return orchestrator.backgroundStopRequest(req.params.agentId, req.params.taskId, req.params.notify);
+    case "agent.restart":
+      return orchestrator.agentRestartRequest(req.params.agentId);
   }
 }
 

@@ -17,6 +17,7 @@ Last updated: 2026-12-08 (thirteenth session). M2 to M6 are done. The whole UI w
 | M4 memory | Done on 2026-12-07. Notes with History, role memory, task board, worktree isolation and artifacts (see "M4 progress"); small gaps listed there |
 | M5 workflows | Done on 2026-12-07. First slice: files, engine, gates, tools, Workflows screen. Second slice: `for_each`, workflows written by agents, editing of steps that have not started, pause and resume, sub-workflows (see "M5 progress"; small gaps listed there) |
 | M6 editors and resume | Built on 2026-12-07, all six parts: restart and resume of agents and of workflow runs, role catalogue and editor, workflow editor, Mac notifications, multiple project windows (see "M6 progress"). A real notification and the welcome window were seen from the bundle on 2026-12-08 |
+| 1.1.0, chat improvements | Done on 2026-12-08. See "Decided on 2026-12-08 (1.1.0, chat)" |
 | Redesign and 1.0.0 | Done on 2026-12-08. Design "Desk" built in three rounds (design system and shell; every screen; new backend functions), verified on demo data and in one real session. See "Next session: start here" |
 
 The repository holds:
@@ -30,7 +31,7 @@ The repository holds:
 
 ## Next session: start here
 
-Thirteenth session, 2026-12-08: the redesign and version 1.0.0. Commits `f3e5f54` (design system, shell, screens, demo mode) and `d9dfb46` (usage, lines, git, palette, motion, New session, 1.0.0), both pushed. `/Applications/Metal.app` is the 1.0.0 release build. Typing "continue" means: ask the user what comes next, offering (a) the "Not seen live" list, (b) the "Not built" list, (c) the older gaps below.
+Fourteenth session, 2026-12-08: version 1.1.0, the chat improvements asked for after the first real run (run 7 in `~/Praca/MonoAlpha`). `/Applications/Metal.app` is the 1.1.0 release build. Typing "continue" means: ask the user what comes next, offering (a) the "Not seen live" list, (b) the "Not built" list, (c) the older gaps below. What 1.1.0 added is in "Decided on 2026-12-08 (1.1.0, chat)".
 
 1. **What the app is now.**
    - Layout: sidebar (project, search, Master, Needs you, work areas, crew with Live and Past, footer), Master in the centre with the Needs-you tray and a multi-line composer, run panel on the right (Run, Agent, Graph, Timeline), a run strip on the other screens. Dark first; light follows the system. Below 1180 pt the sidebar is a 56 pt strip and the run panel a sheet.
@@ -60,7 +61,7 @@ Thirteenth session, 2026-12-08: the redesign and version 1.0.0. Commits `f3e5f54
 
 How to drive the window without a person: System Events `click at` does nothing in this app. Clicks through accessibility elements work, and so does a small CoreGraphics mouse helper (rebuild it in the scratchpad if needed). `screencapture -l <window id>` captures the window. A synthetic click needs a press of about 250 ms and a mouse move first. Window screenshots are 2x, so halve their coordinates. Keystrokes go through System Events once the app is frontmost. GPUI traps met in the redesign: `line_clamp` does not work; an anchored popover needs a second frame for its anchor; a global key binding takes a key before a focused text box sees it (⌘↵ did, twice); there is no scale or rotate on elements; in test modules use explicit imports and `use core::prelude::v1::test;`.
 
-Checks: `cargo build -p metal-app`, `cargo test -p metal-app -p metal-protocol`, and in `sidecar/`: `bunx tsc --noEmit -p .` and `bun test test/`. All four were clean at 1.0.0 (zero warnings, 542 + 58 Rust tests, 644 sidecar tests). Bundle: `scripts/bundle.sh --release` writes `target/Metal.app`; the version comes from `[workspace.package]` in `Cargo.toml`.
+Checks: `cargo build -p metal-app`, `cargo test -p metal-app -p metal-protocol`, and in `sidecar/`: `bunx tsc --noEmit -p .` and `bun test test/`. All four were clean at 1.1.0 (zero warnings, 583 + 62 Rust tests, 709 sidecar tests). Bundle: `scripts/bundle.sh --release` writes `target/Metal.app`; the version comes from `[workspace.package]` in `Cargo.toml`.
 
 ## Decided on 2026-12-07
 
@@ -86,6 +87,23 @@ Checks: `cargo build -p metal-app`, `cargo test -p metal-app -p metal-protocol`,
   - **"Always for this role" allows the whole tool** (the user's choice: "tool use", not the exact command): the rule `Tool(**)`, for Bash every command. It lasts as long as the sidecar runs. Before, it stored the exact command and nothing at all for a compound one.
   - Agents run with `CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR=1`, so the shell returns to the agent's folder after every command and the check reads relative paths from the right place. The agent prompt lists the commands that run without waiting and tells it to use Read, Grep and Glob first (`shellGuidance` in `agent.ts`).
   - Shipped as 1.0.1. Not seen live yet. Replay of run 7's Planner transcript: 73 of 81 shell calls pre-approved.
+
+## Decided on 2026-12-08 (1.1.0, chat)
+
+The user's eight requests after run 7, plus "compact more by default". Their choices: Enter while the agent is busy queues; the typewriter uses real streaming; attachments are images only.
+
+- **Streaming and typewriter.** The sidecar sets `includePartialMessages` and sends `agent.delta {agentId, blockId, text}` (about 30 a second, never stored). `blockId` is the API message id plus the block index; the finished `agent.event` carries the same id and replaces the stream. The app reveals text at an even pace (`motion::typewriter_step`), closes open markdown marks while typing, and shows history and Reduce motion at once.
+- **Working row.** Last row of a chat while the agent works: breathing ring, `AgentInfo.now`, time since `nowSince`.
+- **Compact rows** (`view/chat.rs` `build_rows`, pure and tested; `view/chat_ui.rs` state). Only an agent's own messages are full. A tool call and its result are one two-line row paired by `callId`; three or more in a row fold; system, result and other agents' messages are one line; the user's messages cut at 8 lines. A click expands; a tool row fetches `agent.toolDetail` (full input and result from the `tool_calls` table, 256 KiB cap each).
+- **Queue.** A user message to an agent that cannot take it now waits in a queue held in the sidecar (`queued_messages` table, `agent.queue` event, in the snapshot), editable and removable from a tray above the composer. It is delivered when the turn ends; the `user` event is recorded at delivery, so a bubble means delivered. `now: true` (⌥↵, "Interrupt and send") and `queue.sendNow` interrupt the turn first. Reason for holding it in the sidecar: the spike showed no SDK `priority` value interrupts a running tool, and a pushed message is folded into the running turn.
+- **Images.** PNG, JPEG, GIF, WebP, at most 10 per message and 5 MB each, by paperclip, drop or paste (TIFF and BMP from the clipboard are converted with `sips`). The sidecar checks magic bytes, copies into `.metal/attachments/<run>/` (own `.gitignore`), and sends base64 image blocks.
+- **Background tasks.** From the SDK's `background_tasks_changed` and `task_started` with `is_backgrounded` (a slow foreground command also reports `task_started`, with the flag false). Header button with a count on every screen; popover with "Stop and tell <agent>" and "Kill without telling" (`background.stop`, `q.stopTask`). The second is not fully silent: the agent is not woken, but sees the task as killed at its next turn. Closing a session (stop, restart, quit) kills its background tasks.
+- **Scrolling.** The chat follows new content only within 120 pt of the end, with an animated scroll; otherwise a "New message" pill counts replies, errors and other agents' messages.
+- **Restart with current role settings** (`agent.restart`): closes the one session and resumes it by session id through the app-restart path, with the role, model, tools and effort re-read and the system prompt preset given `snapshot: false` (without it a resumed session keeps its recorded prompt). `AgentInfo.roleStale` drives a "role changed" tag; the Roles screen offers "Restart them" after a save. An agent blocked in `wait_agent` loses that call and is told to wait again. Under a model override a model-only role change does not show as stale.
+- **Seen live** (Haiku, scratch project, about 28 turns): all of the above in the Master chat; compact rows and the working row for one Explorer in the Agent tab.
+- **Not seen:** streaming text in the Agent tab; a dropped file; an image file copied in Finder and pasted; the Roles screen notice after a save; the look of an error-result row.
+- **Known defects:** a restart leaves an empty "Turn N · 0 tokens" row; "Kill without telling" adds a "background task stopped by you" system row to the chat (not sent to the agent); Master shows "Interrupted · Metal quit" after a relaunch even if it was idle at quit; single newlines in an agent's reply collapse because replies are rendered as markdown; the built-in Master role has no Bash, so its shell use and background tasks need a role override.
+- Spikes: `sidecar/spikes/e1-partial.ts` to `e5-priority.ts`.
 
 ## M2 progress
 

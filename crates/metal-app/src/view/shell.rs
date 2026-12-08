@@ -1089,6 +1089,8 @@ mod tests {
             workflow_item: None,
             run: None,
             created_at: None,
+            now_since: None,
+            role_stale: false,
         }
     }
 

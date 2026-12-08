@@ -1,0 +1,15 @@
+{
+  "event": "agent.event",
+  "entry": {
+    "agentId": "a2",
+    "seq": 3,
+    "time": "2026-12-07T09:00:01.000+01:00",
+    "kind": "tool",
+    "text": "Grep: fn login in src",
+    "tool": "Grep",
+    "from": null,
+    "blockId": null,
+    "callId": "toolu_01A",
+    "attachments": []
+  }
+}

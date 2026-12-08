@@ -863,6 +863,28 @@
       "operation": null,
       "fetchedAt": "2026-12-07T21:40:12.000+01:00",
       "ghInstalled": true
-    }
+    },
+    "queues": [
+      {
+        "agentId": "a2",
+        "items": [
+          {
+            "id": "q3",
+            "text": "Also count the tests.",
+            "attachments": [],
+            "time": "2026-12-07T09:01:00.000+01:00"
+          }
+        ]
+      }
+    ],
+    "backgroundTasks": [
+      {
+        "agentId": "a2",
+        "taskId": "bg_7",
+        "description": "npm run dev",
+        "taskType": "local_bash",
+        "startedAt": "2026-12-07T09:00:30.000+01:00"
+      }
+    ]
   }
 }

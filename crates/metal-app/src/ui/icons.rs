@@ -1,4 +1,4 @@
-//! The 89 Lucide icons of the design (system.md section 6) and the asset source that serves them.
+//! The Lucide icons of the design (system.md section 6; 89 at first, more since) and the asset source that serves them.
 //!
 //! The SVG files live in `assets/icons/` at the repository root and are compiled into the binary
 //! with `include_str!`, so they load the same from `cargo run` and from the .app bundle. Draw one
@@ -106,6 +106,9 @@ const ICONS: &[(&str, &str)] = &[
     ("ban", include_str!("../../../../assets/icons/ban.svg")),
     ("contrast", include_str!("../../../../assets/icons/contrast.svg")),
     ("circle-help", include_str!("../../../../assets/icons/circle-help.svg")),
+    ("paperclip", include_str!("../../../../assets/icons/paperclip.svg")),
+    ("arrow-down", include_str!("../../../../assets/icons/arrow-down.svg")),
+    ("check-check", include_str!("../../../../assets/icons/check-check.svg")),
 ];
 
 /// The Lucide names of all bundled icons, in the order of the design's icon sheet.
@@ -159,10 +162,10 @@ mod tests {
 
     /// The names the design's icon sheet lists (system.md section 6).
     #[test]
-    fn there_are_89_distinct_icons_each_with_a_file() {
+    fn there_are_distinct_icons_each_with_a_file() {
         let names: Vec<_> = icon_names().collect();
-        assert_eq!(names.len(), 89);
-        assert_eq!(names.iter().collect::<HashSet<_>>().len(), 89);
+        assert!(names.len() >= 89);
+        assert_eq!(names.iter().collect::<HashSet<_>>().len(), names.len());
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/icons");
         for name in &names {
             let file = dir.join(format!("{name}.svg"));
@@ -170,7 +173,7 @@ mod tests {
             assert!(icon_svg(name).unwrap().contains("<svg"), "{name} is not an SVG");
         }
         let on_disk = std::fs::read_dir(&dir).unwrap().filter(|e| e.as_ref().unwrap().path().extension().is_some_and(|x| x == "svg")).count();
-        assert_eq!(on_disk, 89, "assets/icons holds a file that is not in the table");
+        assert_eq!(on_disk, names.len(), "assets/icons holds a file that is not in the table");
     }
 
     #[test]

@@ -54,6 +54,61 @@ impl AgentStatus {
     }
 }
 
+/// An image attached to a message: a file on disk.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Attachment {
+    pub path: String,
+    pub name: String,
+    pub media_type: String,
+}
+
+/// A message waiting for an agent that was busy when it was sent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueuedMessage {
+    pub id: String,
+    pub text: String,
+    pub attachments: Vec<Attachment>,
+    /// Local ISO time the message was queued.
+    pub time: String,
+}
+
+/// One agent's waiting messages, oldest first (`Snapshot.queues`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentQueue {
+    pub agent_id: String,
+    pub items: Vec<QueuedMessage>,
+}
+
+/// A task an agent started in the background that is still running.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundTask {
+    pub agent_id: String,
+    pub task_id: String,
+    pub description: String,
+    /// For example `local_bash` or `local_agent`; `None` when the SDK gave none.
+    pub task_type: Option<String>,
+    /// Local ISO time the task started.
+    pub started_at: String,
+}
+
+/// The answer to `agent.toolDetail`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolDetail {
+    pub tool: String,
+    /// The call's input, pretty-printed JSON.
+    pub input: String,
+    /// The call's output; `None` while the call is still running.
+    pub result: Option<String>,
+    pub is_error: bool,
+    /// The result was cut because it was too long.
+    pub truncated: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentInfo {
@@ -89,6 +144,12 @@ pub struct AgentInfo {
     /// Local ISO time of creation; null for rows stored before it was recorded.
     #[serde(default)]
     pub created_at: Option<String>,
+    /// Local ISO time `now` last changed; absent from older sidecars.
+    #[serde(default)]
+    pub now_since: Option<String>,
+    /// The role file changed since this agent's session was opened; `agent.restart` picks the change up.
+    #[serde(default)]
+    pub role_stale: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,6 +175,15 @@ pub struct AgentEvent {
     pub text: String,
     pub tool: Option<String>,
     pub from: Option<String>,
+    /// Set on `assistant` lines: the block the text belongs to; `agent.delta` chunks with this id build it up and this line replaces them.
+    #[serde(default)]
+    pub block_id: Option<String>,
+    /// Set on `tool`, `tool_result` and tool `error` lines: the SDK's tool_use id, which `agent.toolDetail` takes.
+    #[serde(default)]
+    pub call_id: Option<String>,
+    /// Set on `user` lines that carried images.
+    #[serde(default)]
+    pub attachments: Vec<Attachment>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1210,6 +1280,12 @@ pub struct Snapshot {
     /// The project folder's git summary (round 3). Absent from an older sidecar.
     #[serde(default)]
     pub git: Option<GitSummary>,
+    /// Messages waiting for their agent; agents with none are left out. Absent from an older sidecar.
+    #[serde(default)]
+    pub queues: Vec<AgentQueue>,
+    /// Background tasks still running in the current run. Absent from an older sidecar.
+    #[serde(default)]
+    pub background_tasks: Vec<BackgroundTask>,
 }
 
 // ---- round 3, batch 1: usage and cost, lines changed, the git summary ----------------------------
@@ -2002,10 +2078,44 @@ pub enum Command {
     ProjectOpen { path: String },
     #[serde(rename = "snapshot")]
     Snapshot {},
+    /// Sends a message to Master. `attachments` are absolute paths of image files. `now` interrupts the running turn and delivers
+    /// at once; otherwise a message sent during a turn is queued (`agent.queue`). The answer is null.
     #[serde(rename = "master.send")]
-    MasterSend { text: String },
+    MasterSend {
+        text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        now: bool,
+    },
+    /// Sends a message to an agent; `attachments` and `now` as for `master.send`. The answer is null.
     #[serde(rename = "agent.send", rename_all = "camelCase")]
-    AgentSend { agent_id: String, text: String },
+    AgentSend {
+        agent_id: String,
+        text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        now: bool,
+    },
+    /// The full input and output of one tool call, found by `AgentEvent.call_id`. The answer is a [`ToolDetail`].
+    #[serde(rename = "agent.toolDetail", rename_all = "camelCase")]
+    AgentToolDetail { agent_id: String, call_id: String },
+    /// Changes the text of a queued message. The answer is `{}`; an error when the item is no longer queued.
+    #[serde(rename = "queue.edit", rename_all = "camelCase")]
+    QueueEdit { agent_id: String, id: String, text: String },
+    /// Removes a queued message. The answer is `{}`; an error when the item is no longer queued.
+    #[serde(rename = "queue.remove", rename_all = "camelCase")]
+    QueueRemove { agent_id: String, id: String },
+    /// Interrupts the running turn and delivers this queued message at once. The answer is `{}`; an error when the item is no longer queued.
+    #[serde(rename = "queue.sendNow", rename_all = "camelCase")]
+    QueueSendNow { agent_id: String, id: String },
+    /// Stops a background task; `notify` also tells the agent the user stopped it. The answer is `{}`.
+    #[serde(rename = "background.stop", rename_all = "camelCase")]
+    BackgroundStop { agent_id: String, task_id: String, notify: bool },
+    /// Closes the agent's session and resumes the same conversation with the role's current settings. The answer is `{}`.
+    #[serde(rename = "agent.restart", rename_all = "camelCase")]
+    AgentRestart { agent_id: String },
     #[serde(rename = "agent.events", rename_all = "camelCase")]
     AgentEvents { agent_id: String },
     #[serde(rename = "agent.interrupt", rename_all = "camelCase")]
@@ -2290,6 +2400,16 @@ pub enum Event {
     AgentUpdated { agent: AgentInfo },
     #[serde(rename = "agent.event")]
     AgentEvent { entry: AgentEvent },
+    /// A chunk of streamed assistant text to append to block `block_id`. Never stored; the finished
+    /// `agent.event` with the same `block_id` replaces the accumulated text.
+    #[serde(rename = "agent.delta", rename_all = "camelCase")]
+    AgentDelta { agent_id: String, block_id: String, text: String },
+    /// One agent's waiting messages, replacing its list (empty: nothing waiting).
+    #[serde(rename = "agent.queue", rename_all = "camelCase")]
+    AgentQueue { agent_id: String, items: Vec<QueuedMessage> },
+    /// The whole list of running background tasks for the run.
+    #[serde(rename = "background.changed")]
+    BackgroundChanged { tasks: Vec<BackgroundTask> },
     #[serde(rename = "approval.requested")]
     ApprovalRequested { approval: Approval },
     #[serde(rename = "approval.resolved")]
@@ -3815,6 +3935,85 @@ mod tests {
         assert_eq!((note.count, note.scope, note.path.as_deref(), note.agent_id.as_deref()), (6, Some(NoteScope::Shared), Some("notes/redis-local-setup.md"), None));
         assert_eq!(result.hits[3].count, 14);
         assert_eq!(result.hits[3].path.as_deref(), Some("dev-2-store.diff"));
+    }
+
+    #[test]
+    fn agent_event_fields_default_for_old_events_and_round_trip_when_set() {
+        // An old event without the new keys parses with defaults.
+        let Ok(Incoming::Event(Event::AgentEvent { entry })) = parse_line(&by_name("event.agent_event_tool.json")) else { panic!("not agent.event") };
+        assert_eq!((entry.block_id, entry.call_id, entry.attachments), (None, None, vec![]));
+        for name in [
+            "event.agent_event_assistant.block.json",
+            "event.agent_event_tool.call.json",
+            "event.agent_event_tool_result.call.json",
+            "event.agent_event_user.attachments.json",
+            "event.agent_delta.json",
+            "event.agent_queue.json",
+            "event.agent_queue.empty.json",
+            "event.background_changed.json",
+            "event.background_changed.empty.json",
+            "event.agent_updated.stale.json",
+        ] {
+            let value: serde_json::Value = serde_json::from_str(&by_name(name)).unwrap();
+            let event: Event = serde_json::from_value(value.clone()).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(serde_json::to_value(&event).unwrap(), value, "{name}");
+        }
+        let Ok(Incoming::Event(Event::AgentEvent { entry })) = parse_line(&by_name("event.agent_event_user.attachments.json")) else { panic!("not agent.event") };
+        assert_eq!(entry.attachments, vec![Attachment { path: "/Users/me/Desktop/shot1.png".into(), name: "shot1.png".into(), media_type: "image/png".into() }]);
+        let Ok(Incoming::Event(Event::AgentEvent { entry })) = parse_line(&by_name("event.agent_event_tool.call.json")) else { panic!("not agent.event") };
+        assert_eq!(entry.call_id.as_deref(), Some("toolu_01A"));
+        let Ok(Incoming::Event(Event::AgentDelta { agent_id, block_id, text })) = parse_line(&by_name("event.agent_delta.json")) else { panic!("not agent.delta") };
+        assert_eq!((agent_id.as_str(), block_id.as_str(), text.as_str()), ("a2", "msg_01:0", "The auth module has "));
+        let Ok(Incoming::Event(Event::AgentQueue { items, .. })) = parse_line(&by_name("event.agent_queue.json")) else { panic!("not agent.queue") };
+        assert_eq!((items.len(), items[1].attachments.len()), (2, 1));
+        let Ok(Incoming::Event(Event::BackgroundChanged { tasks })) = parse_line(&by_name("event.background_changed.json")) else { panic!("not background.changed") };
+        assert_eq!((tasks[0].task_type.as_deref(), tasks[1].task_type.as_deref()), (Some("local_bash"), None));
+        let Ok(Incoming::Event(Event::AgentUpdated { agent })) = parse_line(&by_name("event.agent_updated.stale.json")) else { panic!("not agent.updated") };
+        assert_eq!((agent.now_since.as_deref(), agent.role_stale), (Some("2026-12-07T09:00:01.000+01:00"), true));
+        let Ok(Incoming::Event(Event::AgentUpdated { agent })) = parse_line(&by_name("event.agent_updated.json")) else { panic!("not agent.updated") };
+        assert_eq!((agent.now_since, agent.role_stale), (None, false));
+    }
+
+    #[test]
+    fn snapshot_carries_queues_and_background_tasks() {
+        let snapshot: Snapshot = serde_json::from_value(result_of("response.snapshot.json")).unwrap();
+        assert_eq!(snapshot.queues.len(), 1);
+        assert_eq!((snapshot.queues[0].agent_id.as_str(), snapshot.queues[0].items[0].id.as_str()), ("a2", "q3"));
+        assert_eq!(snapshot.background_tasks[0].task_id, "bg_7");
+        // A snapshot from an older sidecar has neither key.
+        let mut value = result_of("response.snapshot.json");
+        value.as_object_mut().unwrap().remove("queues");
+        value.as_object_mut().unwrap().remove("backgroundTasks");
+        let old: Snapshot = serde_json::from_value(value).unwrap();
+        assert!(old.queues.is_empty() && old.background_tasks.is_empty());
+    }
+
+    #[test]
+    fn send_requests_default_attachments_and_now() {
+        assert_eq!(command_of("request.master_send.json"), Command::MasterSend { text: "Summarise this codebase.".into(), attachments: vec![], now: false });
+        assert_eq!(
+            command_of("request.master_send.attachments.json"),
+            Command::MasterSend { text: "What is wrong with this layout?".into(), attachments: vec!["/Users/me/Desktop/layout.png".into()], now: true }
+        );
+        assert_eq!(command_of("request.agent_send.json"), Command::AgentSend { agent_id: "a2".into(), text: "Also count the tests.".into(), attachments: vec![], now: false });
+        let Command::AgentSend { attachments, now, .. } = command_of("request.agent_send.now.json") else { panic!("not agent.send") };
+        assert_eq!((attachments.len(), now), (2, true));
+    }
+
+    #[test]
+    fn queue_background_and_tool_detail_requests_decode() {
+        assert_eq!(command_of("request.agent_tool_detail.json"), Command::AgentToolDetail { agent_id: "a2".into(), call_id: "toolu_01A".into() });
+        assert_eq!(command_of("request.queue_edit.json"), Command::QueueEdit { agent_id: "a2".into(), id: "q3".into(), text: "Also count the tests, please.".into() });
+        assert_eq!(command_of("request.queue_remove.json"), Command::QueueRemove { agent_id: "a2".into(), id: "q3".into() });
+        assert_eq!(command_of("request.queue_send_now.json"), Command::QueueSendNow { agent_id: "a2".into(), id: "q3".into() });
+        assert_eq!(command_of("request.background_stop.json"), Command::BackgroundStop { agent_id: "a2".into(), task_id: "bg_7".into(), notify: true });
+        assert_eq!(command_of("request.agent_restart.json"), Command::AgentRestart { agent_id: "a2".into() });
+        let done: ToolDetail = assert_round_trips(result_of("response.tool_detail.json"), "tool detail");
+        assert_eq!((done.tool.as_str(), done.is_error, done.truncated), ("Grep", false, false));
+        assert!(done.input.contains('\n'), "input is pretty-printed");
+        assert!(done.result.as_deref().unwrap().starts_with("src/auth.rs"));
+        let running: ToolDetail = assert_round_trips(result_of("response.tool_detail.running.json"), "running tool detail");
+        assert_eq!(running.result, None);
     }
 
     #[test]

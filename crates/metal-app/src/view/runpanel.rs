@@ -5,8 +5,9 @@ use gpui_kit::component::input::Textarea;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use metal_protocol as proto;
-use proto::{AccountState, AgentInfo, AgentStatus, EventKind};
+use proto::{AccountState, AgentInfo, AgentStatus};
 
+use super::chat_ui::{ChatKind, composer_events, paste_hook};
 use super::needs::{NeedItem, NeedKind};
 use super::shell::{HEADER_HEIGHT, PastGroup, Route, RunTab, STRIP_HEIGHT, agents_breakdown, crew_split, duration_label, guard, names_list, reset_short, time_label, window_label, Guard};
 use super::figure_views::{count_cost, count_number, count_tokens, lines_span, lines_span_counting, with_tip};
@@ -14,7 +15,7 @@ use super::figures;
 use super::{AppView, markdown, resume_time, settings, workflows};
 use crate::ui::layout::{AreaScreen, HeaderSpec, HeaderTab, declare_header, is_narrow};
 use crate::ui::{HBarRow, HBars, KvList};
-use crate::ui::components::{Btn, BtnKind, BtnSize, IconBtn, Notice, NoticeKind, TagKind, bar_id, card, empty_state, live_figure, mono_font, progress_id, seg_group, seg_item, section_label, tab, tab_row, tag};
+use crate::ui::components::{Btn, BtnKind, BtnSize, IconBtn, Notice, NoticeKind, bar_id, card, empty_state, live_figure, mono_font, progress_id, seg_group, seg_item, section_label, tab, tab_row};
 use crate::ui::glyph::{Status, glyph, glyph_for};
 use crate::ui::icons::icon;
 use crate::ui::theme::tokens;
@@ -393,36 +394,6 @@ impl AppView {
 
     // ---- the Agent tab ----------------------------------------------------------------------
 
-    /// One line of the activity log: time, kind tag, text.
-    fn render_event(&self, entry: &proto::AgentEvent, ix: usize, cx: &App) -> AnyElement {
-        let t = tokens(cx);
-        let (label, kind) = match entry.kind {
-            EventKind::User => ("message", TagKind::Info),
-            EventKind::Assistant => ("says", TagKind::Neutral),
-            EventKind::Tool => ("tool", TagKind::Neutral),
-            EventKind::ToolResult => ("result", TagKind::Neutral),
-            EventKind::System => ("system", TagKind::Neutral),
-            EventKind::Result => ("turn", TagKind::Neutral),
-            EventKind::Error => ("error", TagKind::Invalid),
-        };
-        let text = match &entry.from {
-            Some(from) => format!("From {from}: {}", entry.text),
-            None => entry.text.clone(),
-        };
-        div()
-            .id(("event", ix))
-            .flex()
-            .items_start()
-            .gap(px(8.))
-            .child(div().flex_none().w(px(56.)).pt(px(3.)).font_family(mono_font(cx)).text_size(px(11.)).text_color(t.fa).child(entry.time.chars().skip(11).take(8).collect::<String>()))
-            .child(div().flex_none().w(px(62.)).child(tag(label, kind, None, cx)))
-            .child(div().flex_1().min_w_0().overflow_hidden().text_size(px(12.5)).line_height(relative(1.45)).text_color(t.tx2).map(|d| match entry.kind {
-                EventKind::Assistant | EventKind::User => d.child(markdown(("event-md", ix), text)),
-                _ => d.child(text),
-            }))
-            .into_any_element()
-    }
-
     /// The waiting items of the agent, answerable where the agent is shown. A question is answered
     /// in the tray, so only a pointer to it appears here.
     fn render_agent_waiting(&self, agent: &AgentInfo, needs: &[NeedItem], cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -595,6 +566,7 @@ impl AppView {
                     cx.notify();
                 })))
             })
+            .children(self.restart_button("restart", agent, "Restart with current role settings".into(), true, cx))
             .when(open, |row| {
                 row.child(
                     Btn::new("stop", "Stop\u{2026}").kind(BtnKind::Destructive).size(BtnSize::Small).icon("circle-stop").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -604,15 +576,18 @@ impl AppView {
                 )
             });
 
+        // The buttons wrap under the name when the panel is too narrow for both (a stale role adds a tag).
         let title = div()
             .flex()
+            .flex_wrap()
             .items_center()
-            .gap(px(8.))
+            .gap_x(px(8.))
+            .gap_y(px(6.))
             .child(div().flex_none().child(glyph_for(SharedString::from(format!("head-g-{}", agent.id)), status, 14.)))
             .child(div().min_w_0().truncate().text_size(px(14.)).font_weight(FontWeight::BOLD).text_color(t.tx).child(agent.name.clone()))
             .child(div().flex_none().child(status_label_word(status, cx)))
-            .child(div().flex_1())
-            .child(buttons);
+            .when(agent.role_stale && open, |row| row.child(super::background::role_changed_tag(SharedString::from(format!("agent-role-changed-{}", agent.id)), cx)))
+            .child(buttons.ml_auto());
 
         let who = div()
             .flex()
@@ -686,7 +661,7 @@ impl AppView {
             ],
             cx,
         );
-        let events: Vec<AnyElement> = self.events.get(&agent.id).map(|list| list.iter().enumerate().map(|(ix, e)| self.render_event(e, ix, cx)).collect()).unwrap_or_default();
+        let events: Vec<AnyElement> = self.events.get(&agent.id).map(|list| self.render_chat_rows(ChatKind::Agent, Some(agent), list, cx)).unwrap_or_default();
         // A line found by the palette: scroll to it once the list holds it.
         let focus = self.agent_focus_seq.borrow().clone().filter(|(id, _)| *id == agent.id);
         if let Some((_, seq)) = focus {
@@ -706,28 +681,40 @@ impl AppView {
                 .child(markdown("task-md", agent.task.clone()))
                 .into_any_element()
         } else {
-            div()
-                .id("activity")
-                .flex()
-                .flex_col()
-                .gap(px(8.))
-                .flex_1()
-                .min_h(px(80.))
-                .overflow_y_scroll()
-                .track_scroll(&self.agent_scroll)
-                .children(events)
-                .into_any_element()
+            self.chat_scroller(ChatKind::Agent, "activity", vec![div().flex().flex_col().gap(px(4.)).text_size(px(12.5)).children(events).into_any_element()], cx).min_h(px(80.)).into_any_element()
         };
         let name = agent.name.clone();
         let send = IconBtn::new("send-agent", "arrow-up", format!("Send to {name}")).secondary();
         let send = if open { send.on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.send_to_selected(window, cx))) } else { send };
+        let editing = self.chat.composer(ChatKind::Agent).editing.is_some();
+        let busy = open && self.composer_busy(ChatKind::Agent);
         let message_box = div()
             .flex()
             .flex_none()
             .items_end()
             .gap(px(8.))
-            .child(div().flex_1().min_w_0().child(Textarea::new(&self.agent_input).disabled(!open)))
-            .child(send);
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .children(self.render_edit_banner(ChatKind::Agent, cx))
+                    .children(self.render_attachments(ChatKind::Agent, cx))
+                    .child(Textarea::new(&self.agent_input).disabled(!open).on_paste(paste_hook(ChatKind::Agent, cx))),
+            )
+            .when(open && !editing, |row| row.child(self.render_attach_button(ChatKind::Agent, cx)))
+            .when(busy && !editing, |row| {
+                row.child(
+                    IconBtn::new("interrupt-send-agent", "zap", format!("Interrupt {name} and send (\u{2325}\u{21b5})"))
+                        .secondary()
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.send_composer(ChatKind::Agent, true, window, cx))),
+                )
+            })
+            .when(!editing, |row| row.child(send));
+        let message_box = composer_events(message_box, ChatKind::Agent, "agent-composer".into(), cx);
+        let queue = self.render_queue_tray(ChatKind::Agent, cx);
         div()
             .id("agent-tab")
             .flex()
@@ -739,6 +726,7 @@ impl AppView {
             .child(top)
             .child(tabs)
             .child(log)
+            .children(queue)
             .child(message_box)
             .into_any_element()
     }
@@ -1162,6 +1150,8 @@ mod past_tests {
             workflow_item: None,
             run: None,
             created_at: None,
+            now_since: None,
+            role_stale: false,
         }
     }
 

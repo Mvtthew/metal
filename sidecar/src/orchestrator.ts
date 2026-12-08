@@ -4,7 +4,8 @@ import { query } from "@anthropic-ai/claude-agent-sdk";
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, watch, writeFileSync, type FSWatcher } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { AgentSession, InputQueue, type AgentHost, type AskTarget, type IncomingQuestion, type Waitable } from "./agent";
+import { prepareAttachments } from "./attachments";
+import { AgentSession, InputQueue, roleSignature, type AgentHost, type AskTarget, type IncomingQuestion, type Waitable } from "./agent";
 import { buildEnv, configRoot, loadAccounts, type Account } from "./env";
 import {
   DEFAULT_LIMITS,
@@ -31,7 +32,7 @@ import { McpManager, SdkMcpSessions, type McpSessions, type McpTiming } from "./
 import { builtinRegistryFile, checkServerName, globalRegistryFile, inputProblem, inputToServer, loadRegistry, missingRequired, parseRegistry, profileFile, profileImport, projectRegistryFile, readProfileServers, readRegistryFile, registryToml, serverToInput, type Missing, type RegistrySource } from "./mcp";
 import { KeychainSecretStore, MemorySecretStore, type SecretStore } from "./secrets";
 import { clip, ruleForAlways, summarizeCall } from "./permissions";
-import type { AccountState, AgentEvent, AgentInfo, AgentStatus, Approval, ApprovalDecision, Event, Question, RoleSummary, SessionReset, Snapshot, UsageWindow } from "./protocol";
+import type { AccountState, AgentEvent, AgentInfo, AgentStatus, Approval, ApprovalDecision, Attachment, BackgroundTask, Event, QueuedMessage, Question, RoleSummary, SessionReset, Snapshot, ToolDetail, UsageWindow } from "./protocol";
 import { Router, RouterError, USER, type Outcome, type Party, type Resolution, type RoutedQuestion } from "./router";
 import { METAL_TOOLS, displayPath, guardRoleFile, loadRoleSet, parseRole, roleFileIn, roleFileText, roleVersion, checkRoleName, withoutFile, writeRoleFile, builtinRolesDir, type Role, type RoleSet } from "./roles";
 import { Store, type ResumeData, type StoredAgent } from "./store";
@@ -223,6 +224,10 @@ export class Orchestrator implements AgentHost {
   private storedNames: Map<string, string> | null = null;
   /** How many messages of earlier runs the app was given at open (`seq` 0 to n-1). */
   private earlierMessageCount = 0;
+  private nextQueueItem = 1;
+  private nextAttachment = 1;
+  /** The background task list as last sent, to send it only when it changes. */
+  private backgroundJson = "[]";
 
   constructor(
     private emit: (event: Event) => void,
@@ -428,6 +433,7 @@ export class Orchestrator implements AgentHost {
    */
   private restoreEarlierRuns() {
     const store = this.store!;
+    const queues = store.loadQueues();
     for (const stored of store.loadAgents(EARLIER_RUNS)) {
       const info = stored.info;
       const role = this.roles.get(info.role);
@@ -462,6 +468,7 @@ export class Orchestrator implements AgentHost {
           info: { ...info, status, now },
           pending: status === "interrupted" ? (resume?.pending ?? []) : [],
           lastSeq: status === "interrupted" ? store.maxEventSeq(info.id) : 0,
+          queue: status === "interrupted" ? (queues.get(info.id) ?? []) : [],
         },
       });
       this.agents.set(info.id, agent);
@@ -475,6 +482,7 @@ export class Orchestrator implements AgentHost {
       const m = own.exec(id);
       if (m) this.nextAgent = Math.max(this.nextAgent, Number(m[1]) + 1);
     }
+    for (const items of queues.values()) for (const it of items) this.nextQueueItem = Math.max(this.nextQueueItem, (Number(/\.(\d+)$/.exec(it.id)?.[1]) || 0) + 1);
     this.nextApproval = store.highestId("approvals", store.runId) + 1;
     this.router.seed(store.highestId("questions", store.runId) + 1);
     this.messages = store.loadMessages(EARLIER_MESSAGES).map((m, i) => ({ ...m, seq: i }));
@@ -525,12 +533,22 @@ export class Orchestrator implements AgentHost {
       waitCyclesRefused: this.router.waitCyclesRefused,
       ...(this.usage ? { usage: this.usage.snapshot() } : {}),
       ...(this.lines ? { lines: this.lines.live() } : {}),
+      queues: [...this.agents.values()].filter((a) => a.queueItems().length > 0).map((a) => ({ agentId: a.info.id, items: a.queueItems() })),
+      backgroundTasks: this.backgroundTasks(),
       ...(this.gitService?.summary() ? { git: { ...this.gitService.summary()! } } : {}),
     };
   }
 
-  async sendToMaster(text: string): Promise<AgentInfo> {
+  /**
+   * The user writes to Master. `attachments` are image files (checked and copied first: any problem fails the request and nothing is
+   * queued). A Master that is busy queues the message; `now` interrupts its turn so the message goes in at once.
+   */
+  async sendToMaster(text: string, attachments: string[] = [], now = false): Promise<AgentInfo> {
     if (!this.project) throw new Error("open a project first");
+    return this.sendToMasterPrepared(text, this.prepareAttachments(attachments), now);
+  }
+
+  private async sendToMasterPrepared(text: string, attachments: Attachment[], now: boolean): Promise<AgentInfo> {
     if (!this.masterStarting) this.runForNewMaster();
     try {
       this.store?.setRunTitleOnce(text);
@@ -539,7 +557,7 @@ export class Orchestrator implements AgentHost {
       // the title is only a name for the run in reports
     }
     if (this.master?.isOpen || this.master?.isInterrupted) {
-      this.master.send(text, "you");
+      this.master.sendFromUser(text, attachments, now);
       this.logMessage(null, this.master, "you", text);
       this.resumeForMessage(this.master);
       return this.master.info;
@@ -547,7 +565,7 @@ export class Orchestrator implements AgentHost {
     if (this.masterStarting) {
       // A first message is already starting Master (its pre-flight can take a while): this one follows it.
       await this.masterStarting.catch(() => {});
-      return this.sendToMaster(text);
+      return this.sendToMasterPrepared(text, attachments, now);
     }
     const role = this.role("master");
     this.masterStarting = this.createAgent(role, null, MASTER_TASK, true, undefined, { text, from: "you" }).then((a) => (this.master = a));
@@ -557,9 +575,17 @@ export class Orchestrator implements AgentHost {
     } finally {
       this.masterStarting = null;
     }
+    agent.firstAttachments = attachments;
     this.logMessage(null, agent, "you", text);
     if (agent.info.status !== "held") this.launch(agent, text, "you");
     return agent.info;
+  }
+
+  /** Checks and copies the images of a message into the project (see attachments.ts). */
+  private prepareAttachments(paths: string[]): Attachment[] {
+    if (paths.length === 0) return [];
+    const project = this.requireProject();
+    return prepareAttachments(paths, project, this.store?.runId ?? "run-0", () => `${Date.now().toString(36)}${(this.nextAttachment++).toString(36)}`);
   }
 
   /**
@@ -586,11 +612,69 @@ export class Orchestrator implements AgentHost {
     }
   }
 
-  sendToAgent(agentId: string, text: string) {
+  /** The user writes to an agent: delivered at once when it is idle, else queued (see AgentSession.sendFromUser). */
+  sendToAgent(agentId: string, text: string, attachments: string[] = [], now = false) {
     const agent = this.agent(agentId);
-    agent.send(text, "you");
+    const prepared = this.prepareAttachments(attachments);
+    agent.sendFromUser(text, prepared, now);
     this.logMessage(null, agent, "you", text);
     this.resumeForMessage(agent);
+  }
+
+  /** Changes the text of a queued message. */
+  queueEditRequest(agentId: string, id: string, text: string): Record<string, never> {
+    this.agent(agentId).queueEdit(id, text);
+    return {};
+  }
+
+  queueRemoveRequest(agentId: string, id: string): Record<string, never> {
+    this.agent(agentId).queueRemove(id);
+    return {};
+  }
+
+  /** A queued message goes first and the agent's turn is interrupted; a paused or interrupted agent is resumed. */
+  queueSendNowRequest(agentId: string, id: string): Record<string, never> {
+    const agent = this.agent(agentId);
+    agent.queueSendNow(id);
+    this.resumeForMessage(agent);
+    return {};
+  }
+
+  /** The full input and output of a tool call of an agent's transcript. */
+  toolDetailRequest(agentId: string, callId: string): ToolDetail {
+    this.agent(agentId);
+    const detail = this.store?.toolCall(agentId, callId);
+    if (!detail) throw new Error(`no tool call ${callId} is stored for this agent`);
+    return detail;
+  }
+
+  /** Stops a background task of an agent; with `notify` the agent is told. */
+  async backgroundStopRequest(agentId: string, taskId: string, notify: boolean): Promise<Record<string, never>> {
+    await this.agent(agentId).stopBackgroundTask(taskId, notify);
+    return {};
+  }
+
+  /**
+   * Closes the agent's session and opens the same conversation again with the role's current settings (model, tools, effort,
+   * system prompt). Only for an open agent that has a session. See AgentSession.beginRoleRestart for what the agent is told.
+   */
+  async agentRestartRequest(agentId: string): Promise<Record<string, never>> {
+    const agent = this.agent(agentId);
+    if (!agent.isOpen) throw new Error(agent.isInterrupted ? `${agent.info.name} was interrupted when the app closed. Resume it first.` : `${agent.info.name} has finished.`);
+    if (!agent.info.sessionId || !agent.wasOpened) throw new Error(`${agent.info.name} has not started yet.`);
+    try {
+      this.reloadRoles(false);
+    } catch (e) {
+      this.emit({ event: "log", level: "warn", message: `roles not reloaded: ${(e as Error).message}` });
+    }
+    const role = this.roles.get(agent.info.role);
+    if (!role) throw new Error(`the role "${agent.info.role}" is no longer defined`);
+    this.cancelApprovals(agent);
+    agent.beginRoleRestart(role, this.opts.modelOverride ?? role.model);
+    this.persist(agent);
+    this.refreshRoleStale();
+    void this.restartPrepared(agent, false).catch((e) => this.startFailed(agent, e));
+    return {};
   }
 
   /** A message from the user to a paused or interrupted agent resumes it; the message is among the ones it was kept with. */
@@ -1008,6 +1092,41 @@ export class Orchestrator implements AgentHost {
 
   inputKept(agent: AgentSession) {
     this.persist(agent);
+  }
+
+  agentDelta(agentId: string, blockId: string, text: string) {
+    this.emit({ event: "agent.delta", agentId, blockId, text });
+  }
+
+  newQueueId(): string {
+    return `u${this.runNo}.${this.nextQueueItem++}`;
+  }
+
+  queueChanged(agent: AgentSession) {
+    const items: QueuedMessage[] = agent.queueItems();
+    this.store?.saveQueue(agent.info.id, items);
+    this.emit({ event: "agent.queue", agentId: agent.info.id, items });
+  }
+
+  toolCallStarted(agent: AgentSession, call: { callId: string; tool: string; input: unknown }) {
+    this.bookkeeping("tool call", () => this.store?.saveToolCall(agent.info.id, call.callId, call.tool, JSON.stringify(call.input ?? {}, null, 2)));
+  }
+
+  toolCallFinished(agent: AgentSession, callId: string, result: string, isError: boolean) {
+    this.bookkeeping("tool result", () => this.store?.finishToolCall(agent.info.id, callId, result, isError));
+  }
+
+  /** Every background task of the run's agents that is running. */
+  private backgroundTasks(): BackgroundTask[] {
+    return [...this.agents.values()].flatMap((a) => a.backgroundTasks());
+  }
+
+  backgroundChanged(_agent: AgentSession) {
+    const tasks = this.backgroundTasks();
+    const json = JSON.stringify(tasks);
+    if (json === this.backgroundJson) return;
+    this.backgroundJson = json;
+    this.emit({ event: "background.changed", tasks });
   }
 
   agentEvent(entry: AgentEvent) {
@@ -1929,6 +2048,16 @@ export class Orchestrator implements AgentHost {
     if (force || changed) this.emit({ event: "roles.updated", roles: summaries, roleErrors: errors });
     if (JSON.stringify(this.mcp.list()) !== mcpBefore) this.mcpChanged();
     this.reloadWorkflows();
+    this.refreshRoleStale();
+  }
+
+  /** Marks every open agent whose role on disk differs from the one its session was opened with (`agent.updated` goes out where that changed). */
+  private refreshRoleStale() {
+    for (const agent of this.agents.values()) {
+      if (!agent.isOpen) continue;
+      const role = this.roles.get(agent.info.role);
+      if (role) agent.setRoleStale(roleSignature(role, this.opts.modelOverride ?? role.model) !== agent.roleSig);
+    }
   }
 
   private roleScopeDir(scope: RoleScope): string {

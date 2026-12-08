@@ -3,6 +3,7 @@
 //! window has its own sidecar.
 
 mod demo;
+mod demo_chat;
 mod demo_git;
 mod demo_server;
 mod demo_usage;

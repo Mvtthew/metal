@@ -7,9 +7,10 @@ use gpui_kit::*;
 use metal_protocol as proto;
 use proto::{AgentStatus, EventKind};
 
+use super::chat_ui::{ChatKind, composer_events, paste_hook};
 use super::needs::NeedItem;
-use super::{AppView, markdown, resume_time};
-use crate::ui::components::{Btn, BtnKind, Notice, NoticeKind, TagKind, tag};
+use super::AppView;
+use crate::ui::components::{Btn, BtnKind, TagKind, tag};
 use crate::ui::glyph::{Status, glyph};
 use crate::ui::icons::icon;
 use crate::ui::theme::tokens;
@@ -38,7 +39,7 @@ impl AppView {
                 .submit_on_enter(true)
                 .placeholder(composer_placeholder(false, None))
         });
-        let agent = cx.new(|cx| TextareaState::new(window, cx).auto_grow(2, 8).placeholder("Message this agent directly\u{2026} (\u{2318}\u{21b5} sends)"));
+        let agent = cx.new(|cx| TextareaState::new(window, cx).auto_grow(2, 8).placeholder("Message this agent\u{2026} (\u{2318}\u{21b5} sends)"));
         let subs = vec![
             cx.subscribe_in(&master, window, |this, _, ev: &InputEvent, window, cx| {
                 if let InputEvent::PressEnter { shift, .. } = ev {
@@ -66,87 +67,101 @@ impl AppView {
             self.master_input.update(cx, |input, cx| input.set_placeholder(text, window, cx));
         }
         let agent_text = match self.selected_agent() {
-            Some(agent) => format!("Message {} directly\u{2026} (\u{2318}\u{21b5} sends)", agent.name),
-            None => "Message this agent directly\u{2026} (\u{2318}\u{21b5} sends)".to_string(),
+            Some(agent) => format!("Message {}\u{2026} (\u{2318}\u{21b5} sends)", agent.name),
+            None => "Message this agent\u{2026} (\u{2318}\u{21b5} sends)".to_string(),
         };
         if self.shell.placeholders.1 != agent_text {
             self.shell.placeholders.1 = agent_text.clone();
             self.agent_input.update(cx, |input, cx| input.set_placeholder(agent_text, window, cx));
         }
+        self.sync_queue_edit(window, cx);
         if self.shell.focus_composer && self.route == super::shell::Route::Master {
             self.shell.focus_composer = false;
             self.master_input.update(cx, |input, cx| input.focus(window, cx));
         }
     }
 
-    /// The body of the Master screen: tray, conversation, composer.
+    /// The body of the Master screen: tray, conversation, queue, composer.
     pub(super) fn render_master_body(&self, needs: &[NeedItem], narrow: bool, cx: &mut Context<Self>) -> AnyElement {
         let t = tokens(cx);
         let master = self.master();
         let status = master.map(|m| m.status);
         let events = master.and_then(|m| self.events.get(&m.id));
         let has_chat = events.is_some_and(|list| list.iter().any(|e| matches!(e.kind, EventKind::User | EventKind::Assistant)));
-        let items: Vec<AnyElement> = events.map(|list| self.render_chat(list, cx)).unwrap_or_default();
+        let items: Vec<AnyElement> = events.map(|list| self.render_chat_rows(ChatKind::Master, master, list, cx)).unwrap_or_default();
 
-        let hint = "\u{21b5} send \u{b7} \u{21e7}\u{21b5} new line \u{b7} \u{2318}L focus";
-        let composer = div().px(px(if narrow { 16. } else { 18. })).pb(px(if narrow { 10. } else { 16. })).flex_none().child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(8.))
-                .px(px(12.))
-                .py(px(10.))
-                .rounded(px(14.))
-                .border_1()
-                .border_color(t.line2)
-                .bg(t.s1)
-                .child(Textarea::new(&self.master_input).appearance(false).bordered(false))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(10.))
-                        .child(div().text_size(px(11.)).text_color(t.fa).child(hint))
-                        .child(div().flex_1())
-                        .child(
-                            Btn::new("send-master", "Send")
-                                .kind(BtnKind::Primary)
-                                .icon("arrow-up")
-                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.send_to_master(window, cx))),
-                        ),
-                ),
-        );
+        let editing = self.chat.composer(ChatKind::Master).editing.is_some();
+        let hint = if editing { "\u{21b5} save \u{b7} \u{21e7}\u{21b5} new line" } else { "\u{21b5} send \u{b7} \u{21e7}\u{21b5} new line \u{b7} \u{2325}\u{21b5} interrupt \u{b7} \u{2318}L focus" };
+        let footer = div()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .when(!editing, |row| row.child(self.render_attach_button(ChatKind::Master, cx)))
+            .child(div().min_w_0().truncate().text_size(px(11.)).text_color(t.fa).child(hint))
+            .child(div().flex_1())
+            .when(!editing && self.composer_busy(ChatKind::Master), |row| {
+                row.child(
+                    Btn::new("interrupt-send-master", "Interrupt and send")
+                        .kind(BtnKind::Default)
+                        .icon("zap")
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.send_composer(ChatKind::Master, true, window, cx))),
+                )
+            })
+            .when(!editing, |row| {
+                row.child(
+                    Btn::new("send-master", "Send")
+                        .kind(BtnKind::Primary)
+                        .icon("arrow-up")
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.send_to_master(window, cx))),
+                )
+            });
+        let frame = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .px(px(12.))
+            .py(px(10.))
+            .rounded(px(14.))
+            .border_1()
+            .border_color(t.line2)
+            .bg(t.s1)
+            .children(self.render_edit_banner(ChatKind::Master, cx))
+            .children(self.render_attachments(ChatKind::Master, cx))
+            .child(Textarea::new(&self.master_input).appearance(false).bordered(false).on_paste(paste_hook(ChatKind::Master, cx)))
+            .child(footer);
+        let composer = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .px(px(if narrow { 16. } else { 18. }))
+            .pb(px(if narrow { 10. } else { 16. }))
+            .flex_none()
+            .children(self.render_queue_tray(ChatKind::Master, cx))
+            .child(composer_events(frame, ChatKind::Master, "master-composer".into(), cx));
 
         let chat = if has_chat || status == Some(AgentStatus::Interrupted) && !items.is_empty() {
-            div()
-                .id("master-chat")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .track_scroll(&self.master_scroll)
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(14.))
-                        .px(px(if narrow { 16. } else { 18. }))
-                        .py(px(if narrow { 12. } else { 16. }))
-                        .text_size(px(13.5))
-                        .children(items)
-                        .when(status == Some(AgentStatus::Interrupted), |col| {
-                            col.child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(10.))
-                                    .child(div().flex_1().h(px(1.)).bg(t.line))
-                                    .child(glyph(Status::Interrupted, 12., cx))
-                                    .child(div().text_size(px(11.5)).text_color(t.status(Status::Interrupted)).child("Interrupted \u{b7} Metal quit"))
-                                    .child(div().flex_1().h(px(1.)).bg(t.line)),
-                            )
-                        }),
-                )
-                .into_any_element()
+            let interrupted = status == Some(AgentStatus::Interrupted);
+            let rows = div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .px(px(if narrow { 16. } else { 18. }))
+                .py(px(if narrow { 12. } else { 16. }))
+                .text_size(px(13.5))
+                .children(items)
+                .when(interrupted, |col| {
+                    col.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(div().flex_1().h(px(1.)).bg(t.line))
+                            .child(glyph(Status::Interrupted, 12., cx))
+                            .child(div().text_size(px(11.5)).text_color(t.status(Status::Interrupted)).child("Interrupted \u{b7} Metal quit"))
+                            .child(div().flex_1().h(px(1.)).bg(t.line)),
+                    )
+                });
+            self.chat_scroller(ChatKind::Master, "master-chat", vec![rows.into_any_element()], cx).into_any_element()
         } else {
             self.render_master_empty(cx)
         };
@@ -161,71 +176,6 @@ impl AppView {
             .child(chat)
             .child(composer)
             .into_any_element()
-    }
-
-    /// The conversation: your messages as bubbles, Master's as plain text, tool calls as lines, errors as notices.
-    fn render_chat(&self, list: &[proto::AgentEvent], cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let t = tokens(cx);
-        list.iter()
-            .enumerate()
-            .filter_map(|(ix, e)| {
-                let clock = resume_time::clock(&e.time);
-                match e.kind {
-                    EventKind::User => Some(
-                        div()
-                            .id(("m", ix))
-                            .flex()
-                            .flex_col()
-                            .items_end()
-                            .gap(px(3.))
-                            .child(div().text_size(px(11.)).text_color(t.fa).child(format!("You \u{b7} {clock}")))
-                            .child(
-                                div()
-                                    .max_w(px(520.))
-                                    .px(px(13.))
-                                    .py(px(9.))
-                                    .rounded_tl(px(14.))
-                                    .rounded_tr(px(14.))
-                                    .rounded_bl(px(14.))
-                                    .rounded_br(px(4.))
-                                    .bg(t.ac_tint)
-                                    .text_color(t.tx)
-                                    .line_height(relative(1.5))
-                                    .child(markdown(("m-md", ix), e.text.clone())),
-                            )
-                            .into_any_element(),
-                    ),
-                    EventKind::Assistant => Some(
-                        div()
-                            .id(("m", ix))
-                            .flex()
-                            .flex_col()
-                            .gap(px(3.))
-                            .max_w(px(620.))
-                            .child(div().text_size(px(11.)).text_color(t.fa).child(format!("Master \u{b7} {clock}")))
-                            .child(div().text_color(t.tx).line_height(relative(1.5)).child(markdown(("m-md", ix), e.text.clone())))
-                            .into_any_element(),
-                    ),
-                    EventKind::Tool => Some(div().id(("m", ix)).text_size(px(11.5)).text_color(t.mu).truncate().child(format!("\u{21b3} {}", e.text)).into_any_element()),
-                    EventKind::Error => {
-                        let key = format!("event:{}:{}", e.agent_id, e.seq);
-                        if self.shell.dismissed.contains(&key) {
-                            return None;
-                        }
-                        Some(
-                            div()
-                                .max_w(px(620.))
-                                .child(Notice::new(("m-err", ix), NoticeKind::Error, e.text.clone()).on_dismiss(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                    this.shell.dismissed.insert(key.clone());
-                                    cx.notify();
-                                })))
-                                .into_any_element(),
-                        )
-                    }
-                    _ => None,
-                }
-            })
-            .collect()
     }
 
     /// The first thing a new project shows: what Master is for and what the project has.

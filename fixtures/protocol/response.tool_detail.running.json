@@ -1,0 +1,11 @@
+{
+  "id": 202,
+  "ok": true,
+  "result": {
+    "tool": "Bash",
+    "input": "{\n  \"command\": \"cargo test\"\n}",
+    "result": null,
+    "isError": false,
+    "truncated": false
+  }
+}

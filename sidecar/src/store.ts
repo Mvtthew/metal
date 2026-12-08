@@ -5,7 +5,7 @@ import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import type { ArtifactAccessRow, ArtifactRow } from "./artifacts";
 import type { AccessRow, NoteVersionRow } from "./memory";
-import type { AgentEvent, AgentInfo, Approval, Message, Question, WorkflowRun } from "./protocol";
+import type { AgentEvent, AgentInfo, Approval, Message, QueuedMessage, Question, ToolDetail, WorkflowRun } from "./protocol";
 import { ensureMetalGitignore } from "./status";
 import type { StoredTask } from "./tasks";
 import type { ReviewRow } from "./workflow";
@@ -60,6 +60,25 @@ export interface StoredWorkflowRun {
   reported: Record<string, string[]>;
 }
 
+/** The most text kept of one tool call's input or result. */
+export const TOOL_TEXT_CAP = 256 * 1024;
+
+/** `text` cut to `cap` bytes of UTF-8 (never in the middle of a character); `cut` says whether anything was lost. */
+export function capText(text: string, cap = TOOL_TEXT_CAP): { text: string; cut: boolean } {
+  if (Buffer.byteLength(text) <= cap) return { text, cut: false };
+  return { text: Buffer.from(text).subarray(0, cap).toString("utf8").replace(/\uFFFD+$/, ""), cut: true };
+}
+
+/** A stored event row from before the 1.1.0 fields existed gets their defaults. */
+export function normalizeEvent(e: AgentEvent): AgentEvent {
+  return { ...e, blockId: e.blockId ?? null, callId: e.callId ?? null, attachments: e.attachments ?? [] };
+}
+
+/** A stored agent row from before the 1.1.0 fields existed gets their defaults; a stale-role flag does not outlive the sidecar. */
+export function normalizeInfo(i: AgentInfo): AgentInfo {
+  return { ...i, nowSince: i.nowSince ?? null, roleStale: false };
+}
+
 /** Rows read by one query of an iterator. */
 const PAGE_ROWS = 500;
 
@@ -93,6 +112,14 @@ export class Store {
       CREATE TABLE IF NOT EXISTS tasks (id INTEGER PRIMARY KEY, owner_run TEXT, data TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS workflow_runs (number INTEGER PRIMARY KEY, id TEXT NOT NULL, status TEXT NOT NULL, data TEXT NOT NULL, results TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS workflow_reviews (name TEXT PRIMARY KEY, hash TEXT NOT NULL, by TEXT NOT NULL, agent_id TEXT NOT NULL, time TEXT NOT NULL, is_new INTEGER NOT NULL, previous TEXT);
+      CREATE TABLE IF NOT EXISTS tool_calls (
+        run_id TEXT NOT NULL, agent_id TEXT NOT NULL, call_id TEXT NOT NULL, tool TEXT NOT NULL,
+        input TEXT NOT NULL, result TEXT, is_error INTEGER NOT NULL DEFAULT 0, truncated INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (run_id, agent_id, call_id)
+      );
+      CREATE INDEX IF NOT EXISTS tool_calls_call ON tool_calls (agent_id, call_id);
+      -- Messages the user sent to an agent that could not take them yet (see AgentSession.queue); one row per agent with a non-empty queue.
+      CREATE TABLE IF NOT EXISTS queued_messages (agent_id TEXT PRIMARY KEY, data TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS worktrees (branch TEXT PRIMARY KEY, path TEXT NOT NULL, base TEXT NOT NULL, agent TEXT NOT NULL, run_id TEXT NOT NULL, agent_id TEXT NOT NULL);
       -- Usage (see usage.ts). One row per recorded turn and model; cost is not stored, only the SDK's own cost per row.
       CREATE TABLE IF NOT EXISTS usage_turns (
@@ -258,7 +285,7 @@ export class Store {
     info.parentId = presentAgentId(info.parentId ?? null, runId);
     info.run = info.run ?? runId;
     info.createdAt = info.createdAt ?? null;
-    return { info, resume: resume ?? null };
+    return { info: normalizeInfo(info), resume: resume ?? null };
   }
 
   /** Runs that have stored agents, newest first. The current run is among them when it continues one. */
@@ -306,7 +333,7 @@ export class Store {
         ? this.db.query("SELECT data FROM events WHERE agent_id = ? OR (run_id = ? AND agent_id = ?) ORDER BY seq").all(agentId, `run-${m[1]}`, `a${m[2]}`)
         : this.db.query("SELECT data FROM events WHERE agent_id = ? ORDER BY seq").all(agentId)
     ) as { data: string }[];
-    return rows.map((r) => ({ ...(JSON.parse(r.data) as AgentEvent), agentId }));
+    return rows.map((r) => normalizeEvent({ ...(JSON.parse(r.data) as AgentEvent), agentId }));
   }
 
   /**
@@ -325,7 +352,7 @@ export class Store {
         } catch {
           continue; // an unreadable row is not a hit
         }
-        yield { ...e, agentId: presentAgentId(r.agent_id, r.run_id) };
+        yield normalizeEvent({ ...e, agentId: presentAgentId(r.agent_id, r.run_id) });
       }
       if (rows.length < PAGE_ROWS) return;
       before = rows[rows.length - 1]!.rid;
@@ -384,6 +411,49 @@ export class Store {
     this.db
       .query("INSERT OR REPLACE INTO events (run_id, agent_id, seq, data) VALUES (?, ?, ?, ?)")
       .run(this.runId, entry.agentId, entry.seq, JSON.stringify(entry));
+  }
+
+  /** A tool call as the model made it: the input is saved at once, the result when it arrives (`finishToolCall`). */
+  saveToolCall(agentId: string, callId: string, tool: string, input: string) {
+    const c = capText(input);
+    this.db
+      .query("INSERT OR REPLACE INTO tool_calls (run_id, agent_id, call_id, tool, input, result, is_error, truncated) VALUES (?, ?, ?, ?, ?, NULL, 0, ?)")
+      .run(this.runId, agentId, callId, tool, c.text, c.cut ? 1 : 0);
+  }
+
+  /** The result of a call `saveToolCall` stored. A result with no stored call (the call predates the table) is ignored. */
+  finishToolCall(agentId: string, callId: string, result: string, isError: boolean) {
+    const c = capText(result);
+    this.db
+      .query("UPDATE tool_calls SET result = ?, is_error = ?, truncated = truncated OR ? WHERE agent_id = ? AND call_id = ? AND run_id = ?")
+      .run(c.text, isError ? 1 : 0, c.cut ? 1 : 0, agentId, callId, this.runId);
+  }
+
+  toolCall(agentId: string, callId: string): ToolDetail | null {
+    const r = this.db.query("SELECT tool, input, result, is_error, truncated FROM tool_calls WHERE agent_id = ? AND call_id = ? ORDER BY rowid DESC LIMIT 1").get(agentId, callId) as
+      | { tool: string; input: string; result: string | null; is_error: number; truncated: number }
+      | null;
+    return r ? { tool: r.tool, input: r.input, result: r.result, isError: r.is_error === 1, truncated: r.truncated === 1 } : null;
+  }
+
+  /** Replaces the waiting messages of an agent; an empty list removes the row. */
+  saveQueue(agentId: string, items: readonly QueuedMessage[]) {
+    if (items.length === 0) this.db.query("DELETE FROM queued_messages WHERE agent_id = ?").run(agentId);
+    else this.db.query("INSERT OR REPLACE INTO queued_messages (agent_id, data) VALUES (?, ?)").run(agentId, JSON.stringify(items));
+  }
+
+  /** The waiting messages of every agent that has some, by agent id. */
+  loadQueues(): Map<string, QueuedMessage[]> {
+    const rows = this.db.query("SELECT agent_id, data FROM queued_messages").all() as { agent_id: string; data: string }[];
+    const out = new Map<string, QueuedMessage[]>();
+    for (const r of rows) {
+      try {
+        out.set(r.agent_id, JSON.parse(r.data) as QueuedMessage[]);
+      } catch {
+        // an unreadable row waits for nobody
+      }
+    }
+    return out;
   }
 
   saveApproval(approval: Approval) {

@@ -493,7 +493,7 @@ impl Render for Gallery {
                     .child(section("Motion: each transition of system.md section 7, triggered by its button (METAL_REDUCE_MOTION=1 makes them instant)", cx).child(self.motion(&view, window, cx)))
                     .child(section("Options: error and disabled states, sizes, colour slots", cx).child(self.options(&view, cx)))
                     .child(section("Icon sizes (stroke 1.75, 1.5 from 24)", cx).child(sizes))
-                    .child(section("Icons (89)", cx).child(icons)),
+                    .child(section(&format!("Icons ({})", icon_names().count()), cx).child(icons)),
             )
     }
 }

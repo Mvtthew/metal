@@ -61,6 +61,8 @@ pub struct Facts<'a> {
     pub notes_editable: bool,
     /// There is a session to leave: a Master in view or an agent of the run that is open.
     pub can_new_session: bool,
+    /// How many background tasks the run has.
+    pub background_tasks: usize,
 }
 
 impl Facts<'_> {
@@ -482,6 +484,8 @@ pub(super) mod fixtures {
             workflow_item: None,
             run: Some("run-7".into()),
             created_at: Some("2026-12-07T21:52:00.000+01:00".into()),
+            now_since: None,
+            role_stale: false,
         }
     }
 
@@ -525,6 +529,7 @@ pub(super) mod fixtures {
             can_save: false,
             notes_editable: false,
             can_new_session: true,
+            background_tasks: 0,
         }
     }
 }

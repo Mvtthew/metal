@@ -1,10 +1,12 @@
+import { createHash } from "node:crypto";
 import { localTime } from "./protocol";
 // One agent = one Agent SDK session with streaming input.
 import { createSdkMcpServer, query, tool, type McpServerConfig, type Options, type PermissionResult, type Query, type SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import { z } from "zod";
 import { buildEnv, type Account } from "./env";
 import { clip, isPreApproved, summarizeCall } from "./permissions";
-import type { AgentEvent, AgentInfo, AgentStatus, ArtifactKind, EventKind, NoteScope, TaskStatus } from "./protocol";
+import { messageContent } from "./attachments";
+import type { AgentEvent, AgentInfo, AgentStatus, ArtifactKind, Attachment, BackgroundTask, EventKind, NoteScope, QueuedMessage, TaskStatus } from "./protocol";
 import type { Role } from "./roles";
 import { unavailableNote } from "./mcp";
 import { MAX_ITEM_CHARS, MAX_ITEMS, workflowFormat } from "./workflow";
@@ -16,9 +18,11 @@ export class InputQueue implements AsyncIterable<SDKUserMessage> {
   private waiters: ((r: IteratorResult<SDKUserMessage>) => void)[] = [];
   private closed = false;
 
-  push(text: string) {
+  /** One user message: the text, and the images read from their files now. Without images the content is the plain text. */
+  push(text: string, attachments: readonly Attachment[] = []) {
     if (this.closed) throw new Error("the agent's input is closed");
-    const msg = { type: "user", message: { role: "user", content: text }, parent_tool_use_id: null } as SDKUserMessage;
+    const content = attachments.length === 0 ? text : messageContent(text, attachments);
+    const msg = { type: "user", message: { role: "user", content }, parent_tool_use_id: null } as SDKUserMessage;
     const w = this.waiters.shift();
     if (w) w({ value: msg, done: false });
     else this.items.push(msg);
@@ -125,7 +129,30 @@ export interface AgentHost {
   /** A top-level tool call of the agent, and the result of one, for counting the lines of Edit and Write calls. */
   toolUse?(agent: AgentSession, block: { id?: string; name?: string; input?: Record<string, unknown> }): void;
   toolResult?(agent: AgentSession, toolUseId: string, isError: boolean): void;
+  /** A top-level tool call: its full input is kept for `agent.toolDetail`. */
+  toolCallStarted?(agent: AgentSession, call: { callId: string; tool: string; input: unknown }): void;
+  /** The result of a call `toolCallStarted` saw, whole text. */
+  toolCallFinished?(agent: AgentSession, callId: string, result: string, isError: boolean): void;
+  /** Streamed assistant text, not stored. */
+  agentDelta?(agentId: string, blockId: string, text: string): void;
+  /** The agent's queue of user messages changed (see AgentSession.queueItems). */
+  queueChanged?(agent: AgentSession): void;
+  /** An id for a queued message, unique among the agent's queued messages. */
+  newQueueId?(): string;
+  /** The agent's list of background tasks changed. */
+  backgroundChanged?(agent: AgentSession): void;
 }
+
+/** What identifies a role for staleness: every setting and the prompt, with the model the agent really uses (an override replaces the role's). */
+export function roleSignature(role: Role, model: string): string {
+  const parts = [role.name, role.title, role.description, model, role.effort, role.account, role.tools, role.allowedTools, role.metalTools, role.mcpServers, role.settingSources, role.canSpawn, role.isolation, role.promptMode, role.prompt];
+  return createHash("sha1").update(JSON.stringify(parts)).digest("hex");
+}
+
+/** At most this many `agent.delta` events a second per agent. */
+const DELTA_MS = 1000 / 30;
+/** The first message of a session restarted mid-turn. */
+export const ROLE_RESTART_NOTE = "Your role settings were updated and your session was restarted. Continue where you stopped.";
 
 export type AskTarget = { kind: "user" } | { kind: "parent" } | { kind: "agent"; name: string };
 
@@ -170,7 +197,7 @@ export interface AgentSpec {
   run?: string | null;
   createdAt?: string | null;
   /** An agent read back from the store: `info` is what was stored (`interrupted` when it was open), `pending` the input not yet delivered, `lastSeq` the highest stored event seq. */
-  restored?: { info: AgentInfo; pending: string[]; lastSeq: number };
+  restored?: { info: AgentInfo; pending: string[]; lastSeq: number; queue?: QueuedMessage[] };
 }
 
 export class BillingGuardError extends Error {}
@@ -187,7 +214,8 @@ const PAUSE_WAIT_MS = 5000;
 export class AgentSession {
   readonly info: AgentInfo;
   readonly events: AgentEvent[] = [];
-  readonly role: Role;
+  /** Rebound by `beginRoleRestart`. */
+  role: Role;
   readonly account: Account;
   readonly parent: AgentSession | null;
   /** Resolves with the text handed back to the spawner. Never rejects. */
@@ -244,7 +272,30 @@ export class AgentSession {
   private restarting = false;
   /** The SDK session the next `start` continues (the option `resume`). */
   private resumeFrom: string | null = null;
-
+  /** Messages from the user that wait for the agent to be able to take them, oldest first (front first for "send now"). */
+  private queue: QueuedMessage[] = [];
+  private localQueueId = 0;
+  /** Images of the first message (a new Master the user wrote to with attachments). */
+  firstAttachments: Attachment[] = [];
+  /** The role as of the session that is open (see roleSignature); `agent.updated` says when the role on disk differs. */
+  roleSig: string;
+  /** Set while an agent that was running, paused or idle is restarted with its current role: how its session reopens. */
+  private roleRestart: { busy: boolean; wasPaused: boolean } | null = null;
+  /** Set once the agent was restarted with its current role: the system prompt is rendered fresh, not taken from the session's record. */
+  private freshPrompt = false;
+  /** The ids of the text blocks of each model message that started streaming and have no finished line yet, by message id. */
+  private textBlocks = new Map<string, number[]>();
+  private streamMessage = "";
+  private blockCounter = 0;
+  private deltaBlock: string | null = null;
+  private deltaText = "";
+  private deltaTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastDelta = 0;
+  /** Background tasks that are running, by task id. */
+  private background = new Map<string, { description: string; taskType: string | null; startedAt: string }>();
+  /** What `task_started` said about tasks, until `background_tasks_changed` lists them. */
+  private taskStarts = new Map<string, { description: string; taskType: string | null; at: string }>();
+  private stoppedTasks = new Set<string>();
   constructor(
     private host: AgentHost,
     spec: AgentSpec,
@@ -256,7 +307,9 @@ export class AgentSession {
     this.dormant = spec.dormant === true;
     this.finished = new Promise((r) => (this.resolveFinished = r));
     this.restored = spec.restored !== undefined;
+    this.roleSig = roleSignature(spec.role, spec.model);
     if (spec.restored) {
+      this.queue = (spec.restored.queue ?? []).map((q) => ({ ...q, attachments: q.attachments.map((a) => ({ ...a })) }));
       this.info = { ...spec.restored.info, tools: [...spec.restored.info.tools] };
       this.held = [...spec.restored.pending];
       this.lastSeq = spec.restored.lastSeq;
@@ -288,6 +341,8 @@ export class AgentSession {
       workflowItem: spec.workflowItem ?? null,
       run: spec.run ?? null,
       createdAt: spec.createdAt ?? null,
+      nowSince: localTime(),
+      roleStale: false,
     };
     this.reportsItems = spec.reportsItems === true;
   }
@@ -353,6 +408,7 @@ export class AgentSession {
   setQueuedNow(now: string) {
     if (this.settled || this.info.status !== "queued" || this.info.now === now) return;
     this.info.now = now;
+    this.info.nowSince = localTime();
     this.host.agentChanged(this.info);
   }
 
@@ -360,6 +416,7 @@ export class AgentSession {
   setHeldNow(now: string) {
     if (this.settled || this.info.status !== "held" || this.info.now === now) return;
     this.info.now = now;
+    this.info.nowSince = localTime();
     this.host.agentChanged(this.info);
   }
 
@@ -393,7 +450,7 @@ export class AgentSession {
 
   /** The first message, with one line for each optional MCP server that is left out of this session, then the start notes. */
   firstMessage(text: string): string {
-    const notes = [...this.mcpUnavailable.map(unavailableNote), ...this.startNotes];
+    const notes = this.startNoteList();
     return notes.length ? `${text}\n\n${notes.join("\n\n")}` : text;
   }
 
@@ -425,10 +482,17 @@ export class AgentSession {
     if (firstMessage !== null) {
       const full = this.firstMessage(firstMessage);
       // The user's own message is shown as typed; the start notes go to the agent only.
-      if (from === "you") this.push(firstMessage, from, full);
+      if (from === "you") this.push(firstMessage, from, full, this.firstAttachments.splice(0));
       else this.send(full, from);
     }
+    const noteFor = firstMessage === null && this.held.length === 0 ? this.startNoteList() : [];
     for (const text of this.held.splice(0)) this.deliver(text);
+    // What the user wrote while the agent was starting or waiting for a slot (or woke it) is its next message; a woken agent's start notes go with it.
+    if (this.queue.length > 0) this.flushQueue([], noteFor);
+  }
+
+  private startNoteList(): string[] {
+    return [...this.mcpUnavailable.map(unavailableNote), ...this.startNotes];
   }
 
   /**
@@ -468,14 +532,37 @@ export class AgentSession {
     this.started = true;
     this.restarting = false;
     this.resumeFrom = this.info.sessionId;
+    const roleRestart = this.roleRestart;
+    this.roleRestart = null;
     const options = this.buildOptions();
     this.q = this.openSession(options);
     void this.pump(this.q);
     const open = this.host.childrenOf(this).some((c) => !CLOSED.includes(c.status));
     const hint = (this.role.metalTools as string[]).includes("wait_agent") && open ? " Call wait_agent for the agents you started." : "";
+    if (roleRestart) {
+      // A restart with the current role: an agent that was mid-turn or paused is told; an idle one gets nothing and stays idle.
+      const waiting = this.pausedWhileWaiting;
+      this.pausedWhileWaiting = false;
+      const note = roleRestart.busy ? ROLE_RESTART_NOTE : roleRestart.wasPaused ? `You were paused by the user. ${ROLE_RESTART_NOTE}` : null;
+      const head = note === null ? [] : [`${note}${waiting ? hint : ""}`];
+      const input = [...this.held.splice(0), ...this.kept.splice(0)];
+      if (head.length > 0 || input.length > 0) {
+        const notes = head.length > 0 ? this.mcpUnavailable.map(unavailableNote) : [];
+        // The user's message that resumed a paused agent goes with it; messages queued before the restart wait for the end of the turn.
+        if (roleRestart.wasPaused && fromUser && this.queue.length > 0) this.flushQueue([...head, ...input], notes);
+        else this.deliver([...head, ...input, ...notes].join("\n\n"));
+      } else if (this.queue.length > 0) {
+        this.flushQueue();
+      } else {
+        this.setStatus("idle", "waiting for a message");
+      }
+      return;
+    }
     const head = fromUser ? (hint ? `The app was restarted.${hint}` : null) : `The app was restarted. A command that was running at that moment was cut off: run it again if you still need its result. Continue where you stopped.${hint}`;
     const notes = this.mcpUnavailable.map(unavailableNote);
-    this.deliver([...(head === null ? [] : [head]), ...this.held.splice(0), ...notes].join("\n\n"));
+    const before = [...(head === null ? [] : [head]), ...this.held.splice(0)];
+    if (this.queue.length > 0) this.flushQueue(before, notes);
+    else this.deliver([...before, ...notes].join("\n\n"));
   }
 
   /**
@@ -486,6 +573,7 @@ export class AgentSession {
     if (this.settled) return;
     this.record("system", "interrupted when the app closed");
     this.clearGrace();
+    this.dropStream();
     this.settled = true;
     this.resuming = false;
     this.restarting = false;
@@ -497,11 +585,16 @@ export class AgentSession {
     } catch {
       // already closed
     }
+    this.clearBackground();
     this.setStatus("interrupted", "interrupted when the app closed");
   }
 
   /** Delivers a message into the running session. */
   send(text: string, from: string) {
+    if (from === "you") {
+      this.sendFromUser(text, [], false);
+      return;
+    }
     this.push(text, from, from === "you" || this.info.parentId === null ? text : `[Message from ${from}]\n${text}`);
   }
 
@@ -522,9 +615,9 @@ export class AgentSession {
     this.push(`Question ${q.id}: ${q.text}`, q.askerName, `[Question ${q.id} from ${q.askerName}]\n${q.text}\nAnswer with the reply tool, id "${q.id}".`);
   }
 
-  private push(recordText: string, from: string, inputText: string) {
+  private push(recordText: string, from: string, inputText: string, attachments: Attachment[] = []) {
     if (this.settled) throw new Error(`${this.info.name} has finished`);
-    this.record("user", recordText, { from });
+    this.record("user", recordText, { from, attachments });
     if (this.dormant) {
       const first = this.held.length === 0;
       this.held.push(inputText);
@@ -541,7 +634,97 @@ export class AgentSession {
       this.host.inputKept?.(this);
       return;
     }
-    this.deliver(inputText);
+    // Input left in the queue by a usage limit goes out with the next message.
+    if (this.queue.length > 0 && this.canTakeInput) this.flushQueue([inputText]);
+    else this.deliver(inputText, attachments);
+  }
+
+  // ---- messages from the user: the queue ---------------------------------------
+
+  /** True when a message can go into the session now: it is opened, idle and between turns. */
+  private get canTakeInput(): boolean {
+    return this.started && !this.dormant && !this.restarting && !this.resuming && this.info.status === "idle" && !this.turnOpen;
+  }
+
+  /** The messages that wait for this agent, oldest first. */
+  queueItems(): QueuedMessage[] {
+    return this.queue.map((q) => ({ ...q, attachments: q.attachments.map((a) => ({ ...a })) }));
+  }
+
+  private queueChanged() {
+    this.host.queueChanged?.(this);
+  }
+
+  /**
+   * A message from the user. An agent that is idle gets it at once; any other (mid-turn, waiting for approval, paused, starting,
+   * queued, held, interrupted, restarting) keeps it in its queue and gets it, with what else is queued, when its turn ends or
+   * when its session opens. The `user` line is recorded at delivery. With `now` the message goes to the front and the running
+   * turn is interrupted; its result delivers the queue. A dormant agent is woken. Returns the queued item.
+   */
+  sendFromUser(text: string, attachments: Attachment[], now: boolean): QueuedMessage {
+    if (this.settled) throw new Error(`${this.info.name} has finished`);
+    const item: QueuedMessage = { id: this.host.newQueueId?.() ?? `q${++this.localQueueId}`, text, attachments: attachments.map((a) => ({ ...a })), time: localTime() };
+    if (!this.dormant && this.queue.length === 0 && this.canTakeInput) {
+      // Nothing waits for it: no trip through the queue (the app would show the message in its tray for an instant).
+      this.record("user", text, { from: "you", attachments: item.attachments });
+      this.deliver(text, item.attachments);
+      return item;
+    }
+    if (now) this.queue.unshift(item);
+    else this.queue.push(item);
+    this.queueChanged();
+    if (this.dormant) {
+      this.host.wakeRequested(this);
+      return item;
+    }
+    if (this.canTakeInput) this.flushQueue();
+    else if (now) this.interruptForQueue();
+    return item;
+  }
+
+  /** An item of the queue goes to the front and its turn is interrupted. Throws when the item is gone. */
+  queueSendNow(id: string) {
+    const i = this.queue.findIndex((q) => q.id === id);
+    if (i < 0) throw new Error("that message is no longer queued");
+    const [item] = this.queue.splice(i, 1);
+    this.queue.unshift(item!);
+    this.queueChanged();
+    if (this.canTakeInput) this.flushQueue();
+    else this.interruptForQueue();
+  }
+
+  queueEdit(id: string, text: string) {
+    const item = this.queue.find((q) => q.id === id);
+    if (!item) throw new Error("that message is no longer queued");
+    item.text = text;
+    this.queueChanged();
+  }
+
+  queueRemove(id: string) {
+    const i = this.queue.findIndex((q) => q.id === id);
+    if (i < 0) throw new Error("that message is no longer queued");
+    this.queue.splice(i, 1);
+    this.queueChanged();
+  }
+
+  /** Interrupts the turn in progress so that the queue is delivered when its result arrives. Nothing to interrupt in any other state. */
+  private interruptForQueue() {
+    if (!this.q || !this.turnOpen || !["running", "needs_approval"].includes(this.info.status)) return;
+    this.interrupt().catch(() => {});
+  }
+
+  /**
+   * Delivers everything that is queued as one message, in order, with `before` and `after` around it, and records a `user` line per
+   * item now. Nothing queued and nothing around it: `fallback` is sent instead (when given).
+   */
+  private flushQueue(before: string[] = [], after: string[] = [], fallback?: string) {
+    const items = this.queue.splice(0);
+    for (const it of items) this.record("user", it.text, { from: "you", attachments: it.attachments });
+    if (items.length > 0) this.queueChanged();
+    const text = [...before, ...items.map((i) => i.text), ...after].filter((t) => t !== "").join("\n\n");
+    const attachments = items.flatMap((i) => i.attachments);
+    if (text === "" && attachments.length === 0 && fallback) this.deliver(fallback);
+    else this.deliver(text, attachments);
   }
 
   /** Keeps a delivery (a child's result, an answer) for the resume of a paused or interrupted agent. False when the agent is neither. */
@@ -551,13 +734,13 @@ export class AgentSession {
     return true;
   }
 
-  private deliver(inputText: string) {
+  private deliver(inputText: string, attachments: Attachment[] = []) {
     this.pushesSinceResult += 1;
     this.repliesSincePush = 0;
     this.clearGrace();
     this.interrupted = false;
     this.turnOpen = true;
-    this.input.push(inputText);
+    this.input.push(inputText, attachments);
     // A message does not unblock a call that waits for the user's approval.
     if (this.waitingApprovals.length === 0) this.setStatus("running", "thinking");
   }
@@ -565,6 +748,7 @@ export class AgentSession {
   async interrupt() {
     if (this.settled || !this.q) return;
     this.interrupted = true;
+    this.flushDeltas();
     await this.q.interrupt();
   }
 
@@ -633,7 +817,7 @@ export class AgentSession {
     const hint = this.pausedWhileWaiting && (this.role.metalTools as string[]).includes("wait_agent") && open ? " Call wait_agent for the agents you started." : "";
     this.pausedWhileWaiting = false;
     const head = fromUser ? (hint ? `You were paused by the user.${hint}` : null) : `You were paused by the user. Continue where you stopped.${hint}`;
-    this.deliver([...(head === null ? [] : [head]), ...this.kept.splice(0)].join("\n\n"));
+    this.flushQueue([...(head === null ? [] : [head]), ...this.kept.splice(0)], [], "You were paused by the user. Continue where you stopped.");
   }
 
   stop(reason = "stopped by the user") {
@@ -665,8 +849,15 @@ export class AgentSession {
       // Agents are spawned through spawn_agent only, never through the built-in subagent tool.
       disallowedTools: ["Task", "Agent"],
       permissionMode: "default",
-      systemPrompt:
-        role.promptMode === "replace" ? this.prompt() : { type: "preset", preset: "claude_code", append: this.prompt() },
+      // A session restarted with its current role renders the prompt fresh: the SDK otherwise reuses the one it recorded.
+      systemPrompt: this.freshPrompt
+        ? role.promptMode === "replace"
+          ? { type: "custom", prompt: this.prompt(), snapshot: false }
+          : { type: "preset", preset: "claude_code", append: this.prompt(), snapshot: false }
+        : role.promptMode === "replace"
+          ? this.prompt()
+          : { type: "preset", preset: "claude_code", append: this.prompt() },
+      includePartialMessages: true,
       mcpServers: { ...this.mcpConfigs, ...(metalNames.length ? { metal: this.metalServer() } : {}) },
       hooks: {
         PreToolUse: [
@@ -1142,13 +1333,14 @@ export class AgentSession {
   private async pump(q: Query) {
     try {
       for await (const m of q) {
-        if (this.settled) break;
+        if (this.settled || this.q !== q) break;
         this.handle(m as any);
       }
-      if (!this.settled) this.settle("done", this.reported ?? this.lastText, "finished");
+      // A query that was closed to be replaced (a restart with the current role) ends without ending the agent.
+      if (!this.settled && this.q === q) this.settle("done", this.reported ?? this.lastText, "finished");
     } catch (e) {
       const message = (e as Error).message ?? String(e);
-      if (!this.settled) {
+      if (!this.settled && this.q === q) {
         this.record("error", message);
         this.settle("error", `${this.info.name} failed: ${message}`, clip(message, 120));
       }
@@ -1169,7 +1361,10 @@ export class AgentSession {
             this.info.sessionId = m.session_id ?? null;
             this.host.agentChanged(this.info);
           }
-        }
+        } else this.handleTask(m);
+        return;
+      case "stream_event":
+        this.handleStream(m);
         return;
       case "rate_limit_event":
         this.host.rateLimit(this.account, m.rate_limit_info);
@@ -1179,15 +1374,21 @@ export class AgentSession {
         this.repliesSincePush += 1;
         this.clearGrace();
         this.host.usageSeen?.(this, String(m.message?.id ?? m.uuid ?? ""), m.message?.usage, typeof m.message?.model === "string" ? m.message.model : null);
+        this.flushDeltas(); // what was streamed arrives before the finished line that replaces it
         for (const block of m.message?.content ?? []) {
-          if (block.type === "text" && block.text?.trim()) {
-            this.lastText = block.text;
-            this.record("assistant", block.text);
-            this.setNow("writing");
+          if (block.type === "text") {
+            const blockId = this.nextTextBlock(String(m.message?.id ?? ""));
+            if (block.text?.trim()) {
+              this.lastText = block.text;
+              this.record("assistant", block.text, { blockId });
+              this.setNow("writing");
+            }
           } else if (block.type === "tool_use") {
             const line = summarizeCall(block.name, block.input ?? {});
+            const callId = typeof block.id === "string" ? block.id : null;
             this.host.toolUse?.(this, block);
-            this.record("tool", line, { tool: block.name });
+            if (callId) this.host.toolCallStarted?.(this, { callId, tool: String(block.name ?? ""), input: block.input ?? {} });
+            this.record("tool", line, { tool: block.name, callId });
             this.setNow(line);
           }
         }
@@ -1196,18 +1397,26 @@ export class AgentSession {
       case "user": {
         const content = m.message?.content;
         if (!Array.isArray(content)) return;
+        let results = 0;
         for (const block of content) {
           if (block.type !== "tool_result") continue;
-          if (typeof block.tool_use_id === "string") this.host.toolResult?.(this, block.tool_use_id, block.is_error === true);
+          results += 1;
+          const callId = typeof block.tool_use_id === "string" ? block.tool_use_id : null;
+          if (callId) this.host.toolResult?.(this, callId, block.is_error === true);
           const body = Array.isArray(block.content)
             ? block.content.map((c: any) => (c.type === "text" ? c.text : `<${c.type}>`)).join("\n")
             : String(block.content ?? "");
-          if (block.is_error && this.pausing) this.record("tool_result", "stopped by the pause");
-          else this.record(block.is_error ? "error" : "tool_result", clip(body, 400));
+          if (callId) this.host.toolCallFinished?.(this, callId, body, block.is_error === true);
+          if (block.is_error && this.pausing) this.record("tool_result", "stopped by the pause", { callId });
+          else this.record(block.is_error ? "error" : "tool_result", clip(body, 400), { callId });
         }
+        // The call is over: the agent is thinking again until its next call or reply.
+        if (results > 0) this.setNow("thinking");
         return;
       }
       case "result": {
+        this.flushDeltas();
+        this.textBlocks.clear();
         this.interruptResult?.(); // a pause waits for the result of the turn it interrupted
         const pausedTurn = this.pausing;
         this.pausing = false;
@@ -1240,6 +1449,220 @@ export class AgentSession {
     }
   }
 
+  // ---- streaming -------------------------------------------------------------
+
+  /**
+   * A partial message of the model. Text deltas of the main loop become `agent.delta`, at most ~30 a second; the finished
+   * `assistant` line that follows carries the same block id and replaces them. Thinking, tool input and sub-agent streams are ignored.
+   */
+  private handleStream(m: any) {
+    if (m.parent_tool_use_id) return;
+    const ev = m.event;
+    if (!ev || typeof ev !== "object") return;
+    if (ev.type === "message_start" && typeof ev.message?.id === "string") this.streamMessage = ev.message.id;
+    const msgId = typeof m.api_message_id === "string" ? m.api_message_id : this.streamMessage;
+    if (typeof ev.index !== "number") return;
+    if (ev.type === "content_block_start" && ev.content_block?.type === "text") {
+      this.trackTextBlock(msgId, ev.index);
+    } else if (ev.type === "content_block_delta" && ev.delta?.type === "text_delta" && typeof ev.delta.text === "string" && ev.delta.text !== "") {
+      this.trackTextBlock(msgId, ev.index);
+      this.queueDelta(`${msgId}:${ev.index}`, ev.delta.text);
+    }
+  }
+
+  private trackTextBlock(msgId: string, index: number) {
+    const list = this.textBlocks.get(msgId) ?? [];
+    if (!list.includes(index)) list.push(index);
+    this.textBlocks.set(msgId, list);
+    if (this.textBlocks.size > 50) this.textBlocks.delete(this.textBlocks.keys().next().value!);
+  }
+
+  /** The block id for the next finished text block of a model message: the oldest streamed one not finished yet, else a counter. */
+  private nextTextBlock(msgId: string): string {
+    const list = this.textBlocks.get(msgId);
+    const index = list?.shift();
+    if (list && list.length === 0) this.textBlocks.delete(msgId);
+    return index !== undefined ? `${msgId}:${index}` : `${msgId || "msg"}:t${++this.blockCounter}`;
+  }
+
+  private queueDelta(blockId: string, text: string) {
+    if (this.settled) return;
+    if (this.deltaBlock !== null && this.deltaBlock !== blockId) this.flushDeltas();
+    this.deltaBlock = blockId;
+    this.deltaText += text;
+    this.setNow("writing");
+    const wait = DELTA_MS - (Date.now() - this.lastDelta);
+    if (wait <= 0) this.flushDeltas();
+    else if (!this.deltaTimer) this.deltaTimer = setTimeout(() => this.flushDeltas(), wait);
+  }
+
+  /** Sends the text streamed since the last flush. */
+  private flushDeltas() {
+    if (this.deltaTimer) clearTimeout(this.deltaTimer);
+    this.deltaTimer = null;
+    if (this.deltaBlock !== null && this.deltaText !== "") {
+      this.lastDelta = Date.now();
+      this.host.agentDelta?.(this.info.id, this.deltaBlock, this.deltaText);
+    }
+    this.deltaBlock = null;
+    this.deltaText = "";
+  }
+
+  /** The session is going away: streamed text that was not sent is dropped. */
+  private dropStream() {
+    if (this.deltaTimer) clearTimeout(this.deltaTimer);
+    this.deltaTimer = null;
+    this.deltaBlock = null;
+    this.deltaText = "";
+    this.textBlocks.clear();
+  }
+
+  // ---- background tasks ------------------------------------------------------
+
+  /** The `task_*` and `background_tasks_changed` messages: the list is what the SDK last said, with description and start time filled in. */
+  private handleTask(m: any) {
+    switch (m.subtype) {
+      case "task_started":
+        if (typeof m.task_id === "string") {
+          this.taskStarts.set(m.task_id, { description: String(m.description ?? ""), taskType: typeof m.task_type === "string" ? m.task_type : null, at: localTime() });
+          if (this.taskStarts.size > 200) this.taskStarts.delete(this.taskStarts.keys().next().value!);
+        }
+        return;
+      case "background_tasks_changed": {
+        const next = new Map<string, { description: string; taskType: string | null; startedAt: string }>();
+        for (const t of Array.isArray(m.tasks) ? m.tasks : []) {
+          if (typeof t?.task_id !== "string" || t.ambient === true || this.stoppedTasks.has(t.task_id)) continue;
+          const known = this.background.get(t.task_id);
+          const start = this.taskStarts.get(t.task_id);
+          next.set(t.task_id, {
+            description: String(t.description ?? start?.description ?? known?.description ?? t.task_id),
+            taskType: typeof t.task_type === "string" ? t.task_type : (start?.taskType ?? known?.taskType ?? null),
+            startedAt: known?.startedAt ?? startTime(t.start_time) ?? start?.at ?? localTime(),
+          });
+        }
+        this.setBackground(next);
+        return;
+      }
+      case "task_updated": {
+        const t = this.background.get(m.task_id);
+        if (!t) return;
+        const status = m.patch?.status;
+        if (typeof status === "string" && ["completed", "failed", "killed", "stopped"].includes(status)) this.dropTask(m.task_id);
+        else if (typeof m.patch?.description === "string" && m.patch.description !== t.description) {
+          this.setBackground(new Map(this.background).set(m.task_id, { ...t, description: m.patch.description }));
+        }
+        return;
+      }
+      case "task_notification":
+        this.dropTask(m.task_id);
+        return;
+    }
+  }
+
+  private dropTask(taskId: string) {
+    if (!this.background.has(taskId)) return;
+    const next = new Map(this.background);
+    next.delete(taskId);
+    this.setBackground(next);
+  }
+
+  private setBackground(next: Map<string, { description: string; taskType: string | null; startedAt: string }>) {
+    const same = next.size === this.background.size && [...next].every(([id, t]) => {
+      const old = this.background.get(id);
+      return old !== undefined && old.description === t.description && old.taskType === t.taskType && old.startedAt === t.startedAt;
+    });
+    this.background = next;
+    if (!same) this.host.backgroundChanged?.(this);
+  }
+
+  /** Closing the session ends its background tasks. */
+  private clearBackground() {
+    this.taskStarts.clear();
+    this.stoppedTasks.clear();
+    if (this.background.size === 0) return;
+    this.background = new Map();
+    this.host.backgroundChanged?.(this);
+  }
+
+  /** The background tasks of this agent that are running. */
+  backgroundTasks(): BackgroundTask[] {
+    return [...this.background].map(([taskId, t]) => ({ agentId: this.info.id, taskId, description: t.description, taskType: t.taskType, startedAt: t.startedAt }));
+  }
+
+  /**
+   * Stops a background task. With `notify` the agent is told, like any note from Metal: a running turn gets it folded in, an idle agent
+   * gets it at once (and starts a turn), a paused agent keeps it until it is resumed.
+   */
+  async stopBackgroundTask(taskId: string, notify: boolean) {
+    const task = this.background.get(taskId);
+    if (!task) throw new Error(`${this.info.name} has no running background task ${taskId}`);
+    if (this.settled || !this.q) throw new Error(`${this.info.name}'s session is closed: its background tasks ended with it`);
+    await this.q.stopTask(taskId);
+    this.stoppedTasks.add(taskId);
+    this.dropTask(taskId);
+    this.record("system", `background task stopped by you: ${clip(task.description, 120)}`);
+    if (!notify) return;
+    const note = `The user stopped your background task '${task.description}'. Do not start it again unless asked.`;
+    this.push(note, "metal", note); // a running or idle agent gets it now (an idle one starts a turn); a paused one when it is resumed
+  }
+
+  // ---- role restart ------------------------------------------------------------
+
+  /** True when the role on disk differs from the one this session was opened with (`agent.updated` carries it). */
+  setRoleStale(stale: boolean) {
+    if (this.settled || this.info.roleStale === stale) return;
+    this.info.roleStale = stale;
+    this.host.agentChanged(this.info);
+  }
+
+  /**
+   * The first half of "restart with the current role": the agent takes `role` and `model`, its session is closed (what a turn in
+   * progress had running ends with it) and it waits, like an interrupted one, for `restartPrepared` / `startResumed` to open it again
+   * with the same SDK session and a fresh system prompt. A paused agent stays paused. Returns whether the agent was mid-turn.
+   */
+  beginRoleRestart(role: Role, model: string): { busy: boolean; wasPaused: boolean } {
+    if (this.settled) throw new Error(`${this.info.name} has finished`);
+    const wasPaused = this.info.status === "paused";
+    const busy = !wasPaused && (this.turnOpen || this.info.status === "running" || this.info.status === "needs_approval");
+    this.record("system", "restarted with the current role settings");
+    if (this.turnOpen) this.host.agentSettled?.(this); // what the cut turn had used is kept
+    this.role = role;
+    this.info.model = model;
+    this.info.effort = role.effort;
+    this.info.tools = [...role.tools, ...role.metalTools];
+    this.roleSig = roleSignature(role, model);
+    this.info.roleStale = false;
+    this.clearGrace();
+    this.flushDeltas();
+    this.dropStream();
+    this.pausedWhileWaiting ||= this.blockedOnChild.length > 0;
+    this.blockedOnChild.splice(0); // the calls that waited went with the session
+    this.turnOpen = false;
+    this.pushesSinceResult = 0;
+    this.repliesSincePush = 0;
+    this.interrupted = false;
+    this.resuming = false;
+    this.pausing = false;
+    this.interruptResult?.();
+    const old = this.q;
+    this.q = null; // the old query's pump ends without ending the agent
+    this.input.close();
+    this.input = new InputQueue();
+    try {
+      old?.close();
+    } catch {
+      // already closed
+    }
+    this.clearBackground();
+    this.started = false;
+    this.restarting = true;
+    this.freshPrompt = true;
+    this.roleRestart = { busy, wasPaused };
+    if (wasPaused) this.host.agentChanged(this.info);
+    else this.setStatus("starting", "restarting with the current role settings");
+    return { busy, wasPaused };
+  }
+
   // ---- bookkeeping ---------------------------------------------------------
 
   private clearGrace() {
@@ -1251,10 +1674,17 @@ export class AgentSession {
     this.clearGrace();
     this.pushesSinceResult = 0;
     this.turnOpen = false;
+    this.flushDeltas();
     if (this.settled) return;
     if (this.info.status === "paused") {
       // The turn the pause interrupted: the agent stays paused; it is neither finished nor failed.
       this.host.turnEnded(this);
+      return;
+    }
+    if (this.queue.length > 0 && (this.persistent || this.interrupted || !failed)) {
+      // Where the agent would become idle (or finish), what the user queued meanwhile goes in instead.
+      this.host.turnEnded(this);
+      this.flushQueue();
       return;
     }
     if (this.persistent || this.interrupted) {
@@ -1273,6 +1703,7 @@ export class AgentSession {
   private settle(status: AgentStatus, result: string, now: string) {
     if (this.settled) return;
     this.clearGrace();
+    this.flushDeltas();
     this.settled = true;
     this.resuming = false;
     this.pausing = false;
@@ -1282,6 +1713,12 @@ export class AgentSession {
       this.q?.close();
     } catch {
       // already closed
+    }
+    this.clearBackground();
+    // What waited for the agent is dropped with it.
+    if (this.queue.length > 0) {
+      this.queue = [];
+      this.queueChanged();
     }
     this.host.agentSettled?.(this);
     this.setStatus(status, now);
@@ -1295,16 +1732,18 @@ export class AgentSession {
     if (this.info.status === status && this.info.now === now) return;
     this.info.status = status;
     this.info.now = now;
+    this.info.nowSince = localTime();
     this.host.agentChanged(this.info);
   }
 
   private setNow(now: string) {
     if (this.info.status !== "running" || this.info.now === now) return;
     this.info.now = now;
+    this.info.nowSince = localTime();
     this.host.agentChanged(this.info);
   }
 
-  private record(kind: EventKind, text: string, extra: { tool?: string; from?: string } = {}) {
+  private record(kind: EventKind, text: string, extra: { tool?: string; from?: string; blockId?: string | null; callId?: string | null; attachments?: Attachment[] } = {}) {
     const entry: AgentEvent = {
       agentId: this.info.id,
       seq: ++this.lastSeq,
@@ -1313,8 +1752,17 @@ export class AgentSession {
       text,
       tool: extra.tool ?? null,
       from: extra.from ?? null,
+      blockId: extra.blockId ?? null,
+      callId: extra.callId ?? null,
+      attachments: extra.attachments ? extra.attachments.map((a) => ({ ...a })) : [],
     };
     this.events.push(entry);
     this.host.agentEvent(entry);
   }
+}
+
+/** A task's start time (the SDK gives milliseconds or seconds since the epoch, or a date text) as local time; null when it is none of them. */
+function startTime(v: unknown): string | null {
+  const at = typeof v === "number" ? (v < 1e11 ? v * 1000 : v) : typeof v === "string" ? Date.parse(v) : NaN;
+  return Number.isFinite(at) ? localTime(new Date(at)) : null;
 }

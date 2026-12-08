@@ -122,6 +122,42 @@ pub mod spec {
     pub const CHART: Spec = Spec::new(300.0, Curve::EaseOut, Reduced::Instant);
     /// The Graph zoom steps.
     pub const ZOOM: Spec = Spec::new(160.0, Curve::EaseOut, Reduced::Instant);
+    /// The chat follows new content to its end: an animated scroll. Instant.
+    pub const CHAT_FOLLOW: Spec = Spec::new(220.0, Curve::EaseOut, Reduced::Instant);
+
+    /// A streamed reply is revealed at an even pace that chases what has arrived. Shown at once.
+    pub const TYPEWRITER: super::Pace = super::Pace { catch_up_ms: 250.0, min_chars_per_s: 60.0 };
+}
+
+/// The pace of the typewriter: the gap to the received text closes in about `catch_up_ms`, and
+/// never slower than `min_chars_per_s`, so a short tail does not crawl.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pace {
+    pub catch_up_ms: f32,
+    pub min_chars_per_s: f32,
+}
+
+/// How many characters of a streamed block are shown after `dt_ms` more: `shown` moves toward
+/// `target` (the characters received so far) at `max(min rate, gap / catch-up time)` and never
+/// passes it. A target that grows meanwhile (a delta arrived, or the finished text replaced the
+/// buffer) is simply chased from where the reveal is, so nothing jumps or restarts.
+pub fn typewriter_step(pace: Pace, shown: f64, target: usize, dt_ms: f64) -> f64 {
+    let target = target as f64;
+    if shown >= target {
+        return target;
+    }
+    let gap = target - shown;
+    let rate = (gap * 1000.0 / f64::from(pace.catch_up_ms)).max(f64::from(pace.min_chars_per_s));
+    (shown + rate * dt_ms.max(0.0) / 1000.0).min(target)
+}
+
+/// The first `chars` characters of `text` (rounded down), cut on a character boundary.
+pub fn text_prefix(text: &str, chars: f64) -> &str {
+    let n = chars.max(0.0) as usize;
+    match text.char_indices().nth(n) {
+        Some((byte, _)) => &text[..byte],
+        None => text,
+    }
 }
 
 /// How far a new waiting card slides, in pt.
@@ -638,7 +674,39 @@ pub fn breathing<E: Styled + ParentElement + IntoElement + 'static>(el: E, diame
 #[cfg(test)]
 mod tests {
     // Not `super::*`: that would bring GPUI's `test` macro in and shadow the built-in attribute.
-    use super::{CARD_SLIDE, Counter, Morph, Curve, LOOP_FPS, POP_PEAK, Phase, RING_ALPHA, RING_SPREAD, Reduced, Tween, content_fade, lerp, panel_fade, parse_reduce, ring_at, spec};
+    use super::{CARD_SLIDE, Counter, Morph, Curve, LOOP_FPS, POP_PEAK, Phase, RING_ALPHA, RING_SPREAD, Reduced, Tween, content_fade, lerp, panel_fade, parse_reduce, ring_at, spec, text_prefix, typewriter_step};
+
+    #[test]
+    fn the_typewriter_chases_the_received_text_evenly_and_never_passes_it() {
+        let pace = spec::TYPEWRITER;
+        // A long gap closes in about the catch-up time (the rate is gap / 250 ms).
+        let after = typewriter_step(pace, 0.0, 1000, 50.0);
+        assert!((after - 200.0).abs() < 1e-6, "{after}");
+        // A short gap runs at the minimum rate: 60 characters a second.
+        let slow = typewriter_step(pace, 0.0, 5, 50.0);
+        assert!((slow - 3.0).abs() < 1e-6, "{slow}");
+        // It stops at the target, and a target that grew is chased from where it is.
+        assert_eq!(typewriter_step(pace, 4.5, 5, 1000.0), 5.0);
+        assert_eq!(typewriter_step(pace, 5.0, 5, 16.0), 5.0);
+        let mut shown = 0.0;
+        for _ in 0..200 {
+            shown = typewriter_step(pace, shown, 120, 16.0);
+        }
+        assert_eq!(shown, 120.0);
+        let continued = typewriter_step(pace, 100.0, 300, 16.0);
+        assert!(continued > 100.0 && continued < 300.0);
+        // Time going backwards moves nothing.
+        assert_eq!(typewriter_step(pace, 3.0, 10, -5.0), 3.0);
+    }
+
+    #[test]
+    fn the_typewriter_cuts_on_character_boundaries() {
+        assert_eq!(text_prefix("zażółć", 3.9), "zaż");
+        assert_eq!(text_prefix("zażółć", 0.0), "");
+        assert_eq!(text_prefix("zażółć", 99.0), "zażółć");
+        assert_eq!(text_prefix("a\u{1f600}b", 2.0), "a\u{1f600}");
+        assert_eq!(text_prefix("", 4.0), "");
+    }
 
     const ALL_CURVES: [Curve; 6] = [Curve::Linear, Curve::EaseOut, Curve::EaseIn, Curve::EaseInOut, spec::SOFT, spec::PANEL_CURVE];
 
