@@ -1,12 +1,20 @@
 //! The Registry screen: MCP servers, how each account is connected, and what the user can do
 //! about it. The pure parts come first and are unit tested.
 
-use super::*;
 use super::registry_edit::{builtin_note, overrides_text, remove_prompt, remove_scope};
+use super::*;
+use crate::ui::components::{Btn, BtnKind, BtnSize, ConfirmTone, IconBtn, TagKind, card, confirmation, empty_state, mono_font, section_label, tag};
+use crate::ui::glyph::{Status, glyph};
+use crate::ui::theme::tokens;
+use crate::ui::{AreaScreen, Column, DataTable, HeaderSpec, KvList, MenuEntry, MenuOption, Select, declare_header, is_narrow, modal};
 use proto::{Hold, HoldStatus, McpAuth, McpConnState, McpConnection, McpConnectResult, McpKind, McpServer, McpSource, McpUse};
 
-/// How many tool names the detail pane lists before it says "N more".
-const MAX_TOOLS: usize = 8;
+/// How many tool names the detail pane lists before it says "+N".
+const MAX_TOOLS: usize = 6;
+/// The widest the server list gets; the detail pane gets the rest.
+const LIST_WIDTH: f32 = 560.;
+/// An account column of the list.
+const ACCOUNT_WIDTH: f32 = 118.;
 
 // ---- pure logic ---------------------------------------------------------------
 
@@ -22,18 +30,17 @@ pub fn state_label(state: McpConnState) -> &'static str {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Tone {
-    Normal,
-    Warning,
-    Muted,
-}
-
-pub fn state_tone(state: McpConnState) -> Tone {
+/// The glyph a state of a connection is drawn with: connected runs, a missing login holds, a missing secret
+/// queues (dashed), a check starts, a failure errors, and what was never checked idles.
+pub fn state_status(state: McpConnState) -> Status {
     match state {
-        McpConnState::Connected | McpConnState::Connecting => Tone::Normal,
-        McpConnState::NeedsLogin | McpConnState::Failing => Tone::Warning,
-        McpConnState::Unknown | McpConnState::Checking | McpConnState::NotSetUp => Tone::Muted,
+        McpConnState::Connected => Status::Running,
+        McpConnState::NeedsLogin => Status::Held,
+        McpConnState::NotSetUp => Status::Queued,
+        // The design draws no "waiting for sign-in"; it is the same open arc as a check that is running.
+        McpConnState::Checking | McpConnState::Connecting => Status::Starting,
+        McpConnState::Failing => Status::Error,
+        McpConnState::Unknown => Status::Idle,
     }
 }
 
@@ -62,39 +69,27 @@ pub fn source_label(source: McpSource) -> &'static str {
     }
 }
 
-/// The sign-in in one sentence.
-pub fn auth_sentence(server: &McpServer) -> String {
-    let keys = server.secret_keys.join(", ");
+/// The sign-in as the detail pane lists it.
+pub fn auth_summary(server: &McpServer) -> String {
     match server.auth {
-        McpAuth::None => "No sign-in needed.".into(),
-        McpAuth::Browser => "Browser sign-in, once per account.".into(),
-        McpAuth::Token => match server.secret_keys.as_slice() {
-            [key] => format!("A token you paste once. Stored in the Keychain and sent as the {key} header."),
-            _ => "A token you paste once. Stored in the Keychain and sent as a header.".into(),
-        },
-        McpAuth::Secret => match server.secret_keys.as_slice() {
-            [] => "A local command. Its secrets come from the Keychain as environment values.".into(),
-            [key] => format!("A local command. {key} comes from the Keychain as an environment value."),
-            _ => format!("A local command. {keys} come from the Keychain as environment values."),
-        },
+        McpAuth::None => "None".into(),
+        McpAuth::Browser => "Browser (OAuth), per account".into(),
+        McpAuth::Token => "A token in a header, per account".into(),
+        McpAuth::Secret => "Secret environment values, per account".into(),
     }
 }
 
-/// The role titles that use a server, or "No role yet".
-pub fn used_by_text(used_by: &[McpUse]) -> String {
+/// The roles that use a server under its name in the list: "Explorer (required), Leader"; "\u{2014}" when none does.
+pub fn used_by_line(used_by: &[McpUse]) -> String {
     if used_by.is_empty() {
-        return "No role yet".into();
+        return "\u{2014}".into();
     }
-    used_by.iter().map(|u| u.title.as_str()).collect::<Vec<_>>().join(", ")
+    used_by.iter().map(|u| if u.optional { u.title.clone() } else { format!("{} (required)", u.title) }).collect::<Vec<_>>().join(", ")
 }
 
-/// "31 tools" once the server has been connected to; nothing before that.
-pub fn tool_count_text(server: &McpServer) -> Option<String> {
-    match server.tools.len() {
-        0 => None,
-        1 => Some("1 tool".into()),
-        n => Some(format!("{n} tools")),
-    }
+/// The Tools column: how many tools the last check found; "\u{2014}" before the first one.
+pub fn tools_cell(server: &McpServer) -> String {
+    if server.tools.is_empty() { "\u{2014}".into() } else { server.tools.len().to_string() }
 }
 
 /// The first `max` tool names and how many were left out.
@@ -103,19 +98,16 @@ pub fn clip_tools(tools: &[String], max: usize) -> (&[String], usize) {
     (&tools[..shown], tools.len() - shown)
 }
 
-pub fn policy_text(optional: bool) -> &'static str {
-    if optional {
-        "Optional: the agent starts without it and is told so."
-    } else {
-        "Required: the spawn is held and you get an inbox item."
-    }
+/// The tag of a role in "Used by": what happens to its agents when the server is not connected.
+pub fn policy_tag(optional: bool) -> (&'static str, TagKind) {
+    if optional { ("Optional", TagKind::Neutral) } else { ("Required \u{b7} missing holds the agent", TagKind::Amber) }
 }
 
-/// "Checked 14:10" with the clock part of the time as the sidecar sent it.
+/// "checked 14:10" with the clock part of the time as the sidecar sent it.
 pub fn checked_text(connection: &McpConnection) -> Option<String> {
     let time = connection.checked_at.as_deref()?;
     let clock = resume_time::clock(time);
-    (!clock.is_empty()).then(|| format!("Checked {clock}"))
+    (!clock.is_empty()).then(|| format!("checked {clock}"))
 }
 
 /// What the user can do for one account of one server.
@@ -188,48 +180,6 @@ pub fn hold_is_open(hold: &Hold) -> bool {
     hold.status == HoldStatus::Open
 }
 
-/// The history line of a resolved hold, with the local clock time it ended at.
-pub fn resolved_hold_line(hold: &Hold) -> String {
-    let text = match hold.status {
-        HoldStatus::Connected => format!("Connected: {} for {}", hold.server, hold.agent_name),
-        HoldStatus::Skipped => format!("Started without {}: {}", hold.server, hold.agent_name),
-        HoldStatus::Cancelled => format!("Cancelled: {} was stopped while waiting for {}", hold.agent_name, hold.server),
-        HoldStatus::Open => return hold.reason.clone(),
-    };
-    match hold.resolved_at.as_deref().map(resume_time::clock).filter(|c| !c.is_empty()) {
-        Some(clock) => format!("{text} \u{b7} {clock}"),
-        None => text,
-    }
-}
-
-/// Width in pixels a table column needs for its longest text, at about 7.5 px a character.
-/// Pixels per character of table text; 7.5 cut "Connected" to "Connec..." in the window.
-const CHAR_WIDTH: f32 = 8.5;
-/// Added to every column: "Connected" fits on one line at 100 px and not at 78.
-const CELL_SLACK: f32 = 24.;
-
-pub fn column_width<'a>(texts: impl IntoIterator<Item = &'a str>) -> f32 {
-    let longest = texts.into_iter().map(|t| t.chars().count()).max().unwrap_or(0);
-    (longest as f32 * CHAR_WIDTH).ceil() + CELL_SLACK
-}
-
-/// The widest "Used by" column gets before long role lists are cut.
-const MAX_USED_BY_WIDTH: f32 = 150.;
-/// The widest an account's state column gets in the stacked table; a longer state wraps to a second line.
-const MAX_STATE_WIDTH_STACKED: f32 = 124.;
-
-/// Width of an account's state column: as wide as the longest state word or account name; in the stacked
-/// table the word gets room for its letters first, up to [`MAX_STATE_WIDTH_STACKED`].
-pub fn state_column_width<'a>(texts: impl IntoIterator<Item = &'a str>, stacked: bool) -> f32 {
-    let width = column_width(texts);
-    if stacked { width.min(MAX_STATE_WIDTH_STACKED) } else { width }
-}
-
-/// Width of the "Used by" column.
-pub fn used_by_width<'a>(texts: impl IntoIterator<Item = &'a str>) -> f32 {
-    column_width(texts).min(MAX_USED_BY_WIDTH)
-}
-
 /// Everything that waits for the user: pending approvals, pending questions and open holds.
 pub fn waiting_count(approvals: usize, questions: usize, holds: usize) -> usize {
     approvals + questions + holds
@@ -274,9 +224,15 @@ impl AppView {
         self.mcp_call(command, server, Some(account), false, cx);
     }
 
-    fn check_mcp(&mut self, server: Option<&str>, cx: &mut Context<Self>) {
+    pub(super) fn check_mcp(&mut self, server: Option<&str>, cx: &mut Context<Self>) {
         let command = Command::McpCheck { server: server.map(str::to_string), account: None };
         self.mcp_call(command, server.unwrap_or(""), None, false, cx);
+    }
+
+    /// "Test" on one account: checks the server for that account only.
+    fn check_mcp_account(&mut self, server: &str, account: &str, cx: &mut Context<Self>) {
+        let command = Command::McpCheck { server: Some(server.to_string()), account: Some(account.to_string()) };
+        self.mcp_call(command, server, Some(account), false, cx);
     }
 
     fn reconnect_mcp(&mut self, server: &str, cx: &mut Context<Self>) {
@@ -284,7 +240,7 @@ impl AppView {
     }
 
     /// Sends what is typed in a secret box, then empties the box. The value is never logged.
-    fn save_secret(&mut self, server: &str, account: &str, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn save_secret(&mut self, server: &str, account: &str, key: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(input) = self.secret_inputs.get(&(server.to_string(), account.to_string(), key.to_string())).cloned() else { return };
         let value = input.read(cx).value().trim().to_string();
         if value.is_empty() {
@@ -361,420 +317,442 @@ impl AppView {
 
     // ---- rendering ----------------------------------------------------------------
 
-    fn tone_color(tone: Tone, cx: &App) -> Hsla {
-        let theme = cx.theme();
-        match tone {
-            Tone::Normal => theme.foreground,
-            Tone::Warning => theme.warning,
-            Tone::Muted => theme.muted_foreground,
+    pub(super) fn select_server(&mut self, name: String, cx: &mut Context<Self>) {
+        self.mcp_selected = Some(name);
+        cx.notify();
+    }
+
+    /// What the header of the Tool servers screen holds: Check all, the import and Add server.
+    fn declare_servers_header(&self, narrow: bool, cx: &mut Context<Self>) {
+        let mut spec = HeaderSpec::new();
+        if narrow {
+            spec = spec
+                .action(IconBtn::new("mcp-check-all", "refresh-cw", "Check all (\u{2318}R)").on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.check_mcp(None, cx))))
+                .action(IconBtn::new("mcp-import", "download", "Import from Claude profiles\u{2026}").on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_import(cx))));
+        } else {
+            spec = spec
+                .action(
+                    Btn::new("mcp-check-all", "Check all")
+                        .kind(BtnKind::Ghost)
+                        .icon("refresh-cw")
+                        .key("\u{2318}R")
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.check_mcp(None, cx))),
+                )
+                .action(
+                    Btn::new("mcp-import", "Import from Claude profiles\u{2026}")
+                        .kind(BtnKind::Ghost)
+                        .icon("download")
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_import(cx))),
+                );
         }
+        spec = spec.action(
+            Btn::new("mcp-add", "Add server")
+                .kind(BtnKind::Primary)
+                .icon("plus")
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_add_form(window, cx))),
+        );
+        declare_header(cx, spec);
     }
 
-    fn render_server_table(&self, servers: &[McpServer], selected: Option<&str>, stacked: bool, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme();
-        let (border, muted, active, hover) = (theme.border, theme.muted_foreground, theme.list_active, theme.list_hover);
-        let columns = account_columns(servers);
-        // The Server column takes the free width; the others are as wide as their longest text.
-        let auth_width = column_width(servers.iter().map(|s| auth_label(s.auth)).chain(["Sign-in"]));
-        let account_widths: Vec<f32> = columns
-            .iter()
-            .map(|account| {
-                let labels = servers.iter().filter_map(|s| connection_for(s, account)).map(|c| state_label(c.state));
-                state_column_width(labels.chain([account.as_str()]), stacked)
-            })
-            .collect();
-        let used_text: Vec<String> = servers.iter().map(|s| used_by_text(&s.used_by)).collect();
-        let used_width = used_by_width(used_text.iter().map(String::as_str).chain(["Used by"]));
-        let head = |label: String| div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(muted).child(label);
-        let header = h_flex()
-            .gap_2()
-            .px_2()
-            .py_1p5()
-            .child(head("Server".into()).flex_1().min_w_0())
-            .child(head("Sign-in".into()).w(px(auth_width)).flex_none())
-            .children(columns.iter().zip(&account_widths).map(|(c, w)| head(c.clone()).w(px(*w)).flex_none().truncate()))
-            // Stacked, the table is narrow and the detail below names the roles, so the column is left out.
-            .when(!stacked, |h| h.child(head("Used by".into()).w(px(used_width)).flex_none()));
-        let rows: Vec<AnyElement> = servers
-            .iter()
-            .enumerate()
-            .map(|(ix, server)| {
-                let name = server.name.clone();
-                let is_selected = selected == Some(server.name.as_str());
-                h_flex()
-                    .id(("mcp-row", ix))
-                    .gap_2()
-                    .px_2()
-                    .py_1p5()
-                    .rounded_md()
-                    .items_start()
-                    .cursor_pointer()
-                    .when(is_selected, |d| d.bg(active))
-                    .hover(move |s| s.bg(hover))
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .child(div().truncate().font_weight(FontWeight::MEDIUM).child(server.name.clone()))
-                            .when_some(tool_count_text(server), |col, count| col.child(div().truncate().text_xs().text_color(muted).child(count))),
-                    )
-                    .child(div().w(px(auth_width)).flex_none().child(auth_label(server.auth)))
-                    .children(columns.iter().zip(&account_widths).map(|(account, width)| {
-                        // Stacked, a state word that does not fit wraps; it is never cut.
-                        let cell = div().w(px(*width)).flex_none().when(!stacked, |d| d.truncate());
-                        match connection_for(server, account) {
-                            Some(c) => cell.text_color(Self::tone_color(state_tone(c.state), cx)).child(state_label(c.state)),
-                            None => cell.text_color(muted).child("\u{2014}"),
-                        }
-                    }))
-                    .when(!stacked, |row| row.child(div().w(px(used_width)).flex_none().truncate().text_color(muted).child(used_text[ix].clone())))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.mcp_selected = Some(name.clone());
-                        cx.notify();
-                    }))
-                    .into_any_element()
-            })
-            .collect();
-        v_flex().p_1().rounded_lg().border_1().border_color(border).child(header).children(rows).into_any_element()
-    }
-
-    fn render_empty_registry(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme();
-        let (border, muted) = (theme.border, theme.muted_foreground);
-        v_flex()
-            .p_4()
-            .gap_2()
-            .rounded_lg()
-            .border_1()
-            .border_color(border)
-            .child(div().font_weight(FontWeight::MEDIUM).child("No MCP servers yet"))
-            .child(div().text_sm().text_color(muted).child("Add a server here, or import the ones you already use in a Claude profile."))
-            .child(
-                h_flex()
-                    .gap_2()
-                    .flex_wrap()
-                    .child(
-                        Button::new("mcp-empty-add")
-                            .small()
-                            .primary()
-                            .label("Add server")
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_add_form(window, cx))),
-                    )
-                    .child(Button::new("mcp-empty-import").small().label("Import from a profile").on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_import(cx))))
-                    .child(Button::new("mcp-reread").small().label("Read the files again").on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.check_mcp(None, cx)))),
-            )
+    /// A state as glyph and word, both in the colour of its status.
+    fn state_cell(state: McpConnState, cx: &App) -> AnyElement {
+        let t = tokens(cx);
+        let status = state_status(state);
+        h_flex()
+            .gap(px(6.))
+            .items_center()
+            .child(glyph(status, 14., cx))
+            .child(div().truncate().text_size(px(12.)).text_color(t.status(status)).child(state_label(state)))
             .into_any_element()
+    }
+
+    /// The list: one row per server, one state column per account.
+    fn render_server_list(&self, selected: Option<&str>, cx: &mut Context<Self>) -> AnyElement {
+        let t = tokens(cx);
+        let accounts = account_columns(&self.mcp);
+        let mut heads = vec![Column::new("Server", 150.).grow(), Column::new("Tools", 46.), Column::new("Sign-in", 70.)];
+        heads.extend(accounts.iter().map(|a| Column::new(a.clone(), ACCOUNT_WIDTH)));
+        let names: Vec<String> = self.mcp.iter().map(|s| s.name.clone()).collect();
+        let view = cx.entity();
+        let mut table = DataTable::new("mcp-table", heads)
+            .row_height(46.)
+            .selected(selected.and_then(|name| names.iter().position(|n| n == name)))
+            .on_row_click(move |ix, _, cx| {
+                if let Some(name) = names.get(ix) {
+                    let name = name.clone();
+                    view.update(cx, |this, cx| this.select_server(name, cx));
+                }
+            });
+        for server in &self.mcp {
+            let mut cells: Vec<AnyElement> = vec![
+                v_flex()
+                    .min_w_0()
+                    .child(div().truncate().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.tx).child(server.name.clone()))
+                    .child(div().truncate().text_size(px(11.)).text_color(t.mu).child(used_by_line(&server.used_by)))
+                    .into_any_element(),
+                div().text_size(px(12.)).text_color(t.tx2).child(tools_cell(server)).into_any_element(),
+                div().text_size(px(12.)).text_color(t.tx2).child(auth_label(server.auth)).into_any_element(),
+            ];
+            for account in &accounts {
+                cells.push(match connection_for(server, account) {
+                    Some(c) => Self::state_cell(c.state, cx),
+                    None => div().text_size(px(12.)).text_color(t.fa).child("\u{2014}").into_any_element(),
+                });
+            }
+            table = table.row(cells);
+        }
+        div().px(px(18.)).py(px(14.)).child(table).into_any_element()
     }
 
     /// What the user can do for one account, below its state line.
     fn render_account_actions(&self, server: &McpServer, connection: &McpConnection, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let t = tokens(cx);
         account_actions(server, connection)
             .into_iter()
+            .filter(|action| *action != Action::SignOut)
             .map(|action| match action {
                 Action::Connect => {
                     let (name, account) = (server.name.clone(), connection.account.clone());
+                    let host = host_of(&server.address);
                     h_flex()
+                        .gap(px(10.))
+                        .items_center()
                         .child(
-                            Button::new(SharedString::from(format!("mcp-connect-{}-{}", server.name, connection.account)))
-                                .primary()
-                                .small()
-                                .label("Connect")
+                            Btn::new(SharedString::from(format!("mcp-connect-{}-{}", server.name, connection.account)), "Connect")
+                                .kind(BtnKind::NeedsYou)
+                                .size(BtnSize::Small)
+                                .icon("globe")
                                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.connect_mcp(&name, &account, cx))),
                         )
+                        .children(host.map(|host| div().text_size(px(11.5)).text_color(t.mu).child(format!("Opens {host} in your browser"))))
                         .into_any_element()
                 }
                 Action::SetSecret(key) => {
                     let target = (server.name.clone(), connection.account.clone(), key.clone());
                     let input = self.secret_inputs.get(&target).cloned();
                     h_flex()
-                        .gap_2()
+                        .gap(px(8.))
                         .items_center()
-                        .child(div().flex_none().text_xs().text_color(cx.theme().muted_foreground).child(key.clone()))
-                        .when_some(input, |row, input| row.child(div().flex_1().min_w_0().child(Input::new(&input).mask_toggle())))
-                        .child(
-                            Button::new(SharedString::from(format!("mcp-save-{}-{}-{}", target.0, target.1, target.2)))
-                                .small()
-                                .label("Save")
-                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                    this.save_secret(&target.0, &target.1, &target.2, window, cx)
-                                })),
-                        )
+                        .child(div().flex_none().text_size(px(11.5)).font_family(mono_font(cx)).text_color(t.mu).child(key.clone()))
+                        .when_some(input, |row, input| row.child(div().w(px(220.)).min_w_0().child(Input::new(&input).mask_toggle())))
+                        .child(Btn::new(SharedString::from(format!("mcp-save-{}-{}-{}", target.0, target.1, target.2)), "Save").size(BtnSize::Small).on_click(
+                            cx.listener(move |this, _: &ClickEvent, window, cx| this.save_secret(&target.0, &target.1, &target.2, window, cx)),
+                        ))
                         .into_any_element()
                 }
-                Action::SignOut => {
-                    let (name, account) = (server.name.clone(), connection.account.clone());
-                    h_flex()
-                        .child(
-                            Button::new(SharedString::from(format!("mcp-signout-{}-{}", server.name, connection.account)))
-                                .small()
-                                .label("Sign out")
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.sign_out_mcp(&name, &account, cx))),
-                        )
-                        .into_any_element()
-                }
+                Action::SignOut => div().into_any_element(),
             })
             .collect()
     }
 
-    fn render_server_detail(&self, server: &McpServer, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme();
-        let (border, muted, danger) = (theme.border, theme.muted_foreground, theme.danger);
-        let mono = theme.mono_font_family.clone();
-        let heading = |text: &'static str| div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(muted).child(text);
-
-        let connections: Vec<AnyElement> = server
-            .connections
+    /// One account of the open server as a card: state, last check, the agents it holds, and the buttons.
+    fn render_server_account(&self, server: &McpServer, c: &McpConnection, cx: &mut Context<Self>) -> AnyElement {
+        let t = tokens(cx);
+        let error = self.mcp_errors.get(&(server.name.clone(), Some(c.account.clone()))).cloned();
+        let attention = match c.state {
+            McpConnState::NeedsLogin | McpConnState::NotSetUp => Some(t.amb_line),
+            McpConnState::Failing => Some(t.red_line),
+            _ => None,
+        };
+        let held: Vec<String> = self
+            .holds
             .iter()
-            .map(|c| {
-                let error = self.mcp_errors.get(&(server.name.clone(), Some(c.account.clone()))).cloned();
+            .filter(|h| hold_is_open(h) && h.server == server.name && h.account == c.account)
+            .map(|h| format!("{} is held until this connects.", h.agent_name))
+            .collect();
+        let detail: Vec<String> = c.detail.iter().cloned().chain(held).collect();
+        let sign_out = account_actions(server, c).contains(&Action::SignOut);
+        let (name_a, name_b, account_a, account_b) = (server.name.clone(), server.name.clone(), c.account.clone(), c.account.clone());
+        card(cx)
+            .px(px(14.))
+            .py(px(10.))
+            .when_some(attention, |d, color| d.border_color(color))
+            .child(
                 v_flex()
-                    .gap_1()
-                    // Line 1: account, state and time of the last check; wraps instead of clipping.
+                    .gap(px(6.))
                     .child(
                         h_flex()
+                            .gap(px(10.))
+                            .items_center()
                             .flex_wrap()
-                            .gap_x_2()
-                            .items_baseline()
-                            .child(div().font_weight(FontWeight::MEDIUM).child(c.account.clone()))
-                            .child(div().text_color(Self::tone_color(state_tone(c.state), cx)).child(state_label(c.state)))
-                            .when_some(checked_text(c), |row, text| row.child(div().text_xs().text_color(muted).child(text))),
+                            .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.tx).child(c.account.clone()))
+                            .child(Self::state_cell(c.state, cx))
+                            .children(checked_text(c).map(|text| div().text_size(px(11.5)).text_color(t.mu).child(text)))
+                            .child(div().flex_1())
+                            .when(sign_out, |r| {
+                                r.child(Btn::new(SharedString::from(format!("mcp-signout-{}-{}", server.name, c.account)), "Sign out").kind(BtnKind::Ghost).size(BtnSize::Small).on_click(
+                                    cx.listener(move |this, _: &ClickEvent, _, cx| this.sign_out_mcp(&name_a, &account_a, cx)),
+                                ))
+                            })
+                            .child(
+                                Btn::new(SharedString::from(format!("mcp-test-{}-{}", server.name, c.account)), "Test")
+                                    .kind(BtnKind::Ghost)
+                                    .size(BtnSize::Small)
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.check_mcp_account(&name_b, &account_b, cx))),
+                            ),
                     )
-                    // Line 2: the detail text, then any error of the last action.
-                    .when_some(c.detail.clone(), |col, detail| col.child(div().text_xs().text_color(muted).child(detail)))
-                    .when_some(error, |col, error| col.child(div().text_xs().text_color(danger).child(error)))
-                    // Line 3: the actions.
-                    .child(v_flex().gap_1().children(self.render_account_actions(server, c, cx)))
-                    .into_any_element()
-            })
-            .collect();
+                    .children(detail.into_iter().map(|text| div().text_size(px(11.5)).text_color(t.mu).child(text)))
+                    .children(error.map(|error| div().text_size(px(11.5)).text_color(t.red).child(error)))
+                    .children(self.render_account_actions(server, c, cx)),
+            )
+            .into_any_element()
+    }
 
-        let policy: Vec<AnyElement> = server
+    fn render_server_detail(&self, server: &McpServer, cx: &mut Context<Self>) -> AnyElement {
+        let t = tokens(cx);
+        let mono = mono_font(cx);
+        let (source_icon, source_name) = match server.source {
+            McpSource::Builtin => ("package", source_label(server.source)),
+            McpSource::Global => ("globe", source_label(server.source)),
+            McpSource::Project => ("folder-open", "This project"),
+        };
+        let (check_name, reconnect_name, edit_name) = (server.name.clone(), server.name.clone(), server.name.clone());
+        let removable = remove_scope(server.source).map(|_| server.name.clone());
+        let (shown, more) = clip_tools(&server.tools, MAX_TOOLS);
+        let chips: Vec<AnyElement> = shown
+            .iter()
+            .map(|tool| div().px(px(7.)).h(px(20.)).flex().items_center().rounded(px(5.)).border_1().border_color(t.line2).bg(t.s2).text_size(px(11.)).font_family(mono.clone()).text_color(t.tx2).child(tool.clone()).into_any_element())
+            .chain((more > 0).then(|| div().text_size(px(11.)).text_color(t.mu).child(format!("+{more}")).into_any_element()))
+            .collect();
+        let uses: Vec<AnyElement> = server
             .used_by
             .iter()
             .map(|u| {
-                v_flex()
-                    .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(u.title.clone()))
-                    .child(div().text_sm().child(policy_text(u.optional)))
+                let (text, kind) = policy_tag(u.optional);
+                h_flex()
+                    .gap(px(8.))
+                    .items_center()
+                    .child(div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(t.tx).child(u.title.clone()))
+                    .child(tag(text, kind, None, cx))
                     .into_any_element()
             })
             .collect();
-
-        let (shown, more) = clip_tools(&server.tools, MAX_TOOLS);
-        let tag = |text: String| Tag::secondary().small().child(div().font_family(mono.clone()).text_xs().child(text));
-        let tools: Vec<AnyElement> = shown
-            .iter()
-            .map(|t| tag(t.clone()).into_any_element())
-            .chain((more > 0).then(|| div().text_xs().text_color(muted).child(format!("{more} more")).into_any_element()))
-            .collect();
-
-        let (check_name, reconnect_name, edit_name) = (server.name.clone(), server.name.clone(), server.name.clone());
-        let warning = cx.theme().warning;
-        let remove = remove_scope(server.source).map(|scope| {
-            let name = server.name.clone();
-            if self.confirm_remove_for(&server.name) {
-                let yes_name = name.clone();
-                v_flex()
-                    .gap_1()
-                    .child(div().text_sm().text_color(warning).child(remove_prompt(&name, scope)))
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .child(Button::new("mcp-remove-yes").xsmall().danger().label("Remove").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.remove_server(yes_name.clone(), scope, cx))))
-                            .child(Button::new("mcp-remove-no").xsmall().label("Cancel").on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel_remove_server(cx)))),
-                    )
-                    .into_any_element()
-            } else {
-                Button::new("mcp-remove")
-                    .small()
-                    .label("Remove")
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.ask_remove_server(name.clone(), cx)))
-                    .into_any_element()
-            }
-        });
         let server_error = self.mcp_errors.get(&(server.name.clone(), None)).cloned();
+        let mut kv = KvList::new().label_width(96.).row("Address", div().font_family(mono.clone()).text_size(px(12.)).child(server.address.clone())).row("Sign-in", auth_summary(server));
+        if !server.path.is_empty() {
+            kv = kv.row("Defined in", div().font_family(mono.clone()).text_size(px(12.)).text_color(t.tx2).child(server.path.clone()));
+        }
         v_flex()
-            .gap_3()
+            .gap(px(12.))
+            .px(px(18.))
+            .py(px(14.))
             .child(
                 h_flex()
-                    .gap_2()
+                    .gap(px(8.))
                     .items_center()
                     .flex_wrap()
-                    .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(server.name.clone()))
-                    .child(Tag::secondary().small().child(kind_label(server.kind)))
-                    .child(Tag::secondary().small().child(source_label(server.source)))
+                    .child(div().text_size(px(15.)).font_weight(FontWeight::BOLD).text_color(t.tx).child(server.name.clone()))
+                    .child(tag(kind_label(server.kind), TagKind::Neutral, None, cx))
+                    .child(tag(source_name, TagKind::Neutral, Some(source_icon), cx))
                     .child(div().flex_1())
                     .child(
-                        Button::new("mcp-edit")
-                            .xsmall()
-                            .label("Edit")
+                        Btn::new("mcp-edit", "Edit")
+                            .size(BtnSize::Small)
                             .disabled(self.reading_server(&server.name))
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.ask_edit(edit_name.clone(), cx))),
-                    ),
+                    )
+                    .children(removable.map(|name| {
+                        Btn::new("mcp-remove", "Remove\u{2026}")
+                            .kind(BtnKind::Destructive)
+                            .size(BtnSize::Small)
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.ask_remove_server(name.clone(), cx)))
+                    })),
             )
-            .when(server.source == McpSource::Builtin, |col| col.child(div().text_xs().text_color(muted).child(builtin_note())))
-            .when_some(overrides_text(&server.layers), |col, text| col.child(div().text_xs().text_color(muted).child(text)))
-            .child(
-                v_flex()
-                    .child(heading("Address"))
-                    .child(div().text_sm().font_family(mono.clone()).child(server.address.clone()))
-                    .when(!server.path.is_empty(), |col| col.child(div().text_xs().text_color(muted).font_family(mono.clone()).child(server.path.clone()))),
-            )
-            .child(v_flex().child(heading("Sign-in")).child(div().child(auth_sentence(server))))
-            .child(
-                v_flex()
-                    .p_3()
-                    .gap_2()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(border)
-                    .child(heading("Connection per account"))
-                    .children(connections)
-                    .when(server.connections.is_empty(), |c| c.child(div().text_sm().text_color(muted).child("No accounts yet."))),
-            )
-            .child(
-                v_flex()
-                    .gap_1()
-                    .child(heading("If it is not connected when a role needs it"))
-                    .children(policy)
-                    .when(server.used_by.is_empty(), |c| c.child(div().text_sm().text_color(muted).child("No role uses it yet."))),
-            )
-            .child(
-                v_flex().gap_1().child(heading("Tools it adds")).child(if tools.is_empty() {
-                    div().text_sm().text_color(muted).child("None until it connects").into_any_element()
+            .when(server.source == McpSource::Builtin, |col| col.child(div().text_size(px(11.5)).text_color(t.mu).child(builtin_note())))
+            .children(overrides_text(&server.layers).map(|text| div().text_size(px(11.5)).text_color(t.mu).child(text)))
+            .child(kv)
+            .child(section(
+                "Accounts".into(),
+                if server.connections.is_empty() {
+                    div().text_size(px(12.)).text_color(t.mu).child("No accounts yet.").into_any_element()
                 } else {
-                    h_flex().flex_wrap().gap_1().children(tools).into_any_element()
-                }),
-            )
+                    v_flex().gap(px(8.)).children(server.connections.iter().map(|c| self.render_server_account(server, c, cx))).into_any_element()
+                },
+                cx,
+            ))
+            .child(section(
+                "Used by".into(),
+                if uses.is_empty() {
+                    div().text_size(px(12.)).text_color(t.mu).child("No role uses it yet. A role lists the servers it needs in its own editor.").into_any_element()
+                } else {
+                    v_flex().gap(px(6.)).children(uses).into_any_element()
+                },
+                cx,
+            ))
+            .child(section(
+                if server.tools.is_empty() { "Tools it adds".into() } else { format!("Tools it adds \u{b7} {}", server.tools.len()) },
+                if chips.is_empty() {
+                    div().text_size(px(12.)).text_color(t.mu).child("None until it connects.").into_any_element()
+                } else {
+                    h_flex().flex_wrap().gap(px(5.)).items_center().children(chips).into_any_element()
+                },
+                cx,
+            ))
             .child(
                 h_flex()
-                    .gap_2()
+                    .gap(px(8.))
                     .flex_wrap()
                     .child(
-                        Button::new("mcp-test")
-                            .small()
-                            .label("Test connection")
+                        Btn::new("mcp-test", "Test connection")
+                            .icon("refresh-cw")
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.check_mcp(Some(&check_name), cx))),
                     )
                     .child(
-                        Button::new("mcp-reconnect")
-                            .small()
-                            .label("Reconnect running agents")
+                        Btn::new("mcp-reconnect", "Reconnect running agents")
+                            .icon("zap")
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.reconnect_mcp(&reconnect_name, cx))),
-                    )
-                    .when_some(remove, |row, remove| row.child(remove)),
+                    ),
             )
-            .when_some(server_error, |col, error| col.child(div().text_xs().text_color(danger).child(error)))
-            .child(div().text_xs().text_color(muted).child("Tokens and secrets stay in the macOS Keychain. Role files only hold the server's name."))
+            .children(server_error.map(|error| div().text_size(px(11.5)).text_color(t.red).child(error)))
+            .child(div().text_size(px(11.5)).text_color(t.fa).child("Tokens and secrets stay in the macOS Keychain. Role files only hold the server\u{2019}s name."))
             .into_any_element()
+    }
+
+    /// The confirmation of "Remove\u{2026}": says which file loses the entry and which roles use the server.
+    fn render_remove_dialog(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let server = self.mcp.iter().find(|s| self.confirm_remove_for(&s.name))?;
+        let scope = remove_scope(server.source)?;
+        let name = server.name.clone();
+        let dialog = confirmation(
+            ConfirmTone::Destructive,
+            remove_prompt(&server.name, scope),
+            remove_body(server),
+            vec![
+                Btn::new("mcp-remove-no", "Cancel").on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel_remove_server(cx))).into_any_element(),
+                Btn::new("mcp-remove-yes", "Remove")
+                    .kind(BtnKind::ConfirmDestructive)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.remove_server(name.clone(), scope, cx)))
+                    .into_any_element(),
+            ],
+            cx,
+        );
+        Some(modal("mcp-remove-scrim", dialog, cx.listener(|this, _: &ClickEvent, _, cx| this.cancel_remove_server(cx)), cx).into_any_element())
     }
 
     pub(super) fn render_registry(&self, window_width: f32, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme();
-        let (border, muted) = (theme.border, theme.muted_foreground);
+        let t = tokens(cx);
+        let narrow = is_narrow(self.shell.window_width);
+        self.declare_servers_header(narrow, cx);
         let selected = selected_server(&self.mcp, self.mcp_selected.as_deref());
-        // The form or the import panel takes the main part, and the detail pane steps aside.
-        let panel = self.render_registry_form(cx).or_else(|| self.render_registry_import(cx));
-        let panel_open = panel.is_some();
-        let main = match panel {
-            Some(panel) => v_flex().child(panel),
-            None => v_flex()
-                .gap_2()
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .items_baseline()
-                        .flex_wrap()
-                        .child(div().font_weight(FontWeight::SEMIBOLD).child("MCP servers"))
-                        .child(div().text_xs().text_color(muted).child("Checked per account, before any agent starts"))
-                        .child(div().flex_1())
-                        .when(!self.mcp.is_empty(), |row| {
-                            row.child(
-                                Button::new("mcp-check-all")
-                                    .xsmall()
-                                    .label("Check all")
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.check_mcp(None, cx))),
-                            )
-                        })
-                        .child(Button::new("mcp-import").xsmall().label("Import from a profile").on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_import(cx))))
-                        .child(
-                            Button::new("mcp-add")
-                                .xsmall()
-                                .label("Add server")
-                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_add_form(window, cx))),
-                        ),
-                )
-                .child(if self.mcp.is_empty() {
-                    self.render_empty_registry(cx)
-                } else {
-                    self.render_server_table(&self.mcp, selected.map(|s| s.name.as_str()), table_is_narrow(window_width), cx)
-                }),
-        };
-        if registry_is_stacked(window_width) {
-            // The table takes the full width and the detail goes below it; the screen scrolls as one.
-            return div()
-                .id("registry-stacked")
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .overflow_y_scroll()
-                .child(
-                    v_flex()
-                        .w_full()
-                        .child(div().w_full().min_w_0().p_4().child(main))
-                        .when_some(selected.filter(|_| !panel_open), |col, server| {
-                            col.child(div().w_full().min_w_0().p_4().border_t_1().border_color(border).child(self.render_server_detail(server, cx)))
-                        }),
-                )
+        let body: AnyElement = if let Some(form) = self.render_registry_form(cx) {
+            // The form takes the whole centre; the list and the detail step aside until it closes.
+            div().id("mcp-form-scroll").flex_1().min_w_0().h_full().overflow_y_scroll().child(div().max_w(px(820.)).px(px(18.)).py(px(14.)).child(form)).into_any_element()
+        } else if self.mcp.is_empty() {
+            let action = h_flex()
+                .gap(px(8.))
+                .child(Btn::new("mcp-empty-add", "Add server").kind(BtnKind::Primary).icon("plus").on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_add_form(window, cx))))
+                .child(Btn::new("mcp-empty-import", "Import from Claude profiles\u{2026}").kind(BtnKind::Ghost).icon("download").on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_import(cx))))
                 .into_any_element();
-        }
-        h_flex()
+            div()
+                .flex()
+                .flex_1()
+                .items_start()
+                .justify_center()
+                .p(px(40.))
+                .child(empty_state(
+                    "plug",
+                    "No tool servers yet",
+                    "MCP servers give agents extra tools. Add one, or import the ones you already use in a Claude profile; each is checked per account before any agent starts. \"Check all\" reads the files again.",
+                    Some(action),
+                    cx,
+                ))
+                .into_any_element()
+        } else {
+            let detail = match selected {
+                Some(server) => self.render_server_detail(server, cx),
+                None => div().into_any_element(),
+            };
+            let area = AreaScreen::new("servers").narrow(narrow).detail(detail);
+            if narrow {
+                let current = selected.map(|s| s.name.clone()).unwrap_or_else(|| "No server".into());
+                let (view, shown) = (cx.entity(), selected.map(|s| s.name.clone()));
+                let names: Vec<String> = self.mcp.iter().map(|s| s.name.clone()).collect();
+                area.list(0., div())
+                    .picker(Select::new("mcp-picker", current).width(330.).menu(move || {
+                        names
+                            .iter()
+                            .map(|name| {
+                                let (view, pick) = (view.clone(), name.clone());
+                                MenuEntry::item(MenuOption::new(name.clone()).icon("plug").checked(shown.as_deref() == Some(name.as_str())).on_click(move |_, _, cx| {
+                                    view.update(cx, |this, cx| this.select_server(pick.clone(), cx));
+                                }))
+                            })
+                            .collect()
+                    }))
+                    .into_any_element()
+            } else {
+                area.list(list_width(window_width - memory::SIDE_PANES, accounts_count(&self.mcp)), self.render_server_list(selected.map(|s| s.name.as_str()), cx)).into_any_element()
+            }
+        };
+        let _ = t;
+        v_flex()
+            .relative()
             .flex_1()
             .min_w_0()
             .h_full()
-            .items_start()
-            .child(div().id("registry-main").flex_1().min_w_0().h_full().overflow_y_scroll().p_4().child(main))
-            .when_some(selected.filter(|_| !panel_open), |row, server| {
-                row.child(
-                    div()
-                        .id("registry-detail")
-                        .w(px(DETAIL_WIDTH))
-                        .flex_none()
-                        .h_full()
-                        .overflow_y_scroll()
-                        .p_4()
-                        .border_l_1()
-                        .border_color(border)
-                        .child(self.render_server_detail(server, cx)),
-                )
-            })
+            .w_full()
+            .child(div().flex().flex_1().min_h_0().w_full().child(body))
+            .children(self.render_registry_import(cx))
+            .children(self.render_registry_leave(cx))
+            .children(self.render_remove_dialog(cx))
             .into_any_element()
     }
 }
 
-/// Width of the detail pane beside the table.
-const DETAIL_WIDTH: f32 = 320.;
-/// The server table is not worth less than this; narrower, the detail goes below it.
-const MIN_TABLE_WIDTH: f32 = 560.;
-
-/// Whether the detail pane stacks below the table, in a window of this width: what is left of the
-/// window beside Master's chat, the source list and the detail pane would be less than the table needs.
-/// Whether the table, already on its own row, is still too narrow for the "Used by" column.
-pub fn table_is_narrow(window_width: f32) -> bool {
-    window_width - memory::SIDE_PANES < MIN_TABLE_WIDTH
+/// A titled block of the detail pane.
+fn section(title: String, content: AnyElement, cx: &App) -> Div {
+    v_flex().gap(px(6.)).child(section_label(title, cx)).child(content)
 }
 
-pub fn registry_is_stacked(window_width: f32) -> bool {
-    window_width - memory::SIDE_PANES - DETAIL_WIDTH < MIN_TABLE_WIDTH
+/// The host a sign-in opens in the browser, from the server's address; `None` for a command.
+pub fn host_of(address: &str) -> Option<String> {
+    let url = safe_auth_url(address)?;
+    let rest = url.split_once("://")?.1;
+    let host = rest.split(['/', '?', '#']).next()?.rsplit('@').next()?;
+    let host = host.split(':').next().unwrap_or(host);
+    (!host.is_empty()).then(|| host.to_string())
+}
+
+/// The body of the "Remove" confirmation: the file that loses the entry and the roles that name the server.
+pub fn remove_body(server: &McpServer) -> String {
+    let file = if server.path.is_empty() { "The registry file".to_string() } else { server.path.clone() };
+    let mut text = format!("The entry for {} is deleted from {file}.", server.name);
+    let required: Vec<&str> = server.used_by.iter().filter(|u| !u.optional).map(|u| u.title.as_str()).collect();
+    let optional: Vec<&str> = server.used_by.iter().filter(|u| u.optional).map(|u| u.title.as_str()).collect();
+    if !required.is_empty() {
+        text.push_str(&format!(" {} require it: their agents are held until a server with this name is added again.", required.join(", ")));
+    }
+    if !optional.is_empty() {
+        text.push_str(&format!(" {} start without it.", optional.join(", ")));
+    }
+    if server.used_by.is_empty() {
+        text.push_str(" No role uses it.");
+    }
+    text
+}
+
+/// How many account columns the list has.
+fn accounts_count(servers: &[McpServer]) -> usize {
+    account_columns(servers).len()
+}
+
+/// The width of the list pane in a centre of this width: what the columns need, at most 560, and
+/// at most 55% of the centre so the detail keeps room.
+pub fn list_width(centre_width: f32, accounts: usize) -> f32 {
+    let wanted = 36. + 150. + 46. + 70. + accounts as f32 * ACCOUNT_WIDTH;
+    wanted.min(LIST_WIDTH).min((centre_width * 0.55).max(380.))
 }
 
 #[cfg(test)]
 mod tests {
     // Not `super::*`: that would bring GPUI's `test` macro in and shadow the built-in attribute.
     use super::{
-        Action, Tone, registry_is_stacked, table_is_narrow, account_actions, account_columns, auth_label, auth_sentence, checked_text, clip_tools, hold_can_connect, kind_label,
-        source_label,
-        column_width, state_column_width, used_by_width, hold_is_open, policy_text, resolved_hold_line, safe_auth_url, selected_server, state_label, state_tone, tool_count_text, used_by_text, waiting_count,
+        Action, account_actions, account_columns, auth_label, auth_summary, checked_text, clip_tools, hold_can_connect, hold_is_open, host_of, kind_label, list_width, policy_tag, remove_body,
+        safe_auth_url, selected_server, source_label, state_label, state_status, tools_cell, used_by_line, waiting_count,
     };
+    use crate::ui::components::TagKind;
+    use crate::ui::glyph::Status;
+    use core::prelude::v1::test;
     use metal_protocol::{Hold, HoldStatus, McpAuth, McpConnState, McpConnection, McpKind, McpServer, McpSource, McpUse};
 
     fn connection(account: &str, state: McpConnState) -> McpConnection {
@@ -798,18 +776,6 @@ mod tests {
     }
 
     #[test]
-    fn the_detail_stacks_when_the_table_would_get_less_than_560() {
-        // window - sidebar and Master (520) - detail (320) < 560 below 1400.
-        assert!(registry_is_stacked(1000.));
-        // The default 1360 px window stacks too: beside the detail the table would get 520 px, and the
-        // server name was cut to "chr..." there once the state columns were wide enough for their words.
-        assert!(registry_is_stacked(1360.));
-        assert!(!registry_is_stacked(1400.));
-        assert!(table_is_narrow(1000.));
-        assert!(!table_is_narrow(1360.));
-    }
-
-    #[test]
     fn states_have_the_wording_of_the_design() {
         use McpConnState::*;
         let labels = [Unknown, Checking, Connected, NeedsLogin, Connecting, NotSetUp, Failing].map(state_label);
@@ -817,49 +783,43 @@ mod tests {
             labels,
             ["Not checked", "Checking\u{2026}", "Connected", "Needs login", "Waiting for sign-in\u{2026}", "Not set up", "Failing"]
         );
-        assert_eq!(state_tone(NeedsLogin), Tone::Warning);
-        assert_eq!(state_tone(Failing), Tone::Warning);
-        assert_eq!(state_tone(NotSetUp), Tone::Muted);
-        assert_eq!(state_tone(Unknown), Tone::Muted);
-        assert_eq!(state_tone(Connected), Tone::Normal);
+        // The glyphs of the design: connected runs, needs login holds, not set up queues, checking starts.
+        assert_eq!(
+            [Connected, NeedsLogin, NotSetUp, Checking, Failing, Unknown, Connecting].map(state_status),
+            [Status::Running, Status::Held, Status::Queued, Status::Starting, Status::Error, Status::Idle, Status::Starting]
+        );
         assert_eq!([McpAuth::None, McpAuth::Browser, McpAuth::Token, McpAuth::Secret].map(auth_label), ["None", "Browser", "Token", "Secret"]);
         assert_eq!([McpKind::Http, McpKind::Sse, McpKind::Stdio].map(kind_label), ["HTTP", "SSE", "Local command"]);
         assert_eq!([McpSource::Builtin, McpSource::Global, McpSource::Project].map(source_label), ["Built-in", "Global", "Project"]);
     }
 
     #[test]
-    fn sign_in_sentences() {
+    fn sign_in_is_summarised_for_the_detail() {
         let mut s = server("a", McpAuth::Browser, &[], vec![]);
-        assert_eq!(auth_sentence(&s), "Browser sign-in, once per account.");
+        assert_eq!(auth_summary(&s), "Browser (OAuth), per account");
         s.auth = McpAuth::Token;
-        s.secret_keys = vec!["Authorization".into()];
-        assert_eq!(auth_sentence(&s), "A token you paste once. Stored in the Keychain and sent as the Authorization header.");
+        assert_eq!(auth_summary(&s), "A token in a header, per account");
         s.auth = McpAuth::Secret;
-        s.secret_keys = vec!["DATABASE_URL".into()];
-        assert_eq!(auth_sentence(&s), "A local command. DATABASE_URL comes from the Keychain as an environment value.");
-        s.secret_keys = vec!["A".into(), "B".into()];
-        assert_eq!(auth_sentence(&s), "A local command. A, B come from the Keychain as environment values.");
+        assert_eq!(auth_summary(&s), "Secret environment values, per account");
         s.auth = McpAuth::None;
-        assert_eq!(auth_sentence(&s), "No sign-in needed.");
+        assert_eq!(auth_summary(&s), "None");
     }
 
     #[test]
     fn roles_tools_and_policy() {
         let uses = vec![
-            McpUse { role: "developer".into(), title: "Developer".into(), optional: false },
-            McpUse { role: "reviewer".into(), title: "Reviewer".into(), optional: true },
+            McpUse { role: "explorer".into(), title: "Explorer".into(), optional: false },
+            McpUse { role: "leader".into(), title: "Leader".into(), optional: true },
         ];
-        assert_eq!(used_by_text(&uses), "Developer, Reviewer");
-        assert_eq!(used_by_text(&[]), "No role yet");
-        assert_eq!(policy_text(false), "Required: the spawn is held and you get an inbox item.");
-        assert_eq!(policy_text(true), "Optional: the agent starts without it and is told so.");
+        assert_eq!(used_by_line(&uses), "Explorer (required), Leader");
+        assert_eq!(used_by_line(&[]), "\u{2014}");
+        assert_eq!(policy_tag(false), ("Required \u{b7} missing holds the agent", TagKind::Amber));
+        assert_eq!(policy_tag(true), ("Optional", TagKind::Neutral));
 
         let mut s = server("a", McpAuth::None, &[], vec![]);
-        assert_eq!(tool_count_text(&s), None);
-        s.tools = vec!["one".into()];
-        assert_eq!(tool_count_text(&s).as_deref(), Some("1 tool"));
-        s.tools = (0..31).map(|i| format!("t{i}")).collect();
-        assert_eq!(tool_count_text(&s).as_deref(), Some("31 tools"));
+        assert_eq!(tools_cell(&s), "\u{2014}");
+        s.tools = (0..14).map(|i| format!("t{i}")).collect();
+        assert_eq!(tools_cell(&s), "14");
     }
 
     #[test]
@@ -879,7 +839,7 @@ mod tests {
         let mut c = connection("work", McpConnState::Connected);
         assert_eq!(checked_text(&c), None);
         c.checked_at = Some("2026-12-07T14:10:00.000+01:00".into());
-        assert_eq!(checked_text(&c).as_deref(), Some("Checked 14:10"));
+        assert_eq!(checked_text(&c).as_deref(), Some("checked 14:10"));
         c.checked_at = Some("".into());
         assert_eq!(checked_text(&c), None);
     }
@@ -970,20 +930,12 @@ mod tests {
     }
 
     #[test]
-    fn resolved_holds_read_as_history_lines_with_the_clock() {
+    fn a_resolved_hold_is_no_longer_open() {
         let mut h = hold();
         assert!(hold_is_open(&h));
-        assert_eq!(resolved_hold_line(&h), "no sign-in");
         h.status = HoldStatus::Connected;
         h.resolved_at = Some("2026-12-07T14:06:10.000+01:00".into());
         assert!(!hold_is_open(&h));
-        assert_eq!(resolved_hold_line(&h), "Connected: github for Developer #1 \u{b7} 14:06");
-        h.status = HoldStatus::Skipped;
-        assert_eq!(resolved_hold_line(&h), "Started without github: Developer #1 \u{b7} 14:06");
-        h.status = HoldStatus::Cancelled;
-        assert_eq!(resolved_hold_line(&h), "Cancelled: Developer #1 was stopped while waiting for github \u{b7} 14:06");
-        h.resolved_at = None;
-        assert_eq!(resolved_hold_line(&h), "Cancelled: Developer #1 was stopped while waiting for github");
     }
 
     #[test]
@@ -1005,26 +957,6 @@ mod tests {
     }
 
     #[test]
-    fn columns_are_as_wide_as_their_longest_text() {
-        assert_eq!(column_width(["Needs login", "Connected"]), column_width(["Needs login"]));
-        assert!(column_width(["Waiting for sign-in\u{2026}"]) > column_width(["Needs login"]));
-        assert_eq!(column_width([]), 24.);
-    }
-
-    #[test]
-    fn state_words_get_room_and_long_ones_wrap_in_the_stacked_table() {
-        // "Connected" was cut at 69 px and broke inside the word at 78; it fits at 100.
-        assert!(column_width(["Connected"]) >= 100.);
-        assert_eq!(state_column_width(["Connected"], true), column_width(["Connected"]));
-        assert_eq!(state_column_width(["Connected"], false), column_width(["Connected"]));
-        // Stacked, a long state stops growing and wraps between its words.
-        assert_eq!(state_column_width(["Waiting for sign-in\u{2026}"], true), 124.);
-        assert!(state_column_width(["Waiting for sign-in\u{2026}"], false) > 124.);
-        assert_eq!(used_by_width(["Developer, WebChecker, Reviewer, Tester"]), 150.);
-        assert_eq!(used_by_width(["Dev"]), column_width(["Dev"]));
-    }
-
-    #[test]
     fn only_web_addresses_are_opened() {
         assert_eq!(safe_auth_url("https://a.dev/authorize?x=1"), Some("https://a.dev/authorize?x=1"));
         assert_eq!(safe_auth_url(" http://localhost:53124/cb "), Some("http://localhost:53124/cb"));
@@ -1032,5 +964,35 @@ mod tests {
         assert_eq!(safe_auth_url("javascript:alert(1)"), None);
         assert_eq!(safe_auth_url("https://a.dev/x y"), None);
         assert_eq!(safe_auth_url(""), None);
+    }
+
+    #[test]
+    fn the_host_of_a_sign_in_is_named_under_connect() {
+        assert_eq!(host_of("https://mcp.linear.app/sse").as_deref(), Some("mcp.linear.app"));
+        assert_eq!(host_of("http://localhost:53124/cb?x=1").as_deref(), Some("localhost"));
+        assert_eq!(host_of("https://user@example.dev/mcp").as_deref(), Some("example.dev"));
+        assert_eq!(host_of("npx -y example"), None);
+        assert_eq!(host_of("file:///etc"), None);
+    }
+
+    #[test]
+    fn the_remove_confirm_names_the_file_and_the_roles() {
+        let mut s = server("sentry", McpAuth::Token, &[], vec![]);
+        assert_eq!(remove_body(&s), "The entry for sentry is deleted from /home/me/.config/metal/registry/mcp.toml. No role uses it.");
+        s.used_by = vec![
+            McpUse { role: "developer".into(), title: "Developer".into(), optional: false },
+            McpUse { role: "tester".into(), title: "Tester".into(), optional: true },
+        ];
+        let body = remove_body(&s);
+        assert!(body.contains("Developer require it: their agents are held until a server with this name is added again."), "{body}");
+        assert!(body.ends_with("Tester start without it."), "{body}");
+    }
+
+    #[test]
+    fn the_list_leaves_room_for_the_detail() {
+        assert_eq!(list_width(1100., 2), 538.);
+        assert_eq!(list_width(1100., 5), 560.);
+        assert_eq!(list_width(800., 2), 440.);
+        assert_eq!(list_width(500., 2), 380.);
     }
 }

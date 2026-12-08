@@ -1,0 +1,979 @@
+//! The run panel of the Master screen (screens.md 1.6, 3.4) and the run strip of the other screens
+//! (1.8). Figures the backend does not provide yet show "—".
+
+use gpui_kit::component::input::Textarea;
+use gpui_kit::prelude::*;
+use gpui_kit::*;
+use metal_protocol as proto;
+use proto::{AccountState, AgentInfo, AgentStatus, EventKind};
+
+use super::needs::{NeedItem, NeedKind};
+use super::shell::{HEADER_HEIGHT, PastGroup, Route, RunTab, STRIP_HEIGHT, agents_breakdown, crew_split, current_run_info, duration_label, guard, names_list, reset_short, time_label, window_label, Guard};
+use super::{AppView, markdown, resume_time, settings, workflows};
+use crate::ui::layout::{AreaScreen, HeaderSpec, HeaderTab, declare_header, is_narrow};
+use crate::ui::KvList;
+use crate::ui::components::{Btn, BtnKind, BtnSize, IconBtn, Notice, NoticeKind, TagKind, bar, card, empty_state, live_figure, mono_font, progress, seg_group, seg_item, section_label, tab, tab_row, tag};
+use crate::ui::glyph::{Status, glyph};
+use crate::ui::icons::icon;
+use crate::ui::theme::tokens;
+
+/// "62% · 01:10": the percent used and when it resets.
+pub fn usage_value(percent: f64, resets_at: Option<&str>, now: i64) -> String {
+    let used = format!("{:.0}%", percent.clamp(0., 100.));
+    match resets_at.and_then(|t| reset_short(t, now)) {
+        Some(reset) => format!("{used} \u{b7} {reset}"),
+        None => used,
+    }
+}
+
+/// The account's share of its 5-hour window, for the run strip.
+pub fn session_percent(account: &AccountState) -> Option<f64> {
+    account.usage.iter().find(|u| u.kind == "session").map(|u| u.percent)
+}
+
+/// How many tools the Agent tab names before "+N".
+const TOOLS_SHOWN: usize = 10;
+
+/// "Read, Edit, Write +3": the first `shown` tools, then how many more.
+pub fn tools_line(tools: &[String], shown: usize) -> String {
+    if tools.len() <= shown {
+        return tools.join(", ");
+    }
+    format!("{} +{}", tools[..shown].join(", "), tools.len() - shown)
+}
+
+impl AppView {
+    /// The run panel: tabs and the body of the open tab. `sheet` is the narrow form (header 46).
+    pub(super) fn render_run_panel(&self, width: f32, sheet: bool, needs: &[NeedItem], cx: &mut Context<Self>) -> AnyElement {
+        let t = tokens(cx);
+        let tabs = seg_group(
+            RunTab::ALL
+                .iter()
+                .map(|&tab| {
+                    seg_item(("run-tab", tab as usize), tab.label().to_string(), self.shell.run_tab == tab, false, cx)
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_run_tab(tab, cx)))
+                        .into_any_element()
+                })
+                .collect(),
+            cx,
+        );
+        let tip = if self.shell.run_tab == RunTab::Agent { "Hide panel (\u{2325}\u{2318}0)" } else { "Hide run panel (\u{2325}\u{2318}0)" };
+        let header = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(8.))
+            .h(px(if sheet { 46. } else { HEADER_HEIGHT }))
+            .pl(px(14.))
+            .pr(px(12.))
+            .border_b_1()
+            .border_color(t.line)
+            .child(tabs)
+            .child(div().flex_1())
+            .when(self.shell.run_tab == RunTab::Agent && self.selected_agent().is_some(), |row| {
+                row.child(IconBtn::new("agent-full-view", "maximize-2", "Open as full view").on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_agent_full(cx))))
+            })
+            .child(IconBtn::new("hide-run-panel", "panel-right", tip).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_run_panel(cx))));
+        let body = match self.shell.run_tab {
+            RunTab::Run => self.render_run_tab(cx),
+            RunTab::Agent => self.render_agent_tab(needs, cx),
+            RunTab::Graph => self.render_panel_view(Route::Graph, cx),
+            RunTab::Timeline => self.render_panel_view(Route::Timeline, cx),
+        };
+        div()
+            .id("run-panel")
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w(px(width))
+            .h_full()
+            .min_h_0()
+            .bg(t.side)
+            .border_l_1()
+            .border_color(t.line)
+            .overflow_hidden()
+            .child(header)
+            .child(body)
+            .into_any_element()
+    }
+
+    /// The graph or the timeline inside the panel, with a link to the full-width view.
+    fn render_panel_view(&self, route: Route, cx: &mut Context<Self>) -> AnyElement {
+        let content = if route == Route::Graph { self.render_graph_in(true, cx) } else { self.render_timeline_in(true, cx) };
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .child(
+                div().flex().items_center().px(px(14.)).py(px(8.)).child(
+                    Btn::new(("open-wide", route as usize), format!("Open full width"))
+                        .kind(BtnKind::Ghost)
+                        .size(BtnSize::Small)
+                        .icon("maximize-2")
+                        .key(route.key_hint())
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.open_screen(route, cx);
+                        })),
+                ),
+            )
+            // The graph pans and scrolls itself; the timeline list scrolls in the panel.
+            .child(div().id(("panel-scroll", route as usize)).flex().flex_1().min_h_0().when(route != Route::Graph, |d| d.overflow_scroll()).child(content))
+            .into_any_element()
+    }
+
+    // ---- the Run tab ------------------------------------------------------------------------
+
+    fn render_run_tab(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = tokens(cx);
+        let now = resume_time::now_epoch();
+        let mono = mono_font(cx);
+        let run = current_run_info(&self.agents);
+        let crew = crew_split(&self.agents);
+        let members: Vec<AgentInfo> = crew.live.iter().filter(|a| a.parent_id.is_some()).map(|a| (*a).clone()).collect();
+        let active = self.agents.iter().any(|a| a.status.is_open() && a.status != AgentStatus::Interrupted);
+        let started = run.as_ref().and_then(|r| r.started.as_deref());
+        let elapsed = started.and_then(resume_time::parse_iso).filter(|_| active).map(|at| duration_label(now - at.epoch));
+
+        let top = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .text_size(px(11.))
+            .text_color(t.fa)
+            .child(match &run {
+                Some(run) => format!("{}{}", run.label, started.and_then(|s| time_label(s, now)).map(|s| format!(" \u{b7} started {s}")).unwrap_or_default()),
+                None => "No run yet".to_string(),
+            })
+            .child(div().flex_1())
+            .child(div().font_family(mono.clone()).text_color(t.mu).child(elapsed.unwrap_or_else(|| "\u{2014}".into())));
+
+        let dash = || "\u{2014}".to_string();
+        let grid = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .child(div().flex_1().min_w_0().child(live_figure("Tokens in", dash(), Some("not recorded yet".into()), cx)))
+                    .child(div().flex_1().min_w_0().child(live_figure("Cost estimate", dash(), Some("API prices \u{b7} you pay flat".into()), cx))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .child(div().flex_1().min_w_0().child(live_figure("Lines changed", dash(), Some("not recorded yet".into()), cx)))
+                    .child(div().flex_1().min_w_0().child(live_figure("Agents", members.len().to_string(), Some(agents_breakdown(&self.agents).into()), cx))),
+            );
+
+        let accounts: Vec<AnyElement> = self.accounts.iter().map(|a| self.render_run_account(a, now, cx)).collect();
+        let billing = match guard(&self.accounts) {
+            Guard::Passed(names) if run.is_none() => Some(
+                Notice::new("guard-ok", NoticeKind::Success, format!("Billing guard passed on {}: subscription login, no API key.", names_list(&names))).into_any_element(),
+            ),
+            _ => None,
+        };
+        div()
+            .id("run-tab")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p(px(14.))
+            .gap(px(14.))
+            .child(top)
+            .child(grid)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(section_label("Accounts", cx))
+                    .children(accounts)
+                    .when(self.accounts.is_empty(), |col| col.child(div().text_size(px(12.)).text_color(t.mu).child("No accounts yet."))),
+            )
+            .children(billing)
+            .into_any_element()
+    }
+
+    /// One account of the Run tab: plan, how many run, the usage bars; a paused one with its countdown and Resume now.
+    fn render_run_account(&self, account: &AccountState, now: i64, cx: &mut Context<Self>) -> AnyElement {
+        let t = tokens(cx);
+        let mono = mono_font(cx);
+        let bars: Vec<AnyElement> = account
+            .usage
+            .iter()
+            .map(|u| progress(window_label(&u.kind), (u.percent / 100.) as f32, usage_value(u.percent, u.resets_at.as_deref(), now), if account.paused { t.vio } else { t.ac }, cx).into_any_element())
+            .collect();
+        let name = account.name.clone();
+        let countdown = account.resumes_at.as_deref().and_then(|r| resume_time::describe(r, now));
+        card(cx)
+            .px(px(11.))
+            .py(px(9.))
+            .rounded(px(12.))
+            .when(account.paused, |c| c.border_color(t.vio_line))
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .flex()
+                    .items_baseline()
+                    .gap(px(6.))
+                    .child(div().text_size(px(12.5)).font_weight(FontWeight::BOLD).text_color(if account.paused { t.vio } else { t.tx }).child(account.name.clone()))
+                    .children(settings::plan_text(account).map(|plan| div().text_size(px(11.)).text_color(t.fa).child(plan)))
+                    .child(div().flex_1())
+                    .child(div().text_size(px(11.)).text_color(t.mu).child(format!("{} running \u{b7} {} queued", account.active, account.queued))),
+            )
+            .children(bars)
+            .when(!account.ok && account.checked, |c| {
+                c.child(div().text_size(px(11.5)).text_color(t.red).child(account.problem.clone().unwrap_or_else(|| "The billing check failed.".into())))
+            })
+            .when(account.paused, |c| {
+                c.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(glyph(Status::Paused, 12., cx))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(11.5))
+                                .text_color(t.vio)
+                                .child(match (&account.pause_reason, &countdown) {
+                                    (Some(reason), Some((left, _))) => format!("Paused: {reason} \u{b7} {left}"),
+                                    (Some(reason), None) => format!("Paused: {reason}"),
+                                    (None, Some((left, _))) => format!("Paused \u{b7} {left}"),
+                                    (None, None) => "Paused".to_string(),
+                                }),
+                        )
+                        .child(
+                            Btn::new(SharedString::from(format!("resume-{}", account.name)), "Resume now")
+                                .size(BtnSize::Small)
+                                .icon("play")
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.resume_account(name.clone(), cx))),
+                        ),
+                )
+                .child(div().font_family(mono).text_size(px(10.5)).text_color(t.fa).child("Metal never switches accounts"))
+            })
+            .into_any_element()
+    }
+
+    // ---- the Agent tab ----------------------------------------------------------------------
+
+    /// One line of the activity log: time, kind tag, text.
+    fn render_event(&self, entry: &proto::AgentEvent, ix: usize, cx: &App) -> AnyElement {
+        let t = tokens(cx);
+        let (label, kind) = match entry.kind {
+            EventKind::User => ("message", TagKind::Info),
+            EventKind::Assistant => ("says", TagKind::Neutral),
+            EventKind::Tool => ("tool", TagKind::Neutral),
+            EventKind::ToolResult => ("result", TagKind::Neutral),
+            EventKind::System => ("system", TagKind::Neutral),
+            EventKind::Result => ("turn", TagKind::Neutral),
+            EventKind::Error => ("error", TagKind::Invalid),
+        };
+        let text = match &entry.from {
+            Some(from) => format!("From {from}: {}", entry.text),
+            None => entry.text.clone(),
+        };
+        div()
+            .id(("event", ix))
+            .flex()
+            .items_start()
+            .gap(px(8.))
+            .child(div().flex_none().w(px(56.)).pt(px(3.)).font_family(mono_font(cx)).text_size(px(11.)).text_color(t.fa).child(entry.time.chars().skip(11).take(8).collect::<String>()))
+            .child(div().flex_none().w(px(62.)).child(tag(label, kind, None, cx)))
+            .child(div().flex_1().min_w_0().overflow_hidden().text_size(px(12.5)).line_height(relative(1.45)).text_color(t.tx2).map(|d| match entry.kind {
+                EventKind::Assistant | EventKind::User => d.child(markdown(("event-md", ix), text)),
+                _ => d.child(text),
+            }))
+            .into_any_element()
+    }
+
+    /// The waiting items of the agent, answerable where the agent is shown. A question is answered
+    /// in the tray, so only a pointer to it appears here.
+    fn render_agent_waiting(&self, agent: &AgentInfo, needs: &[NeedItem], cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let t = tokens(cx);
+        let narrow = !super::shell::run_panel_docked(self.shell.window_width);
+        needs
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item.agent_id.as_deref() == Some(agent.id.as_str()))
+            .map(|(ix, item)| match item.kind {
+                NeedKind::Question => div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(12.))
+                    .py(px(9.))
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_color(t.amb_line)
+                    .bg(t.amb_card)
+                    .child(icon("message-circle-question", 14., t.amb_tx))
+                    .child(div().flex_1().min_w_0().text_size(px(12.)).text_color(t.tx2).child("Asks you a question. Answer it above the conversation."))
+                    .when(narrow, |row| {
+                        row.child(Btn::new(("show-in-tray", ix), "Show").size(BtnSize::Small).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.shell.tray_ix = ix;
+                            this.shell.sheet_open = false;
+                            cx.notify();
+                        })))
+                    })
+                    .into_any_element(),
+                _ => self.render_need_card(item, "agent", cx),
+            })
+            .collect()
+    }
+
+    /// The Agent tab as a full-width view of the centre (Route::Agent): a Back button in the header and the
+    /// same content, in a column at most 900 wide.
+    pub(super) fn render_agent_full(&self, needs: &[NeedItem], cx: &mut Context<Self>) -> AnyElement {
+        let mut spec = HeaderSpec::new().back("Back", cx.listener(|this, _: &ClickEvent, _, cx| this.go_back_or_master(cx)));
+        if let Some(agent) = self.selected_agent() {
+            let status = Status::from(agent.status);
+            spec = spec.title_badge(div().flex().items_center().gap(px(6.)).child(glyph(status, 14., cx)).child(status_label_word(status, cx)));
+        }
+        declare_header(cx, spec);
+        div().flex().flex_1().min_w_0().h_full().justify_center().child(div().flex().flex_col().w_full().max_w(px(900.)).h_full().child(self.render_agent_tab(needs, cx))).into_any_element()
+    }
+
+    fn render_agent_tab(&self, needs: &[NeedItem], cx: &mut Context<Self>) -> AnyElement {
+        let t = tokens(cx);
+        let mono = mono_font(cx);
+        let now = resume_time::now_epoch();
+        let Some(agent) = self.selected_agent() else {
+            return div()
+                .flex()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .px(px(24.))
+                .text_size(px(12.5))
+                .text_color(t.mu)
+                .text_center()
+                .child("Select an agent in the Crew to see what it is doing.")
+                .into_any_element();
+        };
+        let status = Status::from(agent.status);
+        let open = agent.status.is_open();
+        let interrupted = agent.status == AgentStatus::Interrupted;
+        let (pause_label, pause_enabled) = super::pause_button(agent.status);
+        let (resume_id, pause_id, interrupt_id, stop_id) = (agent.id.clone(), agent.id.clone(), agent.id.clone(), agent.id.clone());
+        let parent = agent.parent_id.as_ref().and_then(|id| self.agents.iter().find(|a| &a.id == id));
+        let role = agent.role.clone();
+        let model = match &agent.effort {
+            Some(effort) => format!("{} \u{b7} {effort}", agent.model),
+            None => agent.model.clone(),
+        };
+        let started = agent.created_at.as_deref().and_then(|c| time_label(c, now));
+        let link = |id: String, text: String, cx: &mut Context<Self>, on: Box<dyn Fn(&mut AppView, &mut Context<AppView>)>| {
+            div().id(SharedString::from(id)).text_color(t.ac).font_weight(FontWeight::MEDIUM).cursor_pointer().child(text).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| on(this, cx)))
+        };
+        let role_link = {
+            let role = role.clone();
+            link(
+                "agent-role-link".into(),
+                role.clone(),
+                cx,
+                Box::new(move |this, cx| {
+                    if this.open_screen(Route::Roles, cx) {
+                        this.select_role(role.clone(), cx);
+                    }
+                }),
+            )
+        };
+        let parent_link = parent.map(|p| {
+            let id = p.id.clone();
+            link("agent-parent-link".into(), p.name.clone(), cx, Box::new(move |this, cx| this.show_agent(id.clone(), cx)))
+        });
+
+        let buttons = div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .when(interrupted, |row| {
+                row.child(
+                    Btn::new("resume", "Resume").kind(BtnKind::Primary).size(BtnSize::Small).icon("play").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.request(proto::Command::AgentResume { agent_id: resume_id.clone() });
+                        cx.notify();
+                    })),
+                )
+            })
+            .when(!interrupted && open, |row| {
+                row.child(
+                    Btn::new("pause", pause_label)
+                        .size(BtnSize::Small)
+                        .icon(if pause_label == "Resume" { "play" } else { "pause" })
+                        .disabled(!pause_enabled)
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.request(super::pause_command(pause_id.clone(), pause_label));
+                            cx.notify();
+                        })),
+                )
+            })
+            .when(agent.status == AgentStatus::Running, |row| {
+                row.child(IconBtn::new("interrupt", "circle-slash", "Interrupt current turn (\u{2318}.)").small().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.request(proto::Command::AgentInterrupt { agent_id: interrupt_id.clone() });
+                    cx.notify();
+                })))
+            })
+            .when(open, |row| {
+                row.child(
+                    Btn::new("stop", "Stop\u{2026}").kind(BtnKind::Destructive).size(BtnSize::Small).icon("circle-stop").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.shell.stop_confirm = Some(stop_id.clone());
+                        cx.notify();
+                    })),
+                )
+            });
+
+        let title = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(div().flex_none().child(glyph(status, 14., cx)))
+            .child(div().min_w_0().truncate().text_size(px(14.)).font_weight(FontWeight::BOLD).text_color(t.tx).child(agent.name.clone()))
+            .child(div().flex_none().child(status_label_word(status, cx)))
+            .child(div().flex_1())
+            .child(buttons);
+
+        let who = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_x(px(4.))
+            .text_size(px(12.))
+            .text_color(t.mu)
+            .child(role_link)
+            .child("role")
+            .child(format!("\u{b7} {model} \u{b7} {}", agent.account))
+            .children(parent_link.map(|l| div().flex().gap(px(4.)).child("\u{b7} started by").child(l)))
+            .children(started.map(|s| format!("at {s}")))
+            .child(format!("\u{b7} depth {}", agent.depth));
+
+        let now_line = (!agent.now.trim().is_empty()).then(|| {
+            div().flex().items_start().gap(px(6.)).text_size(px(12.5)).text_color(t.tx2).child(div().pt(px(2.)).child(icon("square-pen", 13., t.mu))).child(div().flex_1().min_w_0().child(agent.now.clone()))
+        });
+
+        let dash = || "\u{2014}".to_string();
+        let figures = div()
+            .flex()
+            .gap(px(6.))
+            .child(div().flex_1().min_w_0().child(live_figure("Tokens", dash(), None, cx)))
+            .child(div().flex_1().min_w_0().child(live_figure("Cost est.", dash(), None, cx)))
+            .child(div().flex_1().min_w_0().child(live_figure("Lines", dash(), None, cx)))
+            .child(div().flex_1().min_w_0().child(live_figure("Limit share", dash(), None, cx)));
+
+        let home = std::env::var("HOME").ok();
+        let row = |label: &'static str, value: AnyElement| {
+            div().flex().items_start().gap(px(8.)).text_size(px(12.)).child(div().flex_none().w(px(70.)).text_color(t.fa).child(label)).child(div().flex_1().min_w_0().text_color(t.tx2).child(value))
+        };
+        let mono_text = |text: String| div().font_family(mono.clone()).text_size(px(11.5)).truncate().child(text).into_any_element();
+        let details = div()
+            .flex()
+            .flex_col()
+            .gap(px(5.))
+            .children(agent.branch.clone().map(|b| row("Branch", mono_text(b))))
+            .child(row("Folder", mono_text(settings::shorten_home(&agent.cwd, home.as_deref()))))
+            .children(workflows::agent_workflow_line(agent, self.workflows.runs()).map(|line| row("Workflow", div().child(line).into_any_element())))
+            .child(row("Tools", div().child(tools_line(&agent.tools, TOOLS_SHOWN)).into_any_element()));
+
+        let waiting = self.render_agent_waiting(agent, needs, cx);
+        let top = div()
+            .id("agent-top")
+            .flex()
+            .flex_col()
+            .flex_none()
+            .max_h(relative(0.55))
+            .overflow_y_scroll()
+            .gap(px(12.))
+            .child(title)
+            .when(interrupted, |col| {
+                col.child(Notice::new(
+                    "agent-interrupted",
+                    NoticeKind::Info,
+                    "Metal quit while this agent was mid-turn. Its worktree and branch are untouched. Resume continues its turn; Stop\u{2026} ends it.",
+                ))
+            })
+            .child(who)
+            .children(now_line)
+            .children(waiting)
+            .child(figures)
+            .child(details);
+
+        let task_tab = self.shell.agent_task_tab;
+        let tabs = tab_row(
+            vec![
+                tab("agent-tab-activity", "Activity", !task_tab, cx).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.shell.agent_task_tab = false;
+                    this.agent_scroll.scroll_to_bottom();
+                    cx.notify();
+                })).into_any_element(),
+                tab("agent-tab-task", "Task", task_tab, cx).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.shell.agent_task_tab = true;
+                    cx.notify();
+                })).into_any_element(),
+            ],
+            cx,
+        );
+        let events: Vec<AnyElement> = self.events.get(&agent.id).map(|list| list.iter().enumerate().map(|(ix, e)| self.render_event(e, ix, cx)).collect()).unwrap_or_default();
+        let log = if task_tab {
+            div()
+                .id("agent-task")
+                .flex_1()
+                .min_h(px(80.))
+                .overflow_y_scroll()
+                .text_size(px(12.5))
+                .text_color(t.tx2)
+                .child(markdown("task-md", agent.task.clone()))
+                .into_any_element()
+        } else {
+            div()
+                .id("activity")
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .flex_1()
+                .min_h(px(80.))
+                .overflow_y_scroll()
+                .track_scroll(&self.agent_scroll)
+                .children(events)
+                .into_any_element()
+        };
+        let name = agent.name.clone();
+        let send = IconBtn::new("send-agent", "arrow-up", format!("Send to {name}")).secondary();
+        let send = if open { send.on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.send_to_selected(window, cx))) } else { send };
+        let message_box = div()
+            .flex()
+            .flex_none()
+            .items_end()
+            .gap(px(8.))
+            .child(div().flex_1().min_w_0().child(Textarea::new(&self.agent_input).disabled(!open)))
+            .child(send);
+        div()
+            .id("agent-tab")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .p(px(14.))
+            .gap(px(12.))
+            .child(top)
+            .child(tabs)
+            .child(log)
+            .child(message_box)
+            .into_any_element()
+    }
+
+    // ---- the run strip ----------------------------------------------------------------------
+
+    /// The 32 pt strip under the area screens (and under the Master screen while its panel is hidden).
+    pub(super) fn render_run_strip(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = tokens(cx);
+        let mono = mono_font(cx);
+        let narrow = !super::shell::run_panel_docked(self.shell.window_width);
+        let master = self.master();
+        let master_status = master.map(|m| Status::from(m.status)).unwrap_or(Status::Idle);
+        let now_text = master.map(|m| m.now.clone()).filter(|n| !n.trim().is_empty());
+        let dim = |text: &'static str, tip: &'static str, id: &'static str| {
+            div().id(id).text_color(t.mu).tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx)).child(text)
+        };
+        let accounts: Vec<AnyElement> = self
+            .accounts
+            .iter()
+            .filter(|a| a.checked)
+            .map(|a| {
+                let now = resume_time::now_epoch();
+                if a.paused {
+                    let countdown = a.resumes_at.as_deref().and_then(|r| resume_time::describe(r, now));
+                    div()
+                        .id(SharedString::from(format!("strip-account-{}", a.name)))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .text_color(t.vio)
+                        .child(a.name.clone())
+                        .child(glyph(Status::Paused, 12., cx))
+                        .children(countdown.as_ref().map(|(left, _)| left.trim_start_matches("resumes ").to_string()))
+                        .when_some(countdown, |d, (_, exact)| d.tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(exact.clone()).build(window, cx)))
+                        .into_any_element()
+                } else {
+                    let percent = session_percent(a);
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(a.name.clone())
+                        .child(div().w(px(44.)).flex().child(bar(percent.unwrap_or(0.) as f32 / 100., t.ac, 4., cx)))
+                        .child(div().font_family(mono.clone()).text_color(t.tx).child(percent.map(|p| format!("{p:.0}%")).unwrap_or_else(|| "\u{2014}".into())))
+                        .into_any_element()
+                }
+            })
+            .collect();
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(16.))
+            .h(px(STRIP_HEIGHT))
+            .pl(px(16.))
+            .pr(px(10.))
+            .bg(t.side)
+            .border_t_1()
+            .border_color(t.line)
+            .text_size(px(11.5))
+            .text_color(t.mu)
+            .child(
+                div()
+                    .id("strip-master")
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .cursor_pointer()
+                    .child(glyph(master_status, 12., cx))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).text_color(t.tx).child("Master"))
+                    .when(!narrow, |d| d.children(now_text.map(|n| div().max_w(px(330.)).truncate().child(n))))
+                    .child(crate::ui::components::key_hint("\u{2318}1", cx))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.open_screen(Route::Master, cx);
+                    })),
+            )
+            .child(div().flex_1())
+            .child(div().font_family(mono.clone()).child(dim(if narrow { "\u{2014} in" } else { "\u{2014} in \u{b7} \u{2014} out" }, "Tokens are not recorded yet", "strip-tokens")))
+            .child(div().font_family(mono.clone()).child(dim("\u{2248}$\u{2014} est.", "Estimate at per-token API prices; not recorded yet", "strip-cost")))
+            .child(div().font_family(mono.clone()).child(dim("+\u{2014} \u{2212}\u{2014}", "Lines changed are not recorded yet", "strip-lines")))
+            .children(accounts)
+            .child(IconBtn::new("show-run-panel", "panel-right", "Show run panel (\u{2325}\u{2318}0)").small().on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                if this.open_screen(Route::Master, cx) {
+                    this.show_run_panel(cx);
+                }
+            })))
+            .into_any_element()
+    }
+}
+
+/// The word of a status in its colour, for the Agent tab.
+fn status_label_word(status: Status, cx: &App) -> Div {
+    let t = tokens(cx);
+    div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(t.status(status)).child(status.label())
+}
+
+// ---- the Past view ------------------------------------------------------------------------------
+
+// The Crew screen in its Past form (screens.md 3.5): the agents that are no longer running, grouped by
+// how they ended, with the selected agent in an aside. Route::Past, reached from the sidebar's Past toggle.
+
+/// What the "last note" column says about an agent: what it was doing when it ended, else its task.
+pub fn last_note(agent: &AgentInfo) -> String {
+    let now = agent.now.trim();
+    if !now.is_empty() {
+        return now.to_string();
+    }
+    agent.task.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_string()
+}
+
+/// The glyph of a Past group, from its title.
+pub fn group_status(title: &str) -> Status {
+    match title {
+        "Interrupted" => Status::Interrupted,
+        "Stopped" => Status::Stopped,
+        "Failed" => Status::Error,
+        _ => Status::Done,
+    }
+}
+
+/// The agent the aside shows: the selected one when it is in the list, else the first of the list.
+pub fn aside_agent<'a>(groups: &[PastGroup<'a>], selected: Option<&str>) -> Option<&'a AgentInfo> {
+    let all = || groups.iter().flat_map(|g| g.agents.iter().copied());
+    selected.and_then(|id| all().find(|a| a.id == id)).or_else(|| all().next())
+}
+
+impl AppView {
+    /// The Past list at full width, with the selected agent beside it.
+    pub(super) fn render_past_screen(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = tokens(cx);
+        let now = resume_time::now_epoch();
+        let crew = crew_split(&self.agents);
+        let (live_count, past_count) = (crew.live.iter().filter(|a| a.parent_id.is_some()).count(), crew.past_count());
+        let spec = HeaderSpec::new()
+                .tab(HeaderTab::new("crew-tab-live", "Live", false).count(live_count).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.shell.crew_past = false;
+                    this.open_screen(super::shell::Route::Master, cx);
+                })))
+                .tab(HeaderTab::new("crew-tab-past", "Past", true).count(past_count));
+        declare_header(cx, spec);
+        let shown = aside_agent(&crew.past, self.selected.as_deref());
+        let narrow = is_narrow(self.shell.window_width);
+
+        let groups: Vec<AnyElement> = crew
+            .past
+            .iter()
+            .map(|group| {
+                let rows: Vec<AnyElement> = group
+                    .agents
+                    .iter()
+                    .map(|agent| {
+                        let id = agent.id.clone();
+                        let selected = shown.is_some_and(|s| s.id == agent.id);
+                        div()
+                            .id(SharedString::from(format!("past-{}", agent.id)))
+                            .flex()
+                            .items_center()
+                            .gap(px(12.))
+                            .h(px(36.))
+                            .px(px(12.))
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(if selected { t.ac_line } else { t.line })
+                            .bg(if selected { t.sel } else { t.s1 })
+                            .cursor_pointer()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .flex_none()
+                                    .w(px(150.))
+                                    .child(glyph(Status::from(agent.status), 14., cx))
+                                    .child(div().truncate().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(t.tx).child(agent.name.clone())),
+                            )
+                            .child(div().flex_none().w(px(100.)).truncate().text_size(px(12.)).text_color(t.mu).child(agent.role.clone()))
+                            .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(t.tx2).child(last_note(agent)))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .w(px(120.))
+                                    .text_size(px(11.5))
+                                    .text_color(t.mu)
+                                    .child(agent.created_at.as_deref().and_then(|c| time_label(c, now)).unwrap_or_else(|| "\u{2014}".into())),
+                            )
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.selected = Some(id.clone());
+                                cx.notify();
+                            }))
+                            .into_any_element()
+                    })
+                    .collect();
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(glyph(group_status(group.title), 14., cx))
+                            .child(div().text_size(px(12.5)).font_weight(FontWeight::BOLD).text_color(t.tx).child(group.title))
+                            .child(div().text_size(px(11.5)).text_color(t.fa).child(group.agents.len().to_string())),
+                    )
+                    .children(rows)
+                    .into_any_element()
+            })
+            .collect();
+
+        let list = if groups.is_empty() {
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .py(px(40.))
+                .child(empty_state(
+                    "users",
+                    "No past agents",
+                    "Agents of this project that are no longer running appear here, grouped by how they ended: interrupted when Metal quit, finished, stopped by you, or failed.",
+                    None,
+                    cx,
+                ))
+                .into_any_element()
+        } else {
+            div().flex().flex_col().gap(px(16.)).px(px(18.)).py(px(14.)).children(groups).into_any_element()
+        };
+
+        let mut screen = AreaScreen::new("crew-past").narrow(narrow).detail(list);
+        if let Some(agent) = shown {
+            screen = screen.aside(400., self.render_past_aside(agent, cx));
+        }
+        screen.into_any_element()
+    }
+
+    /// The selected past agent: what it is, how it ended, and what can still be done with it.
+    fn render_past_aside(&self, agent: &AgentInfo, cx: &mut Context<Self>) -> AnyElement {
+        let t = tokens(cx);
+        let now = resume_time::now_epoch();
+        let status = Status::from(agent.status);
+        let parent = agent.parent_id.as_ref().and_then(|id| self.agents.iter().find(|a| &a.id == id)).map(|p| p.name.clone());
+        let started = agent.created_at.as_deref().and_then(|c| time_label(c, now));
+        let model = match &agent.effort {
+            Some(effort) => format!("{} \u{b7} {effort}", agent.model),
+            None => agent.model.clone(),
+        };
+        let interrupted = agent.status == AgentStatus::Interrupted;
+        let (resume_id, stop_id) = (agent.id.clone(), agent.id.clone());
+        let mut facts = KvList::new().label_width(90.);
+        if let Some(branch) = agent.branch.clone() {
+            facts = facts.row("Branch", div().font_family(mono_font(cx)).text_size(px(12.)).child(branch));
+        }
+        let facts = facts.row("Last turn", last_note(agent)).row("Tokens", "\u{2014}");
+        let waiting: Vec<AnyElement> = self.needs().iter().filter(|n| n.agent_id.as_deref() == Some(agent.id.as_str())).map(|n| self.render_need_card(n, "past", cx)).collect();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .p(px(16.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(glyph(status, 14., cx))
+                    .child(div().min_w_0().truncate().text_size(px(14.)).font_weight(FontWeight::BOLD).text_color(t.tx).child(agent.name.clone()))
+                    .child(div().flex_none().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(t.status(status)).child(status.label())),
+            )
+            .child(div().text_size(px(12.)).line_height(relative(1.4)).text_color(t.mu).child(format!(
+                "{} \u{b7} {model} \u{b7} {}{}{}",
+                agent.role,
+                agent.account,
+                parent.map(|p| format!(" \u{b7} started by {p}")).unwrap_or_default(),
+                started.map(|s| format!(" \u{b7} {s}")).unwrap_or_default()
+            )))
+            .when(interrupted, |d| {
+                d.child(Notice::new("past-interrupted", NoticeKind::Info, "Metal quit while this agent was mid-turn. Its worktree and branch are untouched."))
+            })
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .when(interrupted, |d| {
+                        d.child(Btn::new("past-resume", "Resume").kind(BtnKind::Primary).icon("play").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.request(proto::Command::AgentResume { agent_id: resume_id.clone() });
+                            cx.notify();
+                        })))
+                    })
+                    .when(agent.status.is_open(), |d| {
+                        d.child(Btn::new("past-stop", "Stop\u{2026}").kind(BtnKind::Destructive).icon("circle-stop").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.shell.stop_confirm = Some(stop_id.clone());
+                            cx.notify();
+                        })))
+                    })
+                    .child(Btn::new("past-open", "Open in Agent tab").on_click({
+                        let id = agent.id.clone();
+                        cx.listener(move |this, _: &ClickEvent, _, cx| this.show_agent(id.clone(), cx))
+                    })),
+            )
+            .child(facts)
+            .children((!waiting.is_empty()).then(|| section_label("Waiting for you", cx)))
+            .children(waiting)
+            .into_any_element()
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::{session_percent, tools_line, usage_value};
+    use metal_protocol::{AccountState, UsageWindow};
+
+    // 2026-12-07T15:20:00Z
+    const NOW: i64 = 1_796_656_800;
+
+    #[test]
+    fn usage_reads_percent_and_reset() {
+        assert_eq!(usage_value(62.4, Some("2026-12-07T17:10:00.000+01:00"), NOW), "62% \u{b7} 17:10");
+        assert_eq!(usage_value(41., Some("2026-12-14T09:00:00.000+01:00"), NOW), "41% \u{b7} Mon 09:00");
+        assert_eq!(usage_value(120., None, NOW), "100%");
+        assert_eq!(usage_value(5., Some("soon"), NOW), "5%");
+    }
+
+    #[test]
+    fn the_tool_list_is_cut_after_ten() {
+        let tools: Vec<String> = (1..=13).map(|i| format!("t{i}")).collect();
+        assert_eq!(tools_line(&tools, 10), "t1, t2, t3, t4, t5, t6, t7, t8, t9, t10 +3");
+        assert_eq!(tools_line(&tools[..2], 10), "t1, t2");
+        assert_eq!(tools_line(&[], 10), "");
+    }
+
+    #[test]
+    fn the_strip_reads_the_session_window() {
+        let mut a = AccountState {
+            name: "work".into(),
+            config_dir: "/".into(),
+            plan: None,
+            ok: true,
+            checked: true,
+            problem: None,
+            usage: vec![UsageWindow { kind: "weekly_all".into(), percent: 77., resets_at: None }],
+            paused: false,
+            pause_reason: None,
+            resumes_at: None,
+            active: 0,
+            queued: 0,
+        };
+        assert_eq!(session_percent(&a), None);
+        a.usage.push(UsageWindow { kind: "session".into(), percent: 62., resets_at: None });
+        assert_eq!(session_percent(&a), Some(62.));
+    }
+}
+
+#[cfg(test)]
+mod past_tests {
+    use super::{aside_agent, group_status, last_note};
+    use crate::ui::glyph::Status;
+    use super::super::shell::PastGroup;
+    use metal_protocol::{AgentInfo, AgentStatus};
+
+    fn agent(id: &str, now: &str, task: &str) -> AgentInfo {
+        AgentInfo {
+            id: id.into(),
+            parent_id: None,
+            role: "developer".into(),
+            name: id.into(),
+            status: AgentStatus::Done,
+            account: "work".into(),
+            model: "sonnet".into(),
+            effort: None,
+            cwd: "/".into(),
+            depth: 0,
+            task: task.into(),
+            now: now.into(),
+            session_id: None,
+            tools: vec![],
+            branch: None,
+            workflow_run: None,
+            workflow_step: None,
+            workflow_item: None,
+            run: None,
+            created_at: None,
+        }
+    }
+
+    #[test]
+    fn the_last_note_is_what_it_did_else_its_task() {
+        assert_eq!(last_note(&agent("a", "Editing docs/api.md", "Write docs")), "Editing docs/api.md");
+        assert_eq!(last_note(&agent("a", "  ", "\n Write docs\nmore")), "Write docs");
+        assert_eq!(last_note(&agent("a", "", "")), "");
+    }
+
+    #[test]
+    fn groups_have_their_glyphs() {
+        assert_eq!(group_status("Interrupted"), Status::Interrupted);
+        assert_eq!(group_status("Finished"), Status::Done);
+        assert_eq!(group_status("Stopped"), Status::Stopped);
+        assert_eq!(group_status("Failed"), Status::Error);
+    }
+
+    #[test]
+    fn the_aside_shows_the_selection_or_the_first() {
+        let (a, b, c) = (agent("a", "", ""), agent("b", "", ""), agent("c", "", ""));
+        let groups = vec![PastGroup { title: "Finished", agents: vec![&a, &b] }, PastGroup { title: "Failed", agents: vec![&c] }];
+        assert_eq!(aside_agent(&groups, Some("c")).map(|x| x.id.as_str()), Some("c"));
+        assert_eq!(aside_agent(&groups, Some("gone")).map(|x| x.id.as_str()), Some("a"));
+        assert_eq!(aside_agent(&groups, None).map(|x| x.id.as_str()), Some("a"));
+        assert!(aside_agent(&[], Some("a")).is_none());
+    }
+}

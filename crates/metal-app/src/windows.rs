@@ -13,12 +13,21 @@ use std::path::Path;
 use gpui_kit::component::TitleBar;
 use gpui_kit::*;
 
+use gpui_kit::component::input::{Copy, Cut, Paste, Redo, SelectAll, Undo};
+
 use crate::notify;
 use crate::recent;
 use crate::view::AppView;
+use crate::view::shell::{self, Route, ShellCmd};
 use crate::welcome::Welcome;
 
-actions!(metal, [Quit, OpenProject, CloseWindow]);
+actions!(metal, [Quit, OpenProject, CloseWindow, HideApp, MinimizeWindow, ZoomWindow, ToggleFullScreen]);
+
+/// A command of the project window: going somewhere, panels, agents, editing. Bound to the keys of
+/// `shell::bindings` and offered in the menus.
+#[derive(Clone, PartialEq, Action)]
+#[action(namespace = metal, no_json)]
+pub struct ShellAction(pub ShellCmd);
 
 /// Opens one of the recent projects from the menu.
 #[derive(Clone, PartialEq, Action)]
@@ -98,13 +107,22 @@ pub fn plan_startup(args: &[String], in_bundle: bool, cwd: Option<&Path>) -> Sta
     Startup { folders, skipped, welcome }
 }
 
+/// Width and height of the welcome window (screens.md 3.33).
+pub const WELCOME_SIZE: (f32, f32) = (860., 560.);
+
 /// The last component of a path, which names a project.
 pub fn folder_name(path: &str) -> String {
     path.rsplit('/').find(|s| !s.is_empty()).unwrap_or("No project").to_string()
 }
 
-/// The menu bar: the application menu and File.
-pub fn build_menus(recent_projects: &[String]) -> Vec<Menu> {
+/// An item of the menu bar for a command of the shell.
+fn command_item(name: &str, cmd: ShellCmd) -> MenuItem {
+    MenuItem::action(name.to_string(), ShellAction(cmd))
+}
+
+/// The menu bar (system.md section 8.2), for the commands the app has: Metal, File, Edit, View,
+/// Go, Agent and Window. `open_windows` are the paths of the open project windows.
+pub fn build_menus(recent_projects: &[String], open_windows: &[String]) -> Vec<Menu> {
     let mut recent_items: Vec<MenuItem> = recent_projects
         .iter()
         .map(|path| MenuItem::action(folder_name(path), OpenRecent { path: path.clone() }))
@@ -112,14 +130,60 @@ pub fn build_menus(recent_projects: &[String]) -> Vec<Menu> {
     if recent_items.is_empty() {
         recent_items.push(MenuItem::action("No Recent Projects", OpenProject).disabled(true));
     }
+    let mut go: Vec<MenuItem> = Route::GO.iter().map(|route| command_item(route.title(), ShellCmd::Go(*route))).collect();
+    go.push(MenuItem::separator());
+    go.push(command_item("Back", ShellCmd::Back));
+    go.push(command_item("Forward", ShellCmd::Forward));
+    let mut window_items = vec![MenuItem::action("Minimize", MinimizeWindow), MenuItem::action("Zoom", ZoomWindow)];
+    if !open_windows.is_empty() {
+        window_items.push(MenuItem::separator());
+        window_items.extend(open_windows.iter().map(|path| MenuItem::action(folder_name(path), OpenRecent { path: path.clone() })));
+    }
     vec![
-        Menu::new("Metal").items([MenuItem::action("Quit Metal", Quit)]),
+        Menu::new("Metal").items([
+            command_item("Settings\u{2026}", ShellCmd::Go(Route::Settings)),
+            MenuItem::separator(),
+            MenuItem::action("Hide Metal", HideApp),
+            MenuItem::separator(),
+            MenuItem::action("Quit Metal", Quit),
+        ]),
         Menu::new("File").items([
             MenuItem::action("Open Project\u{2026}", OpenProject),
             MenuItem::submenu(Menu::new("Open Recent").items(recent_items)),
             MenuItem::separator(),
             MenuItem::action("Close Window", CloseWindow),
         ]),
+        Menu::new("Edit").items([
+            MenuItem::os_action("Undo", Undo, OsAction::Undo),
+            MenuItem::os_action("Redo", Redo, OsAction::Redo),
+            MenuItem::separator(),
+            MenuItem::os_action("Cut", Cut, OsAction::Cut),
+            MenuItem::os_action("Copy", Copy, OsAction::Copy),
+            MenuItem::os_action("Paste", Paste, OsAction::Paste),
+            MenuItem::os_action("Select All", SelectAll, OsAction::SelectAll),
+        ]),
+        Menu::new("View").items([
+            command_item("Sidebar", ShellCmd::ToggleSidebar),
+            command_item("Run Panel", ShellCmd::ToggleRunPanel),
+            MenuItem::separator(),
+            command_item("Graph", ShellCmd::Go(Route::Graph)),
+            command_item("Timeline", ShellCmd::Go(Route::Timeline)),
+            MenuItem::separator(),
+            command_item("Zoom In", ShellCmd::GraphZoomIn),
+            command_item("Zoom Out", ShellCmd::GraphZoomOut),
+            command_item("Zoom to Fit", ShellCmd::GraphFit),
+            MenuItem::separator(),
+            MenuItem::action("Enter Full Screen", ToggleFullScreen),
+        ]),
+        Menu::new("Go").items(go),
+        Menu::new("Agent").items([
+            command_item("Pause or Resume", ShellCmd::PauseResume),
+            command_item("Interrupt", ShellCmd::Interrupt),
+            command_item("Stop\u{2026}", ShellCmd::Stop),
+            MenuItem::separator(),
+            command_item("Message Master\u{2026}", ShellCmd::FocusMaster),
+        ]),
+        Menu::new("Window").items(window_items),
     ]
 }
 
@@ -130,15 +194,23 @@ pub fn init(cx: &mut App) {
     cx.on_action(|_: &OpenProject, cx| pick_project(cx));
     cx.on_action(|action: &OpenRecent, cx| open_project(&action.path, cx));
     cx.on_action(|_: &CloseWindow, cx| close_active_window(cx));
+    cx.on_action(|_: &HideApp, cx| cx.hide());
+    cx.on_action(|_: &MinimizeWindow, cx| with_active_window(cx, |window| window.minimize_window()));
+    cx.on_action(|_: &ZoomWindow, cx| with_active_window(cx, |window| window.zoom_window()));
+    cx.on_action(|_: &ToggleFullScreen, cx| with_active_window(cx, |window| window.toggle_fullscreen()));
     cx.bind_keys([
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-o", OpenProject, None),
         KeyBinding::new("cmd-w", CloseWindow, None),
+        KeyBinding::new("cmd-m", MinimizeWindow, None),
+        KeyBinding::new("ctrl-cmd-f", ToggleFullScreen, None),
     ]);
+    cx.bind_keys(shell::bindings().into_iter().map(|(keys, cmd)| KeyBinding::new(keys, ShellAction(cmd), None)));
     refresh_menus(cx);
     // The last window closing quits. The sidecar of a closed project window ends with its view.
     cx.on_window_closed(|cx, id| {
         cx.update_global::<OpenProjects, _>(|open, _| open.closed(id));
+        refresh_menus(cx);
         if cx.windows().is_empty() {
             cx.quit();
         }
@@ -148,8 +220,17 @@ pub fn init(cx: &mut App) {
 
 /// Rebuilds the menu bar from the recent projects on disk.
 pub fn refresh_menus(cx: &mut App) {
-    let list = recent::config_dir().map(|dir| recent::load(&dir)).unwrap_or_default();
-    cx.set_menus(build_menus(&list));
+    let list = if welcome_preview() { PREVIEW_RECENT.iter().map(|p| p.to_string()).collect() } else { recent::config_dir().map(|dir| recent::load(&dir)).unwrap_or_default() };
+    let open: Vec<String> = cx.global::<OpenProjects>().projects.iter().map(|p| p.path.clone()).collect();
+    cx.set_menus(build_menus(&list, &open));
+}
+
+/// Runs `f` on the window in front, once the current update is over.
+fn with_active_window(cx: &mut App, f: impl FnOnce(&mut Window) + 'static) {
+    let Some(handle) = cx.active_window() else { return };
+    cx.defer(move |cx| {
+        let _ = handle.update(cx, |_, window, _| f(window));
+    });
 }
 
 /// Shows the system folder picker and opens what it returns.
@@ -179,6 +260,10 @@ fn close_active_window(cx: &mut App) {
 /// Opens `path` in a window of its own, or brings the window it already has to the front. The
 /// welcome window closes when a project opens.
 pub fn open_project(path: &str, cx: &mut App) {
+    if welcome_preview() {
+        eprintln!("metal: METAL_WELCOME=1 only shows the welcome window; {path} was not opened");
+        return;
+    }
     let Some(canonical) = recent::canonical_folder(path) else {
         eprintln!("metal: {path} is not a folder");
         return;
@@ -197,6 +282,22 @@ pub fn open_project(path: &str, cx: &mut App) {
     }
     refresh_menus(cx);
     close_welcome(cx);
+}
+
+/// `METAL_WELCOME=1`: the welcome window alone, with a fixed list of sample projects, so it can be
+/// looked at without a real project. No project can be opened from it.
+pub fn welcome_preview() -> bool {
+    std::env::var("METAL_WELCOME").is_ok_and(|v| v == "1")
+}
+
+/// The recent projects the preview shows.
+const PREVIEW_RECENT: [&str; 5] = ["/Users/demo/code/harbor", "/Users/demo/code/tidepool", "/Users/demo/code/metal", "/Users/demo/dotfiles", "/Users/demo/notes/rfc-limits"];
+
+/// `METAL_DEMO=1`: a project window on the sample project, without a sidecar and without a folder.
+pub fn open_demo(cx: &mut App) {
+    if let Err(error) = open_project_window(crate::demo::PROJECT, cx) {
+        eprintln!("metal: could not open the demo window: {error}");
+    }
 }
 
 fn open_project_window(canonical: &str, cx: &mut App) -> Result<(), String> {
@@ -238,13 +339,13 @@ pub fn open_welcome(cx: &mut App) {
         });
         return;
     }
-    let bounds = Bounds::centered(None, size(px(520.), px(420.)), cx);
+    let bounds = Bounds::centered(None, size(px(WELCOME_SIZE.0), px(WELCOME_SIZE.1)), cx);
     let mut titlebar = TitleBar::window_options().titlebar;
     if let Some(titlebar) = titlebar.as_mut() {
         titlebar.title = Some("Metal".into());
     }
     let options = WindowOptions { titlebar, window_bounds: Some(WindowBounds::Windowed(bounds)), ..TitleBar::window_options() };
-    let list = recent::config_dir().map(|dir| recent::load(&dir)).unwrap_or_default();
+    let list = if welcome_preview() { PREVIEW_RECENT.iter().map(|p| p.to_string()).collect() } else { recent::config_dir().map(|dir| recent::load(&dir)).unwrap_or_default() };
     match open_window(options, cx, move |window, cx| cx.new(|cx| Welcome::new(list, window, cx))) {
         Ok((window, _)) => {
             cx.update_global::<OpenProjects, _>(|open, _| open.welcome = Some(window));
@@ -331,17 +432,41 @@ mod tests {
     }
 
     #[test]
-    fn the_menus_list_the_recent_projects() {
-        let menus = build_menus(&[]);
-        assert_eq!(menus.len(), 2);
-        assert_eq!(&*menus[0].name, "Metal");
-        assert_eq!(&*menus[1].name, "File");
-        let menus = build_menus(&["/a/one".into(), "/b/two".into()]);
+    fn the_menus_follow_the_menu_bar_of_the_design() {
+        let menus = build_menus(&[], &[]);
+        let names: Vec<&str> = menus.iter().map(|m| &*m.name).collect();
+        assert_eq!(names, ["Metal", "File", "Edit", "View", "Go", "Agent", "Window"]);
+        let item_names = |menu: &gpui_kit::Menu| -> Vec<String> {
+            menu.items
+                .iter()
+                .filter_map(|item| match item {
+                    gpui_kit::MenuItem::Action { name, .. } => Some(name.to_string()),
+                    _ => None,
+                })
+                .collect()
+        };
+        // Go lists every place in order, then Back and Forward.
+        assert_eq!(
+            item_names(&menus[4]),
+            ["Master", "Needs you", "Tasks", "Notes & artifacts", "Code", "Workflows", "Usage", "Roles", "Tool servers", "Settings", "Back", "Forward"]
+        );
+        assert_eq!(item_names(&menus[5]), ["Pause or Resume", "Interrupt", "Stop\u{2026}", "Message Master\u{2026}"]);
+        assert_eq!(item_names(&menus[3]), ["Sidebar", "Run Panel", "Graph", "Timeline", "Zoom In", "Zoom Out", "Zoom to Fit", "Enter Full Screen"]);
+    }
+
+    #[test]
+    fn the_menus_list_the_recent_projects_and_the_open_windows() {
+        let menus = build_menus(&["/a/one".into(), "/b/two".into()], &["/a/one".into()]);
         let file = &menus[1];
         let recent = file.items.iter().find_map(|item| match item {
             gpui_kit::MenuItem::Submenu(menu) => Some(menu),
             _ => None,
         });
         assert_eq!(recent.map(|m| m.items.len()), Some(2));
+        // The Window menu has one item per open project after Minimize and Zoom.
+        let window = menus.last().unwrap();
+        assert_eq!(&*window.name, "Window");
+        assert_eq!(window.items.len(), 2 + 1 + 1);
+        assert_eq!(build_menus(&[], &[]).last().unwrap().items.len(), 2);
     }
 }

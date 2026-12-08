@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Atlas — navigation map</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+body{margin:0}
+</style>
+</helmet>
+<div style="width:1360px;height:860px;box-sizing:border-box;background:#0B1116;color:#E3ECF2;font-family:-apple-system,BlinkMacSystemFont,Inter,system-ui,sans-serif;padding:24px 32px;display:flex;flex-direction:column;gap:14px;border-radius:10px;overflow:hidden">
+  <div style="display:flex;align-items:baseline;gap:16px">
+    <h1 style="margin:0;font-size:22px;font-weight:700;letter-spacing:-0.01em">Atlas: where every function lives</h1>
+    <p style="margin:0;font-size:13px;color:#93A4B1">Area tabs on top · figure ribbon below · the agent map in the middle · Needs you and Master on the right.</p>
+  </div>
+  <div style="background:#111A21;border:1px solid #67E8F9;border-radius:10px;padding:12px 16px;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:20px">
+    <sc-for list="{{always}}" as="a" hint-placeholder-count="3">
+      <div style="display:flex;flex-direction:column;gap:3px"><span style="font-size:11px;font-weight:700;color:#67E8F9;text-transform:uppercase;letter-spacing:.06em">{{a.t}}</span><span style="font-size:12px;color:#C9D6DF;line-height:1.45">{{a.d}}</span></div>
+    </sc-for>
+  </div>
+  <div style="flex:1;min-height:0;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));grid-template-rows:repeat(3,minmax(0,1fr));gap:12px">
+    <sc-for list="{{cards}}" as="c" hint-placeholder-count="12">
+      <div style="background:#111A21;border:1px solid #1F2C36;border-radius:10px;padding:10px 13px;display:flex;flex-direction:column;gap:4px;min-height:0;overflow:hidden">
+        <div style="display:flex;align-items:center;gap:8px"><span style="font-size:13px;font-weight:700">{{c.t}}</span><span style="margin-left:auto;font-family:Menlo,ui-monospace,monospace;font-size:10px;color:#93A4B1;background:#17222B;border-radius:4px;padding:1px 6px;white-space:nowrap">{{c.w}}</span></div>
+        <sc-for list="{{c.items}}" as="it" hint-placeholder-count="4">
+          <div style="display:flex;gap:6px;font-size:11px;line-height:1.38;color:#C9D6DF"><span style="color:#67E8F9;flex:none">·</span><span>{{it.x}}</span></div>
+        </sc-for>
+      </div>
+    </sc-for>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1360,"height":860}}'>
+class Component extends DCLogic {
+renderVals() {
+const D = {"always": [{"t": "Top bar · area tabs", "d": "Run · Tasks · Knowledge · Code · Workflows · Usage · Setup (⌘1–⌘7), with badges. Collapsed, the tabs fold into one area menu. ⌘K search on the right."}, {"t": "Figure ribbon · every area", "d": "Run number and time, status counts as glyphs, tokens in/out/cached, ≈ cost est., lines ±, each account’s limit bar or pause countdown with Resume, billing guard."}, {"t": "Right panel · ⌥⌘0", "d": "Needs-you stack on top (answer in place), Master’s chat below. Collapsed, a 46 pt strip keeps the Needs-you count and Master’s status. Notices appear as dismissible banners at the top of the map."}], "cards": [["Run · map", "tab · ⌘1", ["Graph is the home: spawn links, peer links dashed, message counts", "Nodes: status, now, model, tokens, lines; YOU tag when waiting", "Zoom, ⌘9 fit, Open | All, “As list” for the tree", "Run counts in the ribbon · Past agents via All"]], ["Agent", "click a node", ["Inspector slides over the right panel", "Fields, figures, Activity · Task · Changes", "Its waiting item answered in place", "Pause/Resume, Interrupt, Stop… · message box"]], ["Timeline", "strip under the map · ⌘⇧T", ["Kind filters with counts", "Busiest pairs; hover a row to light its link on the map", "Loop guard figures, link to Limits", "Drag the edge up to read more"]], ["Needs you", "right panel · ⌘I", ["Approvals, questions, held spawns, gates", "Each links to its node or run", "Full view: last 20 resolved with outcome", "Mac notifications when not in front"]], ["Tasks", "tab · ⌘2", ["Board: To do · Doing · Blocked · Done", "Drag between columns · add, edit, remove", "Owner node highlighted on hover", "Clear done… asks first"]], ["Knowledge", "tab · ⌘3", ["Shared notes · Role notes · Artifacts", "Edit with changed-meanwhile choice", "History: 50 versions, diffs, Restore", "Readers shown as node chips"]], ["Code", "tab · ⌘4", ["Changes per worktree, ± per file, diff", "Stage hunks, commit, Discard…", "History per branch, commit → agent node", "Worktrees, branches, push, pull, Open PR", "Code report over time"]], ["Workflows", "tab · ⌘5", ["Library · Needs review badge", "Run view uses the same map: steps as nodes", "Step detail and gates on click", "Editor is the map in edit mode"]], ["Usage", "tab · ⌘6", ["Live by agent, role, account, model", "Report by day, week, month; by project, role, model, workflow", "Largest runs and agents · limit pauses · Export CSV"]], ["Roles", "Setup · ⌘7", ["List with source, load errors, Reload", "Editor in sections · New · Override here · Remove…", "Permission matrix as a full-width grid"]], ["Tool servers", "Setup · ⌘7", ["State per account, roles using it", "Connect, secret to Keychain, Sign out", "Test, Reconnect, Edit, Remove… · Add · Import · Check all"]], ["Settings & app", "Setup · ⌘,", ["Accounts, billing guard, pausing, default account", "Limits with “This project” override · notifications", "Welcome window · menu bar · ⌘K palette with > commands"]]]};
+return { always: D.always, cards: D.cards.map(c => ({ t: c[0], w: c[1], items: c[2].map(x => ({ x })) })) };
+}
+}
+</script>
+</body>
+</html>

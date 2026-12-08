@@ -1,0 +1,760 @@
+{
+"v": 3,
+"createdOnFiles": {
+"v": 1,
+"at": "2026-12-07T20:10:00Z"
+},
+"title": "Metal redesign",
+"launch": {
+"view": "canvas",
+"page": "r2"
+},
+"pages": [
+{
+"id": "r2",
+"name": "Round 2 · Desk screens"
+},
+{
+"id": "r2sys",
+"name": "Round 2 · System"
+},
+{
+"id": "r2lt",
+"name": "Round 2 · Light and 1000×600"
+},
+{
+"id": "r1",
+"name": "Round 1 · Directions"
+}
+],
+"boards": {
+"Main.dc.html": {
+"x": 0,
+"y": 0,
+"w": 1360,
+"h": 860,
+"title": "A · Console — live run",
+"page": "r1"
+},
+"ConsoleCollapsed.dc.html": {
+"x": 1440,
+"y": 0,
+"w": 1360,
+"h": 860,
+"title": "A · Console — panels collapsed",
+"page": "r1"
+},
+"ConsoleEmpty.dc.html": {
+"x": 2880,
+"y": 0,
+"w": 1360,
+"h": 860,
+"title": "A · Console — new project, nothing running",
+"page": "r1"
+},
+"ConsolePalette.dc.html": {
+"x": 4320,
+"y": 0,
+"w": 1360,
+"h": 860,
+"title": "A · Console — ⌘K palette",
+"page": "r1"
+},
+"ConsoleMap.dc.html": {
+"x": 5760,
+"y": 0,
+"w": 1360,
+"h": 860,
+"title": "A · Console — navigation map",
+"page": "r1"
+},
+"Desk.dc.html": {
+"x": 0,
+"y": 1300,
+"w": 1360,
+"h": 860,
+"title": "B · Desk — live run",
+"page": "r1"
+},
+"DeskCollapsed.dc.html": {
+"x": 1440,
+"y": 1300,
+"w": 1360,
+"h": 860,
+"title": "B · Desk — panels collapsed",
+"page": "r1"
+},
+"DeskEmpty.dc.html": {
+"x": 2880,
+"y": 1300,
+"w": 1360,
+"h": 860,
+"title": "B · Desk — new project, nothing running",
+"page": "r1"
+},
+"DeskPalette.dc.html": {
+"x": 4320,
+"y": 1300,
+"w": 1360,
+"h": 860,
+"title": "B · Desk — ⌘K palette",
+"page": "r1"
+},
+"DeskMap.dc.html": {
+"x": 5760,
+"y": 1300,
+"w": 1360,
+"h": 860,
+"title": "B · Desk — navigation map",
+"page": "r1"
+},
+"Atlas.dc.html": {
+"x": 0,
+"y": 2600,
+"w": 1360,
+"h": 860,
+"title": "C · Atlas — live run",
+"page": "r1"
+},
+"AtlasCollapsed.dc.html": {
+"x": 1440,
+"y": 2600,
+"w": 1360,
+"h": 860,
+"title": "C · Atlas — panels collapsed",
+"page": "r1"
+},
+"AtlasEmpty.dc.html": {
+"x": 2880,
+"y": 2600,
+"w": 1360,
+"h": 860,
+"title": "C · Atlas — new project, nothing running",
+"page": "r1"
+},
+"AtlasPalette.dc.html": {
+"x": 4320,
+"y": 2600,
+"w": 1360,
+"h": 860,
+"title": "C · Atlas — ⌘K palette",
+"page": "r1"
+},
+"AtlasMap.dc.html": {
+"x": 5760,
+"y": 2600,
+"w": 1360,
+"h": 860,
+"title": "C · Atlas — navigation map",
+"page": "r1"
+},
+"Statuses.dc.html": {
+"x": 0,
+"y": 3900,
+"w": 1360,
+"h": 440,
+"title": "Shared — agent status set",
+"page": "r1"
+},
+"Glyph.dc.html": {
+"x": 1440,
+"y": 3900,
+"w": 40,
+"h": 40,
+"title": "Status glyph component",
+"page": "r1"
+},
+"DMaster.dc.html": {
+"x": 0,
+"y": 0,
+"w": 1360,
+"h": 860,
+"title": "Master — live run",
+"page": "r2"
+},
+"DMasterEmpty.dc.html": {
+"x": 1440,
+"y": 0,
+"w": 1360,
+"h": 860,
+"title": "Master — new project, nothing running",
+"page": "r2"
+},
+"DMasterStates.dc.html": {
+"x": 2880,
+"y": 0,
+"w": 1360,
+"h": 860,
+"title": "Master — interrupted, error, paused account",
+"page": "r2"
+},
+"DAgent.dc.html": {
+"x": 4320,
+"y": 0,
+"w": 1360,
+"h": 860,
+"title": "Agent detail — Developer #2",
+"page": "r2"
+},
+"DPast.dc.html": {
+"x": 5760,
+"y": 0,
+"w": 1360,
+"h": 860,
+"title": "Crew — past, interrupted and held agents",
+"page": "r2"
+},
+"DGraph.dc.html": {
+"x": 0,
+"y": 1280,
+"w": 1360,
+"h": 860,
+"title": "Run graph — zoom and fit",
+"page": "r2"
+},
+"DTimeline.dc.html": {
+"x": 1440,
+"y": 1280,
+"w": 1360,
+"h": 860,
+"title": "Run timeline — filters, pairs, loop guard",
+"page": "r2"
+},
+"DNeeds.dc.html": {
+"x": 2880,
+"y": 1280,
+"w": 1360,
+"h": 860,
+"title": "Needs you — four kinds waiting",
+"page": "r2"
+},
+"DNeedsEmpty.dc.html": {
+"x": 4320,
+"y": 1280,
+"w": 1360,
+"h": 860,
+"title": "Needs you — nothing waiting",
+"page": "r2"
+},
+"DPalette.dc.html": {
+"x": 5760,
+"y": 1280,
+"w": 1360,
+"h": 860,
+"title": "⌘K palette — three states",
+"page": "r2"
+},
+"DTasks.dc.html": {
+"x": 0,
+"y": 2560,
+"w": 1360,
+"h": 860,
+"title": "Tasks — board, dragging a card",
+"page": "r2"
+},
+"DTasksEdit.dc.html": {
+"x": 1440,
+"y": 2560,
+"w": 1360,
+"h": 860,
+"title": "Tasks — edit a task, clear done",
+"page": "r2"
+},
+"DNotes.dc.html": {
+"x": 2880,
+"y": 2560,
+"w": 1360,
+"h": 860,
+"title": "Notes — list and one note",
+"page": "r2"
+},
+"DNoteConflict.dc.html": {
+"x": 4320,
+"y": 2560,
+"w": 1360,
+"h": 860,
+"title": "Notes — editing, changed meanwhile",
+"page": "r2"
+},
+"DNoteHistory.dc.html": {
+"x": 5760,
+"y": 2560,
+"w": 1360,
+"h": 860,
+"title": "Notes — history and diff",
+"page": "r2"
+},
+"DArtifact.dc.html": {
+"x": 7200,
+"y": 2560,
+"w": 1360,
+"h": 860,
+"title": "Artifacts — one artifact, remove",
+"page": "r2"
+},
+"DChanges.dc.html": {
+"x": 0,
+"y": 3840,
+"w": 1360,
+"h": 860,
+"title": "Code — changes, stage and commit",
+"page": "r2"
+},
+"DHistory.dc.html": {
+"x": 1440,
+"y": 3840,
+"w": 1360,
+"h": 860,
+"title": "Code — history, branches and remote",
+"page": "r2"
+},
+"DWorktrees.dc.html": {
+"x": 2880,
+"y": 3840,
+"w": 1360,
+"h": 860,
+"title": "Code — worktrees, remove",
+"page": "r2"
+},
+"DCodeReport.dc.html": {
+"x": 4320,
+"y": 3840,
+"w": 1360,
+"h": 860,
+"title": "Code — lines changed report",
+"page": "r2"
+},
+"DWfLibrary.dc.html": {
+"x": 0,
+"y": 5120,
+"w": 1360,
+"h": 860,
+"title": "Workflows — library and review",
+"page": "r2"
+},
+"DWfRun.dc.html": {
+"x": 1440,
+"y": 5120,
+"w": 1360,
+"h": 860,
+"title": "Workflows — one run at a gate",
+"page": "r2"
+},
+"DWfStep.dc.html": {
+"x": 2880,
+"y": 5120,
+"w": 1360,
+"h": 860,
+"title": "Workflows — one step",
+"page": "r2"
+},
+"DWfEditor.dc.html": {
+"x": 4320,
+"y": 5120,
+"w": 1360,
+"h": 860,
+"title": "Workflows — editor, unsaved and changed on disk",
+"page": "r2"
+},
+"DUsage.dc.html": {
+"x": 0,
+"y": 6400,
+"w": 1360,
+"h": 860,
+"title": "Usage and cost report",
+"page": "r2"
+},
+"DRoles.dc.html": {
+"x": 1440,
+"y": 6400,
+"w": 1360,
+"h": 860,
+"title": "Roles — list and editor",
+"page": "r2"
+},
+"DMatrix.dc.html": {
+"x": 2880,
+"y": 6400,
+"w": 1360,
+"h": 860,
+"title": "Roles — permission matrix",
+"page": "r2"
+},
+"DServers.dc.html": {
+"x": 4320,
+"y": 6400,
+"w": 1360,
+"h": 860,
+"title": "Tool servers — list and one server",
+"page": "r2"
+},
+"DServerEdit.dc.html": {
+"x": 5760,
+"y": 6400,
+"w": 1360,
+"h": 860,
+"title": "Tool servers — add or edit",
+"page": "r2"
+},
+"DServerImport.dc.html": {
+"x": 7200,
+"y": 6400,
+"w": 1360,
+"h": 860,
+"title": "Tool servers — import from Claude profiles",
+"page": "r2"
+},
+"DSettings.dc.html": {
+"x": 0,
+"y": 7680,
+"w": 1360,
+"h": 860,
+"title": "Settings — accounts, billing guard, pausing",
+"page": "r2"
+},
+"DLimits.dc.html": {
+"x": 1440,
+"y": 7680,
+"w": 1360,
+"h": 860,
+"title": "Settings — limits and notifications",
+"page": "r2"
+},
+"DWelcome.dc.html": {
+"x": 2880,
+"y": 7680,
+"w": 860,
+"h": 560,
+"title": "Welcome window",
+"page": "r2"
+},
+"SysTokens.dc.html": {
+"x": 0,
+"y": 0,
+"w": 1360,
+"h": 1420,
+"title": "Design tokens — dark and light",
+"page": "r2sys"
+},
+"SysComponents.dc.html": {
+"x": 1440,
+"y": 0,
+"w": 1360,
+"h": 1000,
+"title": "Components — controls",
+"page": "r2sys"
+},
+"SysComponents2.dc.html": {
+"x": 2880,
+"y": 0,
+"w": 1360,
+"h": 1300,
+"title": "Components — patterns",
+"page": "r2sys"
+},
+"SysIcons.dc.html": {
+"x": 0,
+"y": 1840,
+"w": 1360,
+"h": 1000,
+"title": "Icon list (Lucide)",
+"page": "r2sys"
+},
+"SysMotion.dc.html": {
+"x": 1440,
+"y": 1840,
+"w": 1360,
+"h": 1040,
+"title": "Motion specification",
+"page": "r2sys"
+},
+"SysKeys.dc.html": {
+"x": 2880,
+"y": 1840,
+"w": 1360,
+"h": 1000,
+"title": "Keyboard shortcuts and menu bar",
+"page": "r2sys"
+},
+"LMaster.dc.html": {
+"x": 0,
+"y": 0,
+"w": 1360,
+"h": 860,
+"title": "Light — Master live run",
+"page": "r2lt"
+},
+"LAgent.dc.html": {
+"x": 1440,
+"y": 0,
+"w": 1360,
+"h": 860,
+"title": "Light — agent detail",
+"page": "r2lt"
+},
+"LNeeds.dc.html": {
+"x": 2880,
+"y": 0,
+"w": 1360,
+"h": 860,
+"title": "Light — Needs you",
+"page": "r2lt"
+},
+"LTasks.dc.html": {
+"x": 4320,
+"y": 0,
+"w": 1360,
+"h": 860,
+"title": "Light — Tasks",
+"page": "r2lt"
+},
+"LUsage.dc.html": {
+"x": 5760,
+"y": 0,
+"w": 1360,
+"h": 860,
+"title": "Light — Usage",
+"page": "r2lt"
+},
+"NMaster.dc.html": {
+"x": 0,
+"y": 1280,
+"w": 1000,
+"h": 600,
+"title": "1000×600 — Master",
+"page": "r2lt"
+},
+"NMasterCollapsed.dc.html": {
+"x": 1080,
+"y": 1280,
+"w": 1000,
+"h": 600,
+"title": "1000×600 — panels collapsed",
+"page": "r2lt"
+},
+"NTasks.dc.html": {
+"x": 2160,
+"y": 1280,
+"w": 1000,
+"h": 600,
+"title": "1000×600 — Tasks",
+"page": "r2lt"
+},
+"NChanges.dc.html": {
+"x": 3240,
+"y": 1280,
+"w": 1000,
+"h": 600,
+"title": "1000×600 — Code changes",
+"page": "r2lt"
+},
+"NRoles.dc.html": {
+"x": 4320,
+"y": 1280,
+"w": 1000,
+"h": 600,
+"title": "1000×600 — Roles editor",
+"page": "r2lt"
+}
+},
+"order": [
+"Main.dc.html",
+"ConsoleCollapsed.dc.html",
+"ConsoleEmpty.dc.html",
+"ConsolePalette.dc.html",
+"ConsoleMap.dc.html",
+"Desk.dc.html",
+"DeskCollapsed.dc.html",
+"DeskEmpty.dc.html",
+"DeskPalette.dc.html",
+"DeskMap.dc.html",
+"Atlas.dc.html",
+"AtlasCollapsed.dc.html",
+"AtlasEmpty.dc.html",
+"AtlasPalette.dc.html",
+"AtlasMap.dc.html",
+"Statuses.dc.html",
+"Glyph.dc.html",
+"DMaster.dc.html",
+"DMasterEmpty.dc.html",
+"DMasterStates.dc.html",
+"DAgent.dc.html",
+"DPast.dc.html",
+"DGraph.dc.html",
+"DTimeline.dc.html",
+"DNeeds.dc.html",
+"DNeedsEmpty.dc.html",
+"DPalette.dc.html",
+"DTasks.dc.html",
+"DTasksEdit.dc.html",
+"DNotes.dc.html",
+"DNoteConflict.dc.html",
+"DNoteHistory.dc.html",
+"DArtifact.dc.html",
+"DChanges.dc.html",
+"DHistory.dc.html",
+"DWorktrees.dc.html",
+"DCodeReport.dc.html",
+"DWfLibrary.dc.html",
+"DWfRun.dc.html",
+"DWfStep.dc.html",
+"DWfEditor.dc.html",
+"DUsage.dc.html",
+"DRoles.dc.html",
+"DMatrix.dc.html",
+"DServers.dc.html",
+"DServerEdit.dc.html",
+"DServerImport.dc.html",
+"DSettings.dc.html",
+"DLimits.dc.html",
+"DWelcome.dc.html",
+"SysTokens.dc.html",
+"SysComponents.dc.html",
+"SysComponents2.dc.html",
+"SysIcons.dc.html",
+"SysMotion.dc.html",
+"SysKeys.dc.html",
+"LMaster.dc.html",
+"LAgent.dc.html",
+"LNeeds.dc.html",
+"LTasks.dc.html",
+"LUsage.dc.html",
+"NMaster.dc.html",
+"NMasterCollapsed.dc.html",
+"NTasks.dc.html",
+"NChanges.dc.html",
+"NRoles.dc.html"
+],
+"notes": {
+"titleA": {
+"x": 0,
+"y": -280,
+"text": "A · Console — list-first, Master docked below",
+"kind": "title1",
+"maxW": 7120,
+"page": "r1"
+},
+"titleB": {
+"x": 0,
+"y": 1020,
+"text": "B · Desk — conversation-first",
+"kind": "title1",
+"maxW": 7120,
+"page": "r1"
+},
+"titleC": {
+"x": 0,
+"y": 2320,
+"text": "C · Atlas — map-first",
+"kind": "title1",
+"maxW": 7120,
+"page": "r1"
+},
+"titleD": {
+"x": 0,
+"y": 3620,
+"text": "Shared by all three — the status set",
+"kind": "title1",
+"maxW": 7120,
+"page": "r1"
+},
+"r2t0": {
+"x": 0,
+"y": -280,
+"text": "Master, agents and the run",
+"kind": "title1",
+"maxW": 7120,
+"page": "r2"
+},
+"r2t1": {
+"x": 0,
+"y": 1000,
+"text": "Graph, timeline and Needs you",
+"kind": "title1",
+"maxW": 7120,
+"page": "r2"
+},
+"r2t2": {
+"x": 0,
+"y": 2280,
+"text": "Tasks, notes and artifacts",
+"kind": "title1",
+"maxW": 7120,
+"page": "r2"
+},
+"r2t3": {
+"x": 0,
+"y": 3560,
+"text": "Code and git",
+"kind": "title1",
+"maxW": 7120,
+"page": "r2"
+},
+"r2t4": {
+"x": 0,
+"y": 4840,
+"text": "Workflows",
+"kind": "title1",
+"maxW": 7120,
+"page": "r2"
+},
+"r2t5": {
+"x": 0,
+"y": 6120,
+"text": "Usage, roles and tool servers",
+"kind": "title1",
+"maxW": 7120,
+"page": "r2"
+},
+"r2t6": {
+"x": 0,
+"y": 7400,
+"text": "Settings and the welcome window",
+"kind": "title1",
+"maxW": 7120,
+"page": "r2"
+},
+"sys0": {
+"x": 0,
+"y": -280,
+"text": "Design tokens and components",
+"kind": "title1",
+"maxW": 4400,
+"page": "r2sys"
+},
+"sys1": {
+"x": 0,
+"y": 1560,
+"text": "Icons, motion and keyboard",
+"kind": "title1",
+"maxW": 4400,
+"page": "r2sys"
+},
+"lt0": {
+"x": 0,
+"y": -280,
+"text": "Light appearance",
+"kind": "title1",
+"maxW": 7120,
+"page": "r2lt"
+},
+"lt1": {
+"x": 0,
+"y": 1000,
+"text": "Narrowed to the 1000 × 600 minimum",
+"kind": "title1",
+"maxW": 7120,
+"page": "r2lt"
+},
+"ltnote": {
+"x": 5400,
+"y": 1280,
+"w": 440,
+"text": "How layouts narrow (below 1180 pt wide):\n• Sidebar becomes a 56 pt strip: area icons, the Needs-you count and one status glyph per agent.\n• The run panel stops pushing the centre and opens as a sheet over it (⌥⌘0).\n• The Needs-you tray shows one card at a time with a pager.\n• Three-pane views fold their first pane into a picker above the second.\n• The task board scrolls sideways; columns keep 236 pt.\n• Run strip drops Master’s “now” and tokens out; the figures stay.",
+"size": "s",
+"fill": "blue",
+"page": "r2lt"
+}
+},
+"designSystems": []
+}

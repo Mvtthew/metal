@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Status glyph</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<style>
+body{margin:0}
+</style>
+</helmet>
+<span style="width:14px;height:14px;display:inline-flex;align-items:center;justify-content:center;flex:none;vertical-align:middle">
+<sc-if value="{{running}}" hint-placeholder-val="{{true}}"><span style="display:block;width:8px;height:8px;border-radius:50%;background:#4ADE80;box-shadow:0 0 0 3px rgba(74,222,128,0.22)"></span></sc-if>
+<sc-if value="{{starting}}" hint-placeholder-val="{{false}}"><span style="display:block;width:6px;height:6px;border-radius:50%;border:2px solid #4ADE80;border-right-color:transparent;transform:rotate(45deg)"></span></sc-if>
+<sc-if value="{{queued}}" hint-placeholder-val="{{false}}"><span style="display:block;width:7px;height:7px;border-radius:50%;border:1.5px dashed #8B95A5"></span></sc-if>
+<sc-if value="{{idle}}" hint-placeholder-val="{{false}}"><span style="display:block;width:6px;height:6px;border-radius:50%;border:2px solid #94A3B8"></span></sc-if>
+<sc-if value="{{held}}" hint-placeholder-val="{{false}}"><span style="display:block;width:6px;height:6px;border:2px solid #FB923C;border-radius:1px"></span></sc-if>
+<sc-if value="{{approval}}" hint-placeholder-val="{{false}}"><span style="display:block;width:8px;height:8px;background:#FBBF24;transform:rotate(45deg);border-radius:1px"></span></sc-if>
+<sc-if value="{{paused}}" hint-placeholder-val="{{false}}"><span style="display:block;width:2px;height:9px;border-left:3px solid #A78BFA;border-right:3px solid #A78BFA"></span></sc-if>
+<sc-if value="{{interrupted}}" hint-placeholder-val="{{false}}"><span style="display:block;width:10px;height:5px;border-radius:10px 10px 0 0;background:#F472B6;margin-top:-3px"></span></sc-if>
+<sc-if value="{{done}}" hint-placeholder-val="{{false}}"><span style="display:block;width:3px;height:7px;border:solid #7FB9A0;border-width:0 2px 2px 0;transform:rotate(45deg);margin-top:-2px"></span></sc-if>
+<sc-if value="{{error}}" hint-placeholder-val="{{false}}"><span style="display:block;width:0;height:0;border-left:5px solid transparent;border-right:5px solid transparent;border-bottom:9px solid #F87171"></span></sc-if>
+<sc-if value="{{stopped}}" hint-placeholder-val="{{false}}"><span style="display:block;width:8px;height:8px;background:#64748B;border-radius:1px"></span></sc-if>
+</span>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"status":{"editor":"enum","options":["queued","held","starting","running","idle","approval","paused","interrupted","done","error","stopped"],"default":"running"},"$preview":{"width":40,"height":40}}'>
+class Component extends DCLogic {
+renderVals() {
+const s = this.props.status ?? 'running';
+return { running: s === 'running', starting: s === 'starting', queued: s === 'queued', idle: s === 'idle', held: s === 'held', approval: s === 'approval', paused: s === 'paused', interrupted: s === 'interrupted', done: s === 'done', error: s === 'error', stopped: s === 'stopped' };
+}
+}
+</script>
+</body>
+</html>

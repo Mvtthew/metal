@@ -1,11 +1,18 @@
-//! The Settings screen: accounts and usage, the project's defaults and the limits. The pure parts
-//! come first and are unit tested.
+//! The Settings screen (screens.md 3.31, 3.32): tabs Accounts, Limits and Notifications. The accounts
+//! with their usage bars and the billing guard, the project's default account, the limits with a
+//! "This project" override per row, and the Mac notifications. The pure parts come first and are
+//! unit tested.
 
 use serde_json::Number;
 
 use super::*;
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::switch::Switch;
+use super::shell::{Guard, guard, names_list, window_label};
+use crate::ui::components::{Btn, Notice, NoticeKind, TagKind, bar, card, mono_font, tag};
+use crate::ui::glyph::{Status, glyph};
+use crate::ui::icons::icon;
+use crate::ui::layout::{HeaderSpec, HeaderTab, declare_header, is_narrow};
+use crate::ui::theme::tokens;
+use crate::ui::{MenuEntry, MenuOption, Select, Stepper, Switch};
 use proto::{AccountState, LimitKey, LimitLayers, LimitScope, Limits, NotificationKey, PartialLimits};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -19,6 +26,27 @@ impl Scope {
         match self {
             Self::Global => LimitScope::Global,
             Self::Project => LimitScope::Project,
+        }
+    }
+}
+
+/// The tabs of the Settings screen. The design's fourth tab, Log, has no data behind it yet.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum SettingsTab {
+    #[default]
+    Accounts,
+    Limits,
+    Notifications,
+}
+
+impl SettingsTab {
+    pub const ALL: [SettingsTab; 3] = [SettingsTab::Accounts, SettingsTab::Limits, SettingsTab::Notifications];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Accounts => "Accounts",
+            Self::Limits => "Limits",
+            Self::Notifications => "Notifications",
         }
     }
 }
@@ -56,29 +84,29 @@ pub fn rows(accounts: &[AccountState]) -> Vec<Row> {
             key: LimitKey::MaxConcurrentByAccount,
             account: Some(a.name.clone()),
             label: format!("Agents running at once, {}", a.name),
-            help: format!("More spawns wait in the queue. Now: {} running, {} queued.", a.active, a.queued),
+            help: format!("More wait in the queue. Now: {} running, {} queued.", a.active, a.queued),
             step: 1,
             min: 1,
             max: None,
             unit: "",
         })
         .collect();
-    out.push(fixed(LimitKey::MaxDepth, "Spawn depth", "How many levels below Master an agent may be.", 1, 1, None, ""));
-    out.push(fixed(LimitKey::FanOutApproval, "Spawns at once without approval", "A larger request goes to your inbox first.", 1, 1, None, ""));
+    out.push(fixed(LimitKey::MaxDepth, "How deep agents may start agents", "Master is depth 0.", 1, 1, None, ""));
+    out.push(fixed(LimitKey::FanOutApproval, "Children one parent may have open", "Starting more asks you first.", 1, 1, None, ""));
     out.push(fixed(
         LimitKey::PauseAtPercent,
-        "Pause new spawns at usage",
-        "Running agents finish their turn; queued ones wait for the reset.",
+        "Stop starting new agents at",
+        "Usage of the 5-hour window. Running agents finish their turn; queued ones wait for the reset.",
         5,
         5,
         Some(100),
         "%",
     ));
-    out.push(fixed(LimitKey::AsksPerPair, "Asks between one pair of agents", "Stops two agents from asking each other in circles.", 1, 1, None, ""));
+    out.push(fixed(LimitKey::AsksPerPair, "Asks between one pair of agents", "Then the ask is refused (loop guard).", 1, 1, None, ""));
     out.push(fixed(
         LimitKey::AskTimeoutMinutes,
         "Minutes an ask waits for a reply",
-        "After that the asker is told to continue without it.",
+        "Then it expires and the asker continues without it.",
         5,
         5,
         None,
@@ -157,58 +185,6 @@ pub fn next_value(row: &Row, current: f64, up: bool) -> u32 {
     next as u32
 }
 
-pub fn at_min(row: &Row, current: f64) -> bool {
-    current <= f64::from(row.min)
-}
-
-pub fn at_max(row: &Row, current: f64) -> bool {
-    row.max.is_some_and(|max| current >= f64::from(max))
-}
-
-/// A value for display: whole numbers without decimals, others with one decimal at most.
-pub fn format_value(value: f64, unit: &str) -> String {
-    if value.fract() == 0. {
-        format!("{}{unit}", value as i64)
-    } else {
-        format!("{}{unit}", (value * 10.).round() / 10.)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum OverrideNote {
-    /// Global scope, and the project file sets this key: its value, formatted.
-    ProjectOverrides(String),
-    /// Project scope, and the project file sets this key.
-    ProjectOnly,
-}
-
-pub fn override_note(scope: Scope, row: &Row, layers: &LimitLayers) -> Option<OverrideNote> {
-    let set = layer_value(&layers.project, row.key, row.account.as_deref())?;
-    Some(match scope {
-        Scope::Global => OverrideNote::ProjectOverrides(format_value(set, row.unit)),
-        Scope::Project => OverrideNote::ProjectOnly,
-    })
-}
-
-/// The label of a usage bar.
-pub fn usage_label(kind: &str) -> String {
-    match kind {
-        "session" => "5-hour window".into(),
-        "weekly_all" => "This week".into(),
-        other => other.replace('_', " "),
-    }
-}
-
-/// "resets 16:20" when the reset is today, otherwise "resets Thu". `None` for a time that cannot be read.
-pub fn reset_text(resets_at: &str, now: i64) -> Option<String> {
-    let at = resume_time::parse_iso(resets_at)?;
-    Some(if resume_time::is_today(now, &at) {
-        format!("resets {:02}:{:02}", at.hour, at.minute)
-    } else {
-        format!("resets {}", resume_time::weekday_name(&at))
-    })
-}
-
 /// The home folder written as `~`.
 pub fn shorten_home(path: &str, home: Option<&str>) -> String {
     let Some(home) = home.map(|h| h.trim_end_matches('/')).filter(|h| !h.is_empty()) else {
@@ -228,20 +204,6 @@ pub fn plan_text(account: &AccountState) -> Option<String> {
         (None, false) => Some("not checked yet".into()),
         (None, true) => None,
     }
-}
-
-/// "3 running, 1 queued." with the default-account sentence and the pause reason where they apply.
-pub fn account_note(account: &AccountState, is_default: bool, project: &str) -> String {
-    let mut note = format!("{} running, {} queued.", account.active, account.queued);
-    if is_default {
-        note.push_str(&format!(" Default for {project}."));
-    }
-    if account.paused {
-        if let Some(reason) = &account.pause_reason {
-            note.push_str(&format!(" Paused: {}.", reason.trim_end_matches('.')));
-        }
-    }
-    note
 }
 
 /// The accounts the default-account menu offers: the configured ones, plus the current default when
@@ -265,7 +227,117 @@ pub const NOTIFICATION_SWITCHES: [(NotificationKey, &str); 5] = [
     (NotificationKey::Run, "A run finishes or fails"),
 ];
 
+/// "resets 01:10" when the reset is today, otherwise "resets Mon 14 Dec 09:00". `None` for a time that
+/// cannot be read.
+pub fn reset_full(resets_at: &str, now: i64) -> Option<String> {
+    let at = resume_time::parse_iso(resets_at)?;
+    let clock = format!("{:02}:{:02}", at.hour, at.minute);
+    Some(if resume_time::is_today(now, &at) {
+        format!("resets {clock}")
+    } else {
+        let month = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][(at.month.clamp(1, 12) - 1) as usize];
+        format!("resets {} {} {month} {clock}", resume_time::weekday_name(&at), at.day)
+    })
+}
+
+/// What the project's own settings file sets for a row, if anything.
+pub fn project_override(layers: &LimitLayers, row: &Row) -> Option<f64> {
+    layer_value(&layers.project, row.key, row.account.as_deref())
+}
+
+/// How many agents of the account are paused.
+pub fn paused_agents(agents: &[proto::AgentInfo], account: &str) -> usize {
+    agents.iter().filter(|a| a.account == account && a.status == AgentStatus::Paused).count()
+}
+
+/// "6 running · 0 queued", with "· 1 paused" when agents of the account are paused.
+pub fn agents_line(account: &AccountState, paused: usize) -> String {
+    let mut line = format!("{} running \u{b7} {} queued", account.active, account.queued);
+    if paused > 0 {
+        line.push_str(&format!(" \u{b7} {paused} paused"));
+    }
+    line
+}
+
+/// The glyph and the word at the top right of an account card.
+pub fn account_status(account: &AccountState) -> (Status, &'static str) {
+    if account.paused {
+        (Status::Paused, "Paused")
+    } else if account.checked && !account.ok {
+        (Status::Error, "Billing check failed")
+    } else if !account.checked {
+        (Status::Idle, "Not checked yet")
+    } else {
+        (Status::Running, "Active")
+    }
+}
+
+/// "1 agent paused, 2 queued." for the band of a paused account.
+pub fn paused_band_text(account: &AccountState, paused: usize) -> String {
+    let plural = |n: usize, one: &str, many: &str| if n == 1 { format!("{n} {one}") } else { format!("{n} {many}") };
+    format!(
+        "{}, {} queued. Metal never moves them to another account.",
+        plural(paused, "agent paused", "agents paused"),
+        account.queued
+    )
+}
+
+/// The banner of the billing guard on the Accounts tab: the kind and the text.
+pub fn guard_notice(state: &Guard) -> (NoticeKind, String) {
+    match state {
+        Guard::Checking => (NoticeKind::Info, "Billing guard: checking. Each account is read once; agents start when it has passed.".into()),
+        Guard::Passed(_) => (
+            NoticeKind::Success,
+            "Billing guard: passed. Every agent's session reports a subscription login and no API key. This check is always on; an agent that fails it never starts.".into(),
+        ),
+        Guard::Failed(list) => {
+            let which: Vec<String> = list.iter().map(|(name, why)| format!("{name}: {why}")).collect();
+            let names: Vec<String> = list.iter().map(|(n, _)| n.clone()).collect();
+            (
+                NoticeKind::Error,
+                format!("Billing guard: failed on {}. Its agents stay queued until the cause is gone ({}).", names_list(&names), which.join("; ")),
+            )
+        }
+    }
+}
+
 const NO_BUNDLE_NOTE: &str = "Notifications need the app bundle. Build it with scripts/bundle.sh and start Metal with: open target/Metal.app --args <project folder>";
+
+/// The usage bars of an account: window, bar, percent and reset time. A paused account (and a window
+/// at 100%) draws in violet.
+pub(super) fn usage_rows(account: &AccountState, now: i64, cx: &App) -> Vec<AnyElement> {
+    let t = tokens(cx);
+    let mono = mono_font(cx);
+    let color = if account.paused { t.vio } else { t.ac };
+    account
+        .usage
+        .iter()
+        .map(|u| {
+            let fraction = (u.percent / 100.).clamp(0., 1.) as f32;
+            let fill = if u.percent >= 100. { t.vio } else { color };
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .child(div().flex_none().w(px(52.)).text_size(px(12.)).text_color(t.mu).child(window_label(&u.kind)))
+                .child(div().flex_1().min_w_0().child(bar(fraction, fill, 6., cx)))
+                .child(div().flex_none().w(px(38.)).text_right().font_family(mono.clone()).text_size(px(12.)).text_color(t.tx).child(format!("{:.0}%", u.percent)))
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(150.))
+                        .text_size(px(11.5))
+                        .text_color(t.mu)
+                        .truncate()
+                        .child(u.resets_at.as_deref().and_then(|r| reset_full(r, now)).unwrap_or_default()),
+                )
+                .into_any_element()
+        })
+        .collect()
+}
+
+/// The design's pick for how wide the screen must be to put the Limits and Notifications cards side by side.
+const SIDE_BY_SIDE_FROM: f32 = 1280.;
 
 impl AppView {
     /// Picks the default account of the project; `project.updated` shows it.
@@ -277,339 +349,416 @@ impl AppView {
         cx.notify();
     }
 
-    /// The card of the five Mac notification switches. A switch changes when `notifications.updated` arrives.
-    fn render_notifications(&self, muted: Hsla, border: Hsla, cx: &mut Context<Self>) -> impl IntoElement {
-        let switches: Vec<AnyElement> = NOTIFICATION_SWITCHES
-            .iter()
-            .map(|(key, label)| {
-                let key = *key;
-                Switch::new(("notify", key as usize))
-                    .checked(self.notifications.get(key))
-                    .label(*label)
-                    .on_click(cx.listener(move |this, value: &bool, _, cx| {
-                        this.request(Command::NotificationsSet { key, value: *value });
-                        cx.notify();
-                    }))
-                    .into_any_element()
-            })
-            .collect();
-        v_flex()
-            .gap_2()
-            .child(
-                v_flex()
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Mac notifications"))
-                    .child(div().text_xs().text_color(muted).child("Shown when the Metal window is not in front.")),
-            )
-            .child(
-                v_flex()
-                    .p_3()
-                    .gap_2()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(border)
-                    .children(switches)
-                    .when(!notify::in_bundle(), |card| card.child(div().text_xs().text_color(muted).child(NO_BUNDLE_NOTE))),
-            )
-    }
-
-    /// The value a row shows in the current scope.
-    fn row_value(&self, row: &Row) -> f64 {
-        value_for(self.settings_scope, row, &self.limits, &self.limit_layers)
-    }
-
     fn set_limit(&mut self, scope: Scope, key: LimitKey, account: Option<String>, value: Option<u32>, cx: &mut Context<Self>) {
         self.request(Command::LimitsSet { scope: scope.proto(), key, account, value: value.map(|v| Number::from(u64::from(v))) });
         cx.notify();
     }
 
-    /// Sends the next value for a row. The screen changes when `limits.updated` arrives.
-    fn step_limit(&mut self, row: &Row, up: bool, cx: &mut Context<Self>) {
-        let current = self.row_value(row);
-        let next = next_value(row, current, up);
-        if f64::from(next) != current {
-            self.set_limit(self.settings_scope, row.key, row.account.clone(), Some(next), cx);
-        }
-    }
-
-    /// The scope toggle shown in the toolbar.
-    pub(super) fn render_settings_scope(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let project = format!("Only {}", self.project_name());
-        let items = vec![
-            seg_item("scope-global", "Global".into(), self.settings_scope == Scope::Global, false, cx)
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.settings_scope = Scope::Global;
-                    cx.notify();
-                }))
-                .into_any_element(),
-            {
-                let item = seg_item("scope-project", project, self.settings_scope == Scope::Project, !self.has_project, cx);
-                if self.has_project {
-                    item.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.settings_scope = Scope::Project;
-                        cx.notify();
-                    }))
-                    .into_any_element()
-                } else {
-                    item.into_any_element()
-                }
-            },
-        ];
-        seg_group(items, cx)
-    }
-
-    fn render_account_card(&self, account: &AccountState, cx: &App) -> AnyElement {
-        let theme = cx.theme();
-        let (border, muted, danger, link, fill) = (theme.border, theme.muted_foreground, theme.danger, theme.link, theme.secondary);
-        let mono = theme.mono_font_family.clone();
-        let home = std::env::var("HOME").ok();
+    /// One account: name, plan and state; the pause band; folder, billing check and agents; usage bars.
+    pub(super) fn render_account_card(&self, account: &AccountState, cx: &mut Context<Self>) -> AnyElement {
+        let t = tokens(cx);
         let now = resume_time::now_epoch();
-        let is_default = self.default_account.as_deref() == Some(account.name.as_str());
-        let bars: Vec<AnyElement> = account
-            .usage
+        let home = std::env::var("HOME").ok();
+        let mono = mono_font(cx);
+        let paused = paused_agents(&self.agents, &account.name);
+        let (status, word) = account_status(account);
+        let name = account.name.clone();
+
+        let head = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(div().min_w_0().truncate().text_size(px(15.)).font_weight(FontWeight::BOLD).text_color(t.tx).child(account.name.clone()))
+            .children(plan_text(account).filter(|_| account.plan.is_some()).map(|plan| tag(format!("Claude {plan}"), TagKind::Neutral, None, cx)))
+            .child(div().flex_1())
+            .child(glyph(status, 14., cx))
+            .child(div().flex_none().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(t.status(status)).child(word));
+
+        let band = account.paused.then(|| {
+            let countdown = account.resumes_at.as_deref().and_then(|r| resume_time::describe(r, now));
+            div()
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .px(px(12.))
+                .py(px(10.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(t.vio_line)
+                .bg(t.vio_tint)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(2.))
+                        .children(countdown.map(|(count, tip)| {
+                            div()
+                                .flex()
+                                .items_baseline()
+                                .gap(px(8.))
+                                .child(div().font_family(mono.clone()).text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(t.vio).child(count))
+                                .child(div().text_size(px(11.)).text_color(t.mu).child(tip))
+                        }))
+                        .child(div().text_size(px(12.)).line_height(relative(1.4)).text_color(t.tx2).child(match &account.pause_reason {
+                            Some(reason) => format!("{}. {}", reason.trim_end_matches('.'), paused_band_text(account, paused)),
+                            None => paused_band_text(account, paused),
+                        })),
+                )
+                .child(
+                    Btn::new(SharedString::from(format!("settings-resume-{}", account.name)), "Resume now")
+                        .icon("play")
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.resume_account(name.clone(), cx))),
+                )
+        });
+
+        let billing = if !account.checked {
+            div().text_color(t.mu).child("Not checked yet").into_any_element()
+        } else if account.ok {
+            div().flex().items_center().gap(px(6.)).child(icon("shield-check", 14., t.add)).child("Passed \u{b7} subscription login, no API key").into_any_element()
+        } else {
+            div().flex().items_center().gap(px(6.)).text_color(t.red).child(icon("shield-alert", 14., t.red)).child(account.problem.clone().unwrap_or_else(|| "The billing check failed.".into())).into_any_element()
+        };
+        let facts = crate::ui::KvList::new()
+            .label_width(110.)
+            .row("Config folder", div().font_family(mono.clone()).text_size(px(12.)).truncate().child(shorten_home(&account.config_dir, home.as_deref())))
+            .row("Billing check", billing)
+            .row("Agents", agents_line(account, paused));
+
+        let bars = usage_rows(account, now, cx);
+
+        card(cx)
+            .px(px(18.))
+            .py(px(16.))
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .flex_1()
+            .min_w(px(340.))
+            .when(account.paused, |c| c.border_color(t.vio_line))
+            .child(head)
+            .children(band)
+            .child(facts)
+            .children(bars)
+            .into_any_element()
+    }
+
+    /// The Mac notification switches with their preview. A switch changes when `notifications.updated` arrives.
+    fn render_notifications_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = tokens(cx);
+        let view = cx.entity();
+        let switches: Vec<AnyElement> = NOTIFICATION_SWITCHES
             .iter()
-            .map(|u| {
-                let percent = u.percent.clamp(0., 100.);
-                h_flex()
-                    .gap_3()
-                    .items_center()
-                    .child(div().w(px(100.)).flex_none().child(usage_label(&u.kind)))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .h(px(6.))
-                            .rounded_full()
-                            .bg(fill)
-                            .overflow_hidden()
-                            .child(div().h_full().w(relative(percent as f32 / 100.)).bg(link)),
-                    )
-                    .child(div().w(px(38.)).flex_none().text_right().child(format!("{:.0}%", u.percent)))
-                    .child(
-                        div()
-                            .w(px(92.))
-                            .flex_none()
-                            .text_right()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(u.resets_at.as_deref().and_then(|t| reset_text(t, now)).unwrap_or_default()),
-                    )
+            .map(|(key, label)| {
+                let key = *key;
+                let view = view.clone();
+                div()
+                    .py(px(7.))
+                    .child(Switch::new(("notify", key as usize), self.notifications.get(key)).label(*label).on_change(move |value, _, cx| {
+                        view.update(cx, |this, cx| {
+                            this.request(Command::NotificationsSet { key, value });
+                            cx.notify();
+                        });
+                    }))
                     .into_any_element()
             })
             .collect();
-        v_flex()
-            .p_3()
-            .gap_2()
-            .rounded_lg()
-            .border_1()
-            .border_color(border)
+        let project = self.project_name();
+        card(cx)
+            .px(px(18.))
+            .py(px(16.))
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(px(300.))
+            .gap(px(10.))
             .child(
-                h_flex()
-                    .gap_2()
-                    .items_baseline()
-                    .flex_wrap()
-                    .child(div().text_base().font_weight(FontWeight::SEMIBOLD).child(account.name.clone()))
-                    .when_some(plan_text(account), |row, plan| row.child(div().child(plan)))
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(div().text_size(px(13.5)).font_weight(FontWeight::BOLD).text_color(t.tx).child("Mac notifications"))
+                    .child(div().text_size(px(12.)).text_color(t.mu).child("Only when the window isn't in front. Clicking one opens the item.")),
+            )
+            .child(div().flex().flex_col().children(switches))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .px(px(12.))
+                    .py(px(10.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(t.line2)
+                    .bg(t.s2)
+                    .child(div().flex().items_center().justify_center().size(px(30.)).rounded(px(8.)).bg(t.s1).child(icon("bot", 16., t.ac)))
                     .child(
                         div()
+                            .flex()
+                            .flex_col()
                             .min_w_0()
-                            .max_w_full()
-                            .truncate()
-                            .text_xs()
-                            .text_color(muted)
-                            .font_family(mono)
-                            .child(shorten_home(&account.config_dir, home.as_deref())),
-                    )
-                    .child(div().flex_1())
-                    .when(account.ok, |row| row.child(div().text_sm().child("Subscription login \u{b7} no API key")))
-                    .when_some(account.problem.clone(), |row, problem| row.child(div().min_w_0().max_w_full().text_sm().text_color(danger).child(problem))),
+                            .child(div().text_size(px(12.)).font_weight(FontWeight::BOLD).text_color(t.tx).child(format!("Metal \u{b7} {project}")))
+                            .child(div().text_size(px(12.)).text_color(t.tx2).truncate().child("Leader #1 asks: Requests without an API key: per IP, or 401?"))
+                            .child(div().text_size(px(11.)).text_color(t.fa).child("now \u{b7} click to answer \u{b7} preview")),
+                    ),
             )
-            .children(bars)
-            .child(div().min_w_0().text_sm().text_color(muted).child(account_note(account, is_default, &self.project_name())))
+            .when(!notify::in_bundle(), |c| c.child(div().text_size(px(11.5)).line_height(relative(1.4)).text_color(t.mu).child(NO_BUNDLE_NOTE)))
             .into_any_element()
     }
 
-    fn render_limit_row(&self, row: &Row, last: bool, ix: usize, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme();
-        let (border, muted, link) = (theme.border, theme.muted_foreground, theme.link);
-        let current = self.row_value(row);
-        let note = override_note(self.settings_scope, row, &self.limit_layers);
-        let (down_row, up_row, clear_row) = (row.clone(), row.clone(), row.clone());
-        h_flex()
+    /// One row of the Limits table: the label, the global stepper, and the project override.
+    fn render_limit_row(&self, row: &Row, ix: usize, last: bool, cx: &mut Context<Self>) -> AnyElement {
+        let t = tokens(cx);
+        let view = cx.entity();
+        let global = value_for(Scope::Global, row, &self.limits, &self.limit_layers);
+        let over = project_override(&self.limit_layers, row);
+        let max = row.max.map_or(999, i64::from);
+        let min = i64::from(row.min);
+        let stepper = |id: (&'static str, usize), value: f64, scope: Scope, view: Entity<AppView>, row: &Row| {
+            let row = row.clone();
+            Stepper::new(id, value.round() as i64).range(min, max).step(i64::from(row.step)).suffix(row.unit).on_change(move |new, _, cx| {
+                let row = row.clone();
+                view.update(cx, |this, cx| {
+                    let current = match scope {
+                        Scope::Global => value_for(Scope::Global, &row, &this.limits, &this.limit_layers),
+                        Scope::Project => project_override(&this.limit_layers, &row).unwrap_or(value_for(Scope::Global, &row, &this.limits, &this.limit_layers)),
+                    };
+                    let next = next_value(&row, current, new as f64 > current);
+                    if f64::from(next) != current {
+                        this.set_limit(scope, row.key, row.account.clone(), Some(next), cx);
+                    }
+                });
+            })
+        };
+        let global_cell = div().flex_none().w(px(170.)).child(stepper(("limit-global", ix), global, Scope::Global, view.clone(), row));
+
+        let project_cell = {
+            let toggle_row = row.clone();
+            let toggle_view = view.clone();
+            let switch = Switch::new(("limit-override", ix), over.is_some()).disabled(!self.has_project).on_change(move |on, _, cx| {
+                let row = toggle_row.clone();
+                toggle_view.update(cx, |this, cx| {
+                    let value = on.then(|| value_for(Scope::Global, &row, &this.limits, &this.limit_layers).round() as u32);
+                    this.set_limit(Scope::Project, row.key, row.account.clone(), value, cx);
+                });
+            });
+            let cell = div().flex().flex_none().items_center().gap(px(10.)).w(px(250.)).child(switch);
+            match over {
+                Some(value) => cell.child(stepper(("limit-project", ix), value, Scope::Project, view.clone(), row)),
+                None => cell.child(div().text_size(px(12.)).text_color(t.mu).child(if self.has_project { "Uses global" } else { "No project open" })),
+            }
+        };
+
+        div()
             .id(("limit", ix))
-            .gap_3()
+            .flex()
             .items_center()
-            .py_2()
-            .when(!last, |r| r.border_b_1().border_color(border))
+            .gap(px(12.))
+            .px(px(14.))
+            .py(px(11.))
+            .when(!last, |r| r.border_b_1().border_color(t.line))
             .child(
-                v_flex()
+                div()
+                    .flex()
+                    .flex_col()
                     .flex_1()
                     .min_w_0()
-                    .child(div().child(row.label.clone()))
-                    .child(div().text_xs().text_color(muted).child(row.help.clone()))
-                    .when_some(note, |col, note| {
-                        col.child(match note {
-                            OverrideNote::ProjectOverrides(value) => {
-                                div().text_xs().text_color(muted).child(format!("This project overrides it: {value}")).into_any_element()
-                            }
-                            OverrideNote::ProjectOnly => h_flex()
-                                .gap_2()
-                                .text_xs()
-                                .text_color(muted)
-                                .child("Set for this project only")
-                                .child(
-                                    div()
-                                        .id(("use-global", ix))
-                                        .cursor_pointer()
-                                        .text_color(link)
-                                        .child("Use global")
-                                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                            this.set_limit(Scope::Project, clear_row.key, clear_row.account.clone(), None, cx);
-                                        })),
-                                )
-                                .into_any_element(),
-                        })
-                    }),
+                    .gap(px(1.))
+                    .child(div().text_size(px(12.5)).text_color(t.tx).child(row.label.clone()))
+                    .child(div().text_size(px(11.5)).line_height(relative(1.35)).text_color(t.mu).child(row.help.clone())),
             )
+            .child(global_cell)
+            .child(project_cell)
+            .into_any_element()
+    }
+
+    fn render_limits_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = tokens(cx);
+        let project = self.project_name();
+        let limit_rows = rows(&self.accounts);
+        let count = limit_rows.len();
+        let rows: Vec<AnyElement> = limit_rows.iter().enumerate().map(|(ix, row)| self.render_limit_row(row, ix, ix + 1 == count, cx)).collect();
+        let header = div()
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .px(px(14.))
+            .py(px(8.))
+            .border_b_1()
+            .border_color(t.line)
+            .text_size(px(11.))
+            .font_weight(FontWeight::BOLD)
+            .text_color(t.fa)
+            .child(div().flex_1().child("LIMIT"))
+            .child(div().flex_none().w(px(170.)).child("GLOBAL"))
+            .child(div().flex_none().w(px(250.)).truncate().child(if self.has_project { format!("THIS PROJECT ({})", project.to_uppercase()) } else { "THIS PROJECT".to_string() }));
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(px(520.))
+            .rounded(px(12.))
+            .border_1()
+            .border_color(t.line)
+            .bg(t.s1)
+            .child(header)
+            .children(rows)
+            .into_any_element()
+    }
+
+    fn render_default_account_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = tokens(cx);
+        let view = cx.entity();
+        let choices = default_account_choices(&self.accounts, self.default_account.as_deref());
+        let current = self.default_account.clone();
+        let shown = current.clone().unwrap_or_else(|| "none".into());
+        let select = Select::new("default-account", shown).width(180.).menu(move || {
+            choices
+                .iter()
+                .map(|name| {
+                    let (view, picked) = (view.clone(), name.clone());
+                    MenuEntry::item(MenuOption::new(name.clone()).checked(current.as_deref() == Some(name.as_str())).on_click(move |_, _, cx| {
+                        view.update(cx, |this, cx| this.set_default_account(picked.clone(), cx));
+                    }))
+                })
+                .collect()
+        });
+        card(cx)
+            .px(px(18.))
+            .py(px(14.))
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .flex_1()
+            .min_w(px(340.))
             .child(
-                h_flex()
-                    .gap_1()
+                div()
+                    .flex()
                     .items_center()
-                    .flex_none()
+                    .gap(px(12.))
                     .child(
-                        Button::new(("limit-down", ix))
-                            .small()
-                            .label("\u{2212}")
-                            .disabled(at_min(row, current))
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.step_limit(&down_row, false, cx))),
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().text_size(px(13.5)).font_weight(FontWeight::BOLD).text_color(t.tx).child(format!("Default account for {}", self.project_name())))
+                            .child(div().text_size(px(12.)).text_color(t.mu).child("Agents use it unless their role names another account.")),
                     )
-                    .child(div().min_w(px(48.)).text_center().font_weight(FontWeight::SEMIBOLD).child(format_value(current, row.unit)))
-                    .child(
-                        Button::new(("limit-up", ix))
-                            .small()
-                            .label("+")
-                            .disabled(at_max(row, current))
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.step_limit(&up_row, true, cx))),
-                    ),
+                    .child(select),
+            )
+            .children(self.settings_error.clone().map(|e| div().text_size(px(11.5)).text_color(t.red).child(e)))
+            .child(div().text_size(px(11.5)).text_color(t.mu).child(DEFAULT_ACCOUNT_NOTE))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(12.))
+                    .pt(px(6.))
+                    .border_t_1()
+                    .border_color(t.line)
+                    .text_size(px(12.))
+                    .child(div().flex_none().w(px(170.)).text_color(t.mu).child("When an account reaches its limit"))
+                    .child(div().flex_1().text_color(t.tx2).child("Pause its agents and tell me. Never switch account.")),
             )
             .into_any_element()
+    }
+
+    fn render_guard_states_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = tokens(cx);
+        let state = |status: Status, word: &'static str, cx: &App| {
+            div().flex().items_center().gap(px(6.)).child(glyph(status, 14., cx)).child(div().text_size(px(12.)).text_color(t.tx2).child(word))
+        };
+        card(cx)
+            .px(px(18.))
+            .py(px(14.))
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .flex_1()
+            .min_w(px(340.))
+            .child(div().text_size(px(13.5)).font_weight(FontWeight::BOLD).text_color(t.tx).child("Billing guard states"))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(16.))
+                    .child(state(Status::Starting, "Checking", cx))
+                    .child(state(Status::Running, "Passed", cx))
+                    .child(state(Status::Error, "An account failed", cx)),
+            )
+            .child(div().text_size(px(12.)).line_height(relative(1.45)).text_color(t.mu).child(
+                "When an account fails, its agents stay queued, the sidebar shield turns red, and a notice names the account and the reason, for example \"work: ANTHROPIC_API_KEY is set in ~/.zshrc\".",
+            ))
+            .into_any_element()
+    }
+
+    fn render_accounts_tab(&self, narrow: bool, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let (kind, text) = guard_notice(&guard(&self.accounts));
+        let accounts: Vec<AnyElement> = self.accounts.iter().map(|a| self.render_account_card(a, cx)).collect();
+        let mut out = vec![Notice::new("guard-notice", kind, text).into_any_element()];
+        if accounts.is_empty() {
+            out.push(
+                crate::ui::components::empty_state(
+                    "user",
+                    "No accounts yet",
+                    "Accounts come from the Claude config folders Metal finds. Each one appears here with its plan, its billing check and how much of its limits is used.",
+                    None,
+                    cx,
+                )
+                .into_any_element(),
+            );
+        } else {
+            out.push(div().flex().flex_wrap().gap(px(14.)).when(narrow, |d| d.flex_nowrap().flex_col()).children(accounts).into_any_element());
+        }
+        if self.has_project {
+            out.push(div().flex().flex_wrap().gap(px(14.)).child(self.render_default_account_card(cx)).child(self.render_guard_states_card(cx)).into_any_element());
+        } else {
+            out.push(div().flex().flex_wrap().gap(px(14.)).child(self.render_guard_states_card(cx)).into_any_element());
+        }
+        out
     }
 
     pub(super) fn render_settings(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme();
-        let (border, muted) = (theme.border, theme.muted_foreground);
-        let project = self.project_name();
-        let heading = |title: &'static str, sub: Option<&'static str>| {
-            h_flex()
-                .gap_2()
-                .items_baseline()
-                .flex_wrap()
-                .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
-                .when_some(sub, |h, sub| h.child(div().text_xs().text_color(muted).child(sub)))
-        };
-        let cards: Vec<AnyElement> = self.accounts.iter().map(|a| self.render_account_card(a, cx)).collect();
-        let limit_rows = rows(&self.accounts);
-        let count = limit_rows.len();
-        let limit_rows: Vec<AnyElement> =
-            limit_rows.iter().enumerate().map(|(ix, row)| self.render_limit_row(row, ix + 1 == count, ix, cx)).collect();
-        let default_account = self.default_account.clone().unwrap_or_else(|| "none".into());
-        let choices = default_account_choices(&self.accounts, self.default_account.as_deref());
-        let current = self.default_account.clone();
-        let view = cx.entity();
-        let danger = cx.theme().danger;
-        let settings_error = self.settings_error.clone();
-        let account_menu = Button::new("default-account")
-            .small()
-            .label(format!("{default_account} \u{25be}"))
-            .dropdown_menu(move |mut menu, _, _| {
-                for name in choices.clone() {
-                    let view = view.clone();
-                    let picked = name.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(name.clone())
-                            .checked(current.as_deref() == Some(name.as_str()))
-                            .on_click(move |_, _, cx| view.update(cx, |this, cx| this.set_default_account(picked.clone(), cx))),
-                    );
-                }
-                menu
-            });
+        let t = tokens(cx);
+        let tab = super::screen_state::with(cx, |s| s.settings_tab);
+        let narrow = is_narrow(self.shell.window_width);
+        let mut spec = HeaderSpec::new();
+        for candidate in SettingsTab::ALL {
+            spec = spec.tab(
+                HeaderTab::new(("settings-tab", candidate as usize), candidate.label(), tab == candidate).on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                    super::screen_state::with(cx, |s| s.settings_tab = candidate);
+                    cx.notify();
+                })),
+            );
+        }
+        declare_header(cx, spec);
 
-        // Both columns get a definite width (`min_w_0`, `max_w_full`) so a long line wraps or
-        // truncates inside its card instead of widening the column.
-        let left = v_flex()
-            .flex_1()
-            .min_w(px(340.))
-            .max_w_full()
-            .gap_4()
-            .child(
-                v_flex()
-                    .gap_2()
-                    .child(heading("Accounts and usage", Some("Read from each account after every turn")))
-                    .children(cards)
-                    .when(self.accounts.is_empty(), |c| c.child(div().text_sm().text_color(muted).child("No accounts yet.")))
-                    .child(
-                        div()
-                            .p_3()
-                            .rounded_lg()
-                            .border_1()
-                            .border_color(border)
-                            .child(markdown(
-                                "billing-guard",
-                                "**Billing guard is on.** An agent starts only if its session reports a subscription login and no API key.",
-                            )),
-                    ),
-            )
-            .when(self.has_project, |col| {
-                col.child(
-                    v_flex().gap_2().child(heading("This project", None)).child(
-                        v_flex()
-                            .px_3()
-                            .rounded_lg()
-                            .border_1()
-                            .border_color(border)
-                            .child(
-                                v_flex()
-                                    .py_2()
-                                    .gap_1()
-                                    .border_b_1()
-                                    .border_color(border)
-                                    .child(
-                                        h_flex()
-                                            .gap_3()
-                                            .items_center()
-                                            .child(div().flex_1().min_w_0().child(format!("Default account for {project}")))
-                                            .child(div().flex_none().child(account_menu)),
-                                    )
-                                    .when_some(settings_error, |col, error| col.child(div().text_xs().text_color(danger).child(error)))
-                                    .child(div().text_xs().text_color(muted).child(DEFAULT_ACCOUNT_NOTE)),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap_3()
-                                    .py_2()
-                                    .child(div().flex_1().min_w_0().child("When an account reaches its limit"))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .text_color(muted)
-                                            .child("Pause its agents and tell me. Never switch account."),
-                                    ),
-                            ),
-                    ),
-                )
-            })
-            .child(self.render_notifications(muted, border, cx));
-        let right = v_flex().flex_1().min_w(px(340.)).max_w_full().gap_2().child(heading("Limits", Some("Changes apply to the running queue at once"))).child(
-            v_flex().px_3().rounded_lg().border_1().border_color(border).children(limit_rows),
-        );
+        let wide = self.shell.window_width >= SIDE_BY_SIDE_FROM;
+        let body: Vec<AnyElement> = match tab {
+            SettingsTab::Accounts => self.render_accounts_tab(narrow, cx),
+            SettingsTab::Limits => vec![
+                Notice::new("limits-note", NoticeKind::Info, "Changes apply immediately to new agents and asks. Running agents keep the limits they started with.").into_any_element(),
+                div()
+                    .flex()
+                    .gap(px(14.))
+                    .items_start()
+                    .when(!wide, |d| d.flex_col().items_stretch())
+                    .child(div().flex().flex_col().flex_1().min_w_0().child(self.render_limits_card(cx)))
+                    .child(div().flex().flex_col().when(wide, |d| d.w(px(340.))).child(self.render_notifications_card(cx)))
+                    .into_any_element(),
+            ],
+            SettingsTab::Notifications => vec![div().flex().max_w(px(560.)).child(self.render_notifications_card(cx)).into_any_element()],
+        };
         div()
             .id("settings")
             .flex_1()
             .min_w_0()
             .h_full()
             .overflow_y_scroll()
-            .p_4()
-            .child(h_flex().w_full().gap_4().items_start().flex_wrap().child(left).child(right))
+            .bg(t.bg)
+            .child(div().flex().flex_col().gap(px(14.)).px(px(18.)).py(px(16.)).children(body))
             .into_any_element()
     }
 }
@@ -618,9 +767,12 @@ impl AppView {
 mod tests {
     // Not `super::*`: that would bring GPUI's `test` macro in and shadow the built-in attribute.
     use super::{
-        NOTIFICATION_SWITCHES, DEFAULT_ACCOUNT_NOTE, OverrideNote, default_account_choices, Row, Scope, account_note, at_max, at_min, format_value, next_value, override_note, plan_text, reset_text, rows,
-        shorten_home, usage_label, value_for,
+        DEFAULT_ACCOUNT_NOTE, NOTIFICATION_SWITCHES, Row, Scope, SettingsTab, account_status, agents_line, default_account_choices, guard_notice,
+        next_value, paused_agents, paused_band_text, plan_text, project_override, reset_full, rows, shorten_home, value_for,
     };
+    use crate::ui::components::NoticeKind;
+    use crate::ui::glyph::Status;
+    use super::super::shell::Guard;
     use metal_protocol::{AccountState, LimitKey, LimitLayers, Limits, PartialLimits};
     use std::collections::BTreeMap;
 
@@ -672,7 +824,7 @@ mod tests {
         let all = rows(&[account("work"), account("personal")]);
         assert_eq!(all.len(), 7);
         assert_eq!(all[0].label, "Agents running at once, work");
-        assert_eq!(all[0].help, "More spawns wait in the queue. Now: 3 running, 1 queued.");
+        assert_eq!(all[0].help, "More wait in the queue. Now: 3 running, 1 queued.");
         assert_eq!(all[1].account.as_deref(), Some("personal"));
         let pause = find(&all, LimitKey::PauseAtPercent, None);
         assert_eq!((pause.step, pause.min, pause.max, pause.unit), (5, 5, Some(100), "%"));
@@ -734,38 +886,6 @@ mod tests {
         assert_eq!(next_value(&timeout, 12., true), 15);
         assert_eq!(next_value(&timeout, 12., false), 10);
         assert_eq!(next_value(&timeout, 3., false), 5);
-        assert!(at_min(&pause, 5.) && !at_min(&pause, 10.));
-        assert!(at_max(&pause, 100.) && !at_max(&pause, 95.));
-        assert!(!at_max(&depth, 1000.));
-    }
-
-    #[test]
-    fn values_are_formatted_without_noise() {
-        assert_eq!(format_value(85., "%"), "85%");
-        assert_eq!(format_value(87.5, "%"), "87.5%");
-        assert_eq!(format_value(4., ""), "4");
-        assert_eq!(format_value(87.25, "%"), "87.3%");
-    }
-
-    #[test]
-    fn override_notes_depend_on_the_scope() {
-        let all = rows(&[account("work")]);
-        let layers = LimitLayers {
-            global: PartialLimits::default(),
-            project: PartialLimits {
-                pause_at_percent: Some(70.),
-                max_concurrent_by_account: Some(BTreeMap::from([("work".to_string(), 2)])),
-                ..Default::default()
-            },
-        };
-        let pause = find(&all, LimitKey::PauseAtPercent, None);
-        let depth = find(&all, LimitKey::MaxDepth, None);
-        let work = find(&all, LimitKey::MaxConcurrentByAccount, Some("work"));
-        assert_eq!(override_note(Scope::Global, &pause, &layers), Some(OverrideNote::ProjectOverrides("70%".into())));
-        assert_eq!(override_note(Scope::Project, &pause, &layers), Some(OverrideNote::ProjectOnly));
-        assert_eq!(override_note(Scope::Global, &work, &layers), Some(OverrideNote::ProjectOverrides("2".into())));
-        assert_eq!(override_note(Scope::Global, &depth, &layers), None);
-        assert_eq!(override_note(Scope::Project, &depth, &layers), None);
     }
 
     #[test]
@@ -774,22 +894,6 @@ mod tests {
         let keys: Vec<_> = NOTIFICATION_SWITCHES.iter().map(|(k, _)| *k).collect();
         assert_eq!(keys, vec![Question, Approval, Gate, Limit, Run]);
         assert_eq!(NOTIFICATION_SWITCHES[3].1, "An account reaches its limit or is paused");
-    }
-
-    #[test]
-    fn usage_labels() {
-        assert_eq!(usage_label("session"), "5-hour window");
-        assert_eq!(usage_label("weekly_all"), "This week");
-        assert_eq!(usage_label("weekly_opus"), "weekly opus");
-    }
-
-    #[test]
-    fn reset_is_a_clock_today_and_a_weekday_otherwise() {
-        // 2026-12-07T15:20:00Z
-        let now = 1_796_656_800;
-        assert_eq!(reset_text("2026-12-07T17:05:00.000+01:00", now), Some("resets 17:05".into()));
-        assert_eq!(reset_text("2026-12-10T08:00:00.000+01:00", now), Some("resets Thu".into()));
-        assert_eq!(reset_text("someday", now), None);
     }
 
     #[test]
@@ -806,10 +910,69 @@ mod tests {
         assert_eq!(plan_text(&a).as_deref(), Some("not checked yet"));
         a.plan = Some("Max".into());
         assert_eq!(plan_text(&a).as_deref(), Some("Max"));
-        assert_eq!(account_note(&a, false, "acme"), "3 running, 1 queued.");
-        assert_eq!(account_note(&a, true, "acme"), "3 running, 1 queued. Default for acme.");
+    }
+
+    #[test]
+    fn the_design_wording_labels_the_limits() {
+        let all = rows(&[]);
+        assert_eq!(find(&all, LimitKey::MaxDepth, None).label, "How deep agents may start agents");
+        assert_eq!(find(&all, LimitKey::FanOutApproval, None).label, "Children one parent may have open");
+        assert_eq!(find(&all, LimitKey::PauseAtPercent, None).label, "Stop starting new agents at");
+        assert_eq!(find(&all, LimitKey::AsksPerPair, None).help, "Then the ask is refused (loop guard).");
+    }
+
+    #[test]
+    fn a_full_reset_names_the_day_unless_it_is_today() {
+        // 2026-12-07T15:20:00Z, a Monday
+        let now = 1_796_656_800;
+        assert_eq!(reset_full("2026-12-07T17:05:00.000+01:00", now), Some("resets 17:05".into()));
+        assert_eq!(reset_full("2026-12-14T09:00:00.000+01:00", now), Some("resets Mon 14 Dec 09:00".into()));
+        assert_eq!(reset_full("someday", now), None);
+    }
+
+    #[test]
+    fn the_project_override_is_what_the_project_file_sets() {
+        let all = rows(&[account("work")]);
+        let layers = LimitLayers {
+            global: PartialLimits { max_depth: Some(2), ..Default::default() },
+            project: PartialLimits { pause_at_percent: Some(80.), max_concurrent_by_account: Some(BTreeMap::from([("work".to_string(), 8)])), ..Default::default() },
+        };
+        assert_eq!(project_override(&layers, &find(&all, LimitKey::PauseAtPercent, None)), Some(80.));
+        assert_eq!(project_override(&layers, &find(&all, LimitKey::MaxConcurrentByAccount, Some("work"))), Some(8.));
+        assert_eq!(project_override(&layers, &find(&all, LimitKey::MaxDepth, None)), None);
+    }
+
+    #[test]
+    fn an_account_says_how_it_stands() {
+        let mut a = account("work");
+        assert_eq!(account_status(&a), (Status::Idle, "Not checked yet"));
+        a.checked = true;
+        assert_eq!(account_status(&a), (Status::Running, "Active"));
+        a.ok = false;
+        assert_eq!(account_status(&a), (Status::Error, "Billing check failed"));
         a.paused = true;
-        a.pause_reason = Some("usage 85%".into());
-        assert_eq!(account_note(&a, true, "acme"), "3 running, 1 queued. Default for acme. Paused: usage 85%.");
+        assert_eq!(account_status(&a), (Status::Paused, "Paused"));
+        assert_eq!(agents_line(&a, 0), "3 running \u{b7} 1 queued");
+        assert_eq!(agents_line(&a, 2), "3 running \u{b7} 1 queued \u{b7} 2 paused");
+        assert_eq!(paused_band_text(&a, 1), "1 agent paused, 1 queued. Metal never moves them to another account.");
+        assert_eq!(paused_band_text(&a, 2), "2 agents paused, 1 queued. Metal never moves them to another account.");
+        assert_eq!(paused_agents(&[], "work"), 0);
+    }
+
+    #[test]
+    fn the_billing_guard_banner_follows_the_check() {
+        assert_eq!(guard_notice(&Guard::Checking).0, NoticeKind::Info);
+        let (kind, text) = guard_notice(&Guard::Passed(vec!["personal".into()]));
+        assert_eq!(kind, NoticeKind::Success);
+        assert!(text.starts_with("Billing guard: passed."));
+        let (kind, text) = guard_notice(&Guard::Failed(vec![("work".into(), "ANTHROPIC_API_KEY is set".into())]));
+        assert_eq!(kind, NoticeKind::Error);
+        assert!(text.contains("work: ANTHROPIC_API_KEY is set"), "{text}");
+    }
+
+    #[test]
+    fn the_tabs_are_accounts_limits_notifications() {
+        assert_eq!(SettingsTab::default(), SettingsTab::Accounts);
+        assert_eq!(SettingsTab::ALL.map(SettingsTab::label), ["Accounts", "Limits", "Notifications"]);
     }
 }

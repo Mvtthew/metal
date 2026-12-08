@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Desk — navigation map</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+body{margin:0}
+</style>
+</helmet>
+<div style="width:1360px;height:860px;box-sizing:border-box;background:#16151A;color:#ECEAF0;font-family:-apple-system,BlinkMacSystemFont,Inter,system-ui,sans-serif;padding:24px 32px;display:flex;flex-direction:column;gap:14px;border-radius:10px;overflow:hidden">
+  <div style="display:flex;align-items:baseline;gap:16px">
+    <h1 style="margin:0;font-size:22px;font-weight:700;letter-spacing:-0.01em">Desk: where every function lives</h1>
+    <p style="margin:0;font-size:13px;color:#A6A2B0">Sidebar on the left · Master conversation in the centre · run panel on the right.</p>
+  </div>
+  <div style="background:#1D1C22;border:1px solid #A5B4FC;border-radius:10px;padding:12px 16px;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:20px">
+    <sc-for list="{{always}}" as="a" hint-placeholder-count="3">
+      <div style="display:flex;flex-direction:column;gap:3px"><span style="font-size:11px;font-weight:700;color:#A5B4FC;text-transform:uppercase;letter-spacing:.06em">{{a.t}}</span><span style="font-size:12px;color:#D6D3DE;line-height:1.45">{{a.d}}</span></div>
+    </sc-for>
+  </div>
+  <div style="flex:1;min-height:0;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));grid-template-rows:repeat(3,minmax(0,1fr));gap:12px">
+    <sc-for list="{{cards}}" as="c" hint-placeholder-count="12">
+      <div style="background:#1D1C22;border:1px solid #2C2A33;border-radius:10px;padding:10px 13px;display:flex;flex-direction:column;gap:4px;min-height:0;overflow:hidden">
+        <div style="display:flex;align-items:center;gap:8px"><span style="font-size:13px;font-weight:700">{{c.t}}</span><span style="margin-left:auto;font-family:Menlo,ui-monospace,monospace;font-size:10px;color:#A6A2B0;background:#25242B;border-radius:4px;padding:1px 6px;white-space:nowrap">{{c.w}}</span></div>
+        <sc-for list="{{c.items}}" as="it" hint-placeholder-count="4">
+          <div style="display:flex;gap:6px;font-size:11px;line-height:1.38;color:#D6D3DE"><span style="color:#A5B4FC;flex:none">·</span><span>{{it.x}}</span></div>
+        </sc-for>
+      </div>
+    </sc-for>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1360,"height":860}}'>
+class Component extends DCLogic {
+renderVals() {
+const D = {"always": [{"t": "Sidebar · ⌘0", "d": "Project switcher, ⌘K, the Needs-you list (every waiting item, newest first), the Crew tree with tokens, then Work areas and Setup icons. Collapsed, it is a 52 pt strip of status glyphs with the Needs-you count on top."}, {"t": "Master · the centre, always", "d": "The conversation is home. Waiting items are pinned in a tray above it until answered; errors land in the stream as dismissible notices. Opening any other area slides it over the centre; Esc or ⌘1 returns to Master."}, {"t": "Run panel · ⌥⌘0", "d": "Right panel with Run · Agent · Graph · Timeline tabs: live tokens, ≈ cost est., lines, accounts with pause countdown and Resume. Collapsed, the figures move into the centre header."}], "cards": [["Master", "centre · ⌘1", ["Chat: your messages, markdown replies, tool-call lines, errors", "Status and “now” in the header", "Three-line box that grows; ⌘↵ sends; @ mentions an agent", "Waiting tray above the chat", "Interrupted-by-quit note; sending continues"]], ["Crew & agent", "sidebar + Agent tab", ["Crew tree: status glyph, name, tokens, Needs-you dot", "Click → Agent tab: fields, figures, activity, Task", "Pause/Resume, Interrupt, Stop… · message box", "Its waiting item answered in place", "Past agents: filter at the foot of Crew"]], ["Graph & Timeline", "Run panel tabs · ⌘⇧G / ⌘⇧T", ["Small in the panel; ⤢ pops either out over the centre", "Graph: spawn and peer links, counts, zoom, fit, Open | All", "Timeline: kinds with counts, busiest pairs", "Loop guard figures and a link to Limits"]], ["Needs you", "sidebar · ⌘I", ["Approvals, questions, held spawns and gates as cards", "Each card answers in place and links to its agent or run", "Full list view with the last 20 resolved and outcomes", "Dock badge and Mac notifications"]], ["Tasks", "Work · ⌘2", ["Board: To do · Doing · Blocked · Done, with counts", "Drag between columns · add, edit, remove", "Owner and the agent’s note on each card", "Clear done… asks first"]], ["Notes & artifacts", "Work · ⌘3", ["Shared notes · Role notes · Artifacts", "Note: readers, edit, changed-meanwhile choice", "History: 50 versions, diffs, Restore in editor", "Artifact: content, size, maker, readers, Remove…"]], ["Code", "Work · ⌘4", ["Changes by worktree with ± per file and diff", "Stage hunks, commit, Discard… states the loss", "History per branch, commits linked to agents", "Worktrees: Merge, Remove… · branch, push, pull, PR", "Code report: lines over time, runs → commits"]], ["Workflows", "Work · ⌘5", ["Library: this project or global, invalid marked", "Needs review count in the sidebar", "Runs, child runs nested; run as a step graph", "Step detail and gate; editor as a graph"]], ["Usage", "Work · ⌘6", ["Live figures by agent, role, account, model", "Report by day, week, month and by project, role, model, workflow", "Largest runs and agents · limit pauses", "Export CSV"]], ["Roles", "sidebar foot", ["List with source and load errors · Reload", "Editor in sections · New · Override here · Remove…", "Permission matrix as its own tab, editable per cell"]], ["Tool servers", "sidebar foot", ["State per account · roles using it", "Connect, secret to Keychain, Sign out", "Test, Reconnect running agents, Edit, Remove…", "Add · Import from Claude profiles · Check all"]], ["Settings & app", "⌘, · menu bar", ["Accounts, billing guard, pausing, default account", "Limits with a “This project” override · notifications", "Welcome window · one window per project", "⌘K palette: recent items, kinds, commands"]]]};
+return { always: D.always, cards: D.cards.map(c => ({ t: c[0], w: c[1], items: c[2].map(x => ({ x })) })) };
+}
+}
+</script>
+</body>
+</html>

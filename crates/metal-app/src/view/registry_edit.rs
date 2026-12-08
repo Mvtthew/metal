@@ -3,10 +3,13 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use super::roles::{control, field, text_input_sub, textarea_sub};
+use super::roles::{labeled, radio_item, removable_chip, text_input_sub, textarea_sub};
 use super::*;
-use gpui_kit::component::input::{Textarea, TextareaState};
-use proto::{McpAuth, McpImportProfile, McpImportServer, McpKind, McpRead, McpServerInput, McpSource, RoleScope};
+use crate::ui::components::{Btn, BtnKind, BtnSize, ConfirmTone, Notice, NoticeKind, SaveScope, TagKind, card, confirmation, mono_font, scope_switch, seg_group, seg_item, tag};
+use crate::ui::glyph::{Status, glyph};
+use crate::ui::theme::tokens;
+use crate::ui::{CheckState, Checkbox, TextArea, TextField, disk_changed_strip, modal};
+use proto::{McpAuth, McpConnState, McpImportProfile, McpImportServer, McpKind, McpRead, McpServer, McpServerInput, McpSource, RoleScope};
 
 // ---- labels ---------------------------------------------------------------------
 
@@ -318,11 +321,67 @@ pub fn can_save(is_new: bool, dirty: bool, name: Option<NameProblem>, values: Op
 
 /// The sign-in choices of a remote server, in the order of the form.
 pub fn auth_choices() -> [(McpAuth, &'static str); 3] {
-    [(McpAuth::None, "None"), (McpAuth::Browser, "Browser sign-in"), (McpAuth::Token, "Token in a header")]
+    [(McpAuth::None, "None"), (McpAuth::Browser, "Browser"), (McpAuth::Token, "Token in a header")]
 }
 
 pub fn kind_choices() -> [(McpKind, &'static str); 3] {
-    [(McpKind::Http, "HTTP"), (McpKind::Sse, "SSE"), (McpKind::Stdio, "Local command")]
+    [(McpKind::Http, "Remote \u{b7} HTTP"), (McpKind::Sse, "Remote \u{b7} SSE"), (McpKind::Stdio, "Local command")]
+}
+
+/// The icon of a sign-in choice.
+pub fn auth_icon(auth: McpAuth) -> &'static str {
+    match auth {
+        McpAuth::None | McpAuth::Secret => "ban",
+        McpAuth::Browser => "globe",
+        McpAuth::Token => "key-round",
+    }
+}
+
+/// The accounts that have a secret of the server and those that still lack it, for the tags under
+/// the form: `(account, set)` in account order.
+pub fn secret_status(server: &McpServer, key: &str) -> Vec<(String, bool)> {
+    server.connections.iter().map(|c| (c.account.clone(), !c.missing_secrets.iter().any(|k| k == key))).collect()
+}
+
+/// The words under an entry of the import list after its type: what it carries and what the user does
+/// after the import.
+pub fn import_note(server: &McpImportServer) -> Option<String> {
+    let keys = server.secret_keys.join(", ");
+    match (server.kind, server.secret_keys.is_empty()) {
+        (Some(McpKind::Stdio), true) => Some("no secrets".into()),
+        (Some(McpKind::Stdio), false) => Some(format!("secrets: {keys} \u{b7} you set them per account")),
+        (Some(_), false) => Some("token in a header \u{b7} you\u{2019}ll paste the token".into()),
+        _ => None,
+    }
+}
+
+/// The servers of a profile the list shows: the ones the registry does not have yet.
+pub fn visible_servers(profile: &McpImportProfile) -> Vec<&McpImportServer> {
+    profile.servers.iter().filter(|s| !s.exists).collect()
+}
+
+/// What an imported server looks like once the registry knows it: the glyph and the words after
+/// "Imported \u{b7}". `None` for a server the registry does not list (yet).
+pub fn import_outcome(server: Option<&McpServer>) -> (Status, String) {
+    let Some(server) = server else { return (Status::Starting, "Imported \u{b7} checking".into()) };
+    let by = |state: McpConnState| server.connections.iter().filter(|c| c.state == state).map(|c| c.account.as_str()).collect::<Vec<_>>();
+    let join = |names: Vec<&str>| match names.as_slice() {
+        [] => String::new(),
+        [one] => (*one).to_string(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    };
+    let (connected, login, unset, failing) = (by(McpConnState::Connected), by(McpConnState::NeedsLogin), by(McpConnState::NotSetUp), by(McpConnState::Failing));
+    if !login.is_empty() {
+        (Status::Held, format!("Imported \u{b7} needs sign-in on {}", join(login)))
+    } else if !unset.is_empty() {
+        (Status::Queued, format!("Imported \u{b7} not set up on {}: paste the secret", join(unset)))
+    } else if !failing.is_empty() {
+        (Status::Error, format!("Imported \u{b7} failing on {}", join(failing)))
+    } else if !connected.is_empty() && connected.len() == server.connections.len() {
+        (Status::Running, format!("Imported \u{b7} connected on {}", join(connected)))
+    } else {
+        (Status::Starting, "Imported \u{b7} checking".into())
+    }
 }
 
 // ---- import ---------------------------------------------------------------------
@@ -366,7 +425,7 @@ pub fn picked_count(profiles: &[McpImportProfile], picked: &[(String, String)]) 
 }
 
 pub fn import_label(count: usize) -> String {
-    if count == 1 { "Import 1 server".to_string() } else { format!("Import {count} servers") }
+    format!("Import {count}")
 }
 
 /// True when no profile has a server to show.
@@ -374,19 +433,9 @@ pub fn no_servers(profiles: &[McpImportProfile]) -> bool {
     profiles.iter().all(|p| p.servers.is_empty())
 }
 
-/// "needs: A, B" under a server that carries secrets; nothing otherwise.
-pub fn needs_text(server: &McpImportServer) -> Option<String> {
-    (!server.secret_keys.is_empty()).then(|| format!("needs: {}", server.secret_keys.join(", ")))
-}
-
-/// The result lines of one `mcp.import`: what was imported, then what was skipped and why.
+/// The lines under the result of one `mcp.import` for what was skipped and why.
 pub fn result_lines(result: &proto::McpImportResult) -> Vec<ResultLine> {
-    result
-        .imported
-        .iter()
-        .map(|name| ResultLine { text: format!("Imported {name}"), skipped: false })
-        .chain(result.skipped.iter().map(|s| ResultLine { text: format!("Skipped {}: {}", s.name, s.reason), skipped: true }))
-        .collect()
+    result.skipped.iter().map(|s| ResultLine { text: format!("Skipped {}: {}", s.name, s.reason), skipped: true }).collect()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -418,7 +467,7 @@ struct Loaded {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Leave {
     Close,
-    Screen(Screen),
+    Screen(Route),
 }
 
 struct Editor {
@@ -439,10 +488,21 @@ struct Editor {
     header: Entity<InputState>,
     prefix: Entity<InputState>,
     command: Entity<InputState>,
-    args: Entity<TextareaState>,
+    /// The arguments of a local command, one chip each.
+    args: Vec<String>,
+    arg_input: Entity<InputState>,
     env: Entity<TextareaState>,
-    secret_env: Entity<TextareaState>,
+    /// The names of the secret environment values, one chip each.
+    secret_env: Vec<String>,
+    secret_input: Entity<InputState>,
     _subs: Vec<Subscription>,
+}
+
+/// The two lists of chips of the form.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ListKind {
+    Args,
+    Secrets,
 }
 
 impl Editor {
@@ -454,9 +514,9 @@ impl Editor {
             header: self.header.read(cx).value().to_string(),
             prefix: self.prefix.read(cx).value().to_string(),
             command: self.command.read(cx).value().to_string(),
-            args: self.args.read(cx).value().to_string(),
+            args: lines_text(&self.args),
             env: self.env.read(cx).value().to_string(),
-            secret_env: self.secret_env.read(cx).value().to_string(),
+            secret_env: lines_text(&self.secret_env),
         }
     }
 
@@ -489,6 +549,9 @@ struct Import {
     scope: RoleScope,
     /// Imports whose answer has not arrived.
     waiting: usize,
+    /// The names that were imported, for the result dialog.
+    imported: Vec<String>,
+    /// What was skipped, and what failed.
     lines: Vec<ResultLine>,
     error: Option<String>,
 }
@@ -575,11 +638,21 @@ impl AppView {
         let header = make_input(DEFAULT_HEADER, &values.header, window, cx);
         let prefix = make_input("Bearer ", &values.prefix, window, cx);
         let command = make_input("npx", &values.command, window, cx);
-        let args = make_area("-y\nexample-mcp@1.2.3", &values.args, window, cx);
+        let arg_input = make_input("Add an argument, e.g. -y", "", window, cx);
         let env = make_area("LOG_LEVEL=warn", &values.env, window, cx);
-        let secret_env = make_area("EXAMPLE_TOKEN", &values.secret_env, window, cx);
-        let mut subs: Vec<Subscription> = [&url, &header, &prefix, &command].map(|e| text_input_sub(e, cx)).into();
-        subs.extend([&args, &env, &secret_env].map(|e| textarea_sub(e, cx)));
+        let secret_input = make_input("Add a name, e.g. EXAMPLE_TOKEN", "", window, cx);
+        let mut subs: Vec<Subscription> = [&url, &header, &prefix, &command, &arg_input, &secret_input].map(|e| text_input_sub(e, cx)).into();
+        subs.push(textarea_sub(&env, cx));
+        subs.push(cx.subscribe_in(&arg_input, window, |this, _, ev: &InputEvent, window, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.add_list_item(ListKind::Args, window, cx);
+            }
+        }));
+        subs.push(cx.subscribe_in(&secret_input, window, |this, _, ev: &InputEvent, window, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.add_list_item(ListKind::Secrets, window, cx);
+            }
+        }));
         if let Some(name_box) = name_box.as_ref() {
             subs.push(text_input_sub(name_box, cx));
         }
@@ -597,9 +670,11 @@ impl AppView {
             header,
             prefix,
             command,
-            args,
+            args: lines(&values.args),
+            arg_input,
             env,
-            secret_env,
+            secret_env: lines(&values.secret_env),
+            secret_input,
             _subs: subs,
         }
     }
@@ -641,6 +716,13 @@ impl AppView {
         self.registry.editor = Some(editor);
     }
 
+    /// ⌘S on the Tool servers screen: saves the form when it holds changes.
+    pub(super) fn registry_save_command(&mut self, cx: &mut Context<Self>) {
+        if self.registry_unsaved(cx) {
+            self.save_server(cx);
+        }
+    }
+
     pub(super) fn registry_unsaved(&self, cx: &App) -> bool {
         let Some(editor) = self.registry.editor.as_ref() else { return false };
         editor.dirty(cx) || (editor.is_new && !editor.typed_name(cx).is_empty())
@@ -648,8 +730,8 @@ impl AppView {
 
     /// Asks before another screen replaces the Registry while the form holds unsaved changes.
     /// Returns true when the screen may change at once.
-    pub(super) fn registry_may_leave_for(&mut self, screen: Screen, cx: &App) -> bool {
-        if self.screen != Screen::Registry || screen == Screen::Registry || !self.registry_unsaved(cx) {
+    pub(super) fn registry_may_leave_for(&mut self, screen: Route, cx: &App) -> bool {
+        if self.route != Route::Servers || screen == Route::Servers || !self.registry_unsaved(cx) {
             return true;
         }
         self.registry.leave = Some(Leave::Screen(screen));
@@ -699,6 +781,37 @@ impl AppView {
         self.change_editor(|e| e.auth = auth, cx);
     }
 
+    /// Takes what is typed in the box of a chip list as a new chip.
+    fn add_list_item(&mut self, kind: ListKind, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.registry.editor.as_mut() else { return };
+        let (input, list) = match kind {
+            ListKind::Args => (editor.arg_input.clone(), &mut editor.args),
+            ListKind::Secrets => (editor.secret_input.clone(), &mut editor.secret_env),
+        };
+        let text = input.read(cx).value().trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        // An argument may repeat; a name of a secret may not.
+        if kind == ListKind::Args || !list.contains(&text) {
+            list.push(text);
+        }
+        input.update(cx, |input, cx| input.set_value("", window, cx));
+        cx.notify();
+    }
+
+    fn remove_list_item(&mut self, kind: ListKind, ix: usize, cx: &mut Context<Self>) {
+        self.change_editor(
+            |e| {
+                let list = if kind == ListKind::Args { &mut e.args } else { &mut e.secret_env };
+                if ix < list.len() {
+                    list.remove(ix);
+                }
+            },
+            cx,
+        );
+    }
+
     /// Sends the form as `mcp.write`.
     fn send_server_write(&mut self, base: Option<String>, cx: &mut Context<Self>) {
         let Some(editor) = self.registry.editor.as_ref().filter(|_| !self.registry.saving) else { return };
@@ -713,7 +826,7 @@ impl AppView {
         cx.notify();
     }
 
-    fn save_server(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn save_server(&mut self, cx: &mut Context<Self>) {
         let Some(editor) = self.registry.editor.as_ref() else { return };
         if editor.is_new {
             let (name, scope) = (editor.typed_name(cx), editor.scope);
@@ -782,7 +895,7 @@ impl AppView {
             return;
         }
         self.registry.close_form();
-        let mut import = Import { phase: Phase::Loading, profiles: Vec::new(), picked: Vec::new(), scope: RoleScope::Global, waiting: 0, lines: Vec::new(), error: None };
+        let mut import = Import { phase: Phase::Loading, profiles: Vec::new(), picked: Vec::new(), scope: RoleScope::Global, waiting: 0, imported: Vec::new(), lines: Vec::new(), error: None };
         if !self.registry_request(Command::McpImportList {}, Call::ImportList) {
             import.phase = Phase::Choose;
             import.error = Some("The sidecar is not running.".into());
@@ -923,7 +1036,10 @@ impl AppView {
                 match error {
                     Some(error) => import.lines.push(ResultLine { text: format!("Could not import from {account}: {error}"), skipped: true }),
                     None => match serde_json::from_value::<proto::McpImportResult>(response.result) {
-                        Ok(result) => import.lines.extend(result_lines(&result)),
+                        Ok(result) => {
+                            import.imported.extend(result.imported.iter().cloned());
+                            import.lines.extend(result_lines(&result));
+                        }
                         Err(_) => import.lines.push(ResultLine { text: format!("Could not read the answer for {account}."), skipped: true }),
                     },
                 }
@@ -942,95 +1058,114 @@ impl AppView {
 
     // ---- rendering: the form -----------------------------------------------------
 
-    /// The strip above the form: the error, the discard prompt and the conflict.
-    fn render_form_strip(&self, editor: &Editor, cx: &mut Context<Self>) -> Option<Div> {
-        let theme = cx.theme();
-        let (danger, warning, border) = (theme.danger, theme.warning, theme.border);
-        let error = self.registry.error.clone();
-        let discard = self.registry.leave.map(|_| {
-            h_flex()
-                .flex_wrap()
-                .gap_2()
-                .items_center()
-                .child(div().min_w_0().text_sm().text_color(warning).child(discard_prompt(&editor.name)))
-                .child(
-                    h_flex()
-                        .flex_none()
-                        .gap_1()
-                        .child(Button::new("mcp-form-discard").xsmall().danger().label("Discard").on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.discard_server_form(cx))))
-                        .child(Button::new("mcp-form-keep").xsmall().label("Keep editing").on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.keep_editing_server(cx)))),
-                )
-        });
-        let conflict = editor.conflict.as_ref().map(|_| {
-            h_flex()
-                .flex_wrap()
-                .gap_2()
-                .items_center()
-                .child(div().min_w_0().text_sm().text_color(warning).child("The registry file changed on disk while you were editing."))
-                .child(
-                    h_flex()
-                        .flex_none()
-                        .gap_1()
-                        .child(
-                            Button::new("mcp-form-overwrite")
-                                .xsmall()
-                                .danger()
-                                .label("Overwrite with mine")
-                                .disabled(self.registry.saving)
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.overwrite_server(cx))),
-                        )
-                        .child(
-                            Button::new("mcp-form-load")
-                                .xsmall()
-                                .label("Load the file's version")
-                                .disabled(self.registry.saving)
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.load_server_file(cx))),
-                        ),
-                )
-        });
-        if error.is_none() && discard.is_none() && conflict.is_none() {
-            return None;
+    /// The notices above the form: the error of the last save and the "changed on disk" strip.
+    fn render_form_notices(&self, editor: &Editor, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut items: Vec<AnyElement> = Vec::new();
+        if let Some(error) = self.registry.error.clone() {
+            items.push(
+                Notice::new("mcp-form-error", NoticeKind::Error, error)
+                    .on_dismiss(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.registry.error = None;
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            );
         }
-        Some(
-            v_flex()
-                .w_full()
-                .gap_1()
-                .pb_2()
-                .border_b_1()
-                .border_color(border)
-                .when_some(error, |col, error| col.child(div().w_full().text_sm().text_color(danger).child(error)))
-                .when_some(discard, |col, row| col.child(div().w_full().child(row)))
-                .when_some(conflict, |col, row| col.child(div().w_full().child(row))),
-        )
+        if editor.conflict.is_some() {
+            let file = self.mcp.iter().find(|s| s.name == editor.name).map(|s| s.path.clone()).filter(|p| !p.is_empty()).unwrap_or_else(|| "The registry file".into());
+            items.push(
+                disk_changed_strip(
+                    "mcp-disk",
+                    file,
+                    None,
+                    cx.listener(|this, _: &ClickEvent, _, cx| this.overwrite_server(cx)),
+                    cx.listener(|this, _: &ClickEvent, _, cx| this.load_server_file(cx)),
+                    None,
+                )
+                .into_any_element(),
+            );
+        }
+        items
+    }
+
+    /// One list of chips with its box and "Add" button: the arguments and the names of secrets.
+    fn chip_list(&self, kind: ListKind, items: &[String], input: &Entity<InputState>, add_id: &'static str, extra: impl Fn(&str, &mut Context<Self>) -> Vec<AnyElement>, cx: &mut Context<Self>) -> AnyElement {
+        let id = if kind == ListKind::Args { "mcp-arg" } else { "mcp-secret" };
+        let chips: Vec<AnyElement> = items
+            .iter()
+            .enumerate()
+            .map(|(ix, item)| {
+                let chip = removable_chip((id, ix), item.clone(), true, cx.listener(move |this, _: &ClickEvent, _, cx| this.remove_list_item(kind, ix, cx)), cx);
+                let tags = extra(item, cx);
+                if tags.is_empty() {
+                    chip.into_any_element()
+                } else {
+                    h_flex().gap(px(6.)).items_center().child(chip).children(tags).into_any_element()
+                }
+            })
+            .collect();
+        v_flex()
+            .gap(px(6.))
+            .child(h_flex().flex_wrap().gap(px(5.)).items_center().children(chips))
+            .child(
+                h_flex()
+                    .gap(px(6.))
+                    .items_center()
+                    .child(div().flex_1().min_w_0().max_w(px(320.)).child(TextField::new(input).mono(true)))
+                    .child(Btn::new(add_id, "Add").kind(BtnKind::Ghost).icon("plus").on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.add_list_item(kind, window, cx)))),
+            )
+            .into_any_element()
+    }
+
+    /// "Token, per account": for each account whether the token is stored, and a masked box for the ones that lack it.
+    fn render_token_rows(&self, editor: &Editor, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let t = tokens(cx);
+        let server = self.mcp.iter().find(|s| s.name == editor.name).filter(|_| !editor.is_new && editor.auth == McpAuth::Token)?;
+        let key = server.secret_keys.first()?.clone();
+        let rows: Vec<AnyElement> = server
+            .connections
+            .iter()
+            .map(|c| {
+                let target = (server.name.clone(), c.account.clone(), key.clone());
+                let missing = c.missing_secrets.contains(&key);
+                let state: AnyElement = if missing {
+                    let input = self.secret_inputs.get(&target).cloned();
+                    let (name, account, key) = (target.0.clone(), target.1.clone(), target.2.clone());
+                    h_flex()
+                        .gap(px(8.))
+                        .items_center()
+                        .when_some(input, |row, input| row.child(div().w(px(190.)).child(Input::new(&input).mask_toggle())))
+                        .child(Btn::new(SharedString::from(format!("mcp-token-save-{}", c.account)), "Save token").size(BtnSize::Small).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.save_secret(&name, &account, &key, window, cx)
+                        })))
+                        .child(div().text_size(px(11.5)).text_color(t.red).child(format!("Required for {}", c.account)))
+                        .into_any_element()
+                } else {
+                    tag("stored", TagKind::Success, Some("lock"), cx).into_any_element()
+                };
+                h_flex()
+                    .gap(px(8.))
+                    .items_center()
+                    .child(div().w(px(70.)).flex_none().text_size(px(12.5)).text_color(t.tx).child(c.account.clone()))
+                    .child(state)
+                    .into_any_element()
+            })
+            .collect();
+        (!rows.is_empty()).then(|| labeled("Token, per account \u{b7} stored in the macOS Keychain", v_flex().gap(px(6.)).children(rows), cx).into_any_element())
     }
 
     fn render_server_form(&self, editor: &Editor, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme();
-        let (muted, danger) = (theme.muted_foreground, theme.danger);
-        let mono = theme.mono_font_family.clone();
+        let t = tokens(cx);
         let values = editor.values(cx);
         let name = editor.typed_name(cx);
         let taken = self.defined_in(editor.scope);
         let name_issue = editor.is_new.then(|| name_problem(&name, &taken, editor.scope)).flatten();
         let issue = values_problem(&values);
-        let can_save = !self.registry.saving && can_save(editor.is_new, editor.dirty(cx), name_issue, issue.as_ref());
+        let dirty = editor.dirty(cx);
+        let saveable = !self.registry.saving && can_save(editor.is_new, dirty, name_issue, issue.as_ref());
         let remote = editor.kind != McpKind::Stdio;
+        let hint = |text: &'static str| div().text_size(px(11.5)).text_color(t.mu).child(text);
 
-        // Scope is fixed when editing: the file the server comes from.
-        let scope_group = seg_group(
-            [(RoleScope::Global, "Global", "mcp-scope-global", true), (RoleScope::Project, "This project", "mcp-scope-project", self.has_project)]
-                .into_iter()
-                .map(|(scope, label, id, available)| {
-                    let item = seg_item(id, label.into(), editor.scope == scope, !editor.is_new || !available, cx);
-                    if editor.is_new && available {
-                        item.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_form_scope(scope, cx))).into_any_element()
-                    } else {
-                        item.into_any_element()
-                    }
-                })
-                .collect(),
-            cx,
-        );
         let kind_group = seg_group(
             kind_choices()
                 .into_iter()
@@ -1046,110 +1181,132 @@ impl AppView {
             auth_choices()
                 .into_iter()
                 .map(|(auth, label)| {
-                    seg_item(SharedString::from(format!("mcp-auth-{label}")), label.into(), editor.auth == auth, false, cx)
+                    radio_item(SharedString::from(format!("mcp-auth-{label}")), label, Some(auth_icon(auth)), editor.auth == auth, false, cx)
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_form_auth(auth, cx)))
                         .into_any_element()
                 })
                 .collect(),
             cx,
         );
-        // Fields wrap: two to a line when there is room, one otherwise.
-        let cell = |content: Div| div().flex_grow(1.).flex_basis(px(260.)).min_w(px(220.)).max_w_full().child(content);
-        let hint = |text: &'static str| div().text_xs().text_color(muted).child(text);
-        let wrap = |items: Vec<AnyElement>| h_flex().flex_wrap().gap_x_3().gap_y_3().items_start().w_full().children(items);
 
         let mut rows: Vec<AnyElement> = Vec::new();
-        rows.push(
-            wrap(
-                [
-                    editor.name_box.as_ref().map(|b| div().w(px(240.)).child(field("Name", muted, control(Input::new(b)))).into_any_element()),
-                    Some(field("Scope", muted, control(scope_group)).into_any_element()),
-                    Some(field("Type", muted, control(kind_group.flex_wrap().max_w_full())).into_any_element()),
-                ]
-                .into_iter()
-                .flatten()
-                .collect(),
-            )
-            .into_any_element(),
-        );
+        // Name and the file it is saved in. An existing server keeps its file, so it is named, not switched.
+        let name_row = h_flex()
+            .gap(px(12.))
+            .items_end()
+            .flex_wrap()
+            .children(editor.name_box.as_ref().map(|b| {
+                let field = TextField::new(b).label("Name").width(180.);
+                match name_issue.and_then(NameProblem::message) {
+                    Some(text) => field.error(text),
+                    None => field,
+                }
+            }))
+            .child(if editor.is_new {
+                let view = cx.entity();
+                // The switch carries its own "Saved in" label.
+                scope_switch(
+                    "mcp-form-scope",
+                    if editor.scope == RoleScope::Global { SaveScope::Global } else { SaveScope::Project },
+                    self.has_project,
+                    move |scope, _, cx| {
+                        let scope = if scope == SaveScope::Global { RoleScope::Global } else { RoleScope::Project };
+                        view.update(cx, |this, cx| this.set_form_scope(scope, cx));
+                    },
+                    cx,
+                )
+                .into_any_element()
+            } else {
+                let (icon_name, text) = if editor.scope == RoleScope::Global { ("globe", "Global") } else { ("folder-open", "This project") };
+                labeled("Saved in", tag(text, TagKind::Neutral, Some(icon_name), cx), cx).into_any_element()
+            });
+        rows.push(name_row.into_any_element());
+        rows.push(labeled("Type", kind_group, cx).into_any_element());
         if remote {
-            rows.push(field("Address", muted, Input::new(&editor.url)).into_any_element());
-            rows.push(field("Sign-in", muted, control(auth_group.flex_wrap().max_w_full())).into_any_element());
-            if editor.auth == McpAuth::Token {
-                rows.push(
-                    wrap(vec![
-                        cell(field("Header name", muted, Input::new(&editor.header))).into_any_element(),
-                        cell(field("Prefix", muted, Input::new(&editor.prefix))).into_any_element(),
-                    ])
-                    .into_any_element(),
-                );
-                rows.push(hint("You paste the token in the server's details after saving. It is stored in the macOS Keychain, one per account.").into_any_element());
-            } else if editor.auth == McpAuth::Browser {
-                rows.push(hint("You sign in once per account from the server's details after saving.").into_any_element());
+            rows.push(TextField::new(&editor.url).label("Address").mono(true).into_any_element());
+            rows.push(labeled("Sign-in", auth_group, cx).into_any_element());
+            match editor.auth {
+                McpAuth::Token => {
+                    rows.push(
+                        h_flex()
+                            .gap(px(10.))
+                            .items_end()
+                            .flex_wrap()
+                            .child(TextField::new(&editor.header).label("Header name").width(170.))
+                            .child(TextField::new(&editor.prefix).label("Prefix").width(110.))
+                            .into_any_element(),
+                    );
+                    rows.extend(self.render_token_rows(editor, cx));
+                    rows.push(hint("You paste the token once per account in the server\u{2019}s details. It is stored in the macOS Keychain.").into_any_element());
+                }
+                McpAuth::Browser => rows.push(hint("You sign in once per account from the server\u{2019}s details after saving.").into_any_element()),
+                _ => {}
             }
         } else {
-            rows.push(field("Command", muted, Input::new(&editor.command)).into_any_element());
+            rows.push(TextField::new(&editor.command).label("Command").mono(true).into_any_element());
+            rows.push(labeled("Arguments", self.chip_list(ListKind::Args, &editor.args, &editor.arg_input, "mcp-arg-add", |_, _| Vec::new(), cx), cx).into_any_element());
             rows.push(
-                wrap(vec![
-                    cell(field(
-                        "Arguments",
-                        muted,
-                        v_flex().gap_1().child(Textarea::new(&editor.args).h(px(96.)).font_family(mono.clone())).child(hint("One per line.")),
-                    ))
-                    .into_any_element(),
-                    cell(field(
-                        "Environment",
-                        muted,
-                        v_flex()
-                            .gap_1()
-                            .child(Textarea::new(&editor.env).h(px(96.)).font_family(mono.clone()))
-                            .child(hint("NAME=value, one per line. Not for secrets.")),
-                    ))
-                    .into_any_element(),
-                ])
+                labeled(
+                    "Environment values",
+                    v_flex().gap(px(5.)).child(TextArea::new(&editor.env).mono(true).rows(3)).child(hint("NAME=value, one per line. Not for secrets.")),
+                    cx,
+                )
                 .into_any_element(),
             );
+            let server = self.mcp.iter().find(|s| s.name == editor.name).filter(|_| !editor.is_new).cloned();
+            let status = move |key: &str, cx: &mut Context<Self>| -> Vec<AnyElement> {
+                let Some(server) = server.as_ref() else { return Vec::new() };
+                secret_status(server, key)
+                    .into_iter()
+                    .map(|(account, set)| {
+                        if set {
+                            tag(format!("set on {account}"), TagKind::Success, Some("lock"), cx).into_any_element()
+                        } else {
+                            tag(format!("not set on {account}"), TagKind::Amber, Some("lock"), cx).into_any_element()
+                        }
+                    })
+                    .collect()
+            };
             rows.push(
-                field(
-                    "Secret environment names",
-                    muted,
-                    v_flex().gap_1().child(Textarea::new(&editor.secret_env).h(px(72.)).font_family(mono)).child(hint(
-                        "One name per line. Values are stored in the macOS Keychain per account, set them in the server's details after saving.",
-                    )),
+                labeled(
+                    "Secret environment values \u{b7} names only here, values in the Keychain",
+                    v_flex()
+                        .gap(px(5.))
+                        .child(self.chip_list(ListKind::Secrets, &editor.secret_env, &editor.secret_input, "mcp-secret-add", status, cx))
+                        .child(hint("Set the values per account in the server\u{2019}s details after saving.")),
+                    cx,
                 )
                 .into_any_element(),
             );
         }
 
         let title = if editor.is_new { "Add server".to_string() } else { format!("Edit {}", editor.name) };
-        let shown_problem = name_issue.and_then(NameProblem::message).map(|t| (t, Severity::Invalid)).or_else(|| issue.map(|p| (p.text, p.severity)));
-        v_flex()
-            .gap_3()
-            .child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .flex_wrap()
-                    .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(title))
-                    .when(!editor.is_new && editor.scope == RoleScope::Global && editor.base_updated_at.is_none(), |row| {
-                        row.child(div().text_xs().text_color(muted).child(builtin_note()))
-                    })
-                    .child(div().flex_1())
-                    .child(Button::new("mcp-form-cancel").small().label("Cancel").on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.request_close_form(cx))))
-                    .child(
-                        Button::new("mcp-form-save")
-                            .small()
-                            .primary()
-                            .label("Save")
-                            .disabled(!can_save)
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save_server(cx))),
-                    ),
-            )
-            .when_some(self.render_form_strip(editor, cx), |col, strip| col.child(strip))
-            .children(rows)
-            .when_some(shown_problem, |col, (text, severity)| {
-                col.child(div().text_xs().text_color(if severity == Severity::Invalid { danger } else { muted }).child(text))
+        let shown_problem = issue.map(|p| (p.text, p.severity));
+        let header = h_flex()
+            .gap(px(8.))
+            .items_center()
+            .flex_wrap()
+            .child(div().text_size(px(14.)).font_weight(FontWeight::BOLD).text_color(t.tx).child(title))
+            .when(dirty || (editor.is_new && !name.is_empty()), |r| r.child(tag("Unsaved", TagKind::Amber, None, cx)))
+            .when(!editor.is_new && editor.scope == RoleScope::Global && editor.base_updated_at.is_none(), |r| {
+                r.child(div().text_size(px(11.5)).text_color(t.mu).child(builtin_note()))
             })
+            .child(div().flex_1())
+            .child(Btn::new("mcp-form-cancel", "Cancel").size(BtnSize::Small).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.request_close_form(cx))))
+            .child(
+                Btn::new("mcp-form-save", "Save")
+                    .kind(BtnKind::Primary)
+                    .size(BtnSize::Small)
+                    .key("\u{2318}S")
+                    .disabled(!saveable)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save_server(cx))),
+            );
+        v_flex()
+            .gap(px(12.))
+            .children(self.render_form_notices(editor, cx))
+            .child(card(cx).px(px(18.)).py(px(16.)).child(v_flex().gap(px(12.)).child(header).children(rows).when_some(shown_problem, |c, (text, severity)| {
+                c.child(div().text_size(px(11.5)).text_color(if severity == Severity::Invalid { t.red } else { t.mu }).child(text))
+            })))
             .into_any_element()
     }
 
@@ -1158,172 +1315,216 @@ impl AppView {
         Some(self.render_server_form(editor, cx))
     }
 
-    // ---- rendering: the import panel ---------------------------------------------
-
-    pub(super) fn render_registry_import(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let import = self.registry.import.as_ref()?;
-        let theme = cx.theme();
-        let (muted, danger, border, hover) = (theme.muted_foreground, theme.danger, theme.border, theme.list_hover);
-        let accent = accent(cx);
-        let mono = theme.mono_font_family.clone();
-        let count = picked_count(&import.profiles, &import.picked);
-
-        let scope_group = seg_group(
-            [(RoleScope::Global, "Global", "mcp-import-global", true), (RoleScope::Project, "This project", "mcp-import-project", self.has_project)]
-                .into_iter()
-                .map(|(scope, label, id, available)| {
-                    let item = seg_item(id, label.into(), import.scope == scope, !available || import.phase != Phase::Choose, cx);
-                    if available && import.phase == Phase::Choose {
-                        item.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_import_scope(scope, cx))).into_any_element()
-                    } else {
-                        item.into_any_element()
-                    }
-                })
-                .collect(),
+    /// The confirmation over the screen when the form is closed with changes in it.
+    pub(super) fn render_registry_leave(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let editor = self.registry.editor.as_ref()?;
+        self.registry.leave?;
+        let body = if editor.is_new { "The new server is not saved yet. Closing the form drops what you typed." } else { "The changes to this server are not saved. Closing the form drops them and keeps the file as it is." };
+        let dialog = confirmation(
+            ConfirmTone::Unsaved,
+            discard_prompt(&editor.name),
+            body,
+            vec![
+                Btn::new("mcp-form-keep", "Keep editing").on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.keep_editing_server(cx))).into_any_element(),
+                Btn::new("mcp-form-discard", "Discard changes")
+                    .kind(BtnKind::ConfirmDestructive)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.discard_server_form(cx)))
+                    .into_any_element(),
+            ],
             cx,
         );
+        Some(modal("mcp-leave-scrim", dialog, cx.listener(|this, _: &ClickEvent, _, cx| this.keep_editing_server(cx)), cx).into_any_element())
+    }
 
-        let body: AnyElement = match import.phase {
-            Phase::Loading => div().text_sm().text_color(muted).child("Reading your profiles\u{2026}").into_any_element(),
-            Phase::Importing | Phase::Done => v_flex()
-                .gap_1()
-                .children(import.lines.iter().map(|line| div().text_sm().text_color(if line.skipped { muted } else { cx.theme().foreground }).child(line.text.clone())))
-                .when(import.phase == Phase::Importing, |col| col.child(div().text_sm().text_color(muted).child("Importing\u{2026}")))
-                .into_any_element(),
-            Phase::Choose => {
-                if let Some(error) = import.error.clone() {
-                    div().text_sm().text_color(danger).child(error).into_any_element()
+    /// "Open" of an imported server: the import closes and the server is shown.
+    fn open_imported(&mut self, name: String, cx: &mut Context<Self>) {
+        self.registry.import = None;
+        self.mcp_selected = Some(name);
+        cx.notify();
+    }
+
+    // ---- rendering: the import dialogs -------------------------------------------
+
+    /// The frame of an import dialog: 480 wide, title and sentence on top.
+    fn import_frame(title: &str, text: &str, width: f32, cx: &App) -> Div {
+        let t = tokens(cx);
+        v_flex()
+            .w(px(width))
+            .max_h(px(620.))
+            .rounded(px(14.))
+            .border_1()
+            .border_color(t.line2)
+            .bg(t.s1)
+            .child(
+                v_flex()
+                    .gap(px(3.))
+                    .px(px(18.))
+                    .pt(px(16.))
+                    .pb(px(10.))
+                    .child(div().text_size(px(14.5)).font_weight(FontWeight::BOLD).text_color(t.tx).child(title.to_string()))
+                    .child(div().text_size(px(12.5)).text_color(t.tx2).child(text.to_string())),
+            )
+    }
+
+    /// The import of servers from the Claude profiles, as a dialog over the list; after the import, the result.
+    pub(super) fn render_registry_import(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let import = self.registry.import.as_ref()?;
+        let t = tokens(cx);
+        let count = picked_count(&import.profiles, &import.picked);
+
+        let dialog: Div = match import.phase {
+            Phase::Importing | Phase::Done => {
+                let done = import.phase == Phase::Done;
+                let title = match import.imported.len() {
+                    1 => "Imported 1 server".to_string(),
+                    n => format!("Imported {n} servers"),
+                };
+                let rows: Vec<AnyElement> = import
+                    .imported
+                    .iter()
+                    .enumerate()
+                    .map(|(ix, name)| {
+                        let (status, text) = import_outcome(self.mcp.iter().find(|s| &s.name == name));
+                        let open = name.clone();
+                        h_flex()
+                            .gap(px(10.))
+                            .items_center()
+                            .h(px(40.))
+                            .child(glyph(status, 14., cx))
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.tx).child(name.clone()))
+                                    .child(div().truncate().text_size(px(11.5)).text_color(t.mu).child(text)),
+                            )
+                            .child(Btn::new(("mcp-imported-open", ix), "Open").kind(BtnKind::Ghost).size(BtnSize::Small).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.open_imported(open.clone(), cx))))
+                            .into_any_element()
+                    })
+                    .collect();
+                let notes = import.lines.iter().map(|line| div().text_size(px(12.)).text_color(if line.skipped { t.mu } else { t.tx }).child(line.text.clone()));
+                Self::import_frame(&title, "Each server is checked on every account. Tokens and secret values are stored in the macOS Keychain, never in a file.", 440., cx)
+                    .child(v_flex().gap(px(2.)).px(px(18.)).py(px(6.)).children(rows).children(notes))
+                    .when(!done, |d| d.child(div().px(px(18.)).pb(px(10.)).text_size(px(12.)).text_color(t.mu).child("Importing\u{2026}")))
+                    .child(
+                        h_flex()
+                            .justify_end()
+                            .px(px(18.))
+                            .py(px(12.))
+                            .border_t_1()
+                            .border_color(t.line)
+                            .child(Btn::new("mcp-import-done", "Done").kind(BtnKind::Primary).disabled(!done).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close_import(cx)))),
+                    )
+            }
+            Phase::Loading | Phase::Choose => {
+                let view = cx.entity();
+                let body: AnyElement = if import.phase == Phase::Loading {
+                    div().px(px(18.)).py(px(12.)).text_size(px(12.5)).text_color(t.mu).child("Reading your profiles\u{2026}").into_any_element()
+                } else if let Some(error) = import.error.clone() {
+                    div().px(px(18.)).py(px(12.)).text_size(px(12.5)).text_color(t.red).child(error).into_any_element()
                 } else if no_servers(&import.profiles) {
-                    div().text_sm().text_color(muted).child("No MCP servers found in your profiles.").into_any_element()
+                    div().px(px(18.)).py(px(12.)).text_size(px(12.5)).text_color(t.mu).child("No tool servers found in your profiles.").into_any_element()
                 } else {
                     let mut ix = 0usize;
-                    let sections: Vec<AnyElement> = import
+                    let groups: Vec<AnyElement> = import
                         .profiles
                         .iter()
                         .map(|profile| {
-                            let rows: Vec<AnyElement> = profile
-                                .servers
-                                .iter()
+                            let shown = visible_servers(profile);
+                            let rows: Vec<AnyElement> = shown
+                                .into_iter()
                                 .map(|server| {
                                     ix += 1;
                                     let on = import.picked.iter().any(|(a, n)| *a == profile.account && *n == server.name);
                                     let can = selectable(server);
-                                    let note = if server.exists { Some("Already in the registry".to_string()) } else { server.problem.clone() };
                                     let (account, name) = (profile.account.clone(), server.name.clone());
-                                    let boxed = div()
-                                        .flex_none()
-                                        .size(px(16.))
-                                        .mt_0p5()
-                                        .rounded_sm()
-                                        .border_1()
-                                        .border_color(if on { accent } else { border })
-                                        .when(on, |d| d.bg(accent))
-                                        .when(!can, |d| d.opacity(0.4))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_xs()
-                                        .text_color(white())
-                                        .child(if on { "\u{2713}" } else { "" });
-                                    let row = h_flex()
-                                        .id(("mcp-import-row", ix))
-                                        .gap_2()
-                                        .px_2()
-                                        .py_1p5()
+                                    let view = view.clone();
+                                    let kind = server.kind.map(super::registry::kind_label);
+                                    let sub: Vec<String> = kind.map(str::to_string).into_iter().chain(match &server.problem {
+                                        Some(problem) => Some(format!("Can\u{2019}t import: {problem}")),
+                                        None => import_note(server),
+                                    }).collect();
+                                    h_flex()
+                                        .gap(px(10.))
                                         .items_start()
-                                        .rounded_md()
-                                        .child(boxed)
+                                        .py(px(6.))
+                                        .child(
+                                            div().mt(px(1.)).child(
+                                                Checkbox::new(("mcp-import-pick", ix), if on { CheckState::On } else { CheckState::Off }).disabled(!can).on_click(move |_, _, cx| {
+                                                    view.update(cx, |this, cx| this.toggle_pick(account.clone(), name.clone(), cx));
+                                                }),
+                                            ),
+                                        )
                                         .child(
                                             v_flex()
                                                 .flex_1()
                                                 .min_w_0()
-                                                .gap_0p5()
-                                                .child(
-                                                    h_flex()
-                                                        .gap_2()
-                                                        .items_center()
-                                                        .flex_wrap()
-                                                        .child(div().font_weight(FontWeight::MEDIUM).child(server.name.clone()))
-                                                        .when_some(server.kind, |r, kind| r.child(Tag::secondary().small().child(registry::kind_label(kind))))
-                                                        .when_some(needs_text(server), |r, t| r.child(div().text_xs().text_color(muted).child(t))),
-                                                )
-                                                .child(div().min_w_0().truncate().text_xs().font_family(mono.clone()).text_color(muted).child(server.address.clone()))
-                                                .when_some(note, |col, note| col.child(div().text_xs().text_color(muted).child(note))),
-                                        );
-                                    if can {
-                                        row.cursor_pointer()
-                                            .hover(move |s| s.bg(hover))
-                                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_pick(account.clone(), name.clone(), cx)))
-                                            .into_any_element()
-                                    } else {
-                                        row.into_any_element()
-                                    }
+                                                .gap(px(1.))
+                                                .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(if can { t.tx } else { t.mu }).child(server.name.clone()))
+                                                .child(div().text_size(px(11.5)).text_color(t.mu).child(sub.join(" \u{b7} ")))
+                                                .child(div().min_w_0().truncate().text_size(px(11.)).font_family(mono_font(cx)).text_color(t.fa).child(server.address.clone())),
+                                        )
+                                        .into_any_element()
                                 })
                                 .collect();
                             v_flex()
-                                .gap_1()
-                                .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(muted).child(format!("{} \u{b7} profile", profile.account)))
+                                .gap(px(2.))
+                                .child(div().text_size(px(11.5)).font_weight(FontWeight::BOLD).text_color(t.mu).child(format!("{} \u{b7} profile", profile.account)))
+                                .when(rows.is_empty(), |c| c.child(div().text_size(px(12.)).text_color(t.mu).child("Nothing new in this profile.")))
                                 .children(rows)
-                                .when(profile.servers.is_empty(), |col| col.child(div().px_2().text_sm().text_color(muted).child("No MCP servers in this profile.")))
                                 .into_any_element()
                         })
                         .collect();
-                    v_flex().gap_3().children(sections).into_any_element()
-                }
+                    div().id("mcp-import-scroll").max_h(px(380.)).overflow_y_scroll().child(v_flex().gap(px(10.)).px(px(18.)).py(px(8.)).children(groups)).into_any_element()
+                };
+                let scope = if import.scope == RoleScope::Global { SaveScope::Global } else { SaveScope::Project };
+                let scope_view = cx.entity();
+                Self::import_frame("Import from Claude profiles", "Servers found in each account\u{2019}s Claude configuration. Servers you already added are hidden.", 480., cx)
+                    .child(body)
+                    .child(
+                        h_flex()
+                            .gap(px(8.))
+                            .items_center()
+                            .px(px(18.))
+                            .py(px(12.))
+                            .border_t_1()
+                            .border_color(t.line)
+                            .child(scope_switch(
+                                "mcp-import-scope",
+                                scope,
+                                self.has_project,
+                                move |scope, _, cx| {
+                                    let scope = if scope == SaveScope::Global { RoleScope::Global } else { RoleScope::Project };
+                                    scope_view.update(cx, |this, cx| this.set_import_scope(scope, cx));
+                                },
+                                cx,
+                            ))
+                            .child(div().flex_1())
+                            .child(div().text_size(px(12.)).text_color(t.mu).child(format!("{count} selected")))
+                            .child(Btn::new("mcp-import-cancel", "Cancel").on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close_import(cx))))
+                            .child(
+                                Btn::new("mcp-import-run", import_label(count))
+                                    .kind(BtnKind::Primary)
+                                    .disabled(count == 0)
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.run_import(cx))),
+                            ),
+                    )
             }
         };
-
-        let footer: AnyElement = match import.phase {
-            Phase::Done => h_flex()
-                .child(Button::new("mcp-import-done").small().primary().label("Done").on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close_import(cx))))
-                .into_any_element(),
-            Phase::Importing => div().into_any_element(),
-            Phase::Loading | Phase::Choose => h_flex()
-                .gap_2()
-                .flex_wrap()
-                .items_center()
-                .child(
-                    Button::new("mcp-import-run")
-                        .small()
-                        .primary()
-                        .label(import_label(count))
-                        .disabled(count == 0)
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.run_import(cx))),
-                )
-                .child(Button::new("mcp-import-cancel").small().label("Cancel").on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close_import(cx))))
-                .into_any_element(),
-        };
-
-        Some(
-            v_flex()
-                .gap_3()
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .items_center()
-                        .flex_wrap()
-                        .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("Import from a profile"))
-                        .child(div().flex_1())
-                        .child(h_flex().gap_2().items_center().child(div().text_xs().text_color(muted).child("Add to")).child(scope_group)),
-                )
-                .child(div().text_sm().text_color(muted).child(
-                    "Copies the MCP servers you set up in a Claude profile. Secret values move to the macOS Keychain for that account; no value is written to a file.",
-                ))
-                .child(body)
-                .child(footer)
-                .into_any_element(),
-        )
+        Some(modal("mcp-import-scrim", dialog, cx.listener(|this, _: &ClickEvent, _, cx| this.close_import(cx)), cx).into_any_element())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        NameProblem, Problem, Severity, Values, auth_choices, build_input, builtin_note, can_save, discard_prompt, edit_scope, env_entries, env_text, import_label, import_plan,
-        kind_choices, name_problem, needs_text, no_servers, normalized, overrides_text, picked_count, remove_prompt, remove_scope, result_lines, scope_words, selectable,
+        NameProblem, Problem, Severity, Values, auth_choices, auth_icon, build_input, import_note, import_outcome, secret_status, visible_servers, builtin_note, can_save, discard_prompt, edit_scope, env_entries, env_text, import_label, import_plan,
+        kind_choices, name_problem, no_servers, normalized, overrides_text, picked_count, remove_prompt, remove_scope, result_lines, scope_words, selectable,
         toggled_pick, values_from, values_problem,
     };
-    use metal_protocol::{McpAuth, McpImportProfile, McpImportResult, McpImportServer, McpImportSkipped, McpKind, McpServerInput, McpSource, RoleScope};
+    use crate::ui::glyph::Status;
+    use core::prelude::v1::test;
+    use metal_protocol::{McpAuth, McpConnState, McpConnection, McpImportProfile, McpImportResult, McpImportServer, McpImportSkipped, McpKind, McpServer, McpServerInput, McpSource, RoleScope};
     use std::collections::BTreeMap;
 
     fn strings(list: &[&str]) -> Vec<String> {
@@ -1342,8 +1543,8 @@ mod tests {
         assert_eq!(discard_prompt("x"), "Discard your changes to x?");
         assert_eq!(discard_prompt(""), "Discard the new server?");
         assert_eq!(builtin_note(), "Built-in. Saving writes a copy to your global registry.");
-        assert_eq!(kind_choices().map(|c| c.1), ["HTTP", "SSE", "Local command"]);
-        assert_eq!(auth_choices().map(|c| c.1), ["None", "Browser sign-in", "Token in a header"]);
+        assert_eq!(kind_choices().map(|c| c.1), ["Remote \u{b7} HTTP", "Remote \u{b7} SSE", "Local command"]);
+        assert_eq!(auth_choices().map(|c| c.1), ["None", "Browser", "Token in a header"]);
     }
 
     #[test]
@@ -1531,8 +1732,6 @@ mod tests {
         let all = profiles();
         let s = &all[0].servers;
         assert_eq!([selectable(&s[0]), selectable(&s[1]), selectable(&s[2]), selectable(&s[3])], [true, false, false, true]);
-        assert_eq!(needs_text(&s[0]).as_deref(), Some("needs: TOKEN, KEY"));
-        assert_eq!(needs_text(&s[3]), None);
     }
 
     #[test]
@@ -1559,9 +1758,8 @@ mod tests {
 
     #[test]
     fn the_import_button_counts_and_empty_profiles_say_so() {
-        assert_eq!(import_label(0), "Import 0 servers");
-        assert_eq!(import_label(1), "Import 1 server");
-        assert_eq!(import_label(3), "Import 3 servers");
+        assert_eq!(import_label(0), "Import 0");
+        assert_eq!(import_label(3), "Import 3");
         assert!(!no_servers(&profiles()));
         assert!(no_servers(&[McpImportProfile { account: "x".into(), servers: vec![] }]));
         assert!(no_servers(&[]));
@@ -1573,6 +1771,77 @@ mod tests {
             imported: strings(&["example-local"]),
             skipped: vec![McpImportSkipped { name: "x".into(), reason: "already there".into() }],
         });
-        assert_eq!(lines.iter().map(|l| (l.text.as_str(), l.skipped)).collect::<Vec<_>>(), [("Imported example-local", false), ("Skipped x: already there", true)]);
+        // What was imported has its own rows in the dialog; only skipped entries stay as lines.
+        assert_eq!(lines.iter().map(|l| (l.text.as_str(), l.skipped)).collect::<Vec<_>>(), [("Skipped x: already there", true)]);
+    }
+
+    fn import_server(kind: Option<McpKind>, keys: &[&str]) -> McpImportServer {
+        McpImportServer { name: "s".into(), kind, address: "a".into(), secret_keys: strings(keys), exists: false, problem: None }
+    }
+
+    #[test]
+    fn an_import_entry_says_what_the_user_does_after() {
+        assert_eq!(import_note(&import_server(Some(McpKind::Stdio), &[])).as_deref(), Some("no secrets"));
+        assert_eq!(import_note(&import_server(Some(McpKind::Stdio), &["A", "B"])).as_deref(), Some("secrets: A, B \u{b7} you set them per account"));
+        assert_eq!(import_note(&import_server(Some(McpKind::Http), &["Authorization"])).as_deref(), Some("token in a header \u{b7} you\u{2019}ll paste the token"));
+        assert_eq!(import_note(&import_server(Some(McpKind::Http), &[])), None);
+        assert_eq!(import_note(&import_server(None, &[])), None);
+    }
+
+    #[test]
+    fn servers_already_in_the_registry_are_hidden_from_the_import_list() {
+        let mut have = import_server(Some(McpKind::Http), &[]);
+        have.name = "figma".into();
+        have.exists = true;
+        let mut fresh = import_server(Some(McpKind::Stdio), &[]);
+        fresh.name = "datadog".into();
+        let profile = McpImportProfile { account: "personal".into(), servers: vec![have, fresh] };
+        assert_eq!(visible_servers(&profile).iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["datadog"]);
+    }
+
+    fn registry_server(connections: Vec<McpConnection>) -> McpServer {
+        McpServer {
+            name: "figma".into(),
+            source: McpSource::Global,
+            kind: McpKind::Http,
+            address: "https://x".into(),
+            auth: McpAuth::Browser,
+            secret_keys: vec!["PGPASSWORD".into()],
+            tools: vec![],
+            used_by: vec![],
+            connections,
+            layers: vec![McpSource::Global],
+            path: String::new(),
+        }
+    }
+
+    fn conn(account: &str, state: McpConnState, missing: &[&str]) -> McpConnection {
+        McpConnection { account: account.into(), state, detail: None, checked_at: None, missing_secrets: strings(missing) }
+    }
+
+    #[test]
+    fn an_imported_server_reads_as_connected_waiting_for_sign_in_or_missing_a_secret() {
+        use McpConnState::*;
+        assert_eq!(import_outcome(None), (Status::Starting, "Imported \u{b7} checking".to_string()));
+        let all = registry_server(vec![conn("personal", Connected, &[]), conn("work", Connected, &[])]);
+        assert_eq!(import_outcome(Some(&all)), (Status::Running, "Imported \u{b7} connected on personal and work".to_string()));
+        let login = registry_server(vec![conn("personal", NeedsLogin, &[]), conn("work", Connected, &[])]);
+        assert_eq!(import_outcome(Some(&login)), (Status::Held, "Imported \u{b7} needs sign-in on personal".to_string()));
+        let unset = registry_server(vec![conn("personal", Connected, &[]), conn("work", NotSetUp, &["PGPASSWORD"])]);
+        assert_eq!(import_outcome(Some(&unset)), (Status::Queued, "Imported \u{b7} not set up on work: paste the secret".to_string()));
+        let failing = registry_server(vec![conn("work", Failing, &[])]);
+        assert_eq!(import_outcome(Some(&failing)).0, Status::Error);
+        let checking = registry_server(vec![conn("work", Checking, &[])]);
+        assert_eq!(import_outcome(Some(&checking)).0, Status::Starting);
+        let three = registry_server(vec![conn("a", NeedsLogin, &[]), conn("b", NeedsLogin, &[]), conn("c", NeedsLogin, &[])]);
+        assert_eq!(import_outcome(Some(&three)).1, "Imported \u{b7} needs sign-in on a, b and c");
+    }
+
+    #[test]
+    fn secret_presence_is_read_per_account() {
+        let server = registry_server(vec![conn("personal", McpConnState::Connected, &[]), conn("work", McpConnState::NotSetUp, &["PGPASSWORD"])]);
+        assert_eq!(secret_status(&server, "PGPASSWORD"), vec![("personal".to_string(), true), ("work".to_string(), false)]);
+        assert!(secret_status(&registry_server(vec![]), "X").is_empty());
+        assert_eq!([McpAuth::None, McpAuth::Browser, McpAuth::Token, McpAuth::Secret].map(auth_icon), ["ban", "globe", "key-round", "ban"]);
     }
 }

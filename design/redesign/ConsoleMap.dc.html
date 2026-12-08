@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Console — navigation map</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+body{margin:0}
+</style>
+</helmet>
+<div style="width:1360px;height:860px;box-sizing:border-box;background:#0E0F11;color:#E6E8EB;font-family:-apple-system,BlinkMacSystemFont,Inter,system-ui,sans-serif;padding:24px 32px;display:flex;flex-direction:column;gap:14px;border-radius:10px;overflow:hidden">
+  <div style="display:flex;align-items:baseline;gap:16px">
+    <h1 style="margin:0;font-size:22px;font-weight:700;letter-spacing:-0.01em">Console: where every function lives</h1>
+    <p style="margin:0;font-size:13px;color:#9AA1AB">Rail on the left · run views in the middle · agent detail on the right · Master docked below.</p>
+  </div>
+  <div style="background:#15171A;border:1px solid #7DD3FC;border-radius:10px;padding:12px 16px;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:20px">
+    <sc-for list="{{always}}" as="a" hint-placeholder-count="3">
+      <div style="display:flex;flex-direction:column;gap:3px"><span style="font-size:11px;font-weight:700;color:#7DD3FC;text-transform:uppercase;letter-spacing:.06em">{{a.t}}</span><span style="font-size:12px;color:#C9CDD3;line-height:1.45">{{a.d}}</span></div>
+    </sc-for>
+  </div>
+  <div style="flex:1;min-height:0;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));grid-template-rows:repeat(3,minmax(0,1fr));gap:12px">
+    <sc-for list="{{cards}}" as="c" hint-placeholder-count="12">
+      <div style="background:#15171A;border:1px solid #26292E;border-radius:10px;padding:10px 13px;display:flex;flex-direction:column;gap:4px;min-height:0;overflow:hidden">
+        <div style="display:flex;align-items:center;gap:8px"><span style="font-size:13px;font-weight:700">{{c.t}}</span><span style="margin-left:auto;font-family:Menlo,ui-monospace,monospace;font-size:10px;color:#9AA1AB;background:#1F2328;border-radius:4px;padding:1px 6px;white-space:nowrap">{{c.w}}</span></div>
+        <sc-for list="{{c.items}}" as="it" hint-placeholder-count="4">
+          <div style="display:flex;gap:6px;font-size:11px;line-height:1.38;color:#C9CDD3"><span style="color:#7DD3FC;flex:none">·</span><span>{{it.x}}</span></div>
+        </sc-for>
+      </div>
+    </sc-for>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1360,"height":860}}'>
+class Component extends DCLogic {
+renderVals() {
+const D = {"always": [{"t": "Title bar · every window", "d": "Project, branch ↑↓, the Needs-you pill (⌘I opens Inbox), tokens in/out, ≈ cost est., lines ±, each account’s limit bar or pause countdown, billing-guard shield, ⌘K search."}, {"t": "Master drawer · ⌘J", "d": "Chat with Master, its status and “now”, multi-line box (⌘↵ sends). Drag the top edge to resize. Collapsed, it is a 38 pt bar that keeps Master’s status and the Needs-you count."}, {"t": "Notices · above the drawer", "d": "Errors and notices stack as dismissible banners with a link to the cause. Hidden ones stay in Settings › Log. Mac notifications follow Settings › Notifications."}], "cards": [["Run", "rail · ⌘1", ["Tree | Graph | Timeline of one live run (⌘⇧1–3)", "Tree: status, now, model, tokens, lines, time", "Graph: spawn and peer links, message counts, zoom, fit, Open | All", "Timeline: kind filters with counts, busiest pairs, loop guard", "Run counts · Past agents in four groups"]], ["Agent detail", "right pane · ⌥⌘0", ["Every field: role, parent, account, model, effort, folder, depth, branch, step, tools", "Live figures: tokens, ≈ cost est., lines, files, time", "Activity · Task · Changes tabs; messages from agents show the sender", "Its waiting item, answered in place", "Pause/Resume, Interrupt, Stop… · message box"]], ["Inbox", "rail · ⌘2", ["Approvals: Allow once, Always for role, Deny", "Questions: long multi-line answers", "Held spawns: Connect now, Start without it, Cancel spawn, server settings", "Gates: Approve or Reject with a note, open the run", "Each item links to its agent or run · last 20 resolved with outcome"]], ["Tasks", "rail · ⌘3", ["To do · Doing · Blocked · Done, each with a count", "Drag cards between columns (menu still works)", "Add, edit, remove; owner and the agent’s note", "Done shows newest 20 · Clear done… asks first"]], ["Knowledge", "rail · ⌘4", ["Shared notes · Role notes · Artifacts in one list with a kind filter", "Note: text, writer, readers; edit; changed-meanwhile choice", "History: 50 versions, diff or full text, Restore in editor", "Artifact: content, kind, size, maker, readers, Remove…"]], ["Code", "rail · ⌘5", ["Changes: project and each worktree, ± per file, diff", "Stage files or hunks, commit message, Commit; Discard… states the loss", "History per branch, each commit linked to its agent", "Worktrees: state, Merge, Remove…", "Branch ↑↓, switch, create, push, pull, Open PR"]], ["Workflows", "rail · ⌘6", ["Library: this project or global; invalid files marked", "Needs review (badge in rail): Approve, Approve and run, Reject", "Runs with child runs nested; run view as a step graph", "Step detail: prompt, agents, items, note, result, gate", "Editor: steps as a graph, drag to reorder dependencies"]], ["Usage", "rail · ⌘7", ["Live: tokens, ≈ cost est., limit % per agent, role, account, model", "Report by day, week, month; project, account, role, model, workflow", "Largest runs and agents · limit pauses on a timeline", "Code report: lines over time, by agent and role, runs → commits", "Export CSV"]], ["Roles", "rail · bottom", ["List with source: built-in, global, this project · load errors · Reload", "Editor: model, account, files, prompt, tools, allowed commands, orchestration, startable roles, servers", "New role · Override in this project · Remove…", "Permission matrix tab: every role × every tool group"]], ["Tool servers", "rail · bottom", ["List: tools, sign-in type, state per account, roles using it", "Server: per-account Connect, secret to Keychain, Sign out", "Required/optional per role · tools it adds", "Test connection, Reconnect running agents, Edit, Remove…", "Add · Import from Claude profiles · Check all"]], ["Settings", "⌘,", ["Accounts: plan, folder, billing check, 5-hour and week bars, agents running/queued", "Billing guard state · paused accounts: reason, countdown, Resume", "Project default account", "Limits, global with “This project” override", "Mac notifications, a switch each · Log"]], ["Windows & palette", "app", ["Welcome window: Open Project…, recent projects", "One window per project; panel widths saved per project", "Menu bar: File, Edit, View, Run, Go, Window, Help", "⌘K palette: finds every kind, runs actions, recent items when empty"]]]};
+return { always: D.always, cards: D.cards.map(c => ({ t: c[0], w: c[1], items: c[2].map(x => ({ x })) })) };
+}
+}
+</script>
+</body>
+</html>

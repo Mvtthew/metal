@@ -2,10 +2,13 @@
 //! process draws what the sidecars report and sends them the user's commands. Every project
 //! window has its own sidecar.
 
+mod demo;
+mod demo_server;
 mod notify;
 mod recent;
 mod resume_time;
 mod sidecar;
+mod ui;
 mod view;
 mod welcome;
 mod windows;
@@ -20,7 +23,7 @@ fn main() {
         eprintln!("metal: {skipped} is not a folder; skipped");
     }
 
-    application().with_assets(assets::Assets).run(move |cx| {
+    application().with_assets(ui::icons::AppAssets).run(move |cx| {
         // Must run before any gpui-component element is built. It selects the light theme,
         // so the system appearance is applied right after.
         init(cx);
@@ -31,6 +34,27 @@ fn main() {
         }
         view::sync_appearance(None, cx);
         windows::init(cx);
+
+        // METAL_GALLERY=1 shows the design system instead of any project window.
+        if ui::gallery::requested() {
+            ui::gallery::open(cx);
+            cx.activate(true);
+            return;
+        }
+
+        // METAL_WELCOME=1 shows the welcome window alone, on sample projects that cannot be opened.
+        if windows::welcome_preview() {
+            windows::open_welcome(cx);
+            cx.activate(true);
+            return;
+        }
+
+        // METAL_DEMO=1 opens the sample project, with no sidecar, instead of any folder.
+        if demo::enabled() {
+            windows::open_demo(cx);
+            cx.activate(true);
+            return;
+        }
 
         for folder in &startup.folders {
             windows::open_project(folder, cx);

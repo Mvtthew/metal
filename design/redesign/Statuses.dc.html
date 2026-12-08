@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Agent status set</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+body{margin:0}
+</style>
+</helmet>
+<div style="width:1360px;height:440px;box-sizing:border-box;background:#0E0F11;color:#E6E8EB;font-family:-apple-system,BlinkMacSystemFont,Inter,system-ui,sans-serif;padding:26px 32px;display:flex;flex-direction:column;gap:18px;border-radius:10px">
+  <div style="display:flex;align-items:baseline;gap:16px">
+    <h1 style="margin:0;font-size:22px;font-weight:700">Eleven statuses, eleven shapes</h1>
+    <p style="margin:0;font-size:13px;color:#9AA1AB">The same set in all three directions. Shape alone tells them apart, colour alone tells them apart, and the word is always one hover away.</p>
+  </div>
+  <div style="display:grid;grid-template-columns:repeat(11,minmax(0,1fr));gap:8px">
+    <sc-for list="{{rows}}" as="r" hint-placeholder-count="11">
+      <div style="background:#15171A;border:1px solid #26292E;border-radius:10px;padding:14px 10px 12px;display:flex;flex-direction:column;align-items:center;gap:8px;text-align:center">
+        <div style="width:44px;height:44px;display:flex;align-items:center;justify-content:center"><div style="transform:scale(2.4);display:flex"><dc-import name="Glyph" status="{{r.s}}" hint-size="14px,14px"></dc-import></div></div>
+        <div style="font-size:13px;font-weight:600;color:{{r.c}}">{{r.n}}</div>
+        <div style="font-size:11px;color:#9AA1AB;line-height:1.35">{{r.d}}</div>
+        <div style="font-family:Menlo,ui-monospace,monospace;font-size:10.5px;color:#8A919C">{{r.c}}</div>
+      </div>
+    </sc-for>
+  </div>
+  <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px">
+    <div style="background:#15171A;border:1px solid rgba(251,191,36,0.55);border-radius:10px;padding:12px 14px;display:flex;gap:12px;align-items:flex-start">
+      <span style="flex:none;height:24px;display:flex;align-items:center;gap:6px;padding:0 10px;border-radius:12px;background:#FBBF24;color:#1A1300;font-size:11.5px;font-weight:700;box-shadow:0 0 0 4px rgba(251,191,36,0.16)"><span style="width:6px;height:6px;background:#1A1300;transform:rotate(45deg)"></span>2 need you</span>
+      <span style="font-size:12px;color:#C9CDD3;line-height:1.45">Needs you is the only loud thing: solid amber, and the only looping motion in the app (a soft ring that breathes every 2.4 s; a static ring under Reduce motion).</span>
+    </div>
+    <div style="background:#15171A;border:1px solid #26292E;border-radius:10px;padding:12px 14px;font-size:12px;color:#C9CDD3;line-height:1.45">The same glyphs mark runs, workflow steps and server connections, mapped onto these shapes: connected = running, needs login = held, checking = starting, failing = error, not checked = queued.</div>
+    <div style="background:#15171A;border:1px solid #26292E;border-radius:10px;padding:12px 14px;font-size:12px;color:#C9CDD3;line-height:1.45">Status change: the glyph cross-fades and scales 0.85→1 over 160 ms (ease-out). Running gets a 3 pt halo, never a spinner. Round 2 adds the light-appearance colours.</div>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1360,"height":440}}'>
+class Component extends DCLogic {
+renderVals() {
+const R = (s, n, d, c) => ({ s, n, d, c });
+return { rows: [
+R('queued','Queued','Dashed ring · waiting for a slot','#8B95A5'),
+R('held','Held','Hollow square · a tool server is missing','#FB923C'),
+R('starting','Starting','Open arc · session coming up','#4ADE80'),
+R('running','Running','Solid dot with halo · working','#4ADE80'),
+R('idle','Idle','Hollow ring · waiting on others','#94A3B8'),
+R('approval','Needs approval','Solid diamond · waiting on you','#FBBF24'),
+R('paused','Paused','Two bars · you or a limit paused it','#A78BFA'),
+R('interrupted','Interrupted','Half disc · turn cut short or app quit','#F472B6'),
+R('done','Done','Tick · finished','#7FB9A0'),
+R('error','Error','Triangle · failed','#F87171'),
+R('stopped','Stopped','Solid square · ended by you','#64748B')
+] };
+}
+}
+</script>
+</body>
+</html>

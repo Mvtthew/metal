@@ -7,5 +7,7 @@ publish.workspace = true
 [dependencies]
 gpui-kit.workspace = true
 metal-protocol = { path = "../metal-protocol" }
+serde.workspace = true
 serde_json.workspace = true
+toml = "=0.8.23"
 async-channel = "=2.5.0"

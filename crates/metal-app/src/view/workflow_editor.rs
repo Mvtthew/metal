@@ -2,7 +2,17 @@
 //! held in the app, the operations on it (the same rules as the edits of a run), and its
 //! rendering. Nothing is sent before Save. The pure parts come first and are unit tested.
 
+use super::workflow_graph::{self, CARD_H};
+use super::workflow_library;
 use super::*;
+use crate::ui::components::{Btn, BtnKind, BtnSize, ConfirmTone, Notice, NoticeKind, SaveScope, TagKind, confirmation, empty_state, mono_font, scope_switch, tag};
+use crate::ui::feedback::{disk_changed_strip, modal, unsaved_strip};
+use crate::ui::forms::{IconMenu, MenuEntry, MenuOption, TextField};
+use crate::ui::glyph::glyph;
+use crate::ui::icons::icon;
+use crate::ui::layout::{HeaderSpec, declare_header};
+use crate::ui::theme::tokens;
+use gpui_kit::component::input::InputEvent;
 use proto::{DefStep, RoleScope, WorkflowInput, WorkflowWriteResult};
 
 // ---- the draft ------------------------------------------------------------------
@@ -49,32 +59,6 @@ pub fn values_of_def(step: &DefStep) -> FormValues {
     }
 }
 
-/// The line of a step card under its title: its role, "Gate · you", or "Runs workflow <name>".
-pub fn draft_step_what(step: &DefStep) -> String {
-    match (step.kind, step.role.as_deref()) {
-        (StepKind::Workflow, _) => runs_workflow_text(step.workflow.as_deref()),
-        (StepKind::Gate, _) | (_, None) => "Gate \u{b7} you".to_string(),
-        (StepKind::Agent, Some(role)) => role.to_string(),
-    }
-}
-
-fn title_in<'a>(steps: &'a [DefStep], id: &'a str) -> &'a str {
-    steps.iter().find(|s| s.id == id).map_or(id, |s| s.title.as_str())
-}
-
-/// "Needs: Find files, Approve", or "Needs: Nothing".
-pub fn draft_needs_text(steps: &[DefStep], step: &DefStep) -> String {
-    if step.needs.is_empty() {
-        return "Needs: Nothing".into();
-    }
-    format!("Needs: {}", step.needs.iter().map(|id| title_in(steps, id)).collect::<Vec<_>>().join(", "))
-}
-
-/// "For each item from Find files" on the card of a step that repeats.
-pub fn draft_for_each_text(steps: &[DefStep], step: &DefStep) -> Option<String> {
-    step.for_each.as_deref().map(|id| format!("For each item from {}", title_in(steps, id)))
-}
-
 /// A step id made from a title, as the sidecar makes it: lowercase, other characters as "-", at
 /// most 30 characters, "step" when nothing is left; "-2", "-3"... when taken.
 pub fn slug_id(title: &str, taken: &[&str]) -> String {
@@ -93,56 +77,6 @@ pub fn slug_id(title: &str, taken: &[&str]) -> String {
         return base.to_string();
     }
     (2..).map(|n| format!("{base}-{n}")).find(|id| !taken.contains(&id.as_str())).unwrap_or_default()
-}
-
-/// What is wrong with an id typed for a new step; an empty id is fine (it is derived).
-pub fn id_problem(id: &str, taken: &[&str]) -> Option<&'static str> {
-    if id.is_empty() {
-        return None;
-    }
-    if !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
-        return Some("Use letters, digits, - and _ only.");
-    }
-    taken.contains(&id).then_some("Another step has this id.")
-}
-
-/// The step the form describes, to add to the draft or to put in the place of the edited one.
-/// `typed_id` is the id box of a new step. An error is one line for the form.
-pub fn draft_step(mode: &FormMode, steps: &[DefStep], title: &str, prompt: &str, typed_id: &str, values: &FormValues) -> Result<DefStep, String> {
-    let title = title.trim();
-    if title.is_empty() {
-        return Err("A step needs a title.".into());
-    }
-    let taken: Vec<&str> = steps.iter().map(|s| s.id.as_str()).collect();
-    let id = match mode {
-        FormMode::Edit(id) => id.clone(),
-        FormMode::Add => {
-            let typed = typed_id.trim();
-            if let Some(problem) = id_problem(typed, &taken) {
-                return Err(problem.into());
-            }
-            if typed.is_empty() { slug_id(title, &taken) } else { typed.to_string() }
-        }
-    };
-    let prompt = prompt.trim();
-    let fields = step_fields(values);
-    match values.kind {
-        StepKind::Agent if fields.role.is_none() => return Err("Choose a role.".into()),
-        StepKind::Agent if prompt.is_empty() => return Err("An agent step needs a prompt.".into()),
-        StepKind::Workflow if fields.workflow.is_none() => return Err("Choose the workflow to run.".into()),
-        _ => {}
-    }
-    Ok(DefStep {
-        id,
-        title: title.to_string(),
-        kind: values.kind,
-        role: fields.role,
-        prompt: prompt.to_string(),
-        needs: fields.needs,
-        in_worktree_of: fields.in_worktree_of,
-        for_each: fields.for_each,
-        workflow: fields.workflow,
-    })
 }
 
 /// "Add approval gate before": a gate right before the step. It waits for what the step waited
@@ -220,20 +154,6 @@ pub fn dependents(steps: &[DefStep], id: &str) -> Vec<String> {
     }
 }
 
-/// Whether the step at `ix` can move one place left or right.
-pub fn can_move(ix: usize, len: usize, left: bool) -> bool {
-    if left { ix > 0 } else { ix + 1 < len }
-}
-
-/// Moves a step one place left or right in the order of the file.
-pub fn move_step(steps: &mut [DefStep], ix: usize, left: bool) -> bool {
-    if !can_move(ix, steps.len(), left) {
-        return false;
-    }
-    steps.swap(ix, if left { ix - 1 } else { ix + 1 });
-    true
-}
-
 // ---- names and scopes -------------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -304,15 +224,6 @@ pub fn taken_names(workflows: &[WorkflowDef], scope: RoleScope) -> Vec<&str> {
     workflows.iter().filter(|w| w.layers.contains(&source) || (w.layers.is_empty() && w.source == source)).map(|w| w.name.as_str()).collect()
 }
 
-/// Where a new file goes, for the preview under the name.
-pub fn new_path(name: &str, scope: RoleScope) -> String {
-    let name = if name.is_empty() { "<name>" } else { name };
-    match scope {
-        RoleScope::Global => format!("~/.config/metal/workflows/{name}.yaml"),
-        RoleScope::Project => format!(".metal/workflows/{name}.yaml"),
-    }
-}
-
 /// What the confirm of "Remove this file" says remains.
 pub fn remove_text(def: &WorkflowDef) -> String {
     let below = def.layers.iter().position(|l| *l == def.source).and_then(|ix| ix.checked_sub(1)).map(|ix| def.layers[ix]);
@@ -341,7 +252,7 @@ pub enum Leave {
     /// Cancel.
     Close,
     /// Another screen was picked.
-    Screen(Screen),
+    Screen(Route),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -355,7 +266,6 @@ pub enum Decision {
 /// `editing` is the name of the open editor and whether it is a new workflow.
 pub fn decide_leave(leave: &Leave, editing: Option<(&str, bool)>, unsaved: bool) -> Decision {
     match (leave, editing) {
-        (Leave::Pick(Pick::Library(name)), Some((open, false))) if name == open => Decision::Nothing,
         (Leave::New, Some((_, true))) => Decision::Nothing,
         _ if unsaved => Decision::Ask,
         _ => Decision::Now,
@@ -367,17 +277,152 @@ pub fn discard_prompt(name: Option<&str>) -> String {
     format!("Discard your changes to {}?", name.unwrap_or("the new workflow"))
 }
 
+// ---- editing the draft ------------------------------------------------------------
+
+/// Puts the choices of a step form into a step of the draft: a gate carries no role, worktree,
+/// repeat or workflow; the step repeated over is always needed.
+pub fn apply_values(step: &mut DefStep, values: &FormValues) {
+    let fields = step_fields(values);
+    step.kind = values.kind;
+    step.role = fields.role;
+    step.needs = fields.needs;
+    step.in_worktree_of = fields.in_worktree_of;
+    step.for_each = fields.for_each;
+    step.workflow = fields.workflow;
+}
+
+/// A step added on the canvas: titled for its kind, with an id of its own, starting after `after`
+/// when that is given. An agent step gets the first role, a workflow step the first workflow.
+pub fn new_step(steps: &[DefStep], kind: StepKind, after: Option<&str>, first_role: Option<&str>, first_workflow: Option<&str>) -> DefStep {
+    let title = match kind {
+        StepKind::Agent => "New step",
+        StepKind::Gate => "Approval gate",
+        StepKind::Workflow => "Run a workflow",
+    };
+    let taken: Vec<&str> = steps.iter().map(|s| s.id.as_str()).collect();
+    DefStep {
+        id: slug_id(title, &taken),
+        title: title.to_string(),
+        kind,
+        role: first_role.filter(|_| kind == StepKind::Agent).map(str::to_string),
+        prompt: String::new(),
+        needs: after.filter(|id| steps.iter().any(|s| s.id == *id)).map(str::to_string).into_iter().collect(),
+        in_worktree_of: None,
+        for_each: None,
+        workflow: first_workflow.filter(|_| kind == StepKind::Workflow).map(str::to_string),
+    }
+}
+
+/// Makes step `to` depend on step `from`: what dragging from the right edge of `from` onto `to`
+/// does. `Ok(true)` when it was added, `Ok(false)` when `to` depended on it already. Refused for a
+/// step and itself, and when `from` depends on `to` already (that would make a circle).
+pub fn add_need(steps: &mut [DefStep], to: &str, from: &str) -> Result<bool, String> {
+    let title = |id: &str| steps.iter().find(|s| s.id == id).map(|s| s.title.clone());
+    let (Some(to_title), Some(from_title)) = (title(to), title(from)) else { return Err("There is no such step.".into()) };
+    if to == from {
+        return Err("A step cannot depend on itself.".into());
+    }
+    if dependents(steps, to).iter().any(|d| d == from) {
+        return Err(format!("{from_title} depends on {to_title} already, so {to_title} cannot wait for it."));
+    }
+    let Some(step) = steps.iter_mut().find(|s| s.id == to) else { return Ok(false) };
+    if step.needs.iter().any(|n| n == from) {
+        return Ok(false);
+    }
+    step.needs.push(from.to_string());
+    Ok(true)
+}
+
+/// What is wrong with a draft that cannot be saved: the id of the first step that lacks something,
+/// and a line about it. A step needs a title; an agent step a role and a prompt; a workflow step its
+/// workflow.
+pub fn validate_steps(steps: &[DefStep]) -> Result<(), (String, String)> {
+    for step in steps {
+        let problem = if step.title.trim().is_empty() {
+            Some("A step needs a title.")
+        } else {
+            match step.kind {
+                StepKind::Agent if step.role.is_none() => Some("Choose a role."),
+                StepKind::Agent if step.prompt.trim().is_empty() => Some("An agent step needs a prompt."),
+                StepKind::Workflow if step.workflow.is_none() => Some("Choose the workflow to run."),
+                _ => None,
+            }
+        };
+        if let Some(problem) = problem {
+            return Err((step.id.clone(), problem.to_string()));
+        }
+    }
+    Ok(())
+}
+
+/// The two lines of a card on the canvas: "Agent \u{b7} Reviewer \u{b7} \u{d7}n" and "after 1, 2" (or "for each item
+/// from 1", or "starts first").
+pub fn draft_card_lines(steps: &[DefStep], ix: usize) -> (String, String) {
+    let step = &steps[ix];
+    let mut kind = match step.kind {
+        StepKind::Agent => format!("Agent \u{b7} {}", step.role.as_deref().unwrap_or("no role")),
+        StepKind::Gate => "Gate \u{b7} you".to_string(),
+        StepKind::Workflow => format!("Workflow \u{b7} {}", step.workflow.as_deref().unwrap_or("(none)")),
+    };
+    if step.for_each.is_some() {
+        kind.push_str(" \u{b7} \u{d7}n");
+    }
+    let number = |id: &str| steps.iter().position(|s| s.id == id).map_or(id.to_string(), |i| (i + 1).to_string());
+    let detail = match (&step.for_each, step.needs.is_empty()) {
+        (Some(source), _) => format!("for each item from {}", number(source)),
+        (None, true) => "starts first".to_string(),
+        (None, false) => format!("after {}", step.needs.iter().map(|n| number(n)).collect::<Vec<_>>().join(", ")),
+    };
+    (kind, detail)
+}
+
+/// What differs between the file as loaded and the draft, for the unsaved strip: "The description,
+/// 1 step added and 2 steps changed." `None` when nothing differs.
+pub fn change_summary(base: &WorkflowInput, current: &WorkflowInput) -> Option<String> {
+    let plural = |n: usize, what: &str| format!("{n} {}{}", if n == 1 { "step" } else { "steps" }, what);
+    let added = current.steps.iter().filter(|s| !base.steps.iter().any(|b| b.id == s.id)).count();
+    let removed = base.steps.iter().filter(|b| !current.steps.iter().any(|s| s.id == b.id)).count();
+    let changed = current.steps.iter().filter(|s| base.steps.iter().any(|b| b.id == s.id && b != *s)).count();
+    let mut parts: Vec<String> = Vec::new();
+    if current.description != base.description {
+        parts.push("the description".into());
+    }
+    if added > 0 {
+        parts.push(plural(added, " added"));
+    }
+    if changed > 0 {
+        parts.push(plural(changed, " changed"));
+    }
+    if removed > 0 {
+        parts.push(plural(removed, " removed"));
+    }
+    let order_only = parts.is_empty() && current != base;
+    if order_only {
+        parts.push("the order of the steps".into());
+    }
+    let last = parts.pop()?;
+    let mut text = if parts.is_empty() { last } else { format!("{} and {last}", parts.join(", ")) };
+    if let Some(first) = text.get(..1) {
+        text = format!("{}{}.", first.to_uppercase(), &text[1..]);
+    }
+    Some(text)
+}
+
+/// The version of the file now on disk, when it is not the one the editor started from.
+pub fn disk_changed(base: Option<&str>, current: Option<&str>) -> Option<String> {
+    match (base, current) {
+        (Some(b), Some(c)) if b != c => Some(c.to_string()),
+        _ => None,
+    }
+}
+
 // ---- state ----------------------------------------------------------------------
 
-/// The form of a step of the draft.
+/// The text boxes of the step shown in the aside. Dropping it drops the change handlers.
 struct DraftForm {
-    mode: FormMode,
-    values: FormValues,
-    /// The box of the id of a new step.
-    id: Option<Entity<InputState>>,
+    step_id: String,
     title: Entity<InputState>,
     prompt: Entity<TextareaState>,
-    error: Option<String>,
     _subs: Vec<Subscription>,
 }
 
@@ -392,18 +437,23 @@ struct Editor {
     base: WorkflowInput,
     /// The version of the file the editor started from, sent as `baseUpdatedAt`.
     base_updated_at: Option<String>,
-    /// Set when the sidecar refused the save because the file changed: the version it found.
+    /// Set when the file changed on disk: the version found (told by the sidecar when a save was
+    /// refused, or seen in the library meanwhile).
     conflict: Option<String>,
-    name_box: Option<Entity<InputState>>,
+    /// The user closed the strip about the conflict; it comes back when the file changes again.
+    conflict_hidden: bool,
+    name_box: Entity<InputState>,
     description: Entity<InputState>,
     steps: Vec<DefStep>,
+    /// The step shown in the aside, by id.
+    selected: Option<String>,
     form: Option<DraftForm>,
     _subs: Vec<Subscription>,
 }
 
 impl Editor {
     fn typed_name(&self, cx: &App) -> String {
-        self.name_box.as_ref().map(|b| b.read(cx).value().trim().to_string()).unwrap_or_else(|| self.name.clone())
+        if self.is_new { self.name_box.read(cx).value().trim().to_string() } else { self.name.clone() }
     }
 
     fn current(&self, cx: &App) -> WorkflowInput {
@@ -411,7 +461,26 @@ impl Editor {
     }
 
     fn unsaved(&self, cx: &App) -> bool {
-        self.form.is_some() || is_dirty(&self.current(cx), &self.base) || (self.is_new && self.typed_name(cx) != self.initial_name)
+        is_dirty(&self.current(cx), &self.base) || (self.is_new && self.typed_name(cx) != self.initial_name)
+    }
+}
+
+/// What the user was dragging from the right edge of a step.
+#[derive(Clone)]
+pub struct ConnectDrag {
+    from: String,
+    title: String,
+}
+
+/// What follows the pointer while a connection is dragged.
+struct ConnectPreview {
+    label: String,
+}
+
+impl Render for ConnectPreview {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = tokens(cx);
+        div().px(px(8.)).py(px(4.)).rounded(px(6.)).bg(t.ac).text_color(t.ac_on).text_size(px(11.5)).font_weight(FontWeight::MEDIUM).child(self.label.clone())
     }
 }
 
@@ -419,22 +488,19 @@ impl Editor {
 pub struct EditorState {
     editor: Option<Editor>,
     leave: Option<Leave>,
-    /// The workflow whose "Remove this file" waits for its confirm.
+    /// The workflow whose "Remove\u{2026}" waits for its confirmation.
     pub(super) confirm_remove: Option<String>,
-    /// The last error of a request, shown under the toolbar.
+    /// The step of the draft whose "Remove step\u{2026}" waits for its confirmation.
+    confirm_step: Option<String>,
+    /// The last error of a request or of a refused operation.
     error: Option<String>,
     saving: bool,
 }
 
 impl EditorState {
-    /// A new workflow is being drafted.
-    pub fn creating(&self) -> bool {
-        self.editor.as_ref().is_some_and(|e| e.is_new)
-    }
-
-    /// The file `name` is being edited.
-    pub fn is_editing(&self, name: &str) -> bool {
-        self.editor.as_ref().is_some_and(|e| !e.is_new && e.name == name)
+    /// The editor is on show (a new workflow or an existing one).
+    pub fn is_open(&self) -> bool {
+        self.editor.is_some()
     }
 
     /// Drops the editor and everything that belongs to it.
@@ -442,19 +508,38 @@ impl EditorState {
         self.editor = None;
         self.leave = None;
         self.confirm_remove = None;
+        self.confirm_step = None;
         self.error = None;
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
     }
 
     pub fn clear_error(&mut self) {
         self.error = None;
     }
 
-    /// The library changed: the draft stays, unless the file it edits is gone.
+    /// The question about leaving is answered "keep editing" (or cancelled).
+    pub fn leave_dismiss(&mut self) {
+        self.leave = None;
+        self.confirm_step = None;
+    }
+
+    /// The library changed: the draft stays, unless the file it edits is gone. A file that changed
+    /// meanwhile is reported (the draft stays as it is).
     pub fn library_changed(&mut self, workflows: &[WorkflowDef]) {
         let gone = self.editor.as_ref().filter(|e| !e.is_new).filter(|e| !workflows.iter().any(|w| w.name == e.name)).map(|e| e.name.clone());
         if let Some(name) = gone {
             self.close();
             self.error = Some(format!("{name} was removed while you were editing it."));
+        }
+        if let Some(editor) = self.editor.as_mut().filter(|e| !e.is_new) {
+            let newer = workflows.iter().find(|w| w.name == editor.name).and_then(|w| disk_changed(editor.base_updated_at.as_deref(), w.updated_at.as_deref()));
+            if let Some(newer) = newer.filter(|n| editor.conflict.as_deref() != Some(n.as_str())) {
+                editor.conflict = Some(newer);
+                editor.conflict_hidden = false;
+            }
         }
         if self.confirm_remove.as_ref().is_some_and(|n| !workflows.iter().any(|w| w.name == *n)) {
             self.confirm_remove = None;
@@ -470,19 +555,8 @@ fn text_input_sub(entity: &Entity<InputState>, cx: &mut Context<AppView>) -> Sub
     })
 }
 
-fn field(label: &'static str, muted: Hsla, content: impl IntoElement) -> Div {
-    v_flex().gap_1().min_w_0().child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(muted).child(label)).child(content)
-}
-
 impl AppView {
     // ---- opening ---------------------------------------------------------------
-
-    /// The library entry the right pane shows, when it is a file of the library.
-    fn shown_library(&self) -> Option<&WorkflowDef> {
-        let state = &self.workflows;
-        let Some(Pick::Library(name)) = selected_pick(&groups(&state.workflows, &state.runs), state.chosen.as_ref()) else { return None };
-        state.workflows.iter().find(|w| w.name == name)
-    }
 
     fn build_wf_editor(
         &mut self,
@@ -494,24 +568,25 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let name_box = is_new.then(|| cx.new(|cx| InputState::new(window, cx).placeholder("name-with-dashes")));
+        let name_box = cx.new(|cx| InputState::new(window, cx).placeholder("name-with-dashes"));
         let description = cx.new(|cx| InputState::new(window, cx).placeholder("What the workflow is for"));
         description.update(cx, |input, cx| input.set_value(base.description.clone(), window, cx));
-        if let Some(name_box) = &name_box {
-            name_box.update(cx, |input, cx| input.set_value(name.clone(), window, cx));
-        }
-        let mut subs = vec![text_input_sub(&description, cx)];
-        subs.extend(name_box.as_ref().map(|b| text_input_sub(b, cx)));
+        name_box.update(cx, |input, cx| input.set_value(name.clone(), window, cx));
+        let subs = vec![text_input_sub(&description, cx), text_input_sub(&name_box, cx)];
         self.workflows.ed.close();
+        self.workflows.errors.clear();
+        self.workflows.confirm = None;
         self.workflows.ed.editor = Some(Editor {
             initial_name: if is_new { name.clone() } else { String::new() },
             name,
             is_new,
             scope,
+            selected: base.steps.first().map(|s| s.id.clone()),
             steps: base.steps.clone(),
             base,
             base_updated_at: updated_at,
             conflict: None,
+            conflict_hidden: false,
             name_box,
             description,
             form: None,
@@ -523,23 +598,23 @@ impl AppView {
         if self.has_project { RoleScope::Project } else { RoleScope::Global }
     }
 
-    /// "Edit" of the file shown.
-    pub(super) fn edit_workflow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(def) = self.shown_library().filter(|d| d.error.is_none()).cloned() else { return };
+    /// "Edit" on a library card: the editor opens on that file.
+    pub(in crate::view) fn edit_workflow(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(def) = self.workflows.workflows.iter().find(|w| w.name == name && w.error.is_none()).cloned() else { return };
         self.build_wf_editor(def.name.clone(), false, scope_of(def.source), draft_of(&def), def.updated_at.clone(), window, cx);
         cx.notify();
     }
 
-    /// "Duplicate" of the file shown: a new workflow with its description and steps.
-    pub(super) fn duplicate_workflow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(def) = self.shown_library().filter(|d| d.error.is_none()).cloned() else { return };
+    /// "Duplicate": a new workflow with the description and steps of the file.
+    pub(in crate::view) fn duplicate_workflow(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(def) = self.workflows.workflows.iter().find(|w| w.name == name && w.error.is_none()).cloned() else { return };
         let scope = self.default_scope();
         self.build_wf_editor(copy_name(&def.name), true, scope, draft_of(&def), None, window, cx);
         cx.notify();
     }
 
     /// "New workflow": asks first when the open editor holds unsaved changes.
-    pub(super) fn new_workflow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::view) fn new_workflow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.wf_request_leave(Leave::New, window, cx);
     }
 
@@ -550,11 +625,18 @@ impl AppView {
 
     // ---- leaving ---------------------------------------------------------------
 
+    /// \u{2318}S on the Workflows screen: saves the editor when it holds changes.
+    pub(in crate::view) fn workflow_save_command(&mut self, cx: &mut Context<Self>) {
+        if self.workflow_unsaved(cx) {
+            self.save_workflow(cx);
+        }
+    }
+
     fn workflow_unsaved(&self, cx: &App) -> bool {
         self.workflows.ed.editor.as_ref().is_some_and(|e| e.unsaved(cx))
     }
 
-    pub(super) fn wf_request_leave(&mut self, leave: Leave, window: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::view) fn wf_request_leave(&mut self, leave: Leave, window: &mut Window, cx: &mut Context<Self>) {
         let ed = &self.workflows.ed;
         let editing = ed.editor.as_ref().map(|e| (e.name.as_str(), e.is_new));
         match decide_leave(&leave, editing, self.workflow_unsaved(cx)) {
@@ -570,8 +652,8 @@ impl AppView {
 
     /// Asks before another screen replaces Workflows while the editor holds unsaved changes.
     /// Returns true when the screen may change at once.
-    pub(in crate::view) fn workflows_may_leave_for(&mut self, screen: Screen, cx: &App) -> bool {
-        if self.screen != Screen::Workflows || screen == Screen::Workflows || !self.workflow_unsaved(cx) {
+    pub(in crate::view) fn workflows_may_leave_for(&mut self, screen: Route, cx: &App) -> bool {
+        if self.route != Route::Workflows || screen == Route::Workflows || !self.workflow_unsaved(cx) {
             return true;
         }
         self.workflows.ed.error = None;
@@ -585,7 +667,9 @@ impl AppView {
             Leave::Pick(pick) => self.workflows.select(pick),
             Leave::New => self.open_new_workflow(window, cx),
             Leave::Close => {}
-            Leave::Screen(screen) => self.open_screen(screen, cx),
+            Leave::Screen(screen) => {
+                self.open_screen(screen, cx);
+            }
         }
         cx.notify();
     }
@@ -597,7 +681,7 @@ impl AppView {
     }
 
     fn workflow_keep_editing(&mut self, cx: &mut Context<Self>) {
-        self.workflows.ed.leave = None;
+        self.workflows.ed.leave_dismiss();
         cx.notify();
     }
 
@@ -610,107 +694,161 @@ impl AppView {
         cx.notify();
     }
 
-    /// Runs an operation on the steps of the draft; its refusal is shown in the strip.
-    fn draft_op(&mut self, op: impl FnOnce(&mut Vec<DefStep>) -> Result<(), String>, cx: &mut Context<Self>) {
-        self.workflows.ed.error = None;
-        if let Some(editor) = self.workflows.ed.editor.as_mut().filter(|e| e.form.is_none()) {
-            self.workflows.ed.error = op(&mut editor.steps).err();
+    /// Shows a step of the draft in the aside.
+    fn select_draft_step(&mut self, id: Option<String>, cx: &mut Context<Self>) {
+        if let Some(editor) = self.workflows.ed.editor.as_mut() {
+            editor.selected = id;
         }
         cx.notify();
     }
 
-    fn gate_before_step(&mut self, id: String, cx: &mut Context<Self>) {
-        self.draft_op(|steps| gate_before(steps, &id).map(drop), cx);
-    }
-
-    fn remove_draft_step(&mut self, id: String, cx: &mut Context<Self>) {
-        self.draft_op(|steps| remove_step(steps, &id), cx);
-    }
-
-    fn move_draft_step(&mut self, ix: usize, left: bool, cx: &mut Context<Self>) {
-        self.draft_op(|steps| move_step(steps, ix, left).then_some(()).ok_or_else(|| "The step cannot move further.".to_string()), cx);
-    }
-
-    /// Opens the step form on the draft: empty for a new step, filled for an existing one.
-    fn open_draft_form(&mut self, mode: FormMode, window: &mut Window, cx: &mut Context<Self>) {
-        let first_role = self.workflows.roles.first().map(|r| r.name.clone());
-        let Some(editor) = self.workflows.ed.editor.as_mut().filter(|e| e.form.is_none()) else { return };
-        let (values, title, prompt) = match &mode {
-            FormMode::Add => (
-                FormValues { kind: StepKind::Agent, role: first_role, needs: vec![], for_each: None, worktree: None, workflow: None },
-                String::new(),
-                String::new(),
-            ),
-            FormMode::Edit(id) => match editor.steps.iter().find(|s| s.id == *id) {
-                Some(step) => (values_of_def(step), step.title.clone(), step.prompt.clone()),
-                None => return,
-            },
+    /// Keeps the text boxes of the aside on the step that is selected. Called at every render, as
+    /// the boxes need the window.
+    pub(in crate::view) fn sync_draft_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.workflows.ed.editor.as_mut() else { return };
+        let Some(id) = editor.selected.clone().filter(|id| editor.steps.iter().any(|s| s.id == *id)) else {
+            editor.selected = None;
+            editor.form = None;
+            return;
         };
-        let id_box = matches!(mode, FormMode::Add).then(|| cx.new(|cx| InputState::new(window, cx).placeholder("Made from the title when empty")));
+        if editor.form.as_ref().is_some_and(|f| f.step_id == id) {
+            return;
+        }
+        let Some(step) = editor.steps.iter().find(|s| s.id == id) else { return };
+        let (title, prompt) = (step.title.clone(), step.prompt.clone());
         let title_box = cx.new(|cx| InputState::new(window, cx).placeholder("What the step is called"));
         title_box.update(cx, |input, cx| input.set_value(title, window, cx));
         let prompt_box = cx.new(|cx| TextareaState::new(window, cx));
         prompt_box.update(cx, |input, cx| input.set_value(prompt, window, cx));
-        let mut subs = vec![];
-        let edited = |this: &mut Self, cx: &mut Context<Self>| {
-            if let Some(form) = this.workflows.ed.editor.as_mut().and_then(|e| e.form.as_mut()) {
-                form.error = None;
-            }
-            cx.notify();
-        };
-        for input in id_box.iter().chain(Some(&title_box)) {
-            subs.push(cx.subscribe(input, move |this, _, ev: &InputEvent, cx| {
+        let (a, b) = (id.clone(), id.clone());
+        let subs = vec![
+            cx.subscribe(&title_box, move |this, _, ev: &InputEvent, cx| {
                 if matches!(ev, InputEvent::Change) {
-                    edited(this, cx);
+                    this.draft_text_changed(&a, cx);
                 }
-            }));
-        }
-        subs.push(cx.subscribe(&prompt_box, move |this, _, ev: &InputEvent, cx| {
-            if matches!(ev, InputEvent::Change) {
-                edited(this, cx);
-            }
-        }));
+            }),
+            cx.subscribe(&prompt_box, move |this, _, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    this.draft_text_changed(&b, cx);
+                }
+            }),
+        ];
         if let Some(editor) = self.workflows.ed.editor.as_mut() {
-            editor.form = Some(DraftForm { mode, values, id: id_box, title: title_box, prompt: prompt_box, error: None, _subs: subs });
-        }
-        cx.notify();
-    }
-
-    pub(super) fn change_draft_form(&mut self, change: impl FnOnce(&mut FormValues)) {
-        if let Some(form) = self.workflows.ed.editor.as_mut().and_then(|e| e.form.as_mut()) {
-            change(&mut form.values);
-            form.error = None;
+            editor.form = Some(DraftForm { step_id: id, title: title_box, prompt: prompt_box, _subs: subs });
         }
     }
 
-    pub(super) fn close_draft_form(&mut self, cx: &mut Context<Self>) {
-        if let Some(editor) = self.workflows.ed.editor.as_mut() {
-            editor.form = None;
-        }
-        cx.notify();
-    }
-
-    /// "Add step" / "Update step" of the form: puts the step in the draft.
-    pub(super) fn apply_draft_form(&mut self, cx: &mut Context<Self>) {
+    /// The title or prompt box of the aside changed: the step of the draft follows.
+    fn draft_text_changed(&mut self, step_id: &str, cx: &mut Context<Self>) {
         let Some(editor) = self.workflows.ed.editor.as_mut() else { return };
-        let Some(form) = editor.form.as_mut() else { return };
+        let Some(form) = editor.form.as_ref().filter(|f| f.step_id == step_id) else { return };
         let (title, prompt) = (form.title.read(cx).value().to_string(), form.prompt.read(cx).value().to_string());
-        let typed_id = form.id.as_ref().map(|i| i.read(cx).value().to_string()).unwrap_or_default();
-        match draft_step(&form.mode, &editor.steps, &title, &prompt, &typed_id, &form.values) {
-            Err(error) => form.error = Some(error),
-            Ok(step) => {
-                match &form.mode {
-                    FormMode::Add => editor.steps.push(step),
-                    FormMode::Edit(id) => {
-                        if let Some(old) = editor.steps.iter_mut().find(|s| s.id == *id) {
-                            *old = step;
-                        }
-                    }
-                }
-                editor.form = None;
+        if let Some(step) = editor.steps.iter_mut().find(|s| s.id == step_id) {
+            // Setting the boxes to what the step holds is no change (white space at the ends is not kept).
+            if title.trim() != step.title.trim() {
+                step.title = title;
+            }
+            if prompt.trim() != step.prompt.trim() {
+                step.prompt = prompt;
+            }
+        }
+        self.workflows.ed.error = None;
+        cx.notify();
+    }
+
+    /// A choice of the step form in the aside: the selected step of the draft takes it at once.
+    pub(in crate::view) fn change_draft_form(&mut self, change: impl FnOnce(&mut FormValues)) {
+        let Some(editor) = self.workflows.ed.editor.as_mut() else { return };
+        let Some(id) = editor.selected.clone() else { return };
+        if let Some(step) = editor.steps.iter_mut().find(|s| s.id == id) {
+            let mut values = values_of_def(step);
+            change(&mut values);
+            apply_values(step, &values);
+        }
+        self.workflows.ed.error = None;
+    }
+
+    /// Runs an operation on the steps of the draft; its refusal is shown above the canvas.
+    fn draft_op<T>(&mut self, op: impl FnOnce(&mut Vec<DefStep>) -> Result<T, String>, cx: &mut Context<Self>) -> Option<T> {
+        self.workflows.ed.error = None;
+        let mut out = None;
+        if let Some(editor) = self.workflows.ed.editor.as_mut() {
+            match op(&mut editor.steps) {
+                Ok(value) => out = Some(value),
+                Err(error) => self.workflows.ed.error = Some(error),
             }
         }
         cx.notify();
+        out
+    }
+
+    /// "Add step", "Add gate", "Add workflow": a new step after the selected one, selected.
+    fn add_draft_step(&mut self, kind: StepKind, cx: &mut Context<Self>) {
+        let (first_role, first_workflow) = {
+            let own = self.workflows.ed.editor.as_ref().map(|e| e.name.clone()).unwrap_or_default();
+            (self.workflows.roles.first().map(|r| r.name.clone()), workflow_choices(&self.workflows.workflows, &own, None).into_iter().next())
+        };
+        let after = self.workflows.ed.editor.as_ref().and_then(|e| e.selected.clone());
+        let id = self.draft_op(
+            |steps| {
+                let step = new_step(steps, kind, after.as_deref(), first_role.as_deref(), first_workflow.as_deref());
+                let id = step.id.clone();
+                steps.push(step);
+                Ok(id)
+            },
+            cx,
+        );
+        if let Some(id) = id {
+            self.select_draft_step(Some(id), cx);
+        }
+    }
+
+    /// "Add a gate before" on the selected step.
+    fn gate_before_step(&mut self, id: String, cx: &mut Context<Self>) {
+        if let Some(gate) = self.draft_op(|steps| gate_before(steps, &id), cx) {
+            self.select_draft_step(Some(gate), cx);
+        }
+    }
+
+    /// "Add step after" on the selected step.
+    fn step_after(&mut self, id: String, cx: &mut Context<Self>) {
+        let (first_role, first_workflow) = {
+            let own = self.workflows.ed.editor.as_ref().map(|e| e.name.clone()).unwrap_or_default();
+            (self.workflows.roles.first().map(|r| r.name.clone()), workflow_choices(&self.workflows.workflows, &own, None).into_iter().next())
+        };
+        let new = self.draft_op(
+            |steps| {
+                let step = new_step(steps, StepKind::Agent, Some(&id), first_role.as_deref(), first_workflow.as_deref());
+                let new_id = step.id.clone();
+                steps.push(step);
+                Ok(new_id)
+            },
+            cx,
+        );
+        if let Some(new) = new {
+            self.select_draft_step(Some(new), cx);
+        }
+    }
+
+    /// "Remove step\u{2026}" asks first.
+    fn ask_remove_draft_step(&mut self, id: String, cx: &mut Context<Self>) {
+        self.workflows.ed.confirm_step = Some(id);
+        cx.notify();
+    }
+
+    fn remove_draft_step(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.workflows.ed.confirm_step.take() else { return };
+        if self.draft_op(|steps| remove_step(steps, &id), cx).is_some() {
+            if let Some(editor) = self.workflows.ed.editor.as_mut().filter(|e| e.selected.as_deref() == Some(id.as_str())) {
+                editor.selected = editor.steps.first().map(|s| s.id.clone());
+            }
+        }
+    }
+
+    /// A connection dropped on a step: `to` now depends on `from`.
+    fn connect_steps(&mut self, from: String, to: String, cx: &mut Context<Self>) {
+        self.draft_op(|steps| add_need(steps, &to, &from), cx);
+        self.select_draft_step(Some(to), cx);
     }
 
     // ---- requests --------------------------------------------------------------
@@ -733,8 +871,17 @@ impl AppView {
         cx.notify();
     }
 
-    pub(super) fn save_workflow(&mut self, cx: &mut Context<Self>) {
-        let Some(editor) = self.workflows.ed.editor.as_ref().filter(|e| e.form.is_none()) else { return };
+    pub(in crate::view) fn save_workflow(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = self.workflows.ed.editor.as_ref() else { return };
+        if let Err((id, problem)) = validate_steps(&editor.steps) {
+            let label = editor.steps.iter().position(|s| s.id == id).map_or(id.clone(), |ix| step_label(ix, &editor.steps[ix].title));
+            self.workflows.ed.error = Some(format!("Step {label}: {problem}"));
+            if let Some(editor) = self.workflows.ed.editor.as_mut() {
+                editor.selected = Some(id);
+            }
+            cx.notify();
+            return;
+        }
         if editor.is_new {
             let name = editor.typed_name(cx);
             if let Some(problem) = name_problem(&name, &taken_names(&self.workflows.workflows, editor.scope)) {
@@ -749,34 +896,41 @@ impl AppView {
         }
     }
 
-    /// "Overwrite": writes again, based on the version the other writer left.
+    /// "Overwrite with mine": writes again, based on the version the other writer left.
     fn overwrite_workflow(&mut self, cx: &mut Context<Self>) {
-        let Some(base) = self.workflows.ed.editor.as_mut().and_then(|e| e.conflict.take()) else { return };
+        let Some(editor) = self.workflows.ed.editor.as_mut() else { return };
+        let Some(base) = editor.conflict.take() else { return };
+        editor.base_updated_at = Some(base.clone());
         self.send_workflow_write(Some(base), cx);
     }
 
-    /// "Load the file's version": the draft is dropped and the file is shown again.
-    fn load_workflow_file(&mut self, cx: &mut Context<Self>) {
-        let name = self.workflows.ed.editor.as_ref().map(|e| e.typed_name(cx));
-        self.workflows.ed.close();
-        if let Some(name) = name.filter(|n| self.workflows.workflows.iter().any(|w| w.name == *n)) {
-            self.workflows.chosen = Some(Pick::Library(name));
+    /// "Load the file's version": the draft is dropped and the file is opened again as it is.
+    fn load_workflow_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(name) = self.workflows.ed.editor.as_ref().map(|e| e.typed_name(cx)) else { return };
+        match self.workflows.workflows.iter().find(|w| w.name == name && w.error.is_none()).cloned() {
+            Some(def) => self.build_wf_editor(def.name.clone(), false, scope_of(def.source), draft_of(&def), def.updated_at.clone(), window, cx),
+            None => self.workflows.ed.close(),
         }
         cx.notify();
     }
 
-    pub(super) fn ask_remove_workflow(&mut self, cx: &mut Context<Self>) {
-        self.workflows.ed.confirm_remove = self.shown_library().map(|d| d.name.clone());
+    /// The user closed the strip about the file that changed.
+    fn hide_conflict(&mut self, cx: &mut Context<Self>) {
+        if let Some(editor) = self.workflows.ed.editor.as_mut() {
+            editor.conflict_hidden = true;
+        }
         cx.notify();
     }
 
-    pub(super) fn cancel_remove_workflow(&mut self, cx: &mut Context<Self>) {
-        self.workflows.ed.confirm_remove = None;
+    /// "Remove\u{2026}" on a library card: asks first.
+    pub(in crate::view) fn ask_remove_workflow(&mut self, name: String, cx: &mut Context<Self>) {
+        self.workflows.ed.confirm_remove = Some(name);
         cx.notify();
     }
 
-    pub(super) fn remove_workflow(&mut self, cx: &mut Context<Self>) {
-        let Some((name, scope)) = self.shown_library().map(|d| (d.name.clone(), scope_of(d.source))) else { return };
+    pub(in crate::view) fn remove_workflow(&mut self, cx: &mut Context<Self>) {
+        let Some(name) = self.workflows.ed.confirm_remove.clone() else { return };
+        let Some(scope) = self.workflows.workflows.iter().find(|w| w.name == name).map(|d| scope_of(d.source)) else { return };
         self.workflows.ed.error = None;
         self.workflows.ed.confirm_remove = None;
         match self.request(Command::WorkflowDelete { name: name.clone(), scope }) {
@@ -788,7 +942,7 @@ impl AppView {
         cx.notify();
     }
 
-    pub(super) fn finish_write(&mut self, name: String, is_new: bool, error: Option<String>, result: serde_json::Value) {
+    pub(in crate::view) fn finish_write(&mut self, name: String, is_new: bool, error: Option<String>, result: serde_json::Value) {
         let ed = &mut self.workflows.ed;
         ed.saving = false;
         if let Some(error) = error {
@@ -799,19 +953,21 @@ impl AppView {
         if let Some(conflict) = serde_json::from_value::<WorkflowWriteResult>(result).ok().and_then(|r| r.conflict) {
             if let Some(editor) = ed.editor.as_mut().filter(|e| e.is_new == is_new) {
                 editor.conflict = Some(conflict.updated_at);
+                editor.conflict_hidden = false;
                 ed.error = None;
             }
             return;
         }
-        // The saved workflow is shown again, in read mode.
+        // The saved workflow is shown again, in the library.
         if ed.editor.is_some() {
             ed.close();
-            self.workflows.chosen = Some(Pick::Library(name));
+            self.workflows.tab = WfTab::Library;
             self.workflows.errors.clear();
         }
+        let _ = name;
     }
 
-    pub(super) fn finish_delete(&mut self, name: String, error: Option<String>) {
+    pub(in crate::view) fn finish_delete(&mut self, name: String, error: Option<String>) {
         if let Some(error) = error {
             self.workflows.ed.error = Some(format!("{name}: {error}"));
         }
@@ -819,313 +975,394 @@ impl AppView {
 
     // ---- rendering -------------------------------------------------------------
 
-    /// The strip between the toolbar and the scrolling pane: the error, the discard prompt and the
-    /// conflict. `None` when there is nothing to say.
-    pub(super) fn render_editor_strip(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let theme = cx.theme();
-        let (danger, warning, border) = (theme.danger, theme.warning, theme.border);
+    /// The question about leaving the editor with unsaved changes, or about removing a step.
+    pub(in crate::view) fn render_leave_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let ed = &self.workflows.ed;
-        let discard_row = ed.leave.as_ref().map(|_| {
-            let name = ed.editor.as_ref().filter(|e| !e.is_new).map(|e| e.name.as_str());
-            h_flex()
-                .flex_wrap()
-                .gap_2()
-                .items_center()
-                .child(div().min_w_0().text_sm().text_color(warning).child(discard_prompt(name)))
-                .child(
-                    h_flex()
-                        .flex_none()
-                        .gap_1()
-                        .child(
-                            Button::new("workflow-discard")
-                                .xsmall()
-                                .danger()
-                                .label("Discard")
-                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.workflow_discard(window, cx))),
-                        )
-                        .child(
-                            Button::new("workflow-keep-editing")
-                                .xsmall()
-                                .label("Keep editing")
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.workflow_keep_editing(cx))),
-                        ),
+        let editor = ed.editor.as_ref()?;
+        let dialog = if let Some(id) = ed.confirm_step.clone() {
+            let (ix, step) = editor.steps.iter().enumerate().find(|(_, s)| s.id == id)?;
+            let dependants = editor.steps.iter().filter(|s| s.needs.contains(&id)).count();
+            let body = if dependants == 0 {
+                "The step and its prompt are lost from this draft. Nothing is saved until you press Save.".to_string()
+            } else {
+                format!(
+                    "The step and its prompt are lost from this draft. The {dependants} {} that wait for it will wait for what it waited for instead. Nothing is saved until you press Save.",
+                    if dependants == 1 { "step" } else { "steps" }
                 )
-        });
-        let conflict_row = ed.editor.as_ref().and_then(|e| e.conflict.as_ref()).map(|_| {
-            h_flex()
-                .flex_wrap()
-                .gap_2()
-                .items_center()
-                .child(div().min_w_0().text_sm().text_color(warning).child("The file changed on disk while you were editing."))
-                .child(
-                    h_flex()
-                        .flex_none()
-                        .gap_1()
-                        .child(
-                            Button::new("workflow-overwrite")
-                                .xsmall()
-                                .danger()
-                                .label("Overwrite")
-                                .disabled(ed.saving)
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.overwrite_workflow(cx))),
-                        )
-                        .child(
-                            Button::new("workflow-load-file")
-                                .xsmall()
-                                .label("Load the file's version")
-                                .disabled(ed.saving)
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.load_workflow_file(cx))),
-                        ),
-                )
-        });
-        // One thing at a time: the conflict, else the discard prompt, else the error.
-        let (conflict_row, discard_row, error) = match (conflict_row, discard_row) {
-            (Some(conflict), _) => (Some(conflict), None, None),
-            (None, Some(discard)) => (None, Some(discard), None),
-            (None, None) => (None, None, ed.error.clone()),
-        };
-        if error.is_none() && discard_row.is_none() && conflict_row.is_none() {
+            };
+            confirmation(
+                ConfirmTone::Destructive,
+                format!("Remove step {}?", step_label(ix, &step.title)),
+                body,
+                vec![
+                    Btn::new("wf-draft-remove-cancel", "Cancel").on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.workflow_keep_editing(cx))).into_any_element(),
+                    Btn::new("wf-draft-remove-confirm", "Remove step")
+                        .kind(BtnKind::ConfirmDestructive)
+                        .icon("trash-2")
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.remove_draft_step(cx)))
+                        .into_any_element(),
+                ],
+                cx,
+            )
+        } else if ed.leave.is_some() {
+            let name = (!editor.is_new).then_some(editor.name.as_str());
+            let summary = change_summary(&editor.base, &editor.current(cx)).unwrap_or_else(|| "The changes you made to the draft".to_string());
+            confirmation(
+                ConfirmTone::Unsaved,
+                discard_prompt(name),
+                format!("{summary} Nothing is saved until you press Save, so they are lost."),
+                vec![
+                    Btn::new("wf-keep-editing", "Keep editing").on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.workflow_keep_editing(cx))).into_any_element(),
+                    Btn::new("wf-discard", "Discard changes")
+                        .kind(BtnKind::ConfirmDestructive)
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.workflow_discard(window, cx)))
+                        .into_any_element(),
+                ],
+                cx,
+            )
+        } else {
             return None;
-        }
-        Some(
-            v_flex()
-                .w_full()
-                .flex_none()
-                .px_4()
-                .py_1()
-                .gap_1()
-                .border_b_1()
-                .border_color(border)
-                .when_some(error, |col, error| col.child(div().w_full().text_sm().text_color(danger).child(error)))
-                .when_some(discard_row, |col, row| col.child(div().w_full().child(row)))
-                .when_some(conflict_row, |col, row| col.child(div().w_full().child(row))),
-        )
+        };
+        Some(modal("wf-editor-scrim", dialog, cx.listener(|this, _: &ClickEvent, _, cx| this.workflow_keep_editing(cx)), cx).into_any_element())
     }
 
-    /// The editor in the place of the library detail: header with Save and Cancel, the description,
-    /// the step cards with their buttons, and the step form.
-    pub(super) fn render_workflow_editor(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// One step as a card of the editor's canvas: number, title, kind and role, what it follows,
+    /// and the handle to drag a connection from.
+    fn render_draft_card(&self, steps: &[DefStep], ix: usize, selected: bool, cx: &mut Context<Self>) -> AnyElement {
+        let t = tokens(cx);
+        let step = &steps[ix];
+        let (kind_line, detail) = draft_card_lines(steps, ix);
+        let (select_id, drag_id, drop_id) = (step.id.clone(), step.id.clone(), step.id.clone());
+        let drag = ConnectDrag { from: step.id.clone(), title: step.title.clone() };
+        let ac = t.ac;
+        div()
+            .id(("wf-draft-step", ix))
+            .relative()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .size_full()
+            .px(px(10.))
+            .py(px(8.))
+            .rounded(px(10.))
+            .border_1()
+            .border_color(if selected { t.ac } else { t.line2 })
+            .bg(t.s1)
+            .cursor_pointer()
+            .hover(move |s| s.bg(t.s2))
+            .drag_over::<ConnectDrag>(move |style, _, _, _| style.border_color(ac))
+            .on_drop(cx.listener(move |this, drag: &ConnectDrag, _, cx| this.connect_steps(drag.from.clone(), drop_id.clone(), cx)))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.select_draft_step(Some(select_id.clone()), cx)))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(div().flex_none().font_family(mono_font(cx)).text_size(px(11.)).text_color(t.fa).child((ix + 1).to_string()))
+                    .child(icon(workflow_library::kind_icon(step.kind), 13., t.mu))
+                    .child(div().min_w_0().truncate().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.tx).child(step.title.clone())),
+            )
+            .child(div().flex().items_center().gap(px(5.)).child(glyph(Glyph::NotStarted, 14., cx)).child(div().min_w_0().truncate().text_size(px(11.5)).text_color(t.tx2).child(kind_line)))
+            .child(div().min_w_0().truncate().text_size(px(11.)).text_color(t.mu).child(detail))
+            .child(
+                div()
+                    .id(("wf-draft-handle", ix))
+                    .absolute()
+                    .right(px(-7.))
+                    .top(px(CARD_H / 2. - 7.))
+                    .size(px(14.))
+                    .rounded_full()
+                    .border_2()
+                    .border_color(t.line2)
+                    .bg(t.s1)
+                    .cursor_pointer()
+                    .hover(move |s| s.border_color(ac))
+                    .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Drag onto another step to make it depend on this one").build(window, cx))
+                    .on_drag(drag, move |drag, _, _, cx| {
+                        let _ = &drag_id;
+                        let label = format!("{} \u{2192} \u{2026}", drag.title);
+                        cx.new(|_| ConnectPreview { label })
+                    }),
+            )
+            .into_any_element()
+    }
+
+    /// The editor in the place of the lists: title row, notices, name / scope / description, the
+    /// canvas of steps and the aside with the form of the selected one.
+    pub(in crate::view) fn render_workflow_editor(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(editor) = self.workflows.ed.editor.as_ref() else { return div().into_any_element() };
-        let theme = cx.theme();
-        let (border, muted, danger) = (theme.border, theme.muted_foreground, theme.danger);
-        let mono = theme.mono_font_family.clone();
+        let t = tokens(cx);
+        let now = resume_time::now_epoch();
         let name = editor.typed_name(cx);
         let steps = &editor.steps;
-        let form_open = editor.form.is_some();
         let taken = taken_names(&self.workflows.workflows, editor.scope);
-        let dirty = is_dirty(&editor.current(cx), &editor.base);
-        let save_enabled = !self.workflows.ed.saving && !form_open && can_save(editor.is_new, dirty, steps.len(), &name, &taken);
+        let current = editor.current(cx);
+        let dirty = is_dirty(&current, &editor.base);
+        let unsaved = editor.unsaved(cx);
+        let save_enabled = !self.workflows.ed.saving && can_save(editor.is_new, dirty, steps.len(), &name, &taken);
         let problem = editor.is_new.then(|| name_problem(&name, &taken)).flatten().and_then(NameProblem::message);
         let existing = (!editor.is_new).then(|| self.workflows.workflows.iter().find(|w| w.name == editor.name)).flatten();
-        let path = match existing {
-            Some(def) if !def.path.is_empty() => def.path.clone(),
-            _ => new_path(&name, editor.scope),
+        let file = match existing {
+            Some(def) if !def.path.is_empty() => def.path.rsplit('/').next().unwrap_or(&def.path).to_string(),
+            _ => format!("{}.yaml", if name.is_empty() { "<name>" } else { name.as_str() }),
         };
 
-        let last = steps.len().saturating_sub(1);
-        let cards: Vec<AnyElement> = steps
-            .iter()
-            .enumerate()
-            .map(|(ix, step)| {
-                let (gate_id, remove_id, edit_id) = (step.id.clone(), step.id.clone(), step.id.clone());
-                v_flex()
-                    .id(("wf-draft-step", ix))
-                    .flex_1()
-                    .min_w(px(210.))
-                    .max_w(px(280.))
-                    .gap_0p5()
-                    .px_3()
-                    .py_2()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(border)
-                    .child(div().min_w_0().font_weight(FontWeight::SEMIBOLD).child(step.title.clone()))
-                    .child(div().min_w_0().text_xs().text_color(muted).font_family(mono.clone()).child(step.id.clone()))
-                    .child(div().min_w_0().text_xs().child(draft_step_what(step)))
-                    .child(div().min_w_0().text_xs().text_color(muted).child(draft_needs_text(steps, step)))
-                    .when_some(draft_for_each_text(steps, step), |card, text| card.child(div().min_w_0().text_xs().text_color(muted).child(text)))
-                    .when(!step.prompt.trim().is_empty(), |card| {
-                        card.child(div().w_full().min_w_0().text_xs().text_color(muted).line_clamp(3).text_ellipsis().child(step.prompt.clone()))
-                    })
-                    .child(
-                        v_flex()
-                            .pt_1()
-                            .gap_1()
-                            .items_start()
-                            .child(
-                                h_flex()
-                                    .flex_wrap()
-                                    .gap_1()
-                                    .child(
-                                        Button::new(("wf-draft-edit", ix))
-                                            .xsmall()
-                                            .label("Edit")
-                                            .disabled(form_open)
-                                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                                this.open_draft_form(FormMode::Edit(edit_id.clone()), window, cx)
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new(("wf-draft-left", ix))
-                                            .xsmall()
-                                            .label("Move left")
-                                            .disabled(form_open || ix == 0)
-                                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.move_draft_step(ix, true, cx))),
-                                    )
-                                    .child(
-                                        Button::new(("wf-draft-right", ix))
-                                            .xsmall()
-                                            .label("Move right")
-                                            .disabled(form_open || ix == last)
-                                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.move_draft_step(ix, false, cx))),
-                                    )
-                                    .child(
-                                        Button::new(("wf-draft-remove", ix))
-                                            .xsmall()
-                                            .label("Remove")
-                                            .disabled(form_open)
-                                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.remove_draft_step(remove_id.clone(), cx))),
-                                    ),
-                            )
-                            .when(step.kind != StepKind::Gate, |col| {
-                                col.child(
-                                    Button::new(("wf-draft-gate", ix))
-                                        .xsmall()
-                                        .label("Add approval gate before")
-                                        .disabled(form_open)
-                                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.gate_before_step(gate_id.clone(), cx))),
-                                )
-                            }),
-                    )
-                    .into_any_element()
-            })
-            .collect();
+        // The header: unsaved, Cancel, Save.
+        let mut spec = HeaderSpec::new()
+            .back("Back", cx.listener(|this, _: &ClickEvent, window, cx| this.wf_request_leave(Leave::Close, window, cx)))
+            .title(if editor.is_new { "New workflow".to_string() } else { format!("Edit workflow \u{b7} {}", editor.name) })
+            .subtitle("Steps are a graph: drag from a step\u{2019}s right edge to make another depend on it");
+        if unsaved {
+            spec = spec.action(tag("Unsaved", TagKind::Amber, None, cx));
+        }
+        let spec = spec.action(Btn::new("wf-cancel-edit", "Cancel").on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.wf_request_leave(Leave::Close, window, cx))))
+                .action(
+                    Btn::new("wf-save", "Save")
+                        .kind(BtnKind::Primary)
+                        .key("\u{2318}S")
+                        .disabled(!save_enabled)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save_workflow(cx))),
+                );
+        declare_header(cx, spec);
 
-        let scope_control = editor.is_new.then(|| {
-            let items = [("Only this project", RoleScope::Project, !self.has_project), ("Global", RoleScope::Global, false)]
-                .into_iter()
-                .enumerate()
-                .map(|(ix, (label, scope, disabled))| {
-                    let item = seg_item(("wf-new-scope", ix), label.to_string(), editor.scope == scope, disabled, cx);
-                    if disabled {
-                        item.into_any_element()
-                    } else {
-                        item.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_wf_scope(scope, cx))).into_any_element()
-                    }
-                })
-                .collect();
-            seg_group(items, cx).flex_wrap()
-        });
+        // Strips: the file changed on disk, else a refused operation, else unsaved changes.
+        let conflict = editor.conflict.clone().filter(|_| !editor.conflict_hidden);
+        let mut strips: Vec<AnyElement> = Vec::new();
+        if let Some(version) = conflict {
+            let detail = shell::time_label(&version, now).map(SharedString::from);
+            strips.push(
+                disk_changed_strip(
+                    "wf-disk",
+                    file.clone(),
+                    detail,
+                    cx.listener(|this, _: &ClickEvent, _, cx| this.overwrite_workflow(cx)),
+                    cx.listener(|this, _: &ClickEvent, window, cx| this.load_workflow_file(window, cx)),
+                    None,
+                )
+                .on_dismiss(cx.listener(|this, _: &ClickEvent, _, cx| this.hide_conflict(cx)))
+                .into_any_element(),
+            );
+        } else if let Some(error) = self.workflows.ed.error() {
+            strips.push(
+                Notice::new("wf-editor-error", NoticeKind::Error, error.to_string())
+                    .on_dismiss(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.workflows.ed.clear_error();
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            );
+        } else if unsaved {
+            strips.push(
+                unsaved_strip(
+                    "wf-unsaved",
+                    change_summary(&editor.base, &current).map(SharedString::from),
+                    cx.listener(|this, _: &ClickEvent, _, cx| this.save_workflow(cx)),
+                    cx.listener(|this, _: &ClickEvent, window, cx| this.wf_request_leave(Leave::Close, window, cx)),
+                )
+                .into_any_element(),
+            );
+        }
 
-        let form = editor.form.as_ref().map(|form| -> AnyElement {
-            let editing = match &form.mode {
-                FormMode::Add => None,
-                FormMode::Edit(id) => Some(id.as_str()),
-            };
-            // A step that depends on the edited one cannot be needed by it: that would be a circle.
-            let later = editing.map(|id| dependents(steps, id)).unwrap_or_default();
-            let titled = |steps: Vec<&DefStep>| {
-                steps.into_iter().filter(|s| !later.contains(&s.id)).map(|s| (s.id.clone(), s.title.clone())).collect::<Vec<_>>()
-            };
-            let typed_id = form.id.as_ref().map(|i| i.read(cx).value().trim().to_string()).unwrap_or_default();
-            let taken_ids: Vec<&str> = steps.iter().map(|s| s.id.as_str()).collect();
-            self.render_form_fields(
-                FormSpec {
-                    target: FormTarget::Draft,
-                    heading: if editing.is_some() { "Edit step" } else { "Add step" },
-                    save_label: if editing.is_some() { "Update step" } else { "Add step" },
-                    kind_choice: editing.is_none(),
-                    values: &form.values,
-                    title: &form.title,
-                    prompt: &form.prompt,
-                    id_box: form.id.as_ref(),
-                    id_problem: id_problem(&typed_id, &taken_ids),
-                    id_text: editing.map(str::to_string),
-                    roles: role_choices(&self.workflows.roles, form.values.role.as_deref()),
-                    first_role: self.workflows.roles.first().map(|r| r.name.clone()),
-                    workflows: workflow_choices(&self.workflows.workflows, &name, form.values.workflow.as_deref()),
-                    first_workflow: workflow_choices(&self.workflows.workflows, &name, None).into_iter().next(),
-                    needs: titled(need_choices(steps, editing)),
-                    agents: titled(agent_choices(steps, editing)),
-                    no_needs: "This workflow has no other steps.",
-                    busy: false,
-                    error: form.error.clone(),
+        // Name, where it is saved, description.
+        let scope_el = if editor.is_new {
+            let me = cx.entity();
+            let current = if editor.scope == RoleScope::Project { SaveScope::Project } else { SaveScope::Global };
+            scope_switch(
+                "wf-scope",
+                current,
+                self.has_project,
+                move |scope, _, cx| {
+                    let scope = if scope == SaveScope::Project { RoleScope::Project } else { RoleScope::Global };
+                    me.update(cx, |this, cx| this.set_wf_scope(scope, cx));
                 },
                 cx,
             )
             .into_any_element()
-        });
+        } else {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .child(div().text_size(px(12.5)).text_color(t.tx).child("Saved in"))
+                .child(Self::scope_tag(existing.map_or(WorkflowSource::Project, |d| d.source), cx))
+                .into_any_element()
+        };
+        let meta = div()
+            .flex()
+            .flex_wrap()
+            .items_end()
+            .gap(px(14.))
+            .px(px(18.))
+            .pt(px(12.))
+            .child(div().w(px(220.)).flex_none().child({
+                let field = TextField::new(&editor.name_box).label("Name").disabled(!editor.is_new);
+                match problem {
+                    Some(problem) => field.error(problem),
+                    None => field,
+                }
+            }))
+            .child(scope_el)
+            .child(div().flex_1().min_w(px(240.)).max_w(px(420.)).child(TextField::new(&editor.description).label("Description")));
 
-        v_flex()
-            .flex_1()
-            .min_w(px(260.))
-            .gap_3()
+        // The canvas.
+        let ids: Vec<(&str, &[String])> = steps.iter().map(|s| (s.id.as_str(), s.needs.as_slice())).collect();
+        let graph = workflow_graph::layout(&ids);
+        let cards: Vec<AnyElement> = (0..steps.len()).map(|ix| self.render_draft_card(steps, ix, editor.selected.as_deref() == Some(steps[ix].id.as_str()), cx)).collect();
+        let shown = steps.len();
+        let toolbar = div()
+            .absolute()
+            .left(px(14.))
+            .bottom(px(12.))
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap(px(6.))
             .child(
-                h_flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .items_center()
-                    .child(div().min_w_0().text_lg().font_weight(FontWeight::SEMIBOLD).child(if editor.is_new {
-                        "New workflow".to_string()
-                    } else {
-                        editor.name.clone()
-                    }))
-                    .when_some(existing, |row, def| {
-                        row.child(Tag::secondary().small().child(match def.source {
-                            WorkflowSource::Project => "This project",
-                            WorkflowSource::Global => "Global",
-                        }))
-                    })
-                    .child(div().flex_1())
-                    // The buttons stay together: they wrap below the title as one group.
-                    .child(
-                        h_flex()
-                            .flex_none()
-                            .flex_wrap()
-                            .gap_2()
-                            .child(
-                                Button::new("workflow-save")
-                                    .small()
-                                    .primary()
-                                    .label("Save")
-                                    .disabled(!save_enabled)
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save_workflow(cx))),
-                            )
-                            .child(
-                                Button::new("workflow-cancel-edit")
-                                    .small()
-                                    .label("Cancel")
-                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.wf_request_leave(Leave::Close, window, cx))),
-                            ),
-                    ),
+                div()
+                    .flex()
+                    .gap(px(6.))
+                    .child(Btn::new("wf-add-draft-step", "Add step").size(BtnSize::Small).icon("plus").on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.add_draft_step(StepKind::Agent, cx))))
+                    .child(Btn::new("wf-add-draft-gate", "Add gate").kind(BtnKind::Ghost).size(BtnSize::Small).icon("door-open").on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.add_draft_step(StepKind::Gate, cx))))
+                    .child(Btn::new("wf-add-draft-workflow", "Add workflow").kind(BtnKind::Ghost).size(BtnSize::Small).icon("workflow").on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.add_draft_step(StepKind::Workflow, cx)))),
             )
-            .child(div().min_w_0().text_xs().text_color(muted).font_family(mono).child(path))
-            .when_some(editor.name_box.as_ref(), |col, name_box| {
-                col.child(field("Name", muted, Input::new(name_box)))
-                    .when_some(problem, |col, problem| col.child(div().text_xs().text_color(danger).child(problem)))
-            })
-            .when_some(scope_control, |col, control| col.child(field("Where", muted, control)))
-            .child(field("Description", muted, Input::new(&editor.description)))
+            .child(div().text_size(px(11.)).text_color(t.fa).child(format!("{shown} {} \u{b7} scroll to pan", if shown == 1 { "step" } else { "steps" })));
+        let canvas = div()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .rounded(px(10.))
+            .border_1()
+            .border_color(t.line)
+            .overflow_hidden()
             .child(
-                v_flex()
-                    .gap_1()
-                    .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(muted).child("Steps"))
-                    .child(if cards.is_empty() {
-                        div().text_sm().text_color(muted).child("No steps yet. A workflow needs at least one.").into_any_element()
+                div()
+                    .id("wf-editor-canvas")
+                    .size_full()
+                    .overflow_scroll()
+                    .child(if steps.is_empty() {
+                        div()
+                            .flex()
+                            .justify_center()
+                            .p(px(40.))
+                            .child(empty_state(
+                                "workflow",
+                                "No steps yet",
+                                "A workflow needs at least one step. Add one below; then drag from a step\u{2019}s right edge onto another step to make it wait for the first.",
+                                None,
+                                cx,
+                            ))
+                            .into_any_element()
                     } else {
-                        h_flex().flex_wrap().items_stretch().gap_2().children(cards).into_any_element()
+                        workflow_graph::graph_canvas(&graph, t.line2, cards).into_any_element()
                     }),
             )
-            .child(
-                h_flex().child(
-                    Button::new("workflow-add-draft-step")
-                        .small()
-                        .label("Add step")
-                        .disabled(form_open)
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_draft_form(FormMode::Add, window, cx))),
-                ),
-            )
-            .children(form)
+            .child(toolbar);
+
+        // The aside: the form of the selected step.
+        let aside_inner = match (editor.selected.as_deref().and_then(|id| steps.iter().position(|s| s.id == id)), editor.form.as_ref()) {
+            (Some(ix), Some(form)) if form.step_id == steps[ix].id => {
+                let step = &steps[ix];
+                let later = dependents(steps, &step.id);
+                let labelled = |list: Vec<&DefStep>| {
+                    list.into_iter()
+                        .filter(|s| !later.contains(&s.id))
+                        .map(|s| (s.id.clone(), step_label(steps.iter().position(|o| o.id == s.id).unwrap_or(0), &s.title)))
+                        .collect::<Vec<_>>()
+                };
+                let spec = FormSpec {
+                    target: FormTarget::Draft,
+                    heading: String::new(),
+                    id_text: None,
+                    kind_choice: true,
+                    values: values_of_def(step),
+                    title: &form.title,
+                    prompt: &form.prompt,
+                    roles: role_choices(&self.workflows.roles, step.role.as_deref()),
+                    first_role: self.workflows.roles.first().map(|r| r.name.clone()),
+                    workflows: workflow_choices(&self.workflows.workflows, &name, step.workflow.as_deref()),
+                    first_workflow: workflow_choices(&self.workflows.workflows, &name, None).into_iter().next(),
+                    needs: labelled(need_choices(steps, Some(&step.id))),
+                    agents: labelled(agent_choices(steps, Some(&step.id))),
+                    save: None,
+                    error: None,
+                };
+                let me = cx.entity();
+                let (gate_id, after_id, remove_id) = (step.id.clone(), step.id.clone(), step.id.clone());
+                let can_gate = step.kind != StepKind::Gate;
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(11.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(div().text_size(px(13.5)).font_weight(FontWeight::BOLD).text_color(t.tx).child(format!("Step {}", ix + 1)))
+                            .child(div().min_w_0().truncate().font_family(mono_font(cx)).text_size(px(11.)).text_color(t.fa).child(step.id.clone()))
+                            .child(div().flex_1())
+                            .child(IconMenu::new("wf-draft-more", "ellipsis", "More").menu(move || {
+                                let (a, b) = (me.clone(), me.clone());
+                                let (gate_id, after_id) = (gate_id.clone(), after_id.clone());
+                                let mut entries = Vec::new();
+                                if can_gate {
+                                    entries.push(MenuEntry::item(MenuOption::new("Add a gate before").icon("door-open").on_click(move |_, _, cx| {
+                                        let id = gate_id.clone();
+                                        a.update(cx, |this, cx| this.gate_before_step(id, cx));
+                                    })));
+                                }
+                                entries.push(MenuEntry::item(MenuOption::new("Add step after").icon("plus").on_click(move |_, _, cx| {
+                                    let id = after_id.clone();
+                                    b.update(cx, |this, cx| this.step_after(id, cx));
+                                })));
+                                entries
+                            }))
+                            .child(
+                                Btn::new("wf-draft-remove", "Remove step\u{2026}")
+                                    .kind(BtnKind::Destructive)
+                                    .size(BtnSize::Small)
+                                    .icon("trash-2")
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.ask_remove_draft_step(remove_id.clone(), cx))),
+                            ),
+                    )
+                    .child(self.render_form_fields(spec, cx))
+                    .into_any_element()
+            }
+            _ => div()
+                .text_size(px(12.5))
+                .line_height(relative(1.5))
+                .text_color(t.mu)
+                .child(if steps.is_empty() { "Add a step on the canvas, then edit it here." } else { "Select a step on the canvas to edit it here." })
+                .into_any_element(),
+        };
+        let aside = div()
+            .id("wf-editor-aside")
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w(px(380.))
+            .h_full()
+            .ml(px(18.))
+            .px(px(16.))
+            .py(px(14.))
+            .bg(t.side)
+            .border_l_1()
+            .border_color(t.line)
+            .overflow_y_scroll()
+            .child(aside_inner);
+
+        div()
+            .id("wf-editor")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .bg(t.bg)
+            .when(!strips.is_empty(), |page| page.child(div().flex().flex_col().flex_none().gap(px(8.)).px(px(18.)).pt(px(12.)).children(strips)))
+            .child(meta)
+            .child(div().flex().flex_1().min_h_0().pt(px(12.)).pl(px(18.)).child(canvas).child(aside))
             .into_any_element()
     }
 }
@@ -1133,10 +1370,11 @@ impl AppView {
 #[cfg(test)]
 mod tests {
     use super::{
-        can_move, can_save, copy_name, dependents, decide_leave, discard_prompt, draft_needs_text, draft_of, draft_step, draft_step_what, gate_before, id_problem, is_dirty, move_step,
-        name_problem, new_path, remove_step, remove_text, request_input, scope_of, slug_id, taken_names, values_of_def, Decision, Leave, NameProblem,
+        add_need, apply_values, can_save, change_summary, copy_name, decide_leave, dependents, discard_prompt, disk_changed, draft_card_lines, draft_of, gate_before, is_dirty, name_problem,
+        new_step, remove_step, remove_text, request_input, scope_of, slug_id, taken_names, validate_steps, values_of_def, Decision, Leave, NameProblem,
     };
-    use crate::view::workflows::{agent_choices, need_choices, step_fields, workflow_choices, FormMode, Pick};
+    use crate::view::workflows::Pick;
+    use core::prelude::v1::test;
     use metal_protocol::{DefStep, RoleScope, StepDef, StepKind, WorkflowDef, WorkflowSource};
 
     fn step(id: &str, kind: StepKind, needs: &[&str]) -> DefStep {
@@ -1231,53 +1469,6 @@ mod tests {
     }
 
     #[test]
-    fn a_typed_id_has_letters_digits_dashes_and_underscores_and_is_unique() {
-        assert_eq!(id_problem("", &["a"]), None);
-        assert_eq!(id_problem("find_files-2", &["a"]), None);
-        assert!(id_problem("find files", &[]).is_some());
-        assert!(id_problem("f\u{e4}", &[]).is_some());
-        assert_eq!(id_problem("a", &["a"]), Some("Another step has this id."));
-    }
-
-    #[test]
-    fn the_step_form_builds_a_step_for_the_draft() {
-        let steps = vec![step("find", StepKind::Agent, &[])];
-        let mut values = crate::view::workflows::blank_values(&[]);
-        values.role = Some("developer".into());
-        values.needs = vec!["find".into()];
-        // The id is derived from the title when the box is empty, and made unique.
-        let added = draft_step(&FormMode::Add, &steps, "Find", " Fix it ", "", &values).unwrap();
-        assert_eq!((added.id.as_str(), added.title.as_str(), added.prompt.as_str()), ("find-2", "Find", "Fix it"));
-        assert_eq!(added.needs, ["find"]);
-        let typed = draft_step(&FormMode::Add, &steps, "Fix", "p", "my_fix", &values).unwrap();
-        assert_eq!(typed.id, "my_fix");
-        assert_eq!(draft_step(&FormMode::Add, &steps, "Fix", "p", "find", &values), Err("Another step has this id.".to_string()));
-        // An edited step keeps its id whatever the box says.
-        let edited = draft_step(&FormMode::Edit("find".into()), &steps, "Search", "p", "ignored", &values).unwrap();
-        assert_eq!(edited.id, "find");
-        assert_eq!(draft_step(&FormMode::Add, &steps, "  ", "p", "", &values), Err("A step needs a title.".to_string()));
-        assert_eq!(draft_step(&FormMode::Add, &steps, "T", "  ", "", &values), Err("An agent step needs a prompt.".to_string()));
-        values.role = None;
-        assert_eq!(draft_step(&FormMode::Add, &steps, "T", "p", "", &values), Err("Choose a role.".to_string()));
-        // A gate carries no role, worktree, repeat or workflow, and needs no prompt.
-        values.kind = StepKind::Gate;
-        values.for_each = Some("find".into());
-        values.worktree = Some("find".into());
-        let gate = draft_step(&FormMode::Add, &steps, "Approve", "", "", &values).unwrap();
-        assert_eq!((gate.kind, gate.role, gate.for_each, gate.in_worktree_of, gate.workflow), (StepKind::Gate, None, None, None, None));
-        // A workflow step needs its workflow; the repeat brings its source into the needs.
-        values.kind = StepKind::Workflow;
-        assert_eq!(draft_step(&FormMode::Add, &steps, "Run", "", "", &values), Err("Choose the workflow to run.".to_string()));
-        values.workflow = Some("fix-one".into());
-        values.needs.clear();
-        let run = draft_step(&FormMode::Add, &steps, "Run", "", "", &values).unwrap();
-        assert_eq!((run.workflow.as_deref(), run.for_each.as_deref(), run.in_worktree_of.as_deref()), (Some("fix-one"), Some("find"), None));
-        assert_eq!(run.needs, ["find"]);
-        assert_eq!(values_of_def(&run).kind, StepKind::Workflow);
-        assert_eq!(step_fields(&values_of_def(&run)).needs, ["find"]);
-    }
-
-    #[test]
     fn a_gate_before_a_step_takes_its_needs_and_the_step_waits_for_it() {
         let mut steps = vec![step("a", StepKind::Agent, &[]), step("b", StepKind::Agent, &["a"]), step("c", StepKind::Agent, &["b"])];
         let gate = gate_before(&mut steps, "b").unwrap();
@@ -1341,18 +1532,6 @@ mod tests {
     }
 
     #[test]
-    fn steps_move_one_place_within_the_list() {
-        let mut steps = vec![step("a", StepKind::Agent, &[]), step("b", StepKind::Agent, &[]), step("c", StepKind::Agent, &[])];
-        assert!(!move_step(&mut steps, 0, true));
-        assert!(!move_step(&mut steps, 2, false));
-        assert!(move_step(&mut steps, 1, true));
-        assert_eq!(ids(&steps), ["b", "a", "c"]);
-        assert!(move_step(&mut steps, 1, false));
-        assert_eq!(ids(&steps), ["b", "c", "a"]);
-        assert!(can_move(1, 3, true) && can_move(1, 3, false) && !can_move(0, 3, true) && !can_move(2, 3, false) && !can_move(0, 1, false));
-    }
-
-    #[test]
     fn names_follow_the_pattern_of_the_sidecar_and_must_be_free_in_the_scope() {
         assert_eq!(name_problem("", &[]), Some(NameProblem::Empty));
         assert_eq!(NameProblem::Empty.message(), None);
@@ -1386,8 +1565,6 @@ mod tests {
         assert_eq!(taken_names(&library, RoleScope::Global), ["both", "global-only"]);
         assert_eq!(taken_names(&library, RoleScope::Project), ["both", "old"]);
         assert_eq!(scope_of(WorkflowSource::Global), RoleScope::Global);
-        assert_eq!(new_path("", RoleScope::Project), ".metal/workflows/<name>.yaml");
-        assert_eq!(new_path("x", RoleScope::Global), "~/.config/metal/workflows/x.yaml");
     }
 
     #[test]
@@ -1415,11 +1592,10 @@ mod tests {
 
     #[test]
     fn leaving_asks_only_when_something_would_be_lost() {
-        let other = Leave::Pick(Pick::Library("b".into()));
+        let other = Leave::Pick(Pick::Run("b".into()));
         assert_eq!(decide_leave(&other, None, false), Decision::Now);
         assert_eq!(decide_leave(&other, Some(("a", false)), false), Decision::Now);
         assert_eq!(decide_leave(&other, Some(("a", false)), true), Decision::Ask);
-        assert_eq!(decide_leave(&Leave::Pick(Pick::Library("a".into())), Some(("a", false)), true), Decision::Nothing);
         assert_eq!(decide_leave(&Leave::Pick(Pick::Run("w1".into())), Some(("a", false)), true), Decision::Ask);
         assert_eq!(decide_leave(&Leave::New, Some(("", true)), true), Decision::Nothing);
         assert_eq!(decide_leave(&Leave::New, Some(("a", false)), true), Decision::Ask);
@@ -1430,30 +1606,87 @@ mod tests {
     }
 
     #[test]
-    fn the_pickers_work_on_the_steps_of_a_draft() {
-        let mut find = step("find", StepKind::Agent, &[]);
-        find.title = "Find".into();
-        let mut each = step("each", StepKind::Agent, &["find"]);
-        each.for_each = Some("find".into());
-        let steps = vec![find, step("approve", StepKind::Gate, &[]), each, step("build", StepKind::Agent, &[])];
-        let listed = |v: Vec<&DefStep>| v.into_iter().map(|s| s.id.clone()).collect::<Vec<_>>();
-        assert_eq!(listed(need_choices(&steps, None)), ["find", "approve", "each", "build"]);
-        assert_eq!(listed(need_choices(&steps, Some("build"))), ["find", "approve", "each"]);
-        assert_eq!(listed(agent_choices(&steps, None)), ["find", "build"]);
-        assert_eq!(listed(agent_choices(&steps, Some("find"))), ["build"]);
-        assert_eq!(draft_needs_text(&steps, &steps[2]), "Needs: Find");
-        assert_eq!(draft_needs_text(&steps, &steps[0]), "Needs: Nothing");
-        assert_eq!(draft_step_what(&steps[1]), "Gate \u{b7} you");
-        assert_eq!(draft_step_what(&steps[3]), "developer");
-        // The same pickers work on the steps of a library definition.
-        let defs = vec![step_def("a", StepKind::Agent, None), step_def("b", StepKind::Gate, None)];
-        assert_eq!(need_choices(&defs, Some("a")).len(), 1);
-        assert_eq!(agent_choices(&defs, None).len(), 1);
-        // The workflow row leaves out the one being edited and the invalid ones.
-        let mut broken = def("broken", WorkflowSource::Global, &[WorkflowSource::Global], vec![]);
-        broken.error = Some("bad".into());
-        let library = vec![def("one", WorkflowSource::Global, &[WorkflowSource::Global], vec![]), def("two", WorkflowSource::Global, &[WorkflowSource::Global], vec![]), broken];
-        assert_eq!(workflow_choices(&library, "one", None), ["two"]);
-        assert_eq!(workflow_choices(&library, "new-name", None), ["one", "two"]);
+    fn a_new_step_gets_its_own_id_role_and_the_step_before_it() {
+        let steps = vec![step("new-step", StepKind::Agent, &[])];
+        let added = new_step(&steps, StepKind::Agent, Some("new-step"), Some("developer"), None);
+        assert_eq!((added.id.as_str(), added.role.as_deref(), added.needs.as_slice()), ("new-step-2", Some("developer"), ["new-step".to_string()].as_slice()));
+        let gate = new_step(&steps, StepKind::Gate, None, Some("developer"), None);
+        assert_eq!((gate.role, gate.needs.is_empty()), (None, true));
+        let wf = new_step(&steps, StepKind::Workflow, Some("missing"), Some("developer"), Some("fix-one"));
+        assert_eq!((wf.workflow.as_deref(), wf.role, wf.needs.is_empty()), (Some("fix-one"), None, true));
+    }
+
+    #[test]
+    fn a_connection_adds_a_need_and_refuses_circles() {
+        let mut steps = vec![step("a", StepKind::Agent, &[]), step("b", StepKind::Agent, &["a"]), step("c", StepKind::Agent, &[])];
+        assert_eq!(add_need(&mut steps, "c", "b"), Ok(true));
+        assert_eq!(needs_of(&steps, "c"), ["b"]);
+        assert_eq!(add_need(&mut steps, "c", "b"), Ok(false));
+        assert!(add_need(&mut steps, "a", "a").is_err());
+        // c waits for b which waits for a: a cannot wait for c.
+        assert!(add_need(&mut steps, "a", "c").is_err());
+        assert!(add_need(&mut steps, "a", "zz").is_err());
+        assert_eq!(needs_of(&steps, "a"), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn form_values_go_into_a_draft_step() {
+        let mut s = step("a", StepKind::Agent, &[]);
+        let mut values = values_of_def(&s);
+        values.kind = StepKind::Gate;
+        apply_values(&mut s, &values);
+        assert_eq!((s.kind, s.role), (StepKind::Gate, None));
+    }
+
+    #[test]
+    fn save_checks_every_step_and_names_the_first_that_lacks_something() {
+        let ok = vec![step("a", StepKind::Agent, &[]), step("g", StepKind::Gate, &["a"])];
+        assert_eq!(validate_steps(&ok), Ok(()));
+        let mut bad = ok.clone();
+        bad[0].prompt = "  ".into();
+        assert_eq!(validate_steps(&bad), Err(("a".to_string(), "An agent step needs a prompt.".to_string())));
+        bad[0].prompt = "x".into();
+        bad[0].role = None;
+        assert_eq!(validate_steps(&bad).unwrap_err().1, "Choose a role.");
+        bad[0].role = Some("r".into());
+        bad[1].title = " ".into();
+        assert_eq!(validate_steps(&bad).unwrap_err().0, "g");
+        let mut wf = vec![step("w", StepKind::Workflow, &[])];
+        assert_eq!(validate_steps(&wf).unwrap_err().1, "Choose the workflow to run.");
+        wf[0].workflow = Some("x".into());
+        assert_eq!(validate_steps(&wf), Ok(()));
+    }
+
+    #[test]
+    fn a_card_says_its_kind_and_what_it_follows() {
+        let mut each = step("each", StepKind::Agent, &["a"]);
+        each.for_each = Some("a".into());
+        let steps = vec![step("a", StepKind::Agent, &[]), each, step("g", StepKind::Gate, &["a", "each"])];
+        assert_eq!(draft_card_lines(&steps, 0), ("Agent \u{b7} developer".to_string(), "starts first".to_string()));
+        assert_eq!(draft_card_lines(&steps, 1), ("Agent \u{b7} developer \u{b7} \u{d7}n".to_string(), "for each item from 1".to_string()));
+        assert_eq!(draft_card_lines(&steps, 2), ("Gate \u{b7} you".to_string(), "after 1, 2".to_string()));
+    }
+
+    #[test]
+    fn the_unsaved_strip_counts_what_changed() {
+        let base = draft_of(&def("a", WorkflowSource::Global, &[WorkflowSource::Global], vec![step_def("find", StepKind::Agent, None), step_def("fix", StepKind::Agent, None)]));
+        assert_eq!(change_summary(&base, &base), None);
+        let mut cur = base.clone();
+        cur.description = "New.".into();
+        cur.steps[0].prompt.push('!');
+        cur.steps.remove(1);
+        cur.steps.push(step("more", StepKind::Gate, &[]));
+        assert_eq!(change_summary(&base, &cur).as_deref(), Some("The description, 1 step added, 1 step changed and 1 step removed."));
+        let mut moved = base.clone();
+        moved.steps.reverse();
+        assert_eq!(change_summary(&base, &moved).as_deref(), Some("The order of the steps."));
+    }
+
+    #[test]
+    fn a_newer_file_on_disk_is_seen_only_when_the_version_differs() {
+        assert_eq!(disk_changed(Some("t1"), Some("t2")), Some("t2".to_string()));
+        assert_eq!(disk_changed(Some("t1"), Some("t1")), None);
+        assert_eq!(disk_changed(None, Some("t1")), None);
+        assert_eq!(disk_changed(Some("t1"), None), None);
     }
 }

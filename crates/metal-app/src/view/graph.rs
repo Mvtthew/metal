@@ -9,15 +9,18 @@ use std::hash::Hash;
 use super::timeline::{PairCount, pairs_with_ids};
 use super::workflows::Tone;
 use super::*;
+use crate::ui::components::{Btn, BtnKind, BtnSize, IconBtn, mono_font};
+use crate::ui::glyph::{Status, glyph};
+use crate::ui::theme::tokens;
 
-const NODE_W: f32 = 150.;
-const NODE_H: f32 = 52.;
-const GAP_X: f32 = 28.;
-const GAP_Y: f32 = 56.;
+const NODE_W: f32 = 168.;
+const NODE_H: f32 = 64.;
+const GAP_X: f32 = 34.;
+const GAP_Y: f32 = 48.;
 /// Space around the diagram inside the scrolling pane.
 const PAD: f32 = 24.;
 const PILL_W: f32 = 26.;
-const PILL_H: f32 = 16.;
+const PILL_H: f32 = 18.;
 
 /// Which agents of the run the screen draws.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -33,7 +36,7 @@ impl Scope {
     pub fn label(self) -> &'static str {
         match self {
             Self::Open => "Open agents",
-            Self::All => "All in this run",
+            Self::All => "All this run",
         }
     }
 }
@@ -211,8 +214,135 @@ struct Line {
     color: Hsla,
 }
 
+// ---- zoom -----------------------------------------------------------------------------------
+
+/// The zoom steps of the buttons.
+pub const ZOOM_STEPS: [f32; 8] = [0.4, 0.5, 0.67, 0.8, 1.0, 1.25, 1.5, 2.0];
+
+/// The next larger step; the largest stays.
+pub fn zoom_in(zoom: f32) -> f32 {
+    ZOOM_STEPS.iter().copied().find(|s| *s > zoom + 0.005).unwrap_or(ZOOM_STEPS[ZOOM_STEPS.len() - 1])
+}
+
+/// The next smaller step; the smallest stays.
+pub fn zoom_out(zoom: f32) -> f32 {
+    ZOOM_STEPS.iter().rev().copied().find(|s| *s < zoom - 0.005).unwrap_or(ZOOM_STEPS[0])
+}
+
+/// The zoom that shows the whole diagram (`content`, without the padding) in the viewport, with
+/// `margin` of air around it. A small diagram is not enlarged past 100%, and none is shrunk below 25%.
+pub fn fit_zoom(content: (f32, f32), viewport: (f32, f32), margin: f32) -> f32 {
+    if content.0 <= 0. || content.1 <= 0. || viewport.0 <= 0. || viewport.1 <= 0. {
+        return 1.;
+    }
+    let fit = ((viewport.0 - 2. * margin) / content.0).min((viewport.1 - 2. * margin) / content.1);
+    fit.clamp(0.25, 1.)
+}
+
+/// "100%".
+pub fn zoom_label(zoom: f32) -> String {
+    format!("{:.0}%", zoom * 100.)
+}
+
+/// How the screen is panned: where the mouse went down and where the scroll offset was.
+#[derive(Clone, Copy, Debug)]
+pub struct PanStart {
+    pub mouse: Point<Pixels>,
+    pub offset: Point<Pixels>,
+}
+
+/// Zoom, selection and panning of the graph of one window.
+pub struct GraphView {
+    pub zoom: f32,
+    /// The size of the diagram without its padding, in pt at 100%, written while painting (for "fit").
+    pub content: (f32, f32),
+    /// The agent whose popover is open.
+    pub selected: Option<String>,
+    pub scroll: ScrollHandle,
+    pub pan: Option<PanStart>,
+}
+
+impl Default for GraphView {
+    fn default() -> Self {
+        Self { zoom: 1., content: (0., 0.), selected: None, scroll: ScrollHandle::new(), pan: None }
+    }
+}
+
+/// One line of the node popover: who the agent is linked to and how many messages passed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkInfo {
+    pub other: String,
+    pub count: usize,
+    /// The link is not a spawn link: the two only exchanged messages.
+    pub messages_only: bool,
+}
+
+/// The links of `id`: its parent and children (spawn links), then every other agent it exchanged
+/// messages with, each with the message count. `name_of` gives the names; pairs with the user are left out.
+pub fn links_of(id: &str, parent_of: &HashMap<String, String>, pairs: &[PairCount], name_of: &HashMap<String, String>) -> Vec<LinkInfo> {
+    let count_with = |other: &str| -> usize {
+        pairs
+            .iter()
+            .filter(|p| match (&p.ends.0, &p.ends.1) {
+                (Some(a), Some(b)) => (a == id && b == other) || (b == id && a == other),
+                _ => false,
+            })
+            .map(|p| p.count)
+            .sum()
+    };
+    let mut out: Vec<LinkInfo> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut spawn_links: Vec<String> = parent_of.get(id).cloned().into_iter().collect();
+    let mut children: Vec<&String> = parent_of.iter().filter(|(_, p)| p.as_str() == id).map(|(c, _)| c).collect();
+    children.sort();
+    spawn_links.extend(children.into_iter().cloned());
+    for other in spawn_links {
+        if seen.insert(other.clone()) {
+            if let Some(name) = name_of.get(&other) {
+                out.push(LinkInfo { other: name.clone(), count: count_with(&other), messages_only: false });
+            }
+        }
+    }
+    for p in pairs {
+        let (Some(a), Some(b)) = (&p.ends.0, &p.ends.1) else { continue };
+        let other = if a == id { b } else if b == id { a } else { continue };
+        if seen.insert(other.clone()) {
+            if let Some(name) = name_of.get(other) {
+                out.push(LinkInfo { other: name.clone(), count: p.count, messages_only: true });
+            }
+        }
+    }
+    out
+}
+
+/// "Leader #1 (11), Developer #1 (5, messages only)".
+pub fn links_text(links: &[LinkInfo]) -> String {
+    links
+        .iter()
+        .map(|l| match (l.messages_only, l.count) {
+            (true, n) => format!("{} ({n}, messages only)", l.other),
+            (false, 0) => l.other.clone(),
+            (false, n) => format!("{} ({n})", l.other),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The border of a node: red for an error, amber while it waits for you, accent when selected.
+pub fn node_border(status: AgentStatus, asking: bool, selected: bool, t: &crate::ui::theme::Tokens) -> Hsla {
+    if selected {
+        t.ac
+    } else if status == AgentStatus::Error {
+        t.red_line
+    } else if matches!(node_look(status, asking).0, Tone::Warning) {
+        t.amb_line
+    } else {
+        t.line2
+    }
+}
+
 impl AppView {
-    /// The scope choice shown in the toolbar.
+    /// The scope choice, drawn in the header ahead of the "Back to Master" button.
     pub(super) fn render_graph_scope(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let items: Vec<AnyElement> = Scope::ALL
             .iter()
@@ -228,10 +358,29 @@ impl AppView {
         seg_group(items, cx)
     }
 
-    pub(super) fn render_graph(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme();
-        let (border, muted, link, secondary, background) = (theme.border, theme.muted_foreground, theme.link, theme.secondary, theme.background);
+    /// ⌘−, ⌘= and ⇧⌘0: zooms the graph one step, or fits the whole diagram into the viewport.
+    pub(super) fn graph_zoom(&mut self, cmd: super::shell::ShellCmd, cx: &mut Context<Self>) {
+        use super::shell::ShellCmd;
+        super::screen_state::with(cx, |s| match cmd {
+            ShellCmd::GraphZoomOut => s.graph.zoom = zoom_out(s.graph.zoom),
+            ShellCmd::GraphZoomIn => s.graph.zoom = zoom_in(s.graph.zoom),
+            ShellCmd::GraphFit => {
+                s.graph.zoom = fit_zoom(s.graph.content, s.graph_viewport.get(), PAD / 2.);
+                s.graph.scroll.set_offset(point(px(0.), px(0.)));
+            }
+            _ => {}
+        });
+        cx.notify();
+    }
 
+    /// The graph at full width.
+    pub(super) fn render_graph(&self, cx: &mut Context<Self>) -> AnyElement {
+        self.render_graph_in(false, cx)
+    }
+
+    /// The graph. `compact` is the form inside the run panel, without the legend.
+    pub(super) fn render_graph_in(&self, compact: bool, cx: &mut Context<Self>) -> AnyElement {
+        let t = tokens(cx);
         // The agents of the current run, then the ones the scope keeps.
         let runs: Vec<Option<&str>> = self.agents.iter().map(|a| a.run.as_deref()).collect();
         let in_run: Vec<&proto::AgentInfo> = current_run(&runs).into_iter().map(|i| &self.agents[i]).collect();
@@ -239,26 +388,27 @@ impl AppView {
         let keep: HashSet<String> = kept(&all, self.graph_scope).into_iter().collect();
         let shown: Vec<&proto::AgentInfo> = in_run.into_iter().filter(|a| keep.contains(&a.id)).collect();
 
-        let legend = div()
-            .px_4()
-            .pt_3()
-            .text_sm()
-            .text_color(muted)
-            .child("solid: spawned \u{b7} dashed: messages, with the count \u{b7} dashed card: not started or held");
         if shown.is_empty() {
-            let text = if self.agents.is_empty() {
-                "No agents yet. Send Master a message to start."
+            let (title, text) = if self.agents.is_empty() {
+                ("No agents yet", "The graph draws who started whom and how many messages passed on each link. It fills as Master starts agents; send Master a message to begin.")
             } else {
-                "No open agents in this run. Choose \"All in this run\" to see the closed ones."
+                ("No open agents in this run", "Every agent of this run has finished. Choose \"All this run\" to see the closed ones.")
             };
-            return v_flex()
+            return div()
+                .flex()
                 .flex_1()
                 .min_w_0()
                 .h_full()
-                .child(legend)
-                .child(div().px_4().py_3().text_sm().text_color(muted).child(text))
+                .items_center()
+                .justify_center()
+                .p(px(24.))
+                .child(crate::ui::components::empty_state("network", title, text, None, cx))
                 .into_any_element();
         }
+
+        let (zoom, selected, scroll) = super::screen_state::with(cx, |s| (s.graph.zoom, s.graph.selected.clone(), s.graph.scroll.clone()));
+        let viewport = super::screen_state::with(cx, |s| s.graph_viewport.clone());
+        let z = zoom;
 
         let nodes: Vec<(String, Option<String>)> = shown.iter().map(|a| (a.id.clone(), a.parent_id.clone())).collect();
         let laid = layout(&nodes, NODE_W, NODE_H, GAP_X, GAP_Y);
@@ -266,105 +416,235 @@ impl AppView {
 
         let shown_ids: HashSet<String> = shown.iter().map(|a| a.id.clone()).collect();
         let parent_of: HashMap<String, String> = shown.iter().filter_map(|a| Some((a.id.clone(), a.parent_id.clone()?))).collect();
-        let split = split_pairs(&pairs_with_ids(&self.messages, usize::MAX), &parent_of, &shown_ids);
+        let all_pairs = pairs_with_ids(&self.messages, usize::MAX);
+        let split = split_pairs(&all_pairs, &parent_of, &shown_ids);
 
         let mut lines: Vec<Line> = Vec::new();
-        let mut pills: Vec<((f32, f32), usize)> = Vec::new();
+        // (spot, text, peer)
+        let mut pills: Vec<((f32, f32), String, bool)> = Vec::new();
         for agent in &shown {
             let (Some(parent), Some(child)) = (agent.parent_id.as_deref().and_then(rect_of), rect_of(&agent.id)) else { continue };
             let points = spawn_elbow(parent, child);
             if let Some(&n) = split.on_spawn.get(&agent.id) {
-                pills.push((pill_spot(&points), n));
+                pills.push((pill_spot(&points), n.to_string(), false));
             }
-            lines.push(Line { points, dashed: false, color: border });
+            lines.push(Line { points, dashed: false, color: t.line2 });
         }
         for (a, b, n) in &split.messages {
             let (Some(ra), Some(rb)) = (rect_of(a), rect_of(b)) else { continue };
             let (from, to) = nearest_sides(ra, rb);
-            let points = vec![from, to];
-            pills.push((pill_spot(&points), *n));
-            lines.push(Line { points, dashed: true, color: link });
+            // Two cards of one row with another card between them: go round under the row, not through it.
+            let same_row = (ra.1 - rb.1).abs() < 1.;
+            let (lo, hi) = (ra.0.min(rb.0), ra.0.max(rb.0));
+            let blocked = same_row && shown.iter().filter_map(|o| rect_of(&o.id)).any(|o| (o.1 - ra.1).abs() < 1. && o.0 > lo + 1. && o.0 < hi - 1.);
+            let points = if blocked {
+                let (ax, bx) = (ra.0 + ra.2 / 2., rb.0 + rb.2 / 2.);
+                let low = ra.1 + ra.3;
+                vec![(ax, low), (ax, low + 14.), (bx, low + 14.), (bx, low)]
+            } else {
+                vec![from, to]
+            };
+            pills.push((pill_spot(&points), n.to_string(), true));
+            lines.push(Line { points, dashed: true, color: t.ac_line });
         }
 
         let asking: HashSet<&str> = self.pending_questions().map(|q| q.agent_id.as_str()).collect();
+        let name_of: HashMap<String, String> = self.agents.iter().map(|a| (a.id.clone(), a.name.clone())).collect();
         let cards: Vec<AnyElement> = shown
             .iter()
             .filter_map(|agent| {
                 let (x, y, _, _) = rect_of(&agent.id)?;
-                let (tone, dashed) = node_look(agent.status, asking.contains(agent.id.as_str()));
-                let id = agent.id.clone();
+                let waits = asking.contains(agent.id.as_str()) || matches!(agent.status, AgentStatus::NeedsApproval | AgentStatus::Held);
+                let (_, dashed) = node_look(agent.status, asking.contains(agent.id.as_str()));
+                let status = Status::from(agent.status);
                 let closed = !agent.status.is_open();
+                let id = agent.id.clone();
+                let is_selected = selected.as_deref() == Some(agent.id.as_str());
+                let now_text = agent.now.trim();
+                let repeats = now_text.to_lowercase().starts_with(&status.label().to_lowercase());
+                let second = if closed || now_text.is_empty() {
+                    status.label().to_string()
+                } else if repeats {
+                    now_text.to_string()
+                } else {
+                    format!("{} \u{b7} {now_text}", status.label())
+                };
+                let third = match &agent.effort {
+                    Some(effort) => format!("{} \u{b7} {effort}", agent.model),
+                    None => agent.model.clone(),
+                };
                 Some(
-                    v_flex()
+                    div()
                         .id(SharedString::from(format!("graph-{}", agent.id)))
                         .absolute()
-                        .left(px(x))
-                        .top(px(y))
-                        .w(px(NODE_W))
-                        .h(px(NODE_H))
-                        .px_2()
-                        .py_1()
+                        .left(px(x * z))
+                        .top(px(y * z))
+                        .w(px(NODE_W * z))
+                        .h(px(NODE_H * z))
+                        .px(px(9. * z))
+                        .py(px(6. * z))
+                        .flex()
+                        .flex_col()
                         .justify_center()
-                        .rounded_lg()
+                        .gap(px(1. * z))
+                        .overflow_hidden()
+                        .rounded(px(10. * z))
                         .border_1()
                         .when(dashed, |d| d.border_dashed())
-                        .border_color(Self::card_color(tone, cx))
-                        .bg(background)
+                        .border_color(node_border(agent.status, asking.contains(agent.id.as_str()), is_selected, t))
+                        .bg(t.s1)
                         .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(
                             div()
-                                .min_w_0()
-                                .truncate()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .when(closed, |d| d.text_color(muted))
-                                .child(agent.name.clone()),
+                                .flex()
+                                .items_center()
+                                .gap(px(6. * z))
+                                .child(glyph(status, (12. * z).max(6.), cx))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(12. * z))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if closed { t.mu } else { t.tx })
+                                        .child(agent.name.clone()),
+                                )
+                                .when(waits && z >= 0.5, |row| {
+                                    row.child(
+                                        div()
+                                            .flex_none()
+                                            .px(px(5. * z))
+                                            .h(px(16. * z))
+                                            .flex()
+                                            .items_center()
+                                            .rounded(px(4. * z))
+                                            .border_1()
+                                            .border_color(t.amb_line)
+                                            .bg(t.amb_tint)
+                                            .text_color(t.amb_tx)
+                                            .text_size(px(9.5 * z))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child("YOU"),
+                                    )
+                                }),
                         )
-                        .child(div().text_xs().truncate().text_color(Self::status_color(agent.status, cx)).child(agent.status.label()))
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.open_screen(Screen::Agents, cx);
-                            if this.screen == Screen::Agents {
-                                this.select_agent(id.clone());
+                        .when(!closed, |d| {
+                            d.child(div().truncate().text_size(px(11. * z)).text_color(t.tx2).child(second))
+                                .child(div().truncate().font_family(mono_font(cx)).text_size(px(10.5 * z)).text_color(t.fa).child(third))
+                        })
+                        .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                            if event.click_count() >= 2 {
+                                this.show_agent(id.clone(), cx);
+                            } else {
+                                super::screen_state::with(cx, |s| s.graph.selected = Some(id.clone()));
+                                cx.notify();
                             }
-                            cx.notify();
                         }))
                         .into_any_element(),
                 )
             })
             .collect();
+
         let pill_elements: Vec<AnyElement> = pills
             .into_iter()
-            .map(|((x, y), n)| {
+            .map(|((x, y), text, peer)| {
+                let w = PILL_W;
                 div()
                     .absolute()
-                    .left(px(x - PILL_W / 2.))
-                    .top(px(y - PILL_H / 2.))
-                    .w(px(PILL_W))
-                    .h(px(PILL_H))
+                    .left(px((x - w / 2.) * z))
+                    .top(px((y - PILL_H / 2.) * z))
+                    .w(px(w * z))
+                    .h(px(PILL_H * z))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded_full()
+                    .rounded(px(8. * z))
                     .border_1()
-                    .border_color(border)
-                    .bg(secondary)
-                    .text_xs()
-                    .text_color(muted)
-                    .child(n.to_string())
+                    .when(peer, |d| d.border_dashed())
+                    .border_color(if peer { t.ac_line } else { t.line2 })
+                    .bg(t.s1)
+                    .font_family(mono_font(cx))
+                    .text_size(px(10. * z))
+                    .text_color(if peer { t.ac_text } else { t.tx2 })
+                    .child(text)
                     .into_any_element()
             })
             .collect();
 
-        let (width, height) = (laid.width + 2. * PAD, laid.height + 2. * PAD);
+        // The popover of the selected node, beside it.
+        let popover = selected.as_deref().and_then(|id| {
+            let agent = shown.iter().find(|a| a.id == id)?;
+            let (x, y, _, _) = rect_of(id)?;
+            let links = links_text(&links_of(id, &parent_of, &all_pairs, &name_of));
+            let (open_id, pause_id) = (agent.id.clone(), agent.id.clone());
+            let (pause_label, pause_enabled) = super::pause_button(agent.status);
+            Some(
+                div()
+                    .id("graph-popover")
+                    .absolute()
+                    .left(px((x + NODE_W) * z + 10.))
+                    .top(px(y * z))
+                    .w(px(250.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .px(px(12.))
+                    .py(px(10.))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(t.line)
+                    .bg(t.s1)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(glyph(Status::from(agent.status), 14., cx))
+                            .child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).font_weight(FontWeight::BOLD).text_color(t.tx).child(agent.name.clone()))
+                            .child(IconBtn::new("graph-popover-close", "x", "Close").small().on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                                super::screen_state::with(cx, |s| s.graph.selected = None);
+                                cx.notify();
+                            }))),
+                    )
+                    .when(!links.is_empty(), |d| d.child(div().text_size(px(11.5)).line_height(relative(1.4)).text_color(t.tx2).child(format!("Links: {links}"))))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(6.))
+                            .child(Btn::new("graph-open-agent", "Open agent").size(BtnSize::Small).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.show_agent(open_id.clone(), cx))))
+                            .when(agent.status.is_open(), |d| {
+                                d.child(
+                                    Btn::new("graph-pause-agent", pause_label)
+                                        .kind(BtnKind::Ghost)
+                                        .size(BtnSize::Small)
+                                        .disabled(!pause_enabled)
+                                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                            this.request(super::pause_command(pause_id.clone(), pause_label));
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
+                    )
+                    .into_any_element(),
+            )
+        });
+
+        let (content_w, content_h) = (laid.width, laid.height);
+        super::screen_state::with(cx, |s| s.graph.content = (content_w, content_h));
+        let (width, height) = ((content_w + 2. * PAD) * z, (content_h + 2. * PAD) * z);
+        let line_width = (2. * z).max(1.);
         let paint = canvas(
             |_, _, _| (),
             move |bounds, _, window, _| {
                 for line in &lines {
-                    let mut builder = PathBuilder::stroke(px(1.));
+                    let mut builder = PathBuilder::stroke(px(line_width));
                     if line.dashed {
-                        builder = builder.dash_array(&[px(5.), px(4.)]);
+                        builder = builder.dash_array(&[px(6. * z), px(4. * z)]);
                     }
                     for (i, &(x, y)) in line.points.iter().enumerate() {
-                        let at = point(bounds.origin.x + px(x), bounds.origin.y + px(y));
+                        let at = point(bounds.origin.x + px(x * z), bounds.origin.y + px(y * z));
                         if i == 0 { builder.move_to(at) } else { builder.line_to(at) }
                     }
                     if let Ok(path) = builder.build() {
@@ -378,27 +658,156 @@ impl AppView {
         .left_0()
         .size_full();
 
-        v_flex()
+        // The dot grid of the canvas, painted over the viewport, and the measure of the viewport for "fit".
+        let dot = t.line2;
+        let measure = viewport.clone();
+        let grid = canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                measure.set((f32::from(bounds.size.width), f32::from(bounds.size.height)));
+                let step = 20.;
+                let (cols, rows) = ((f32::from(bounds.size.width) / step) as i32 + 1, (f32::from(bounds.size.height) / step) as i32 + 1);
+                for r in 0..rows {
+                    for c in 0..cols {
+                        let at = point(bounds.origin.x + px(c as f32 * step + 10.), bounds.origin.y + px(r as f32 * step + 10.));
+                        window.paint_quad(fill(Bounds::new(at, size(px(1.5), px(1.5))), dot).corner_radii(px(0.75)));
+                    }
+                }
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full();
+
+        let content = div()
+            .relative()
+            .flex_none()
+            .mx_auto()
+            .w(px(width))
+            .h(px(height))
+            .child(paint)
+            .children(cards)
+            .children(pill_elements)
+            .children(popover);
+
+        let pan_scroll = scroll.clone();
+        let canvas_area = div()
+            .id("graph-scroll")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .overflow_scroll()
+            .track_scroll(&scroll)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |_, event: &MouseDownEvent, _, cx| {
+                    let offset = pan_scroll.offset();
+                    super::screen_state::with(cx, |s| {
+                        s.graph.pan = Some(PanStart { mouse: event.position, offset });
+                        // Clicking the background closes the popover.
+                        s.graph.selected = None;
+                    });
+                    cx.notify();
+                }),
+            )
+            .on_mouse_move(cx.listener(|_, event: &MouseMoveEvent, _, cx| {
+                if event.pressed_button != Some(MouseButton::Left) {
+                    return;
+                }
+                let moved = super::screen_state::with(cx, |s| {
+                    let start = s.graph.pan?;
+                    let max = s.graph.scroll.max_offset();
+                    let target = point(
+                        (start.offset.x + event.position.x - start.mouse.x).clamp(-max.x, px(0.)),
+                        (start.offset.y + event.position.y - start.mouse.y).clamp(-max.y, px(0.)),
+                    );
+                    s.graph.scroll.set_offset(target);
+                    Some(())
+                });
+                if moved.is_some() {
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|_, _: &MouseUpEvent, _, cx| super::screen_state::with(cx, |s| s.graph.pan = None)))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|_, _: &MouseUpEvent, _, cx| super::screen_state::with(cx, |s| s.graph.pan = None)))
+            .child(div().flex().min_w_full().child(content));
+
+        let legend = (!compact).then(|| {
+            let sample = |dashed: bool, color: Hsla| {
+                div().w(px(22.)).h(px(0.)).border_t_2().when(dashed, |d| d.border_dashed()).border_color(color)
+            };
+            div()
+                .absolute()
+                .left(px(14.))
+                .bottom(px(14.))
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .px(px(10.))
+                .py(px(6.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(t.line)
+                .bg(t.s1)
+                .text_size(px(11.))
+                .text_color(t.mu)
+                .child(div().flex().items_center().gap(px(6.)).child(sample(false, t.line2)).child("started"))
+                .child(div().flex().items_center().gap(px(6.)).child(sample(true, t.ac_line)).child("messages only"))
+                .child("The number is how many messages passed on the link \u{b7} Double-click a node to open it \u{b7} drag to pan")
+        });
+
+        let zoom_box = div()
+            .absolute()
+            .right(px(14.))
+            .bottom(px(14.))
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .px(px(4.))
+            .py(px(3.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(t.line)
+            .bg(t.s1)
+            .child(IconBtn::new("graph-zoom-out", "minus", "Zoom out").small().on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                super::screen_state::with(cx, |s| s.graph.zoom = zoom_out(s.graph.zoom));
+                cx.notify();
+            })))
+            .child(div().w(px(44.)).text_center().font_family(mono_font(cx)).text_size(px(11.5)).text_color(t.tx).child(zoom_label(z)))
+            .child(IconBtn::new("graph-zoom-in", "plus", "Zoom in").small().on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                super::screen_state::with(cx, |s| s.graph.zoom = zoom_in(s.graph.zoom));
+                cx.notify();
+            })))
+            .child(div().w(px(1.)).h(px(16.)).mx(px(2.)).bg(t.line))
+            .child(
+                Btn::new("graph-fit", "Fit")
+                    .kind(BtnKind::Ghost)
+                    .size(BtnSize::Small)
+                    .icon("scan")
+                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                        let measured = viewport.get();
+                        super::screen_state::with(cx, |s| {
+                            s.graph.zoom = fit_zoom((content_w, content_h), measured, PAD / 2.);
+                            s.graph.scroll.set_offset(point(px(0.), px(0.)));
+                        });
+                        cx.notify();
+                    })),
+            );
+
+        div()
+            .id("graph")
+            .relative()
             .flex_1()
             .min_w_0()
             .h_full()
-            .child(legend)
-            .child(
-                // Scrolls both ways when the diagram is larger than the pane; the auto margins centre it when it is smaller.
-                div().id("graph-scroll").flex_1().min_h_0().overflow_scroll().child(
-                    h_flex().min_w_full().child(
-                        div()
-                            .relative()
-                            .flex_none()
-                            .mx_auto()
-                            .w(px(width))
-                            .h(px(height))
-                            .child(paint)
-                            .children(cards)
-                            .children(pill_elements),
-                    ),
-                ),
-            )
+            .overflow_hidden()
+            .bg(t.bg)
+            .child(grid)
+            .child(canvas_area)
+            .children(legend)
+            .child(zoom_box)
             .into_any_element()
     }
 }
@@ -406,7 +815,7 @@ impl AppView {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: that would bring GPUI's `test` macro in and shadow the built-in attribute.
-    use super::{Scope, current_run, kept, layout, nearest_sides, node_look, spawn_elbow, split_pairs};
+    use super::{LinkInfo, Scope, ZOOM_STEPS, current_run, fit_zoom, kept, layout, links_of, links_text, nearest_sides, node_border, node_look, spawn_elbow, split_pairs, zoom_in, zoom_label, zoom_out};
     use super::super::timeline::PairCount;
     use super::super::workflows::Tone;
     use metal_protocol::AgentStatus;
@@ -579,5 +988,66 @@ mod tests {
         assert_eq!(node_look(AgentStatus::Running, true), (Tone::Warning, false));
         assert_eq!(node_look(AgentStatus::Done, false), (Tone::Muted, false));
         assert_eq!(node_look(AgentStatus::Error, false), (Tone::Muted, false));
+    }
+
+    #[test]
+    fn zoom_moves_along_the_steps_and_stops_at_the_ends() {
+        assert_eq!(zoom_in(1.), 1.25);
+        assert_eq!(zoom_out(1.), 0.8);
+        assert_eq!(zoom_in(2.), 2.);
+        assert_eq!(zoom_out(ZOOM_STEPS[0]), ZOOM_STEPS[0]);
+        // A fitted zoom between two steps goes to the next one in the direction asked.
+        assert_eq!(zoom_in(0.63), 0.67);
+        assert_eq!(zoom_out(0.63), 0.5);
+        assert_eq!(zoom_label(1.), "100%");
+        assert_eq!(zoom_label(0.67), "67%");
+    }
+
+    #[test]
+    fn fit_shows_the_whole_diagram_without_enlarging_it() {
+        // 900 x 600 diagram in a 450 x 600 viewport with 0 margin: half the width.
+        assert_eq!(fit_zoom((900., 600.), (450., 600.), 0.), 0.5);
+        // Taller than wide: the height decides.
+        assert_eq!(fit_zoom((400., 800.), (800., 400.), 0.), 0.5);
+        // A small diagram stays at 100%.
+        assert_eq!(fit_zoom((100., 100.), (800., 600.), 12.), 1.);
+        // Never below 25%, and an empty measure means 100%.
+        assert_eq!(fit_zoom((10_000., 100.), (400., 400.), 0.), 0.25);
+        assert_eq!(fit_zoom((0., 0.), (400., 400.), 0.), 1.);
+        assert_eq!(fit_zoom((400., 400.), (0., 0.), 0.), 1.);
+    }
+
+    #[test]
+    fn the_popover_lists_spawn_links_then_message_only_links() {
+        let parent_of: HashMap<String, String> = [("dev", "lead"), ("test", "dev"), ("other", "lead")].into_iter().map(|(c, p)| (c.to_string(), p.to_string())).collect();
+        let names: HashMap<String, String> = [("lead", "Leader #1"), ("dev", "Developer #2"), ("test", "Tester #1"), ("other", "Developer #1")]
+            .into_iter()
+            .map(|(i, n)| (i.to_string(), n.to_string()))
+            .collect();
+        let pairs = vec![pair(Some("dev"), Some("lead"), 11), pair(Some("dev"), Some("test"), 3), pair(Some("dev"), Some("other"), 5), pair(None, Some("dev"), 2)];
+        let links = links_of("dev", &parent_of, &pairs, &names);
+        assert_eq!(
+            links,
+            vec![
+                LinkInfo { other: "Leader #1".into(), count: 11, messages_only: false },
+                LinkInfo { other: "Tester #1".into(), count: 3, messages_only: false },
+                LinkInfo { other: "Developer #1".into(), count: 5, messages_only: true },
+            ]
+        );
+        assert_eq!(links_text(&links), "Leader #1 (11), Tester #1 (3), Developer #1 (5, messages only)");
+        // A spawn link nobody wrote on has no count.
+        let quiet = links_of("lead", &parent_of, &[], &names);
+        assert_eq!(links_text(&quiet), "Developer #2, Developer #1");
+        assert_eq!(links_text(&[]), "");
+    }
+
+    #[test]
+    fn node_borders_follow_the_design() {
+        let t = crate::ui::theme::Tokens::for_mode(true);
+        assert_eq!(node_border(AgentStatus::Running, false, true, t), t.ac);
+        assert_eq!(node_border(AgentStatus::Error, false, false, t), t.red_line);
+        assert_eq!(node_border(AgentStatus::NeedsApproval, false, false, t), t.amb_line);
+        assert_eq!(node_border(AgentStatus::Idle, true, false, t), t.amb_line);
+        assert_eq!(node_border(AgentStatus::Running, false, false, t), t.line2);
     }
 }

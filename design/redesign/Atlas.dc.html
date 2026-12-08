@@ -1,0 +1,271 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Atlas — live run</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+body{margin:0}
+</style>
+</helmet>
+<div style="width:1360px;height:860px;background:#0B1116;color:#E3ECF2;font-family:-apple-system,BlinkMacSystemFont,Inter,system-ui,sans-serif;font-size:13px;display:flex;flex-direction:column;overflow:hidden;position:relative;border-radius:10px">
+
+<!-- Top bar with area tabs -->
+<header style="height:46px;flex:none;display:flex;align-items:center;gap:16px;padding:0 12px 0 16px;background:#0E161C;border-bottom:1px solid #1B2730">
+  <div style="display:flex;gap:8px;flex:none" aria-hidden="true"><span style="width:12px;height:12px;border-radius:50%;background:#FF5F57"></span><span style="width:12px;height:12px;border-radius:50%;background:#FEBC2E"></span><span style="width:12px;height:12px;border-radius:50%;background:#28C840"></span></div>
+  <div style="display:flex;align-items:baseline;gap:7px;flex:none"><span style="font-weight:700;font-size:14px">harbor</span><span style="font-family:Menlo,ui-monospace,monospace;font-size:11px;color:#7F909D">main ↑2</span></div>
+  <sc-if value="{{expanded}}" hint-placeholder-val="{{true}}">
+  <nav aria-label="Areas" style="display:flex;gap:2px;font-size:12.5px">
+    <a href="#" style="height:30px;display:flex;align-items:center;gap:6px;padding:0 10px;border-radius:7px;background:#16232C;color:#67E8F9;text-decoration:none;font-weight:600"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="16" y="16" width="6" height="6" rx="1"/><rect x="2" y="16" width="6" height="6" rx="1"/><rect x="9" y="2" width="6" height="6" rx="1"/><path d="M5 16v-3a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v3"/><path d="M12 12V8"/></svg>Run</a>
+    <a href="#" style="height:30px;display:flex;align-items:center;gap:6px;padding:0 10px;border-radius:7px;color:#AFC0CC;text-decoration:none"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M8 7v7"/><path d="M12 7v4"/><path d="M16 7v9"/></svg>Tasks</a>
+    <a href="#" style="height:30px;display:flex;align-items:center;gap:6px;padding:0 10px;border-radius:7px;color:#AFC0CC;text-decoration:none"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></svg>Knowledge</a>
+    <a href="#" style="height:30px;display:flex;align-items:center;gap:6px;padding:0 10px;border-radius:7px;color:#AFC0CC;text-decoration:none"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="6" x2="6" y1="3" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/></svg>Code</a>
+    <a href="#" style="height:30px;display:flex;align-items:center;gap:6px;padding:0 10px;border-radius:7px;color:#AFC0CC;text-decoration:none"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="8" height="8" x="3" y="3" rx="2"/><path d="M7 11v4a2 2 0 0 0 2 2h4"/><rect width="8" height="8" x="13" y="13" rx="2"/></svg>Workflows<span style="font-size:10px;font-weight:700;background:#26343E;color:#E3ECF2;border-radius:8px;padding:0 6px">1</span></a>
+    <a href="#" style="height:30px;display:flex;align-items:center;gap:6px;padding:0 10px;border-radius:7px;color:#AFC0CC;text-decoration:none"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3v18h18"/><path d="M18 17V9"/><path d="M13 17V5"/><path d="M8 17v-3"/></svg>Usage</a>
+    <a href="#" style="height:30px;display:flex;align-items:center;gap:6px;padding:0 10px;border-radius:7px;color:#AFC0CC;text-decoration:none"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="21" x2="14" y1="4" y2="4"/><line x1="10" x2="3" y1="4" y2="4"/><line x1="21" x2="12" y1="12" y2="12"/><line x1="8" x2="3" y1="12" y2="12"/><line x1="21" x2="16" y1="20" y2="20"/><line x1="12" x2="3" y1="20" y2="20"/><line x1="14" x2="14" y1="2" y2="6"/><line x1="8" x2="8" y1="10" y2="14"/><line x1="16" x2="16" y1="18" y2="22"/></svg>Setup</a>
+  </nav>
+  </sc-if>
+  <sc-if value="{{collapsed}}" hint-placeholder-val="{{false}}"><button style="height:30px;display:flex;align-items:center;gap:6px;padding:0 10px;border:1px solid #1F2C36;border-radius:7px;background:#111A21;color:#67E8F9;font:inherit;font-size:12.5px;font-weight:600">Run<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button></sc-if>
+  <div style="flex:1"></div>
+  <button style="height:30px;width:220px;display:flex;align-items:center;gap:8px;padding:0 9px;border:1px solid #1F2C36;border-radius:8px;background:#111A21;color:#7F909D;font:inherit;font-size:12px"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>Search or run…<span style="margin-left:auto;font-size:11px;color:#AFC0CC;background:#1B2730;border-radius:4px;padding:1px 5px">⌘K</span></button>
+</header>
+
+<!-- Figure ribbon -->
+<div style="height:40px;flex:none;display:flex;align-items:center;gap:22px;padding:0 16px;border-bottom:1px solid #1B2730;font-size:11.5px;color:#93A4B1">
+  <span style="display:flex;align-items:center;gap:6px;color:#E3ECF2;font-weight:600">{{runLabel}}<span style="font-family:Menlo,ui-monospace,monospace;font-weight:400;color:#93A4B1">{{runTime}}</span></span>
+  <span style="display:flex;align-items:center;gap:8px"><sc-for list="{{counts}}" as="c" hint-placeholder-count="6"><span style="display:flex;align-items:center;gap:3px"><dc-import name="Glyph" status="{{c.s}}" hint-size="14px,14px"></dc-import><span style="font-family:Menlo,ui-monospace,monospace;color:#E3ECF2">{{c.n}}</span></span></sc-for></span>
+  <span style="width:1px;height:18px;background:#1F2C36"></span>
+  <span>Tokens <span style="font-family:Menlo,ui-monospace,monospace;color:#E3ECF2">{{tokIn}}</span> in · <span style="font-family:Menlo,ui-monospace,monospace;color:#E3ECF2">{{tokOut}}</span> out · <span style="font-family:Menlo,ui-monospace,monospace;color:#E3ECF2">{{tokCache}}</span> cached</span>
+  <span title="Estimate at per-token API prices">Cost <span style="font-family:Menlo,ui-monospace,monospace;color:#E3ECF2">≈{{cost}}</span> est.</span>
+  <span>Lines <span style="font-family:Menlo,ui-monospace,monospace;color:#4ADE80">{{add}}</span> <span style="font-family:Menlo,ui-monospace,monospace;color:#F87171">{{del}}</span> · {{files}}</span>
+  <div style="flex:1"></div>
+  <span style="display:flex;align-items:center;gap:6px">personal<span style="width:56px;height:5px;border-radius:3px;background:#1F2C36;overflow:hidden;display:inline-block"><span style="display:block;height:5px;width:{{p5}};background:#67E8F9"></span></span><span style="font-family:Menlo,ui-monospace,monospace;color:#E3ECF2">{{p5}}</span></span>
+  <sc-if value="{{hasRun}}" hint-placeholder-val="{{true}}"><span style="display:flex;align-items:center;gap:6px;color:#A78BFA">work<span style="width:2px;height:9px;border-left:3px solid #A78BFA;border-right:3px solid #A78BFA"></span><span title="Resumes at 22:40:00">paused · 34:12</span><button style="height:22px;padding:0 8px;border:1px solid rgba(167,139,250,0.5);border-radius:6px;background:transparent;color:#C4B5FD;font:inherit;font-size:11px">Resume</button></span></sc-if>
+  <sc-if value="{{empty}}" hint-placeholder-val="{{false}}"><span style="display:flex;align-items:center;gap:6px">work<span style="width:56px;height:5px;border-radius:3px;background:#1F2C36;overflow:hidden;display:inline-block"><span style="display:block;height:5px;width:18%;background:#67E8F9"></span></span><span style="font-family:Menlo,ui-monospace,monospace;color:#E3ECF2">18%</span></span></sc-if>
+  <span title="Billing guard: passed" style="display:flex;color:#4ADE80"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="Billing guard passed"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></svg></span>
+</div>
+
+<div style="flex:1;min-height:0;display:flex">
+<!-- Map + timeline -->
+<div style="flex:1;min-width:0;display:flex;flex-direction:column">
+  <div style="flex:1;min-height:0;position:relative;background-color:#0D141A;background-image:radial-gradient(#1C2A34 1px, transparent 1px);background-size:20px 20px;overflow:hidden">
+    <div style="position:absolute;left:14px;top:12px;display:flex;gap:8px;z-index:2">
+      <div style="display:flex;background:#111A21;border:1px solid #1F2C36;border-radius:7px;padding:2px"><button style="height:24px;padding:0 9px;border:0;border-radius:5px;background:#1F2C36;color:#E3ECF2;font:inherit;font-size:12px">Open agents</button><button style="height:24px;padding:0 9px;border:0;border-radius:5px;background:transparent;color:#93A4B1;font:inherit;font-size:12px">All this run</button></div>
+      <button style="height:28px;display:flex;align-items:center;gap:6px;padding:0 9px;border:1px solid #1F2C36;border-radius:7px;background:#111A21;color:#93A4B1;font:inherit;font-size:12px"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12h-8"/><path d="M21 6H8"/><path d="M21 18h-8"/><path d="M3 6v4c0 1.1.9 2 2 2h3"/><path d="M3 10v6c0 1.1.9 2 2 2h3"/></svg>As list</button>
+    </div>
+
+    <sc-if value="{{hasRun}}" hint-placeholder-val="{{true}}">
+    <div style="position:absolute;left:{{ox}};top:0;width:1000px;height:470px">
+      <!-- spawn links -->
+      <span style="position:absolute;left:499px;top:80px;width:2px;height:50px;background:#2B3D49"></span>
+      <span style="position:absolute;left:300px;top:157px;width:116px;height:2px;background:#2B3D49"></span>
+      <span style="position:absolute;left:584px;top:157px;width:116px;height:2px;background:#2B3D49"></span>
+      <span style="position:absolute;left:499px;top:194px;width:2px;height:28px;background:#2B3D49"></span>
+      <span style="position:absolute;left:145px;top:221px;width:762px;height:2px;background:#2B3D49"></span>
+      <span style="position:absolute;left:144px;top:221px;width:2px;height:29px;background:#2B3D49"></span>
+      <span style="position:absolute;left:334px;top:221px;width:2px;height:29px;background:#2B3D49"></span>
+      <span style="position:absolute;left:524px;top:221px;width:2px;height:29px;background:#2B3D49"></span>
+      <span style="position:absolute;left:714px;top:221px;width:2px;height:29px;background:#2B3D49"></span>
+      <span style="position:absolute;left:904px;top:221px;width:2px;height:29px;background:#2B3D49"></span>
+      <span style="position:absolute;left:334px;top:318px;width:2px;height:66px;background:#2B3D49"></span>
+      <!-- peer link (messages without parent/child) -->
+      <span style="position:absolute;left:119px;top:318px;width:0;height:30px;border-left:2px dashed #3F6B78"></span>
+      <span style="position:absolute;left:119px;top:346px;width:180px;height:0;border-top:2px dashed #3F6B78"></span>
+      <span style="position:absolute;left:299px;top:318px;width:0;height:30px;border-left:2px dashed #3F6B78"></span>
+      <!-- message counts -->
+      <span style="position:absolute;left:508px;top:96px;font-family:Menlo,ui-monospace,monospace;font-size:10px;color:#AFC0CC;background:#111A21;border:1px solid #1F2C36;border-radius:8px;padding:0 6px">6</span>
+      <span style="position:absolute;left:346px;top:149px;font-family:Menlo,ui-monospace,monospace;font-size:10px;color:#AFC0CC;background:#111A21;border:1px solid #1F2C36;border-radius:8px;padding:0 6px">2</span>
+      <span style="position:absolute;left:630px;top:149px;font-family:Menlo,ui-monospace,monospace;font-size:10px;color:#AFC0CC;background:#111A21;border:1px solid #1F2C36;border-radius:8px;padding:0 6px">2</span>
+      <span style="position:absolute;left:152px;top:226px;font-family:Menlo,ui-monospace,monospace;font-size:10px;color:#AFC0CC;background:#111A21;border:1px solid #1F2C36;border-radius:8px;padding:0 6px">4</span>
+      <span style="position:absolute;left:342px;top:226px;font-family:Menlo,ui-monospace,monospace;font-size:10px;color:#AFC0CC;background:#111A21;border:1px solid #1F2C36;border-radius:8px;padding:0 6px">11</span>
+      <span style="position:absolute;left:532px;top:226px;font-family:Menlo,ui-monospace,monospace;font-size:10px;color:#AFC0CC;background:#111A21;border:1px solid #1F2C36;border-radius:8px;padding:0 6px">1</span>
+      <span style="position:absolute;left:722px;top:226px;font-family:Menlo,ui-monospace,monospace;font-size:10px;color:#AFC0CC;background:#111A21;border:1px solid #1F2C36;border-radius:8px;padding:0 6px">2</span>
+      <span style="position:absolute;left:912px;top:226px;font-family:Menlo,ui-monospace,monospace;font-size:10px;color:#AFC0CC;background:#111A21;border:1px solid #1F2C36;border-radius:8px;padding:0 6px">2</span>
+      <span style="position:absolute;left:342px;top:344px;font-family:Menlo,ui-monospace,monospace;font-size:10px;color:#AFC0CC;background:#111A21;border:1px solid #1F2C36;border-radius:8px;padding:0 6px">3</span>
+      <span style="position:absolute;left:196px;top:338px;font-family:Menlo,ui-monospace,monospace;font-size:10px;color:#9EDCE6;background:#0F1E24;border:1px dashed #3F6B78;border-radius:8px;padding:0 6px">5 peer</span>
+
+      <!-- nodes -->
+      <sc-for list="{{nodes}}" as="n" hint-placeholder-count="10">
+        <div style="position:absolute;left:{{n.x}};top:{{n.y}};width:{{n.w}};box-sizing:border-box;background:{{n.bg}};border:1px solid {{n.bd}};box-shadow:{{n.sh}};border-radius:10px;padding:7px 9px;display:flex;flex-direction:column;gap:3px">
+          <div style="display:flex;align-items:center;gap:6px;min-width:0"><dc-import name="Glyph" status="{{n.s}}" hint-size="14px,14px"></dc-import><span style="font-weight:600;font-size:12.5px;white-space:nowrap;color:{{n.nc}}">{{n.n}}</span><sc-if value="{{n.you}}" hint-placeholder-val="{{false}}"><span style="margin-left:auto;font-size:9.5px;font-weight:800;color:#1A1300;background:#FBBF24;border-radius:4px;padding:1px 5px">YOU</span></sc-if></div>
+          <sc-if value="{{n.full}}" hint-placeholder-val="{{true}}">
+            <div style="font-size:11px;color:{{n.wc}};white-space:nowrap;overflow:hidden;text-overflow:ellipsis"><span style="color:{{n.sc}}">{{n.wl}}</span> · {{n.now}}</div>
+            <div style="display:flex;gap:8px;font-family:Menlo,ui-monospace,monospace;font-size:10.5px;color:#93A4B1"><span>{{n.m}}</span><span style="margin-left:auto">{{n.tok}}</span><span><span style="color:#4ADE80">{{n.add}}</span> <span style="color:#F87171">{{n.del}}</span></span></div>
+          </sc-if>
+        </div>
+      </sc-for>
+    </div>
+    </sc-if>
+
+    <sc-if value="{{empty}}" hint-placeholder-val="{{false}}">
+    <div style="position:absolute;left:0;top:0;right:0;bottom:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;text-align:center">
+      <div style="width:200px;height:200px;border-radius:50%;border:1.5px dashed #26343E;display:flex;align-items:center;justify-content:center">
+        <div style="width:176px;box-sizing:border-box;background:#111A21;border:1px solid #1F2C36;border-radius:10px;padding:8px 10px;display:flex;flex-direction:column;gap:3px;text-align:left"><div style="display:flex;align-items:center;gap:6px"><dc-import name="Glyph" status="idle" hint-size="14px,14px"></dc-import><span style="font-weight:600;font-size:12.5px">Master</span></div><div style="font-size:11px;color:#93A4B1">Idle · waiting for a task</div></div>
+      </div>
+      <div style="font-size:16px;font-weight:600">The map grows from Master</div>
+      <div style="font-size:12.5px;color:#93A4B1;max-width:460px;line-height:1.55">Every agent Master starts becomes a node, linked to whoever started it. Counts on the links show the messages they pass; dashed links join agents that talk without being parent and child.</div>
+    </div>
+    </sc-if>
+
+    <div style="position:absolute;right:14px;bottom:12px;display:flex;align-items:center;background:#111A21;border:1px solid #1F2C36;border-radius:8px;z-index:2">
+      <button aria-label="Zoom out (⌘−)" style="width:30px;height:28px;border:0;background:transparent;color:#AFC0CC;display:flex;align-items:center;justify-content:center"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M5 12h14"/></svg></button>
+      <span style="font-family:Menlo,ui-monospace,monospace;font-size:11px;color:#AFC0CC;width:40px;text-align:center">100%</span>
+      <button aria-label="Zoom in (⌘+)" style="width:30px;height:28px;border:0;background:transparent;color:#AFC0CC;display:flex;align-items:center;justify-content:center"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M5 12h14"/><path d="M12 5v14"/></svg></button>
+      <span style="width:1px;height:16px;background:#1F2C36"></span>
+      <button aria-label="Zoom to fit (⌘9)" style="width:32px;height:28px;border:0;background:transparent;color:#AFC0CC;display:flex;align-items:center;justify-content:center"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/></svg></button>
+    </div>
+  </div>
+
+  <!-- Timeline strip -->
+  <sc-if value="{{expanded}}" hint-placeholder-val="{{true}}">
+  <section aria-label="Timeline" style="height:154px;flex:none;border-top:1px solid #1B2730;background:#0E161C;display:flex;flex-direction:column">
+    <div style="height:36px;flex:none;display:flex;align-items:center;gap:6px;padding:0 14px;font-size:11.5px">
+      <span style="font-weight:700;font-size:12px;margin-right:6px">Timeline</span>
+      <sc-for list="{{filters}}" as="f" hint-placeholder-count="6"><span style="padding:2px 8px;border-radius:10px;background:{{f.bg}};color:{{f.c}}">{{f.l}} <span style="font-family:Menlo,ui-monospace,monospace">{{f.n}}</span></span></sc-for>
+      <span style="margin-left:auto;color:#93A4B1">{{busiest}}</span>
+      <button aria-label="Collapse timeline (⌘⇧T)" style="width:26px;height:26px;border:0;border-radius:6px;background:transparent;color:#93A4B1;display:flex;align-items:center;justify-content:center"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M3 15h18"/></svg></button>
+    </div>
+    <sc-for list="{{events}}" as="e" hint-placeholder-count="4">
+      <div style="height:26px;display:flex;align-items:center;gap:10px;padding:0 14px;font-size:12px;border-top:1px solid #131D24">
+        <span style="font-family:Menlo,ui-monospace,monospace;font-size:11px;color:#7F909D;width:56px">{{e.t}}</span>
+        <span style="width:58px;font-size:10.5px;color:{{e.kc}}">{{e.k}}</span>
+        <span style="width:220px;color:#C9D6DF;white-space:nowrap">{{e.ft}}</span>
+        <span style="flex:1;min-width:0;color:#93A4B1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">{{e.x}}</span>
+      </div>
+    </sc-for>
+    <sc-if value="{{empty}}" hint-placeholder-val="{{false}}"><div style="padding:14px;font-size:12px;color:#93A4B1">Messages between agents will scroll here as they happen: spawns, results, asks and replies, anything to or from you, notes written and artifacts handed over.</div></sc-if>
+  </section>
+  </sc-if>
+  <sc-if value="{{collapsed}}" hint-placeholder-val="{{false}}">
+  <section aria-label="Timeline (collapsed)" style="height:32px;flex:none;border-top:1px solid #1B2730;background:#0E161C;display:flex;align-items:center;gap:10px;padding:0 14px;font-size:12px;color:#93A4B1"><span style="font-weight:700;color:#E3ECF2">Timeline</span><span style="font-family:Menlo,ui-monospace,monospace;font-size:11px">22:05:03</span><span>Developer #1 → you · approval for cargo add governor@0.6</span><span style="margin-left:auto;font-size:11px">⌘⇧T</span></section>
+  </sc-if>
+</div>
+
+<!-- Right: needs you + Master -->
+<sc-if value="{{expanded}}" hint-placeholder-val="{{true}}">
+<aside aria-label="Needs you and Master" style="width:360px;flex:none;border-left:1px solid #1B2730;background:#0E161C;display:flex;flex-direction:column">
+  <sc-if value="{{hasRun}}" hint-placeholder-val="{{true}}">
+  <div style="flex:none;padding:12px 12px 10px;display:flex;flex-direction:column;gap:8px;border-bottom:1px solid #1B2730;background:#14130E">
+    <div style="display:flex;align-items:center;gap:7px;font-size:11px;font-weight:800;color:#FBBF24;text-transform:uppercase;letter-spacing:.07em"><span style="width:8px;height:8px;background:#FBBF24;transform:rotate(45deg)"></span>Needs you · 2<span style="margin-left:auto;font-weight:500;text-transform:none;letter-spacing:0;color:#93A4B1">⌘I</span></div>
+    <div style="border:1px solid rgba(251,191,36,0.55);background:#1A1810;border-radius:10px;padding:9px 10px;display:flex;flex-direction:column;gap:6px">
+      <div style="display:flex;align-items:center;gap:6px;font-size:12px"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#FBBF24" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="M12 8v4"/><path d="M12 16h.01"/></svg><a href="#" style="color:#E3ECF2;font-weight:600;text-decoration:none">Developer #1</a><span style="color:#AFC0CC">approval</span><span style="margin-left:auto;font-family:Menlo,ui-monospace,monospace;font-size:10.5px;color:#93A4B1">2m 10s</span></div>
+      <code style="font-family:Menlo,ui-monospace,monospace;font-size:11px;background:#0B1116;border:1px solid #1F2C36;border-radius:6px;padding:4px 7px;color:#E3ECF2">Bash(cargo add governor@0.6 --features dashmap)</code>
+      <div style="display:flex;gap:6px"><button style="height:26px;padding:0 10px;border:0;border-radius:6px;background:#FBBF24;color:#1A1300;font:inherit;font-size:11.5px;font-weight:700">Allow once</button><button style="height:26px;padding:0 9px;border:1px solid #2B3D49;border-radius:6px;background:#17222B;color:#E3ECF2;font:inherit;font-size:11.5px">Always for Developer</button><button style="height:26px;padding:0 9px;border:1px solid #2B3D49;border-radius:6px;background:transparent;color:#E3ECF2;font:inherit;font-size:11.5px;margin-left:auto">Deny</button></div>
+    </div>
+    <div style="border:1px solid rgba(251,191,36,0.55);background:#1A1810;border-radius:10px;padding:9px 10px;display:flex;flex-direction:column;gap:6px">
+      <div style="display:flex;align-items:center;gap:6px;font-size:12px"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#FBBF24" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><path d="M12 17h.01"/></svg><a href="#" style="color:#E3ECF2;font-weight:600;text-decoration:none">Leader #1</a><span style="color:#AFC0CC">question</span><span style="margin-left:auto;font-family:Menlo,ui-monospace,monospace;font-size:10.5px;color:#93A4B1">5m 02s</span></div>
+      <span style="font-size:12px;line-height:1.4">Requests without an API key: limit per IP (60/min), or reject with 401?</span>
+      <label for="aq" style="position:absolute;left:-9999px">Answer Leader #1</label>
+      <textarea id="aq" rows="2" style="resize:none;background:#0B1116;border:1px solid #1F2C36;border-radius:6px;color:#E3ECF2;font:inherit;font-size:12px;padding:5px 7px" placeholder="Answer… (⌘↵ sends)"></textarea>
+    </div>
+  </div>
+  </sc-if>
+  <sc-if value="{{empty}}" hint-placeholder-val="{{false}}"><div style="flex:none;padding:12px 14px;border-bottom:1px solid #1B2730;display:flex;align-items:center;gap:7px;font-size:12px;color:#93A4B1"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>Nothing needs you. Approvals, questions, held spawns and gates stack here.</div></sc-if>
+
+  <div style="height:42px;flex:none;display:flex;align-items:center;gap:7px;padding:0 12px;border-bottom:1px solid #1B2730">
+    <dc-import name="Glyph" status="{{masterS}}" hint-size="14px,14px"></dc-import><span style="font-weight:600">Master</span><span style="font-size:11.5px;color:#93A4B1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:1">{{masterNow}}</span>
+    <button aria-label="Collapse panel (⌥⌘0)" style="width:26px;height:26px;border:0;border-radius:6px;background:transparent;color:#93A4B1;display:flex;align-items:center;justify-content:center"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M15 3v18"/></svg></button>
+  </div>
+  <div style="flex:1;min-height:0;overflow:hidden;padding:12px;display:flex;flex-direction:column;gap:10px;font-size:12.5px;line-height:1.45">
+    <sc-if value="{{hasRun}}" hint-placeholder-val="{{true}}">
+      <div style="align-self:flex-end;max-width:290px;background:#123038;border-radius:10px;padding:7px 10px"><div style="font-size:10.5px;color:#8FD3DE">You · 21:52</div>Add per-key rate limiting to the public API. Counters in Redis. Tests and a section in docs/api.md.</div>
+      <div><div style="font-size:10.5px;color:#7F909D">Master · 21:53</div>Leader #1 runs it in two tracks — limiter middleware and the Redis store — then review and tests. Nothing in <code style="font-family:Menlo,ui-monospace,monospace;font-size:11.5px">deploy/</code> without asking.</div>
+      <div style="font-family:Menlo,ui-monospace,monospace;font-size:10.5px;color:#7F909D">↳ spawn_agent  Leader #1 · opus · high</div>
+      <div><div style="font-size:10.5px;color:#7F909D">Master · 22:02</div><span style="color:#A78BFA">work</span> hit its 5-hour limit; Tester #1 paused, Reviewer #1 queued until 22:40.</div>
+    </sc-if>
+    <sc-if value="{{empty}}" hint-placeholder-val="{{false}}"><div style="display:flex;flex-direction:column;gap:6px;padding-top:4px"><span style="font-weight:600">Start with a task</span><span style="color:#93A4B1">Tell Master what you want done in harbor. It plans the work and starts the agents; you watch the map fill in.</span></div></sc-if>
+  </div>
+  <div style="flex:none;padding:10px 12px 12px;border-top:1px solid #1B2730">
+    <div style="border:1px solid #26343E;border-radius:10px;background:#111A21;padding:8px 10px;display:flex;flex-direction:column;gap:6px">
+      <label for="am" style="position:absolute;left:-9999px">Message Master</label>
+      <textarea id="am" rows="3" style="resize:none;background:transparent;border:0;color:#E3ECF2;font:inherit;font-size:12.5px;outline:none;padding:0;line-height:1.45" placeholder="Message Master…"></textarea>
+      <div style="display:flex;align-items:center;font-size:10.5px;color:#7F909D">⌘↵ send · ↵ new line<button aria-label="Send" style="margin-left:auto;width:28px;height:24px;border:0;border-radius:6px;background:#67E8F9;color:#04262C;display:flex;align-items:center;justify-content:center"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 12 7-7 7 7"/><path d="M12 19V5"/></svg></button></div>
+    </div>
+  </div>
+</aside>
+</sc-if>
+<sc-if value="{{collapsed}}" hint-placeholder-val="{{false}}">
+<aside aria-label="Needs you and Master (collapsed)" style="width:46px;flex:none;border-left:1px solid #1B2730;background:#0E161C;display:flex;flex-direction:column;align-items:center;padding-top:10px;gap:10px">
+  <button aria-label="Show panel (⌥⌘0)" style="width:30px;height:28px;border:0;border-radius:6px;background:#17222B;color:#93A4B1;display:flex;align-items:center;justify-content:center"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M15 3v18"/></svg></button>
+  <button aria-label="2 items need you" style="width:32px;height:32px;border:0;border-radius:16px;background:#FBBF24;color:#1A1300;font:inherit;font-weight:800;box-shadow:0 0 0 4px rgba(251,191,36,0.16)">2</button>
+  <span style="width:22px;height:1px;background:#1F2C36"></span>
+  <dc-import name="Glyph" status="running" hint-size="14px,14px"></dc-import>
+  <span style="writing-mode:vertical-rl;font-size:12px;color:#C9D6DF">Master · watching Leader #1</span>
+</aside>
+</sc-if>
+</div>
+
+<!-- Palette: command mode -->
+<sc-if value="{{palette}}" hint-placeholder-val="{{false}}">
+<div style="position:absolute;left:0;top:0;right:0;bottom:0;background:rgba(3,7,10,0.62);display:flex;justify-content:center;padding-top:100px;box-sizing:border-box">
+  <div role="dialog" aria-label="Search and commands" style="width:620px;height:460px;background:#111A21;border:1px solid #2B3D49;border-radius:12px;box-shadow:0 24px 60px rgba(0,0,0,0.6);display:flex;flex-direction:column;overflow:hidden">
+    <div style="height:52px;flex:none;display:flex;align-items:center;gap:10px;padding:0 16px;border-bottom:1px solid #1F2C36">
+      <span style="font-family:Menlo,ui-monospace,monospace;font-size:16px;color:#67E8F9">&gt;</span>
+      <label for="cq" style="position:absolute;left:-9999px">Run a command</label>
+      <input id="cq" value="pause" style="flex:1;background:transparent;border:0;color:#E3ECF2;font:inherit;font-size:16px;outline:none">
+      <span style="font-size:11px;color:#93A4B1;border:1px solid #1F2C36;border-radius:4px;padding:1px 6px">commands</span>
+    </div>
+    <div style="flex:1;overflow:hidden;padding:6px 8px;display:flex;flex-direction:column;gap:2px;font-size:13px">
+      <div style="font-size:11px;color:#7F909D;font-weight:700;text-transform:uppercase;letter-spacing:.07em;padding:8px 8px 4px">Agents</div>
+      <div style="height:36px;display:flex;align-items:center;gap:10px;padding:0 10px;border-radius:8px;background:#123038"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#67E8F9" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="14" y="4" width="4" height="16" rx="1"/><rect x="6" y="4" width="4" height="16" rx="1"/></svg><span style="font-weight:600">Pause Developer #2</span><dc-import name="Glyph" status="running" hint-size="14px,14px"></dc-import><span style="color:#AFC0CC">editing src/limits/store.rs</span><span style="margin-left:auto;font-size:11px;color:#AFC0CC">↵</span></div>
+      <div style="height:36px;display:flex;align-items:center;gap:10px;padding:0 10px;border-radius:8px;color:#C9D6DF"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="14" y="4" width="4" height="16" rx="1"/><rect x="6" y="4" width="4" height="16" rx="1"/></svg>Pause WebSearch #1<dc-import name="Glyph" status="running" hint-size="14px,14px"></dc-import></div>
+      <div style="height:36px;display:flex;align-items:center;gap:10px;padding:0 10px;border-radius:8px;color:#C9D6DF"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="14" y="4" width="4" height="16" rx="1"/><rect x="6" y="4" width="4" height="16" rx="1"/></svg>Pause every agent in this run<span style="margin-left:auto;font-size:11px;color:#7F909D">⌥⌘P</span></div>
+      <div style="font-size:11px;color:#7F909D;font-weight:700;text-transform:uppercase;letter-spacing:.07em;padding:10px 8px 4px">Accounts</div>
+      <div style="height:36px;display:flex;align-items:center;gap:10px;padding:0 10px;border-radius:8px;color:#C9D6DF"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 14 4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/></svg>Resume paused account work now<span style="margin-left:auto;font-size:11px;color:#A78BFA">paused · 34:12</span></div>
+      <div style="font-size:11px;color:#7F909D;font-weight:700;text-transform:uppercase;letter-spacing:.07em;padding:10px 8px 4px">Settings</div>
+      <div style="height:36px;display:flex;align-items:center;gap:10px;padding:0 10px;border-radius:8px;color:#C9D6DF"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="21" x2="14" y1="4" y2="4"/><line x1="10" x2="3" y1="4" y2="4"/><line x1="21" x2="12" y1="12" y2="12"/><line x1="8" x2="3" y1="12" y2="12"/><line x1="21" x2="16" y1="20" y2="20"/><line x1="12" x2="3" y1="20" y2="20"/></svg>Limits › Usage % at which new agents stop starting<span style="margin-left:auto;font-family:Menlo,ui-monospace,monospace;font-size:11px;color:#7F909D">90%</span></div>
+    </div>
+    <div style="height:34px;flex:none;display:flex;align-items:center;gap:16px;padding:0 16px;border-top:1px solid #1F2C36;font-size:11px;color:#7F909D"><span>↑↓ move</span><span>↵ run</span><span>⌫ on empty: back to search</span><span style="margin-left:auto">esc close</span></div>
+  </div>
+</div>
+</sc-if>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"mode":{"editor":"enum","options":["live","collapsed","empty","palette"],"default":"live"},"$preview":{"width":1360,"height":860}}'>
+class Component extends DCLogic {
+renderVals() {
+const m = this.props.mode ?? 'live';
+const empty = m === 'empty', collapsed = m === 'collapsed', palette = m === 'palette';
+const hasRun = !empty;
+const N = (s, n, x, y, w, mdl, wl, now, tok, add, del, o) => Object.assign({ s, n, x: x + 'px', y: y + 'px', w: w + 'px', m: mdl, wl, now, tok, add, del, you: false, full: true, bg: '#111A21', bd: '#1F2C36', sh: 'none', nc: '#E3ECF2', wc: '#93A4B1', sc: '#93A4B1' }, o || {});
+const nodes = hasRun ? [
+N('running','Master',416,24,168,'opus · high','Running','watching Leader #1','640k','','',{sc:'#4ADE80'}),
+N('idle','Leader #1',416,130,168,'opus · high','Idle','asking you about anonymous calls','412k','','',{you:true,bd:'rgba(251,191,36,0.7)'}),
+N('done','Planner #1',150,142,150,'','','','','','',{full:false,bg:'#0F171D',nc:'#93A4B1'}),
+N('done','Explorer #1',700,142,150,'','','','','','',{full:false,bg:'#0F171D',nc:'#93A4B1'}),
+N('approval','Developer #1',60,250,170,'sonnet','Approval','cargo add governor@0.6','206k','+96','−12',{you:true,bd:'#FBBF24',sh:'0 0 0 3px rgba(251,191,36,0.18)',sc:'#FBBF24'}),
+N('running','Developer #2',250,250,170,'sonnet','Running','editing src/limits/store.rs','288k','+214','−38',{bd:'#67E8F9',sh:'0 0 0 3px rgba(103,232,249,0.15)',sc:'#4ADE80'}),
+N('queued','Reviewer #1',440,250,170,'opus','Queued','waits for work account','0','','',{sc:'#8B95A5'}),
+N('running','WebSearch #1',630,250,170,'haiku','Running','“governor keyed limiter”','31k','','',{sc:'#4ADE80'}),
+N('error','WebChrome #1',820,250,170,'sonnet','Error','localhost:8080 refused','22k','','',{bd:'rgba(248,113,113,0.55)',sc:'#F87171'}),
+N('paused','Tester #1',250,384,170,'sonnet','Paused','work at limit · 22:40','74k','+41','',{sc:'#A78BFA'})
+] : [];
+const counts = hasRun ? [{s:'running',n:3},{s:'approval',n:1},{s:'idle',n:1},{s:'paused',n:1},{s:'queued',n:1},{s:'error',n:1}] : [{s:'idle',n:1}];
+const F = (l, n, on) => ({ l, n, bg: on ? '#67E8F9' : '#17222B', c: on ? '#04262C' : '#C9D6DF' });
+const filters = hasRun ? [F('All',48,true),F('Spawns',10),F('Results',3),F('Asks',9),F('With you',4),F('Memory',6)] : [F('All',0,true),F('Spawns',0),F('Results',0),F('Asks',0),F('With you',0),F('Memory',0)];
+const E = (t, k, kc, ft, x) => ({ t, k, kc, ft, x });
+const events = hasRun ? [
+E('22:05:03','you','#FBBF24','Developer #1 → you','approval for Bash(cargo add governor@0.6)'),
+E('22:04:12','reply','#67E8F9','WebSearch #1 → Developer #1','governor 0.6 keys limiters through DashMapStateStore'),
+E('22:01:30','you','#FBBF24','Leader #1 → you','anonymous calls: per IP or reject with 401?'),
+E('22:00:58','memory','#C4B5FD','Developer #2 → notes','notes/dev-conventions.md · Redis key scheme rl:{key}:{window}')
+] : [];
+return {
+empty, collapsed, palette, hasRun, expanded: !collapsed,
+nodes, counts, filters, events, ox: '0px',
+busiest: hasRun ? 'Busiest: Leader #1 ↔ Developer #2 · 11' : '',
+runLabel: hasRun ? 'Run #7' : 'No run yet', runTime: hasRun ? '14m 20s' : '',
+tokIn: hasRun ? '1.71M' : '0', tokOut: hasRun ? '118k' : '0', tokCache: hasRun ? '1.32M' : '0', cost: hasRun ? '$11.40' : '$0.00',
+add: hasRun ? '+351' : '+0', del: hasRun ? '−50' : '−0', files: hasRun ? '9 files' : '0 files', p5: hasRun ? '62%' : '4%',
+masterS: hasRun ? 'running' : 'idle', masterNow: hasRun ? 'Watching Leader #1 · 2 developers working' : 'Idle · ready'
+};
+}
+}
+</script>
+</body>
+</html>

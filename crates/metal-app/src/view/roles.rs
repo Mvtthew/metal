@@ -4,11 +4,12 @@
 use std::collections::HashMap;
 
 use super::*;
-use gpui_kit::component::{
-    IndexPath,
-    input::{Textarea, TextareaState},
-    searchable_list::SearchableListItem,
-    select::{Select, SelectEvent, SelectState},
+use crate::ui::components::{Btn, BtnKind, BtnSize, ConfirmTone, IconBtn, Notice, NoticeKind, SaveScope, TagKind, confirmation, empty_state, mono_font, scope_switch, seg_group, seg_item, tag};
+use crate::ui::icons::icon;
+use crate::ui::theme::tokens;
+use crate::ui::{
+    AreaScreen, CheckState, Checkbox, Column, DataTable, HeaderSpec, HeaderTab, MenuEntry, MenuOption, Select, TextArea, TextField, declare_header, disk_changed_strip,
+    is_narrow, modal,
 };
 use proto::{RoleError, RoleInput, RoleMcpServer, RoleOptions, RoleScope, RoleSummary};
 
@@ -29,24 +30,84 @@ pub fn effort_label(effort: Option<&str>) -> &str {
     effort.unwrap_or("default")
 }
 
-/// A model id as the list shows it: without the "claude-" prefix.
-pub fn list_model(model: &str) -> &str {
-    model.strip_prefix("claude-").unwrap_or(model)
+/// The family of a model id: "claude-sonnet-5-5" is "sonnet". An id that does not start with a
+/// name keeps its whole text.
+pub fn model_family(model: &str) -> String {
+    let id = model.strip_prefix("claude-").unwrap_or(model);
+    let parts: Vec<&str> = id.split('-').take_while(|p| !p.chars().all(|c| c.is_ascii_digit())).collect();
+    if parts.is_empty() { id.to_string() } else { parts.join("-") }
 }
 
-/// The second line of a list row: the model, which gives way when the row is narrow, and the rest.
-pub fn role_meta(role: &RoleSummary) -> (String, String) {
-    (list_model(&role.model).to_string(), format!(" \u{b7} {} \u{b7} {}", effort_label(role.effort.as_deref()), source_label(&role.source)))
+/// The right-hand text of a list row: "sonnet \u{b7} high".
+pub fn model_effort(role: &RoleSummary) -> String {
+    format!("{} \u{b7} {}", model_family(&role.model), effort_label(role.effort.as_deref()))
 }
 
-pub fn list_heading(count: usize) -> String {
-    format!("Roles \u{b7} {count}")
+/// The layer under the one a role is read from, when a file of that name exists there.
+fn below_layer(role: &RoleSummary) -> Option<&str> {
+    role.layers.iter().position(|l| *l == role.source).and_then(|ix| ix.checked_sub(1)).map(|ix| role.layers[ix].as_str())
 }
 
-/// The toolbar subtitle: the count of roles and, when there are any, of files that failed to load.
-pub fn roles_subtitle(roles: usize, errors: usize) -> String {
-    let base = format!("{roles} {}", if roles == 1 { "role" } else { "roles" });
-    if errors == 0 { base } else { format!("{base} \u{b7} {errors} {} with errors", if errors == 1 { "file" } else { "files" }) }
+/// The small line under a row of the list: what the role does to the layers below it.
+pub fn role_sub_label(role: &RoleSummary) -> Option<&'static str> {
+    match (role.source.as_str(), below_layer(role)) {
+        ("project", Some("global")) => Some("overrides global"),
+        ("project" | "global", Some("builtin")) => Some("overrides built-in"),
+        ("global", _) => Some("your role"),
+        _ => None,
+    }
+}
+
+/// The groups of the list: indexes into `roles` under "This project", "Global" and "Built-in", in that
+/// order; a group without roles is left out and an unknown source follows as "Other".
+pub fn role_groups(roles: &[RoleSummary]) -> Vec<(&'static str, Vec<usize>)> {
+    let known = ["project", "global", "builtin"];
+    let mut groups: Vec<(&'static str, Vec<usize>)> = known
+        .iter()
+        .map(|source| (source_label(source), roles.iter().enumerate().filter(|(_, r)| r.source == *source).map(|(ix, _)| ix).collect::<Vec<_>>()))
+        .collect();
+    groups.push(("Other", roles.iter().enumerate().filter(|(_, r)| !known.contains(&r.source.as_str())).map(|(ix, _)| ix).collect()));
+    groups.retain(|(_, ix)| !ix.is_empty());
+    groups
+}
+
+/// The text beside the title in the editor header: what the role overrides and where its file is.
+pub fn role_origin(role: &RoleSummary) -> String {
+    let overrides = match (role.source.as_str(), below_layer(role)) {
+        ("project", Some("global")) => Some(format!("overrides the global {}", role.title)),
+        ("project" | "global", Some("builtin")) => Some(format!("overrides the built-in {}", role.title)),
+        _ => None,
+    };
+    let path = (!role.path.is_empty()).then(|| role.path.clone());
+    overrides.into_iter().chain(path).collect::<Vec<_>>().join(" \u{b7} ")
+}
+
+/// The label of the destructive button: "Remove override\u{2026}" when a lower layer takes over, else "Remove\u{2026}".
+pub fn remove_label(role: &RoleSummary) -> &'static str {
+    if below_layer(role).is_some() { "Remove override\u{2026}" } else { "Remove\u{2026}" }
+}
+
+/// The icon of the model radio.
+pub fn model_icon(family: &str) -> Option<&'static str> {
+    match family {
+        "fable" => Some("scroll"),
+        "opus" => Some("mountain"),
+        "sonnet" => Some("feather"),
+        "haiku" => Some("zap"),
+        _ => None,
+    }
+}
+
+/// The icon of the effort radio.
+pub fn effort_icon(effort: &str) -> &'static str {
+    match effort {
+        "low" => "signal-low",
+        "medium" => "signal-medium",
+        "high" => "signal-high",
+        "xhigh" => "signal",
+        "max" => "flame",
+        _ => "circle-dot",
+    }
 }
 
 /// The note under the title of a built-in role.
@@ -63,10 +124,9 @@ pub fn new_path(name: &str, scope: RoleScope) -> String {
     }
 }
 
-/// What the confirm under "Remove this file" says remains.
+/// What the confirm of a remove says is used instead.
 pub fn remove_text(role: &RoleSummary) -> String {
-    let below = role.layers.iter().position(|l| *l == role.source).and_then(|ix| ix.checked_sub(1)).map(|ix| role.layers[ix].as_str());
-    match below {
+    match below_layer(role) {
         Some("builtin") => format!("The built-in {} role will be used again.", role.title),
         Some("global") => format!("Your global {} role will be used again.", role.title),
         _ => "The role will no longer exist.".to_string(),
@@ -143,18 +203,6 @@ pub struct Choice {
     pub label: String,
 }
 
-impl SearchableListItem for Choice {
-    type Value = String;
-
-    fn title(&self) -> SharedString {
-        self.label.clone().into()
-    }
-
-    fn value(&self) -> &String {
-        &self.value
-    }
-}
-
 fn choice(value: &str, label: &str) -> Choice {
     Choice { value: value.to_string(), label: label.to_string() }
 }
@@ -187,8 +235,14 @@ pub fn effort_from_value(value: &str) -> Option<String> {
     (value != "default" && !value.is_empty()).then(|| value.to_string())
 }
 
-pub fn account_choices(accounts: &[String], current: &str) -> Vec<Choice> {
-    let mut list = vec![choice("inherit", "Project default")];
+/// The accounts of the Account radio: "Project default (personal)" first, then every account, and the
+/// role's own value when no account has that name.
+pub fn account_choices(accounts: &[String], current: &str, default: Option<&str>) -> Vec<Choice> {
+    let first = match default {
+        Some(name) => format!("Project default ({name})"),
+        None => "Project default".to_string(),
+    };
+    let mut list = vec![choice("inherit", &first)];
     list.extend(with_current(accounts, if current == "inherit" { "" } else { current }));
     list
 }
@@ -207,7 +261,7 @@ pub fn sources_value(sources: &[String]) -> &'static str {
 }
 
 pub fn sources_choices(sources: &[String]) -> Vec<Choice> {
-    let mut list = vec![choice("none", "None"), choice("project", "Project")];
+    let mut list = vec![choice("none", "None"), choice("project", "The project\u{2019}s .claude/settings.json")];
     if sources_value(sources) == "other" {
         list.push(choice("other", &sources.join(", ")));
     }
@@ -261,14 +315,6 @@ pub fn toggled_optional(list: &[RoleMcpServer], name: &str) -> Vec<RoleMcpServer
 pub fn chips_with_extras(offered: &[String], have: &[String]) -> Vec<String> {
     let mut list = offered.to_vec();
     list.extend(have.iter().filter(|h| !offered.contains(h)).cloned());
-    list
-}
-
-/// The MCP chips: the registry's servers, then servers the role names that the registry lacks
-/// (marked with `false`).
-pub fn mcp_chips(registry: &[String], have: &[RoleMcpServer]) -> Vec<(String, bool)> {
-    let mut list: Vec<(String, bool)> = registry.iter().map(|n| (n.clone(), true)).collect();
-    list.extend(have.iter().filter(|s| !registry.contains(&s.name)).map(|s| (s.name.clone(), false)));
     list
 }
 
@@ -369,7 +415,9 @@ pub enum Leave {
     /// Cancel of the new-role form.
     Close,
     /// Another screen was picked.
-    Screen(Screen),
+    Screen(Route),
+    /// Cancel of an edited role: the form goes back to the file.
+    Revert,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -384,10 +432,12 @@ pub fn decide_leave(leave: &Leave, shown: Option<&str>, creating: bool, unsaved:
     match leave {
         Leave::Select(name) if !creating && Some(name.as_str()) == shown => Decision::Nothing,
         Leave::NewRole if creating => Decision::Nothing,
+        Leave::Revert if !unsaved => Decision::Nothing,
         _ if unsaved => Decision::Ask,
         _ => Decision::Now,
     }
 }
+
 
 // ---- the matrix -----------------------------------------------------------------
 
@@ -403,17 +453,16 @@ pub enum Cell {
 }
 
 impl Cell {
-    pub fn mark(self) -> &'static str {
+    /// The words of the legend, and the tooltip of a cell.
+    pub fn title(self) -> &'static str {
         match self {
-            Self::Blank => "",
-            Self::Asks => "\u{25cb}",
-            Self::Some => "\u{25d0}",
-            Self::Approved => "\u{25cf}",
+            Self::Blank => "Not available",
+            Self::Asks => "Asks first",
+            Self::Some => "Partly pre-approved",
+            Self::Approved => "Allowed without asking",
         }
     }
 }
-
-pub const MATRIX_LEGEND: &str = "\u{25cf} pre-approved \u{b7} \u{25cb} asks you first \u{b7} \u{25d0} some commands pre-approved \u{b7} blank: not available";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct MatrixRow {
@@ -459,7 +508,7 @@ fn sdk_cell(role: &RoleSummary, group: &[&str]) -> Cell {
     cell
 }
 
-/// Rows of the matrix, one cell per role in the order of `roles`.
+/// The columns of the matrix, one row each (label and one cell per role in the order of `roles`).
 pub fn matrix(roles: &[RoleSummary]) -> Vec<MatrixRow> {
     let sdk: [(&str, &[&str]); 4] = [
         ("Read, Grep, Glob", &["Read", "Grep", "Glob"]),
@@ -488,36 +537,126 @@ pub fn matrix(roles: &[RoleSummary]) -> Vec<MatrixRow> {
     rows
 }
 
-const MATRIX_ROLE_WIDTH: f32 = 96.;
-const MATRIX_ROW_HEIGHT: f32 = 26.;
-/// Least width of one tool column of the matrix; narrower, the matrix scrolls sideways.
-const MATRIX_COLUMN_WIDTH: f32 = 72.;
-
-/// The least width of the scrolling part of the matrix with this many tool columns; the role column is fixed beside it.
-pub fn matrix_min_width(columns: usize) -> f32 {
-    MATRIX_COLUMN_WIDTH * columns as f32
-}
-
-/// Width of the role list on the left.
-const LIST_WIDTH: f32 = 230.;
-/// The editor is not worth less than this beside the list; narrower, the list goes above it.
-const MIN_EDITOR_WIDTH: f32 = 520.;
-
-/// Whether the role list stacks above the editor, in a window of this width: the pane left of
-/// Master's chat and right of the source list would give the editor less than [`MIN_EDITOR_WIDTH`].
-pub fn roles_is_stacked(window_width: f32) -> bool {
-    window_width - memory::SIDE_PANES - LIST_WIDTH < MIN_EDITOR_WIDTH
-}
-
-/// The heading of a matrix column: the tool group in one short word.
-pub fn short_header(label: &str) -> String {
+/// The heading of a matrix column, in the words of the design.
+pub fn heading(label: &str) -> String {
     match label {
-        "Read, Grep, Glob" => "Read".to_string(),
-        "Edit, Write" => "Edit".to_string(),
+        "Read, Grep, Glob" => "Read files".to_string(),
+        "Edit, Write" => "Edit files".to_string(),
+        "Bash" => "Shell".to_string(),
         "WebSearch, WebFetch" => "Web".to_string(),
-        "spawn_agent" => "spawn".to_string(),
-        "memory_write" => "memory".to_string(),
+        "spawn_agent" => "Start agents".to_string(),
+        "ask_user" => "Ask user".to_string(),
+        "memory_write" => "Write notes".to_string(),
         other => other.strip_suffix(" (MCP)").unwrap_or(other).to_string(),
+    }
+}
+
+/// The roles a matrix shows: all of them, or those of this project.
+pub fn matrix_rows(roles: &[RoleSummary], project_only: bool) -> Vec<usize> {
+    roles.iter().enumerate().filter(|(_, r)| !project_only || r.source == "project").map(|(ix, _)| ix).collect()
+}
+
+/// The source column of the matrix.
+pub fn matrix_source(source: &str) -> &'static str {
+    match source {
+        "builtin" => "built-in",
+        "global" => "global",
+        "project" => "this project",
+        _ => "other",
+    }
+}
+
+// ---- the sections ---------------------------------------------------------------
+
+/// A section of the editor; the narrow editor lists them in an index at its left.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Section {
+    General,
+    Files,
+    Prompt,
+    Tools,
+    Allowed,
+    Orchestration,
+    Servers,
+}
+
+impl Section {
+    pub const ALL: [Section; 7] =
+        [Section::General, Section::Files, Section::Prompt, Section::Tools, Section::Allowed, Section::Orchestration, Section::Servers];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Section::General => "General",
+            Section::Files => "Files and settings",
+            Section::Prompt => "System prompt",
+            Section::Tools => "Tools",
+            Section::Allowed => "Runs without asking",
+            Section::Orchestration => "Orchestration",
+            Section::Servers => "Tool servers",
+        }
+    }
+}
+
+/// The section the index marks: the last one whose top has reached the top of the visible area
+/// (`tops` is the distance of each section from it; none while nothing was laid out). At the end of
+/// the scroll the last sections cannot reach the top, so the one the user picked counts when it is
+/// in view.
+pub fn active_section(tops: &[Option<f32>], at_bottom: bool, clicked: usize, view_height: f32) -> usize {
+    if tops.iter().all(Option::is_none) {
+        return clicked;
+    }
+    let reached = tops.iter().enumerate().filter(|(_, t)| t.is_some_and(|t| t <= 16.)).map(|(ix, _)| ix).next_back().unwrap_or(0);
+    let in_view = tops.get(clicked).copied().flatten().is_some_and(|t| (0.0..view_height).contains(&t));
+    if at_bottom && in_view && clicked > reached { clicked } else { reached }
+}
+
+/// The orchestration tools the editor names in words, in the order of the design.
+pub const ORCHESTRATION: [(&str, &str); 6] = [
+    ("spawn_agent", "Start agents"),
+    ("ask_user", "Ask the user"),
+    ("memory_write", "Write notes"),
+    ("memory_read", "Read notes"),
+    ("ask_agent", "Ask other agents"),
+    ("artifact_put", "Hand over artifacts"),
+];
+
+/// The orchestration tools that have no checkbox of their own: the offered ones, then those the role
+/// has that are not offered.
+pub fn other_metal_tools(offered: &[String], have: &[String]) -> Vec<String> {
+    chips_with_extras(offered, have).into_iter().filter(|t| !ORCHESTRATION.iter().any(|(name, _)| name == t)).collect()
+}
+
+/// The line under "May start" when the role cannot start agents.
+pub fn may_start_note(spawn_on: bool, any: bool) -> Option<&'static str> {
+    match (spawn_on, any) {
+        (false, false) => Some("Nothing \u{2014} Start agents is off for this role."),
+        (true, false) => Some("Nothing yet \u{2014} pick the roles it may start."),
+        _ => None,
+    }
+}
+
+/// The title and the text of the confirmation of Remove: what is deleted and what is used instead.
+pub fn remove_dialog(role: &RoleSummary) -> (String, String) {
+    let file = if role.path.is_empty() { format!("{}.md", role.name) } else { role.path.clone() };
+    let title = if below_layer(role).is_some() { format!("Remove the {} override?", role.title) } else { format!("Remove {}?", role.title) };
+    (title, format!("{file} will be deleted, with everything in it. {}", remove_text(role)))
+}
+
+/// The text under the prompt "Discard your changes to \u{2026}?".
+pub fn discard_body(creating: bool) -> &'static str {
+    if creating {
+        "The new role is not saved yet. Discarding drops it and everything you typed."
+    } else {
+        "The changes are not saved yet. Discarding goes back to what the file holds."
+    }
+}
+
+/// The subtitle of the Roles screen.
+pub fn roles_subtitle(matrix: bool) -> &'static str {
+    if matrix {
+        "Who can do what. Click a role to change it in its editor"
+    } else {
+        "A project role overrides a global one of the same name; a global one overrides a built-in"
     }
 }
 
@@ -538,7 +677,23 @@ struct Loaded {
     updated_at: String,
 }
 
-type Select1 = Entity<SelectState<Vec<Choice>>>;
+/// The two views of the screen, the tabs of its header.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum RolesTab {
+    #[default]
+    Roles,
+    Matrix,
+}
+
+/// A value the radios and the select of the editor set.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Pick {
+    Model,
+    Effort,
+    Account,
+    Files,
+    Sources,
+}
 
 struct Editor {
     /// The role being edited; the name box of a new role holds it until the first save.
@@ -546,7 +701,7 @@ struct Editor {
     is_new: bool,
     /// The form as it was loaded; the editor has unsaved changes when the form differs.
     base: RoleInput,
-    /// The chips and the prompt mode; the other values live in the boxes and dropdowns.
+    /// The chips, the patterns and the prompt mode; the other values live in the boxes and the picks.
     draft: RoleInput,
     /// The version of the file the editor loaded, sent as `baseUpdatedAt`.
     base_updated_at: Option<String>,
@@ -554,36 +709,33 @@ struct Editor {
     conflict: Option<String>,
     name_box: Option<Entity<InputState>>,
     title: Entity<InputState>,
-    description: Entity<InputState>,
-    allowed: Entity<TextareaState>,
+    description: Entity<TextareaState>,
     prompt: Entity<TextareaState>,
-    model: Select1,
-    effort: Select1,
-    account: Select1,
-    files: Select1,
-    sources: Select1,
+    /// The box under "Runs without asking" where a pattern is typed.
+    pattern: Entity<InputState>,
+    model: String,
+    effort: String,
+    account: String,
+    files: String,
+    sources: String,
     _subs: Vec<Subscription>,
 }
 
 impl Editor {
-    fn selected(select: &Select1, cx: &App, fallback: &str) -> String {
-        select.read(cx).selected_value().cloned().unwrap_or_else(|| fallback.to_string())
-    }
-
-    /// The form as the boxes, dropdowns and chips hold it now.
+    /// The form as the boxes, the picks and the chips hold it now.
     fn current(&self, cx: &App) -> RoleInput {
-        let (title, description, allowed, prompt) =
-            (self.title.read(cx).value(), self.description.read(cx).value(), self.allowed.read(cx).value(), self.prompt.read(cx).value());
+        let (title, description, prompt) = (self.title.read(cx).value(), self.description.read(cx).value(), self.prompt.read(cx).value());
+        let allowed = lines_text(&self.draft.allowed_tools);
         let fields = Fields {
             title: title.as_ref(),
             description: description.as_ref(),
-            allowed: allowed.as_ref(),
+            allowed: &allowed,
             prompt: prompt.as_ref(),
-            model: &Self::selected(&self.model, cx, &self.base.model),
-            effort: &Self::selected(&self.effort, cx, &effort_value(self.base.effort.as_deref())),
-            account: &Self::selected(&self.account, cx, &self.base.account),
-            files: &Self::selected(&self.files, cx, &self.base.isolation),
-            sources: &Self::selected(&self.sources, cx, sources_value(&self.base.setting_sources)),
+            model: &self.model,
+            effort: &self.effort,
+            account: &self.account,
+            files: &self.files,
+            sources: &self.sources,
         };
         build_input(&self.draft, &self.base, &fields)
     }
@@ -612,9 +764,17 @@ pub struct State {
     saving: bool,
     leave: Option<Leave>,
     confirm_remove: bool,
-    /// The last error of a request, shown under the toolbar.
+    /// The last error of a request, shown above the screen.
     error: Option<String>,
     pending: HashMap<u64, Call>,
+    /// The tab of the header.
+    tab: RolesTab,
+    /// The matrix lists the roles of this project only.
+    matrix_project_only: bool,
+    /// The section the user picked last in the narrow index.
+    section: usize,
+    /// The scrolling editor of the narrow layout; its children are the sections.
+    scroll: ScrollHandle,
 }
 
 impl Default for State {
@@ -635,6 +795,10 @@ impl Default for State {
             confirm_remove: false,
             error: None,
             pending: HashMap::new(),
+            tab: RolesTab::Roles,
+            matrix_project_only: false,
+            section: 0,
+            scroll: ScrollHandle::new(),
         }
     }
 }
@@ -666,33 +830,79 @@ impl State {
     }
 }
 
-/// A control in a box as tall as an input, centred, so controls of different heights share one line.
-pub(super) fn control(content: impl IntoElement) -> Div {
-    div().h(px(32.)).flex().items_center().child(content)
+// ---- small pieces shared with the other screens of this group ---------------------
+
+/// A label (11.5 pt, medium, muted) above a control, as the editors of the design have them.
+pub(super) fn labeled(label: impl Into<SharedString>, content: impl IntoElement, cx: &App) -> Div {
+    let t = tokens(cx);
+    v_flex().gap(px(4.)).min_w_0().child(div().text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(t.mu).child(label.into())).child(content)
 }
 
-pub(super) fn field(label: &'static str, muted: Hsla, content: impl IntoElement) -> Div {
-    v_flex().gap_1().min_w_0().child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(muted).child(label)).child(content)
-}
-
-/// A toggle chip: filled when on.
-fn chip(id: impl Into<ElementId>, label: String, on: bool, mono: Option<SharedString>, cx: &App) -> Stateful<Div> {
-    let theme = cx.theme();
-    let (accent, hover, secondary, muted) = (accent(cx), theme.list_hover, theme.secondary, theme.muted_foreground);
+/// One option of a radio group (24 high, or 22 for a small one; icon optional). The caller puts
+/// the options in a [`seg_group`] and adds `on_click`.
+pub(super) fn radio_item(id: impl Into<ElementId>, label: impl Into<SharedString>, icon_name: Option<&'static str>, active: bool, small: bool, cx: &App) -> Stateful<Div> {
+    let t = tokens(cx);
+    let color = if active { t.tx } else { t.mu };
+    let (hover, selected) = (t.s2, t.s3);
     div()
         .id(id)
+        .flex()
         .flex_none()
+        .items_center()
+        .gap(px(5.))
+        .h(px(if small { 22. } else { 24. }))
+        .px(px(if small { 11. } else { 10. }))
+        .rounded(px(6.))
+        .text_size(px(12.))
         .whitespace_nowrap()
-        .px_2()
-        .py_0p5()
-        .rounded_full()
-        .border_1()
-        .text_xs()
+        .text_color(color)
         .cursor_pointer()
-        .when_some(mono, |d, family| d.font_family(family))
-        .when(on, |d| d.bg(accent.opacity(0.16)).border_color(accent.opacity(0.5)).text_color(accent))
-        .when(!on, |d| d.bg(secondary).border_color(secondary).text_color(muted).hover(move |s| s.bg(hover)))
-        .child(label)
+        .when(active, move |d| d.bg(selected).font_weight(FontWeight::SEMIBOLD))
+        .when(!active, move |d| d.hover(move |s| s.bg(hover)))
+        .when_some(icon_name, |d, name| d.child(icon(name, 13., color)))
+        .child(label.into())
+}
+
+/// A chip with a cross: a pattern, an argument, a name that can be taken away.
+pub(super) fn removable_chip(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    mono: bool,
+    on_remove: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    cx: &App,
+) -> Div {
+    let t = tokens(cx);
+    let id: ElementId = id.into();
+    let hover = t.s3;
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(4.))
+        .h(px(22.))
+        .pl(px(8.))
+        .pr(px(4.))
+        .rounded(px(5.))
+        .border_1()
+        .border_color(t.line2)
+        .bg(t.s2)
+        .text_size(px(11.))
+        .text_color(t.tx)
+        .when(mono, |d| d.font_family(mono_font(cx)))
+        .child(label.into())
+        .child(
+            div()
+                .id((id, "remove"))
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(16.))
+                .rounded(px(4.))
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover))
+                .child(icon("x", 11., t.mu))
+                .on_click(on_remove),
+        )
 }
 
 pub(super) fn text_input_sub(entity: &Entity<InputState>, cx: &mut Context<AppView>) -> Subscription {
@@ -711,15 +921,6 @@ pub(super) fn textarea_sub(entity: &Entity<TextareaState>, cx: &mut Context<AppV
     })
 }
 
-fn select_sub(entity: &Select1, cx: &mut Context<AppView>) -> Subscription {
-    cx.subscribe(entity, |_, _, _: &SelectEvent<Vec<Choice>>, cx| cx.notify())
-}
-
-fn make_select(choices: Vec<Choice>, current: &str, window: &mut Window, cx: &mut Context<AppView>) -> Select1 {
-    let ix = choices.iter().position(|c| c.value == current);
-    cx.new(|cx| SelectState::new(choices, ix.map(|i| IndexPath::default().row(i)), window, cx))
-}
-
 impl AppView {
     // ---- data from the sidecar ---------------------------------------------------
 
@@ -734,7 +935,7 @@ impl AppView {
     }
 
     pub(super) fn roles_subtitle(&self) -> String {
-        roles_subtitle(self.roles.roles.len(), self.roles.errors.len())
+        roles_subtitle(self.roles.tab == RolesTab::Matrix).to_string()
     }
 
     /// Whether the editor holds changes that are not saved.
@@ -768,7 +969,7 @@ impl AppView {
     /// Makes what the pane shows belong to the role on screen: builds the editor from an arrived
     /// prompt, opens the new-role form and asks for the prompt of the role shown.
     pub(super) fn sync_roles(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.screen != Screen::Roles {
+        if self.route != Route::Roles {
             return;
         }
         if let Some(loaded) = self.roles.loaded.take() {
@@ -814,29 +1015,31 @@ impl AppView {
     }
 
     fn build_editor(&mut self, name: String, base: RoleInput, updated_at: Option<String>, is_new: bool, window: &mut Window, cx: &mut Context<Self>) -> Editor {
-        let accounts: Vec<String> = self.accounts.iter().map(|a| a.name.clone()).collect();
         let name_box = is_new.then(|| cx.new(|cx| InputState::new(window, cx).placeholder("name-with-dashes")));
         let title = cx.new(|cx| InputState::new(window, cx).placeholder("What the role is called"));
-        let description = cx.new(|cx| InputState::new(window, cx).placeholder("When another agent should choose this role"));
-        let allowed = cx.new(|cx| TextareaState::new(window, cx).placeholder("Bash(git log *)"));
+        let description = cx.new(|cx| TextareaState::new(window, cx).auto_grow(2, 5).placeholder("When another agent should choose this role"));
         let prompt = cx.new(|cx| TextareaState::new(window, cx).placeholder("What the agent should do and how"));
+        let pattern = cx.new(|cx| InputState::new(window, cx).placeholder("Add a pattern, e.g. Bash(cargo nextest *)"));
         title.update(cx, |input, cx| input.set_value(base.title.clone(), window, cx));
         description.update(cx, |input, cx| input.set_value(base.description.clone(), window, cx));
-        allowed.update(cx, |input, cx| input.set_value(lines_text(&base.allowed_tools), window, cx));
         prompt.update(cx, |input, cx| input.set_value(base.prompt.clone(), window, cx));
-        let model = make_select(model_choices(&self.roles.options.models, &base.model), &base.model, window, cx);
-        let effort = make_select(effort_choices(), &effort_value(base.effort.as_deref()), window, cx);
-        let account = make_select(account_choices(&accounts, &base.account), &base.account, window, cx);
-        let files = make_select(files_choices(), &base.isolation, window, cx);
-        let sources = make_select(sources_choices(&base.setting_sources), sources_value(&base.setting_sources), window, cx);
-        let mut subs = vec![text_input_sub(&title, cx), text_input_sub(&description, cx), textarea_sub(&allowed, cx), textarea_sub(&prompt, cx)];
-        subs.extend([&model, &effort, &account, &files, &sources].map(|s| select_sub(s, cx)));
+        let mut subs = vec![text_input_sub(&title, cx), textarea_sub(&description, cx), textarea_sub(&prompt, cx), text_input_sub(&pattern, cx)];
+        subs.push(cx.subscribe_in(&pattern, window, |this, _, ev: &InputEvent, window, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.add_role_pattern(window, cx);
+            }
+        }));
         if let Some(name_box) = name_box.as_ref() {
             subs.push(text_input_sub(name_box, cx));
         }
         Editor {
             name,
             is_new,
+            model: base.model.clone(),
+            effort: effort_value(base.effort.as_deref()),
+            account: base.account.clone(),
+            files: base.isolation.clone(),
+            sources: sources_value(&base.setting_sources).to_string(),
             draft: base.clone(),
             base,
             base_updated_at: updated_at,
@@ -844,13 +1047,8 @@ impl AppView {
             name_box,
             title,
             description,
-            allowed,
             prompt,
-            model,
-            effort,
-            account,
-            files,
-            sources,
+            pattern,
             _subs: subs,
         }
     }
@@ -870,8 +1068,8 @@ impl AppView {
 
     /// Asks before another screen replaces Roles while the editor holds unsaved changes. Returns
     /// true when the screen may change at once.
-    pub(super) fn roles_may_leave_for(&mut self, screen: Screen, cx: &App) -> bool {
-        if self.screen != Screen::Roles || screen == Screen::Roles || !self.roles_unsaved(cx) {
+    pub(super) fn roles_may_leave_for(&mut self, screen: Route, cx: &App) -> bool {
+        if self.route != Route::Roles || screen == Route::Roles || !self.roles_unsaved(cx) {
             return true;
         }
         self.roles.leave = Some(Leave::Screen(screen));
@@ -888,6 +1086,8 @@ impl AppView {
             }
             Leave::NewRole => self.roles.new_scope = Some(RoleScope::Global),
             Leave::Close => self.roles.new_scope = None,
+            // The editor is gone; the next frame reads the file again.
+            Leave::Revert => {}
             Leave::Screen(screen) => {
                 self.roles.new_scope = None;
                 self.open_screen(screen, cx);
@@ -907,12 +1107,28 @@ impl AppView {
         cx.notify();
     }
 
-    fn select_role(&mut self, name: String, cx: &mut Context<Self>) {
+    pub(super) fn select_role(&mut self, name: String, cx: &mut Context<Self>) {
         self.roles_request_leave(Leave::Select(name), cx);
     }
 
+    fn set_roles_tab(&mut self, tab: RolesTab, cx: &mut Context<Self>) {
+        self.roles.tab = tab;
+        cx.notify();
+    }
+
+    fn set_matrix_project_only(&mut self, only: bool, cx: &mut Context<Self>) {
+        self.roles.matrix_project_only = only;
+        cx.notify();
+    }
+
+    /// A row of the matrix was pressed: the role opens in its editor.
+    fn open_role_from_matrix(&mut self, name: String, cx: &mut Context<Self>) {
+        self.roles.tab = RolesTab::Roles;
+        self.select_role(name, cx);
+    }
+
     fn open_role_registry(&mut self, cx: &mut Context<Self>) {
-        self.open_screen(Screen::Registry, cx);
+        self.open_screen(Route::Servers, cx);
     }
 
     fn set_new_scope(&mut self, scope: RoleScope, cx: &mut Context<Self>) {
@@ -925,6 +1141,19 @@ impl AppView {
     fn edit_draft(&mut self, change: impl FnOnce(&mut RoleInput), cx: &mut Context<Self>) {
         if let Some(editor) = self.roles.editor.as_mut() {
             change(&mut editor.draft);
+        }
+        cx.notify();
+    }
+
+    fn set_pick(&mut self, pick: Pick, value: String, cx: &mut Context<Self>) {
+        if let Some(editor) = self.roles.editor.as_mut() {
+            match pick {
+                Pick::Model => editor.model = value,
+                Pick::Effort => editor.effort = value,
+                Pick::Account => editor.account = value,
+                Pick::Files => editor.files = value,
+                Pick::Sources => editor.sources = value,
+            }
         }
         cx.notify();
     }
@@ -953,6 +1182,24 @@ impl AppView {
         self.edit_draft(|d| d.prompt_mode = mode.to_string(), cx);
     }
 
+    /// Takes the typed pattern into the list of patterns that run without asking.
+    fn add_role_pattern(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.roles.editor.as_mut() else { return };
+        let pattern = editor.pattern.read(cx).value().trim().to_string();
+        if pattern.is_empty() {
+            return;
+        }
+        if !editor.draft.allowed_tools.contains(&pattern) {
+            editor.draft.allowed_tools.push(pattern);
+        }
+        editor.pattern.update(cx, |input, cx| input.set_value("", window, cx));
+        cx.notify();
+    }
+
+    fn remove_role_pattern(&mut self, pattern: &str, cx: &mut Context<Self>) {
+        self.edit_draft(|d| d.allowed_tools.retain(|p| p != pattern), cx);
+    }
+
     /// Sends the form as `role.write`. `scope` and `base` say where it goes and which version it
     /// starts from.
     fn send_role_write(&mut self, name: String, scope: RoleScope, base: Option<String>, cx: &mut Context<Self>) {
@@ -968,7 +1215,7 @@ impl AppView {
         cx.notify();
     }
 
-    fn save_role(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn save_role(&mut self, cx: &mut Context<Self>) {
         let Some(editor) = self.roles.editor.as_ref() else { return };
         if editor.is_new {
             let name = editor.typed_name(cx);
@@ -993,7 +1240,7 @@ impl AppView {
         self.send_role_write(name, RoleScope::Project, None, cx);
     }
 
-    /// "Overwrite": writes again, based on the version the other writer left.
+    /// "Overwrite with mine": writes again, based on the version the other writer left.
     fn overwrite_role(&mut self, cx: &mut Context<Self>) {
         let Some(editor) = self.roles.editor.as_mut() else { return };
         let (name, base) = (editor.name.clone(), editor.conflict.take());
@@ -1030,7 +1277,7 @@ impl AppView {
         cx.notify();
     }
 
-    fn reload_roles(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn reload_roles(&mut self, cx: &mut Context<Self>) {
         self.roles.error = None;
         if !self.roles_request(Command::RolesReload {}, Call::Reload) {
             self.roles.error = Some("The sidecar is not running.".into());
@@ -1105,608 +1352,1001 @@ impl AppView {
         }
     }
 
-    // ---- rendering -----------------------------------------------------------------
+    // ---- commands ------------------------------------------------------------------
 
-    /// The buttons of the toolbar.
-    pub(super) fn render_roles_actions(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// Whether "Save" is enabled: an editor is open with something to save.
+    fn roles_save_enabled(&self, cx: &App) -> bool {
         let editor = self.roles.editor.as_ref();
-        let dirty = self.roles_unsaved(cx);
         let name = editor.map(|e| e.typed_name(cx)).unwrap_or_default();
-        let creating = self.roles.new_scope.is_some();
-        let save_enabled = editor.is_some() && !self.roles.saving && can_save(creating, dirty, &name, &self.roles.taken());
-        let can_override = !creating && editor.is_some() && self.roles.shown().is_some_and(|r| r.source != "project");
-        h_flex()
-            .flex_none()
-            .gap_2()
-            .whitespace_nowrap()
-            .child(
-                Button::new("role-new")
-                    .small()
-                    .label("New role")
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.roles_request_leave(Leave::NewRole, cx))),
-            )
-            .when(can_override, |row| {
-                row.child(
-                    Button::new("role-override")
-                        .small()
-                        .label("Override in this project")
-                        .disabled(!self.has_project || self.roles.saving)
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.override_role(cx))),
-                )
-            })
-            .child(
-                Button::new("role-save")
-                    .small()
-                    .primary()
-                    .label("Save")
-                    .disabled(!save_enabled)
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save_role(cx))),
-            )
+        editor.is_some() && !self.roles.saving && can_save(self.roles.new_scope.is_some(), self.roles_unsaved(cx), &name, &self.roles.taken())
     }
 
-    pub(super) fn render_roles(&self, window_width: f32, window_height: f32, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme();
-        let (danger, warning, border) = (theme.danger, theme.warning, theme.border);
-        let creating = self.roles.new_scope.is_some();
-        let role = self.roles.shown().filter(|_| !creating);
-        let error = self.roles.error.clone();
-        // The strip between the toolbar and the scrolling pane: the error, the discard prompt and the conflict.
-        let discard_row = self.roles.leave.as_ref().map(|_| {
-            let title = role.map(|r| r.title.clone()).unwrap_or_else(|| "the new role".to_string());
-            h_flex()
-                .flex_wrap()
-                .gap_2()
-                .items_center()
-                .child(div().min_w_0().text_sm().text_color(warning).child(discard_prompt(&title)))
-                .child(
-                    h_flex()
-                        .flex_none()
-                        .gap_1()
-                        .child(Button::new("role-discard").xsmall().danger().label("Discard").on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.roles_discard(cx))))
-                        .child(
-                            Button::new("role-keep-editing")
-                                .xsmall()
-                                .label("Keep editing")
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.roles_keep_editing(cx))),
-                        ),
+    /// ⌘S on the Roles screen.
+    pub(super) fn roles_save_command(&mut self, cx: &mut Context<Self>) {
+        if self.roles_save_enabled(cx) {
+            self.save_role(cx);
+        }
+    }
+
+    /// ⌘N on the Roles screen.
+    pub(super) fn roles_new_command(&mut self, cx: &mut Context<Self>) {
+        self.roles_request_leave(Leave::NewRole, cx);
+    }
+
+    // ---- rendering: the screen -----------------------------------------------------
+
+    /// What the header of the Roles screen holds: the two tabs, the matrix filter, Reload and New role
+    /// (icons only when narrow, where Save moves up from the editor).
+    fn declare_roles_header(&self, narrow: bool, cx: &mut Context<Self>) {
+        let tab = self.roles.tab;
+        let mut spec = HeaderSpec::new()
+            .tab(
+                HeaderTab::new("roles-tab-roles", "Roles", tab == RolesTab::Roles)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.set_roles_tab(RolesTab::Roles, cx))),
+            )
+            .tab(
+                HeaderTab::new("roles-tab-matrix", if narrow { "Matrix" } else { "Permission matrix" }, tab == RolesTab::Matrix)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.set_roles_tab(RolesTab::Matrix, cx))),
+            );
+        if tab == RolesTab::Matrix {
+            let only = self.roles.matrix_project_only;
+            let project = {
+                let item = seg_item("matrix-project", "This project".into(), only, !self.has_project, cx);
+                if self.has_project {
+                    item.on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.set_matrix_project_only(true, cx))).into_any_element()
+                } else {
+                    item.into_any_element()
+                }
+            };
+            let all = seg_item("matrix-all", "All roles".into(), !only, false, cx)
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.set_matrix_project_only(false, cx)))
+                .into_any_element();
+            spec = spec.action(seg_group(vec![all, project], cx));
+        }
+        if narrow {
+            spec = spec
+                .action(IconBtn::new("roles-reload", "refresh-cw", "Reload (\u{2318}R)").on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.reload_roles(cx))))
+                .action(IconBtn::new("roles-new", "plus", "New role (\u{2318}N)").on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.roles_request_leave(Leave::NewRole, cx))));
+            if self.roles.editor.is_some() {
+                spec = spec.action(
+                    Btn::new("roles-save", "Save")
+                        .kind(BtnKind::Primary)
+                        .key("\u{2318}S")
+                        .disabled(!self.roles_save_enabled(cx))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save_role(cx))),
+                );
+            }
+        } else {
+            spec = spec
+                .action(
+                    Btn::new("roles-reload", "Reload")
+                        .kind(BtnKind::Ghost)
+                        .icon("refresh-cw")
+                        .key("\u{2318}R")
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.reload_roles(cx))),
                 )
-        });
-        let conflict_row = self.roles.editor.as_ref().and_then(|e| e.conflict.as_ref()).map(|_| {
-            h_flex()
-                .flex_wrap()
-                .gap_2()
-                .items_center()
-                .child(div().min_w_0().text_sm().text_color(warning).child("The file changed on disk while you were editing."))
-                .child(
-                    h_flex()
-                        .flex_none()
-                        .gap_1()
-                        .child(
-                            Button::new("role-overwrite")
-                                .xsmall()
-                                .danger()
-                                .label("Overwrite")
-                                .disabled(self.roles.saving)
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.overwrite_role(cx))),
-                        )
-                        .child(
-                            Button::new("role-load-file")
-                                .xsmall()
-                                .label("Load the file's version")
-                                .disabled(self.roles.saving)
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.load_role_file(cx))),
-                        ),
-                )
-        });
-        let strip = error.is_some() || discard_row.is_some() || conflict_row.is_some();
+                .action(
+                    Btn::new("roles-new", "New role\u{2026}")
+                        .icon("plus")
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.roles_request_leave(Leave::NewRole, cx))),
+                );
+        }
+        declare_header(cx, spec);
+    }
+
+    pub(super) fn render_roles(&self, window_width: f32, _window_height: f32, cx: &mut Context<Self>) -> AnyElement {
+        let narrow = is_narrow(self.shell.window_width);
+        self.declare_roles_header(narrow, cx);
+        let centre_w = window_width - memory::SIDE_PANES;
+        let body = match self.roles.tab {
+            RolesTab::Roles => self.render_roles_tab(narrow, centre_w, cx),
+            RolesTab::Matrix => self.render_matrix_tab(cx),
+        };
+        let notices = self.render_roles_notices(cx);
+        let dialog = self.render_roles_dialog(cx);
         v_flex()
+            .relative()
             .flex_1()
             .min_w_0()
             .h_full()
             .w_full()
-            .when(strip, |col| {
-                col.child(
-                    v_flex()
-                        .w_full()
-                        .flex_none()
-                        .px_4()
-                        .py_1()
-                        .gap_1()
-                        .border_b_1()
-                        .border_color(border)
-                        .when_some(error, |col, error| col.child(div().w_full().text_sm().text_color(danger).child(error)))
-                        .when_some(discard_row, |col, row| col.child(div().w_full().child(row)))
-                        .when_some(conflict_row, |col, row| col.child(div().w_full().child(row))),
-                )
-            })
-            .child(if roles_is_stacked(window_width) {
-                // The list is a short scrolling card above the editor, which takes the full width.
-                v_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .child(self.render_roles_list(Some(workflows::stacked_list_max_height(window_height)), cx))
-                    .child(self.render_roles_main(cx))
-                    .into_any_element()
-            } else {
-                h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .items_start()
-                    .child(self.render_roles_list(None, cx))
-                    .child(self.render_roles_main(cx))
-                    .into_any_element()
-            })
+            .children(notices)
+            .child(div().flex().flex_1().min_h_0().w_full().child(body))
+            .children(dialog)
             .into_any_element()
     }
 
-    /// The list of roles; `stacked_max_height` is set when it sits above the editor.
-    fn render_roles_list(&self, stacked_max_height: Option<f32>, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let (border, muted, danger, active, hover) = (theme.border, theme.muted_foreground, theme.danger, theme.list_active, theme.list_hover);
-        let mono = theme.mono_font_family.clone();
-        let shown = self.roles.shown_name().filter(|_| self.roles.new_scope.is_none());
-        let rows: Vec<AnyElement> = self
-            .roles
-            .roles
-            .iter()
-            .enumerate()
-            .map(|(ix, role)| {
-                let name = role.name.clone();
-                div()
-                    .id(("role-row", ix))
-                    .px_2()
-                    .py_1p5()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .when(shown.as_deref() == Some(role.name.as_str()), |d| d.bg(active))
-                    .hover(move |s| s.bg(hover))
-                    .child(div().font_weight(FontWeight::MEDIUM).child(role.title.clone()))
-                    .child({
-                        let (model, rest) = role_meta(role);
-                        h_flex()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(div().min_w_0().truncate().child(model))
-                            .child(div().flex_none().whitespace_nowrap().child(rest))
-                    })
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.select_role(name.clone(), cx)))
-                    .into_any_element()
-            })
-            .collect();
-        let errors: Vec<AnyElement> = self
-            .roles
-            .errors
-            .iter()
-            .map(|e| {
-                v_flex()
-                    .gap_0p5()
-                    .child(div().text_xs().font_family(mono.clone()).child(e.path.clone()))
-                    .child(div().text_xs().text_color(danger).child(e.error.clone()))
-                    .into_any_element()
-            })
-            .collect();
-        let has_errors = !errors.is_empty();
-        v_flex()
-            .id("roles-list")
-            .flex_none()
-            .overflow_y_scroll()
-            .p_2()
-            .gap_0p5()
-            .border_color(border)
-            .map(|list| match stacked_max_height {
-                Some(max) => list.w_full().max_h(px(max)).border_b_1(),
-                None => list.w(px(LIST_WIDTH)).h_full().border_r_1(),
-            })
-            .child(div().px_2().pb_1().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(muted).child(list_heading(self.roles.roles.len())))
-            .children(rows)
-            .when(has_errors, |col| {
-                col.child(div().px_2().pt_3().pb_1().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(muted).child("Could not be loaded"))
-                    .child(v_flex().px_2().gap_2().children(errors))
-            })
-            .child(
-                div().px_2().pt_2().child(
-                    Button::new("roles-reload")
-                        .small()
-                        .label("Reload")
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.reload_roles(cx))),
-                ),
-            )
+    /// The request error and the "changed on disk" strip, above the screen.
+    fn render_roles_notices(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let mut items: Vec<AnyElement> = Vec::new();
+        if let Some(error) = self.roles.error.clone() {
+            items.push(
+                Notice::new("roles-error", NoticeKind::Error, error)
+                    .on_dismiss(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.roles.error = None;
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            );
+        }
+        if self.roles.editor.as_ref().is_some_and(|e| e.conflict.is_some()) {
+            let file = self.roles.shown().map(role_file).unwrap_or_default();
+            items.push(
+                disk_changed_strip(
+                    "role-disk",
+                    file,
+                    None,
+                    cx.listener(|this, _: &ClickEvent, _, cx| this.overwrite_role(cx)),
+                    cx.listener(|this, _: &ClickEvent, _, cx| this.load_role_file(cx)),
+                    None,
+                )
+                .into_any_element(),
+            );
+        }
+        (!items.is_empty()).then(|| v_flex().flex_none().gap(px(6.)).px(px(14.)).pt(px(10.)).children(items))
     }
 
-    fn render_roles_main(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let (muted, danger, warning) = (theme.muted_foreground, theme.danger, theme.warning);
-        let mono = theme.mono_font_family.clone();
-        let editor = self.roles.editor.as_ref();
+    /// The confirmations over the screen: Remove and leaving with unsaved changes.
+    fn render_roles_dialog(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let creating = self.roles.new_scope.is_some();
-        let role = self.roles.shown().filter(|_| !creating);
-
-        let header = if creating {
-            let name = editor.map(|e| e.typed_name(cx)).unwrap_or_default();
-            let scope = self.roles.new_scope.unwrap_or(RoleScope::Global);
-            let invalid = name_problem(&name, &self.roles.taken());
-            let problem = invalid.and_then(NameProblem::message);
-            let scope_group = seg_group(
+        if let Some(role) = self.roles.shown().filter(|_| self.roles.confirm_remove && !creating) {
+            let (title, body) = remove_dialog(role);
+            let dialog = confirmation(
+                ConfirmTone::Destructive,
+                title,
+                body,
                 vec![
-                    seg_item("role-scope-global", "Global".into(), scope == RoleScope::Global, false, cx)
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.set_new_scope(RoleScope::Global, cx)))
+                    Btn::new("role-remove-no", "Cancel").on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel_remove_role(cx))).into_any_element(),
+                    Btn::new("role-remove-yes", "Remove")
+                        .kind(BtnKind::ConfirmDestructive)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.remove_role(cx)))
                         .into_any_element(),
-                    {
-                        let item = seg_item("role-scope-project", "Only this project".into(), scope == RoleScope::Project, !self.has_project, cx);
-                        if self.has_project {
-                            item.on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.set_new_scope(RoleScope::Project, cx))).into_any_element()
-                        } else {
-                            item.into_any_element()
-                        }
-                    },
                 ],
                 cx,
             );
-            v_flex()
-                .gap_2()
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .items_baseline()
-                        .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("New role"))
-                        .when(invalid.is_none(), |row| row.child(div().text_xs().font_family(mono.clone()).text_color(muted).child(new_path(&name, scope)))),
-                )
-                .child(
-                    h_flex()
-                        .flex_wrap()
-                        .gap_3()
-                        .items_start()
-                        .child(div().w(px(240.)).child(field("Name", muted, control(editor.and_then(|e| e.name_box.as_ref()).map(|b| Input::new(b)).into_any_element_or_empty()))))
-                        .child(field("Scope", muted, control(scope_group)))
-                        .child(field(
-                            "\u{a0}",
-                            muted,
-                            control(
-                                Button::new("role-new-cancel")
-                                    .small()
-                                    .label("Cancel")
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.roles_request_leave(Leave::Close, cx))),
-                            ),
-                        )),
-                )
-                .when_some(problem, |col, text| col.child(div().text_xs().text_color(danger).child(text)))
-                .into_any_element()
-        } else if let Some(role) = role {
-            let removable = editor.is_some() && remove_scope(&role.source).is_some();
-            let remove = removable.then(|| {
-                if self.roles.confirm_remove {
-                    h_flex()
-                        .flex_none()
-                        .gap_1()
-                        .child(Button::new("role-remove-yes").xsmall().danger().label("Remove").on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.remove_role(cx))))
-                        .child(Button::new("role-remove-no").xsmall().label("Cancel").on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel_remove_role(cx))))
-                        .into_any_element()
-                } else {
-                    Button::new("role-remove")
-                        .small()
-                        .label("Remove this file")
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.ask_remove_role(cx)))
-                        .into_any_element()
-                }
-            });
-            v_flex()
-                .gap_1()
-                .child(
-                    h_flex()
-                        .flex_wrap()
-                        .gap_2()
-                        .items_baseline()
-                        .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(role.title.clone()))
-                        .child(div().min_w_0().text_xs().font_family(mono.clone()).text_color(muted).child(role.path.clone()))
-                        .child(div().flex_1())
-                        .when_some(remove, |row, remove| row.child(remove)),
-                )
-                .when(removable && self.roles.confirm_remove, |col| {
-                    col.child(div().text_sm().text_color(warning).child(format!("Remove {}? {}", role_file(role), remove_text(role))))
-                })
-                .when(role.source == "builtin", |col| col.child(div().text_sm().text_color(muted).child(builtin_note(&role.name))))
-                .into_any_element()
-        } else {
-            div().text_sm().text_color(muted).child("No roles.").into_any_element()
-        };
-
-        let body = match (editor, self.roles.read_error.as_ref()) {
-            (Some(editor), _) => self.render_role_editor(editor, cx).into_any_element(),
-            (None, Some(error)) => div().text_sm().text_color(danger).child(error.clone()).into_any_element(),
-            (None, None) if role.is_some() => div().text_sm().text_color(muted).child("Loading\u{2026}").into_any_element(),
-            (None, None) => div().into_any_element(),
-        };
-
-        div()
-            .id("roles-main")
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .h_full()
-            .overflow_y_scroll()
-            .child(
-                v_flex()
-                    .gap_3()
-                    .p_4()
-                    .child(header)
-                    .child(body)
-                    .child(self.render_matrix(cx)),
-            )
+            return Some(modal("roles-remove-scrim", dialog, cx.listener(|this, _: &ClickEvent, _, cx| this.cancel_remove_role(cx)), cx).into_any_element());
+        }
+        if self.roles.leave.is_some() {
+            let name = if creating { "the new role".to_string() } else { self.roles.shown().map(|r| r.title.clone()).unwrap_or_default() };
+            let dialog = confirmation(
+                ConfirmTone::Unsaved,
+                discard_prompt(&name),
+                discard_body(creating),
+                vec![
+                    Btn::new("role-keep-editing", "Keep editing").on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.roles_keep_editing(cx))).into_any_element(),
+                    Btn::new("role-discard", "Discard changes")
+                        .kind(BtnKind::ConfirmDestructive)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.roles_discard(cx)))
+                        .into_any_element(),
+                ],
+                cx,
+            );
+            return Some(modal("roles-leave-scrim", dialog, cx.listener(|this, _: &ClickEvent, _, cx| this.roles_keep_editing(cx)), cx).into_any_element());
+        }
+        None
     }
 
-    fn render_role_editor(&self, editor: &Editor, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let (border, muted) = (theme.border, theme.muted_foreground);
-        let mono = theme.mono_font_family.clone();
-        let draft = &editor.draft;
+    fn render_roles_tab(&self, narrow: bool, centre_w: f32, cx: &mut Context<Self>) -> AnyElement {
+        if self.roles.roles.is_empty() && self.roles.errors.is_empty() && self.roles.new_scope.is_none() {
+            let action = Btn::new("roles-empty-new", "New role\u{2026}")
+                .kind(BtnKind::Primary)
+                .icon("plus")
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.roles_request_leave(Leave::NewRole, cx)))
+                .into_any_element();
+            return div()
+                .flex()
+                .flex_1()
+                .items_start()
+                .justify_center()
+                .p(px(40.))
+                .child(empty_state(
+                    "users",
+                    "No roles loaded",
+                    "A role is the job description an agent starts from. The built-in ones appear when the sidecar is running, your own from ~/.config/metal/roles and from .metal/roles in this project.",
+                    Some(action),
+                    cx,
+                ))
+                .into_any_element();
+        }
+        if narrow {
+            return self.render_roles_narrow(cx);
+        }
+        // The editor has two columns when the pane beside the 260 pt list is wide enough for both.
+        let two_columns = centre_w - 262. >= 820.;
+        AreaScreen::new("roles").narrow(false).list(260., self.render_roles_list(cx)).detail(self.render_role_detail(two_columns, cx)).into_any_element()
+    }
 
-        let dropdown = |label: &'static str, select: &Select1, min: f32, grow: f32| {
-            div().flex_grow(grow).flex_basis(px(min)).min_w(px(min)).max_w_full().child(field(label, muted, Select::new(select).small().w_full()))
-        };
-        // Two rows, so no value is cut: Model, Effort and Account, then Files and Settings loaded.
-        let dropdowns = v_flex()
-            .gap_3()
+    // ---- rendering: the list -------------------------------------------------------
+
+    fn render_roles_list(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = tokens(cx);
+        let shown = self.roles.shown_name().filter(|_| self.roles.new_scope.is_none());
+        let mut column = v_flex().p(px(8.)).gap(px(1.));
+        for (group, indexes) in role_groups(&self.roles.roles) {
+            column = column.child(div().px(px(8.)).pt(px(8.)).pb(px(3.)).text_size(px(11.)).font_weight(FontWeight::BOLD).text_color(t.fa).child(group));
+            for ix in indexes {
+                let role = &self.roles.roles[ix];
+                let selected = shown.as_deref() == Some(role.name.as_str());
+                let name = role.name.clone();
+                let (hover, sel) = (t.s2, t.sel);
+                column = column.child(
+                    v_flex()
+                        .child(
+                            h_flex()
+                                .id(("role-row", ix))
+                                .items_center()
+                                .gap(px(8.))
+                                .h(px(30.))
+                                .px(px(8.))
+                                .rounded(px(7.))
+                                .text_size(px(12.5))
+                                .text_color(t.tx)
+                                .cursor_pointer()
+                                .when(selected, move |d| d.bg(sel).font_weight(FontWeight::SEMIBOLD))
+                                .when(!selected, move |d| d.hover(move |s| s.bg(hover)))
+                                .child(div().min_w_0().truncate().child(role.title.clone()))
+                                .child(div().flex_1())
+                                .child(div().flex_none().text_size(px(10.5)).font_weight(FontWeight::NORMAL).text_color(t.mu).child(model_effort(role)))
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.select_role(name.clone(), cx))),
+                        )
+                        .children(role_sub_label(role).map(|text| div().px(px(8.)).pb(px(2.)).text_size(px(10.5)).text_color(t.fa).child(text))),
+                );
+            }
+        }
+        for error in &self.roles.errors {
+            column = column.child(
+                v_flex()
+                    .mt(px(8.))
+                    .gap(px(3.))
+                    .px(px(10.))
+                    .py(px(8.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(t.red_line)
+                    .bg(t.red_tint)
+                    .text_size(px(11.5))
+                    .child(
+                        h_flex()
+                            .gap(px(6.))
+                            .items_center()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.red)
+                            .child(icon("triangle-alert", 13., t.red))
+                            .child(div().min_w_0().child(format!("{} didn\u{2019}t load", error.path))),
+                    )
+                    .child(div().text_color(t.tx2).child(error.error.clone())),
+            );
+        }
+        column.into_any_element()
+    }
+
+    // ---- rendering: the editor -----------------------------------------------------
+
+    /// The header of the editor: the role, where it comes from, "Unsaved", and the buttons; for a new role
+    /// the name and the place to save it in.
+    fn render_editor_header(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = tokens(cx);
+        let creating = self.roles.new_scope.is_some();
+        let editor = self.roles.editor.as_ref();
+        let dirty = self.roles_unsaved(cx);
+        let save = Btn::new("role-save", "Save")
+            .kind(BtnKind::Primary)
+            .key("\u{2318}S")
+            .disabled(!self.roles_save_enabled(cx))
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save_role(cx)));
+        let row = h_flex().flex_wrap().items_center().gap(px(8.)).px(px(18.)).py(px(12.)).border_b_1().border_color(t.line);
+        if creating {
+            let name = editor.map(|e| e.typed_name(cx)).unwrap_or_default();
+            let scope = self.roles.new_scope.unwrap_or(RoleScope::Global);
+            let problem = name_problem(&name, &self.roles.taken());
+            let message = problem.and_then(NameProblem::message);
+            let view = cx.entity();
+            let name_field = editor.and_then(|e| e.name_box.as_ref()).map(|b| {
+                let field = TextField::new(b).width(200.);
+                match message {
+                    Some(text) => field.error(text),
+                    None => field,
+                }
+            });
+            return row
+                .items_start()
+                .child(div().h(px(30.)).flex().items_center().text_size(px(15.)).font_weight(FontWeight::BOLD).text_color(t.tx).child("New role"))
+                .children(name_field)
+                .child(div().h(px(30.)).flex().items_center().child(scope_switch(
+                    "role-new-scope",
+                    if scope == RoleScope::Global { SaveScope::Global } else { SaveScope::Project },
+                    self.has_project,
+                    move |scope, _, cx| {
+                        let scope = if scope == SaveScope::Global { RoleScope::Global } else { RoleScope::Project };
+                        view.update(cx, |this, cx| this.set_new_scope(scope, cx));
+                    },
+                    cx,
+                )))
+                .when(problem.is_none(), |r| {
+                    r.child(div().h(px(30.)).flex().items_center().font_family(mono_font(cx)).text_size(px(11.)).text_color(t.mu).child(new_path(&name, scope)))
+                })
+                .child(div().flex_1())
+                .child(div().h(px(30.)).flex().items_center().gap(px(8.)).child(Btn::new("role-new-cancel", "Cancel").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.roles_request_leave(Leave::Close, cx)
+                }))).child(save))
+                .into_any_element();
+        }
+        let Some(role) = self.roles.shown() else { return div().into_any_element() };
+        let (source_icon, removable) = (
+            match role.source.as_str() {
+                "project" => "folder-open",
+                "global" => "globe",
+                _ => "package",
+            },
+            editor.is_some() && remove_scope(&role.source).is_some(),
+        );
+        let can_override = editor.is_some() && role.source != "project";
+        let origin = role_origin(role);
+        let mut buttons = h_flex().flex_none().items_center().gap(px(8.));
+        if can_override {
+            buttons = buttons.child(
+                Btn::new("role-override", "Override in this project")
+                    .kind(BtnKind::Ghost)
+                    .icon("folder-open")
+                    .disabled(!self.has_project || self.roles.saving)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.override_role(cx))),
+            );
+        }
+        if removable {
+            buttons = buttons.child(
+                Btn::new("role-remove", remove_label(role))
+                    .kind(BtnKind::Destructive)
+                    .icon("trash-2")
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.ask_remove_role(cx))),
+            );
+        }
+        let header = row
+            .child(div().flex_none().text_size(px(15.)).font_weight(FontWeight::BOLD).text_color(t.tx).child(role.title.clone()))
+            .child(tag(source_label(&role.source), TagKind::Neutral, Some(source_icon), cx))
+            .child(div().min_w_0().truncate().text_size(px(12.)).text_color(t.mu).child(origin))
+            .when(dirty, |r| r.child(tag("Unsaved", TagKind::Amber, None, cx)))
+            .child(div().flex_1())
+            .child(buttons)
             .child(
-                h_flex()
-                    .flex_wrap()
-                    .gap_3()
-                    .child(dropdown("Model", &editor.model, 190., 2.))
-                    .child(dropdown("Effort", &editor.effort, 120., 1.))
-                    .child(dropdown("Account", &editor.account, 150., 1.)),
+                Btn::new("role-cancel", "Cancel")
+                    .disabled(!dirty)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.roles_request_leave(Leave::Revert, cx))),
             )
-            .child(h_flex().flex_wrap().gap_3().child(dropdown("Files", &editor.files, 170., 1.)).child(dropdown("Settings loaded", &editor.sources, 170., 1.)));
+            .child(save);
+        v_flex()
+            .child(header)
+            .when(role.source == "builtin", |c| c.child(div().px(px(18.)).pt(px(10.)).text_size(px(12.)).text_color(t.mu).child(builtin_note(&role.name))))
+            .into_any_element()
+    }
 
-        let mode_group = seg_group(
+    /// The right pane of the wide layout: header, then the form in one or two columns.
+    fn render_role_detail(&self, two_columns: bool, cx: &mut Context<Self>) -> AnyElement {
+        let t = tokens(cx);
+        let creating = self.roles.new_scope.is_some();
+        let has_role = self.roles.shown().is_some() && !creating;
+        let body: AnyElement = match (self.roles.editor.as_ref(), self.roles.read_error.as_ref()) {
+            (Some(editor), _) => {
+                let left = v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(12.))
+                    .child(self.sec_general(editor, false, cx))
+                    .child(self.sec_files(editor, cx))
+                    .child(self.sec_prompt(editor, false, cx));
+                let right = v_flex()
+                    .min_w_0()
+                    .gap(px(13.))
+                    .map(|d| if two_columns { d.w(px(390.)).flex_none() } else { d.w_full() })
+                    .child(self.sec_tools(editor, cx))
+                    .child(self.sec_allowed(editor, cx))
+                    .child(self.sec_orchestration(editor, cx))
+                    .child(self.sec_servers(editor, cx));
+                div()
+                    .flex()
+                    .gap(px(22.))
+                    .px(px(18.))
+                    .py(px(14.))
+                    .map(|d| if two_columns { d.flex_row() } else { d.flex_col() })
+                    .child(left)
+                    .child(right)
+                    .into_any_element()
+            }
+            (None, Some(error)) => div().p(px(18.)).text_size(px(12.5)).text_color(t.red).child(error.clone()).into_any_element(),
+            (None, None) if has_role => div().p(px(18.)).text_size(px(12.5)).text_color(t.mu).child("Loading\u{2026}").into_any_element(),
+            (None, None) => div().into_any_element(),
+        };
+        v_flex().w_full().child(self.render_editor_header(cx)).child(body).into_any_element()
+    }
+
+    /// The narrow layout: a picker row, the index of sections and the scrolling form.
+    fn render_roles_narrow(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = tokens(cx);
+        let creating = self.roles.new_scope.is_some();
+        let editor = self.roles.editor.as_ref();
+        let dirty = self.roles_unsaved(cx);
+        let view = cx.entity();
+        let top: AnyElement = if creating {
+            self.render_editor_header(cx)
+        } else {
+            let role = self.roles.shown();
+            let current = role.map(picker_text).unwrap_or_else(|| "No role".to_string());
+            let shown = self.roles.shown_name();
+            let groups: Vec<(&'static str, Vec<(String, String)>)> = role_groups(&self.roles.roles)
+                .into_iter()
+                .map(|(label, ixs)| (label, ixs.into_iter().map(|ix| (self.roles.roles[ix].name.clone(), self.roles.roles[ix].title.clone())).collect()))
+                .collect();
+            let picker = Select::new("role-picker", current).width(330.).menu(move || {
+                let mut entries = Vec::new();
+                for (label, roles) in &groups {
+                    entries.push(MenuEntry::Label((*label).into()));
+                    for (name, title) in roles {
+                        let (view, pick) = (view.clone(), name.clone());
+                        entries.push(MenuEntry::item(
+                            MenuOption::new(title.clone()).checked(shown.as_deref() == Some(name.as_str())).on_click(move |_, _, cx| {
+                                view.update(cx, |this, cx| this.select_role(pick.clone(), cx));
+                            }),
+                        ));
+                    }
+                }
+                entries
+            });
+            let removable = editor.is_some() && role.is_some_and(|r| remove_scope(&r.source).is_some());
+            h_flex()
+                .flex_none()
+                .items_center()
+                .gap(px(8.))
+                .px(px(16.))
+                .py(px(10.))
+                .border_b_1()
+                .border_color(t.line)
+                .child(picker)
+                .when(dirty, |r| r.child(tag("Unsaved", TagKind::Amber, None, cx)))
+                .child(div().flex_1())
+                .when(dirty, |r| {
+                    r.child(
+                        Btn::new("role-cancel", "Cancel").size(BtnSize::Small).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.roles_request_leave(Leave::Revert, cx))),
+                    )
+                })
+                .when(role.is_some_and(|r| editor.is_some() && r.source != "project"), |r| {
+                    r.child(
+                        Btn::new("role-override", "Override in this project")
+                            .kind(BtnKind::Ghost)
+                            .size(BtnSize::Small)
+                            .icon("folder-open")
+                            .disabled(!self.has_project || self.roles.saving)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.override_role(cx))),
+                    )
+                })
+                .when_some(role.filter(|_| removable), |r, role| {
+                    r.child(
+                        Btn::new("role-remove", remove_label(role))
+                            .kind(BtnKind::Destructive)
+                            .size(BtnSize::Small)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.ask_remove_role(cx))),
+                    )
+                })
+                .into_any_element()
+        };
+        let body: AnyElement = match (editor, self.roles.read_error.as_ref()) {
+            (Some(editor), _) => self.render_narrow_editor(editor, cx),
+            (None, Some(error)) => div().p(px(18.)).text_size(px(12.5)).text_color(t.red).child(error.clone()).into_any_element(),
+            (None, None) => div().p(px(18.)).text_size(px(12.5)).text_color(t.mu).child("Loading\u{2026}").into_any_element(),
+        };
+        v_flex().flex_1().min_w_0().h_full().w_full().child(top).child(div().flex().flex_1().min_h_0().w_full().child(body)).into_any_element()
+    }
+
+    /// The index of sections beside the scrolling form of the narrow layout.
+    fn render_narrow_editor(&self, editor: &Editor, cx: &mut Context<Self>) -> AnyElement {
+        let t = tokens(cx);
+        let handle = &self.roles.scroll;
+        let area = handle.bounds();
+        let (offset, max) = (f32::from(handle.offset().y), f32::from(handle.max_offset().y));
+        // The bounds of an item do not move with the scroll, the offset (zero or negative) does.
+        let tops: Vec<Option<f32>> = (0..Section::ALL.len()).map(|ix| handle.bounds_for_item(ix).map(|b| f32::from(b.top() - area.top()) + offset)).collect();
+        let at_bottom = max > 0. && -offset + 1. >= max;
+        let active = active_section(&tops, at_bottom, self.roles.section, f32::from(area.size.height));
+        let index = v_flex().flex_none().w(px(150.)).gap(px(2.)).px(px(16.)).py(px(14.)).children(Section::ALL.iter().enumerate().map(|(ix, section)| {
+            div()
+                .id(("role-section", ix))
+                .py(px(4.))
+                .text_size(px(12.))
+                .cursor_pointer()
+                .when(ix == active, |d| d.text_color(t.ac).font_weight(FontWeight::SEMIBOLD))
+                .when(ix != active, |d| d.text_color(t.mu))
+                .child(section.label())
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.roles.section = ix;
+                    this.roles.scroll.scroll_to_top_of_item(ix);
+                    cx.notify();
+                    // The scroll happens while the next frame is laid out; once it has, draw again so the
+                    // index marks the section that arrived.
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(std::time::Duration::from_millis(80)).await;
+                        let _ = this.update(cx, |_, cx| cx.notify());
+                    })
+                    .detach();
+                }))
+        }));
+        // The sections are the direct children of the scroll area, so the handle can bring one to the top.
+        let section = |content: AnyElement, last: bool| div().px(px(18.)).pt(px(14.)).when(last, |d| d.pb(px(24.))).child(content);
+        let form = div()
+            .id("roles-editor-scroll")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.roles.scroll)
+            .child(section(self.sec_general(editor, true, cx), false))
+            .child(section(self.sec_files(editor, cx), false))
+            .child(section(self.sec_prompt(editor, true, cx), false))
+            .child(section(self.sec_tools(editor, cx), false))
+            .child(section(self.sec_allowed(editor, cx), false))
+            .child(section(self.sec_orchestration(editor, cx), false))
+            .child(section(self.sec_servers(editor, cx), true));
+        h_flex().flex_1().min_h_0().w_full().items_start().h_full().child(index).child(form).into_any_element()
+    }
+
+    // ---- rendering: the sections ---------------------------------------------------
+
+    /// A radio of the editor: one option per choice, set through `pick`.
+    fn pick_group(&self, pick: Pick, current: &str, options: Vec<(String, String, Option<&'static str>, Option<SharedString>)>, cx: &mut Context<Self>) -> AnyElement {
+        let group = options
+            .into_iter()
+            .enumerate()
+            .map(|(ix, (value, label, icon_name, tip))| {
+                let active = value == current;
+                let item = radio_item(SharedString::from(format!("role-pick-{pick:?}-{ix}")), label, icon_name, active, false, cx)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_pick(pick, value.clone(), cx)));
+                match tip {
+                    Some(tip) => item.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)).into_any_element(),
+                    None => item.into_any_element(),
+                }
+            })
+            .collect();
+        seg_group(group, cx).flex_none().flex_wrap().max_w_full().into_any_element()
+    }
+
+    /// Title, description, model, effort and account.
+    fn sec_general(&self, e: &Editor, narrow: bool, cx: &mut Context<Self>) -> AnyElement {
+        let accounts: Vec<String> = self.accounts.iter().map(|a| a.name.clone()).collect();
+        let models = model_choices(&self.roles.options.models, &e.model);
+        let families: Vec<String> = models.iter().map(|c| model_family(&c.value)).collect();
+        let model_options = models
+            .iter()
+            .zip(&families)
+            .map(|(c, family)| {
+                let unique = families.iter().filter(|f| *f == family).count() == 1;
+                let label = if unique { family.clone() } else { c.value.strip_prefix("claude-").unwrap_or(&c.value).to_string() };
+                (c.value.clone(), label, model_icon(family), Some(SharedString::from(c.value.clone())))
+            })
+            .collect();
+        let account_options = account_choices(&accounts, &e.account, self.default_account.as_deref())
+            .into_iter()
+            .enumerate()
+            .map(|(ix, c)| {
+                let paused = self.accounts.iter().find(|a| a.name == c.value && a.paused);
+                let tip = paused.map(|a| match a.resumes_at.as_deref().map(resume_time::clock).filter(|c| !c.is_empty()) {
+                    Some(clock) => SharedString::from(format!("Paused until {clock}")),
+                    None => SharedString::from("Paused"),
+                });
+                let icon_name = if c.value == "inherit" { None } else if ix == 1 { Some("user") } else { Some("briefcase") };
+                (c.value, c.label, icon_name, tip)
+            })
+            .collect();
+        let model = labeled("Model", self.pick_group(Pick::Model, &e.model, model_options, cx), cx);
+        let effort = if narrow {
+            let view = cx.entity();
+            let current = e.effort.clone();
+            let shown = current.clone();
+            div().w(px(110.)).flex_none().child(
+                Select::new("role-effort-select", shown).label("Effort").width(110.).menu(move || {
+                    effort_choices()
+                        .into_iter()
+                        .map(|c| {
+                            let (view, value) = (view.clone(), c.value.clone());
+                            MenuEntry::item(MenuOption::new(c.value.clone()).checked(c.value == current).on_click(move |_, _, cx| {
+                                view.update(cx, |this, cx| this.set_pick(Pick::Effort, value.clone(), cx));
+                            }))
+                        })
+                        .collect()
+                }),
+            )
+            .into_any_element()
+        } else {
+            let options = effort_choices().into_iter().map(|c| (c.value.clone(), c.value.clone(), Some(effort_icon(&c.value)), None)).collect();
+            labeled("Effort", self.pick_group(Pick::Effort, &e.effort, options, cx), cx).into_any_element()
+        };
+        let account = labeled("Account", self.pick_group(Pick::Account, &e.account, account_options, cx), cx);
+        let description = TextArea::new(&e.description).fill().label("Description other agents see");
+        if narrow {
+            v_flex()
+                .gap(px(12.))
+                .child(
+                    h_flex()
+                        .gap(px(10.))
+                        .items_end()
+                        .child(TextField::new(&e.title).label("Title").width(170.))
+                        .child(model)
+                        .child(effort),
+                )
+                .child(description)
+                .child(account)
+                .into_any_element()
+        } else {
+            v_flex()
+                .gap(px(12.))
+                .child(TextField::new(&e.title).label("Title"))
+                .child(description)
+                .child(model)
+                .child(effort)
+                .child(account)
+                .into_any_element()
+        }
+    }
+
+    /// Files and the project settings the role loads.
+    fn sec_files(&self, e: &Editor, cx: &mut Context<Self>) -> AnyElement {
+        let files = files_choices()
+            .into_iter()
+            .map(|c| {
+                let icon_name = match c.value.as_str() {
+                    "shared" => "folder",
+                    "worktree" => "git-fork",
+                    _ => "ban",
+                };
+                (c.value, c.label, Some(icon_name), None)
+            })
+            .collect();
+        let sources = sources_choices(&e.base.setting_sources).into_iter().map(|c| (c.value, c.label, None, None)).collect();
+        v_flex()
+            .gap(px(12.))
+            .child(labeled("Files", self.pick_group(Pick::Files, &e.files, files, cx), cx))
+            .child(labeled("Project settings loaded", self.pick_group(Pick::Sources, &e.sources, sources, cx), cx))
+            .into_any_element()
+    }
+
+    /// The system prompt: how it joins the default one, and its text.
+    fn sec_prompt(&self, e: &Editor, narrow: bool, cx: &mut Context<Self>) -> AnyElement {
+        let t = tokens(cx);
+        let replace = e.draft.prompt_mode == "replace";
+        let mode = seg_group(
             vec![
-                seg_item("role-mode-append", "Added to the default prompt".into(), draft.prompt_mode != "replace", false, cx)
+                radio_item("role-mode-append", "Added to default", None, !replace, true, cx)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.set_prompt_mode("append", cx)))
                     .into_any_element(),
-                seg_item("role-mode-replace", "Replaces the default prompt".into(), draft.prompt_mode == "replace", false, cx)
+                radio_item("role-mode-replace", "Replaces default", None, replace, true, cx)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.set_prompt_mode("replace", cx)))
                     .into_any_element(),
             ],
             cx,
         );
+        v_flex()
+            .gap(px(5.))
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(div().text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(t.mu).child("System prompt"))
+                    .child(div().flex_1())
+                    .child(mode),
+            )
+            .child(TextArea::new(&e.prompt).mono(true).rows(if narrow { 8 } else { 12 }))
+            .into_any_element()
+    }
 
-        let options = &self.roles.options;
-        let tool_chips: Vec<AnyElement> = chips_with_extras(&options.tools, &draft.tools)
+    /// The SDK tools, as chips that are filled when the role has the tool.
+    fn sec_tools(&self, e: &Editor, cx: &mut Context<Self>) -> AnyElement {
+        let chips: Vec<AnyElement> = chips_with_extras(&self.roles.options.tools, &e.draft.tools)
             .into_iter()
             .enumerate()
             .map(|(ix, tool)| {
-                let (on, t) = (draft.tools.contains(&tool), tool.clone());
-                chip(("role-tool", ix), tool, on, Some(mono.clone()), cx)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_role_tool(t.clone(), cx)))
+                let on = e.draft.tools.contains(&tool);
+                let name = tool.clone();
+                tag(tool, if on { TagKind::Info } else { TagKind::Neutral }, on.then_some("check"), cx)
+                    .id(("role-tool", ix))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_role_tool(name.clone(), cx)))
                     .into_any_element()
             })
             .collect();
-        let metal_chips: Vec<AnyElement> = chips_with_extras(&options.metal_tools, &draft.metal_tools)
+        labeled("Tools", h_flex().flex_wrap().gap(px(5.)).items_center().children(chips), cx).into_any_element()
+    }
+
+    /// The patterns that run without asking: removable chips and a box to add one.
+    fn sec_allowed(&self, e: &Editor, cx: &mut Context<Self>) -> AnyElement {
+        let chips: Vec<AnyElement> = e
+            .draft
+            .allowed_tools
+            .iter()
+            .enumerate()
+            .map(|(ix, pattern)| {
+                let name = pattern.clone();
+                removable_chip(("role-allowed", ix), pattern.clone(), true, cx.listener(move |this, _: &ClickEvent, _, cx| this.remove_role_pattern(&name, cx)), cx).into_any_element()
+            })
+            .collect();
+        labeled(
+            "Runs without asking",
+            v_flex()
+                .gap(px(6.))
+                .child(h_flex().flex_wrap().gap(px(5.)).items_center().children(chips))
+                .child(
+                    h_flex()
+                        .gap(px(6.))
+                        .items_center()
+                        .child(div().flex_1().min_w_0().max_w(px(280.)).child(TextField::new(&e.pattern).mono(true)))
+                        .child(Btn::new("role-pattern-add", "Add").kind(BtnKind::Ghost).on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.add_role_pattern(window, cx)))),
+                ),
+            cx,
+        )
+        .into_any_element()
+    }
+
+    /// The orchestration tools in words, the roles the role may start, and the tools without a checkbox.
+    fn sec_orchestration(&self, e: &Editor, cx: &mut Context<Self>) -> AnyElement {
+        let t = tokens(cx);
+        let view = cx.entity();
+        let checks: Vec<AnyElement> = ORCHESTRATION
+            .iter()
+            .map(|(tool, label)| {
+                let (view, name) = (view.clone(), (*tool).to_string());
+                let state = if e.draft.metal_tools.iter().any(|m| m == tool) { CheckState::On } else { CheckState::Off };
+                div()
+                    .w(relative(0.5))
+                    .pb(px(6.))
+                    .child(Checkbox::new(SharedString::from(format!("role-metal-{tool}")), state).label(*label).on_click(move |_, _, cx| {
+                        view.update(cx, |this, cx| this.toggle_role_metal_tool(name.clone(), cx));
+                    }))
+                    .into_any_element()
+            })
+            .collect();
+        let others: Vec<AnyElement> = other_metal_tools(&self.roles.options.metal_tools, &e.draft.metal_tools)
             .into_iter()
             .enumerate()
             .map(|(ix, tool)| {
-                let (on, t) = (draft.metal_tools.contains(&tool), tool.clone());
-                chip(("role-metal", ix), tool, on, Some(mono.clone()), cx)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_role_metal_tool(t.clone(), cx)))
+                let on = e.draft.metal_tools.contains(&tool);
+                let name = tool.clone();
+                tag(tool, if on { TagKind::Info } else { TagKind::Neutral }, on.then_some("check"), cx)
+                    .id(("role-metal-other", ix))
+                    .font_family(mono_font(cx))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_role_metal_tool(name.clone(), cx)))
                     .into_any_element()
             })
             .collect();
-        let spawn_chips: Vec<AnyElement> = self
+        let spawn_on = e.draft.metal_tools.iter().any(|m| m == "spawn_agent");
+        let may: Vec<AnyElement> = self
             .roles
             .roles
             .iter()
-            .filter(|r| r.name != editor.name)
+            .filter(|r| r.name != e.name)
             .enumerate()
             .map(|(ix, r)| {
-                let (on, name) = (draft.can_spawn.contains(&r.name), r.name.clone());
-                chip(("role-spawn", ix), r.title.clone(), on, None, cx)
+                let on = e.draft.can_spawn.contains(&r.name);
+                let name = r.name.clone();
+                tag(r.title.clone(), if on { TagKind::Info } else { TagKind::Neutral }, on.then_some("check"), cx)
+                    .id(("role-spawn", ix))
+                    .cursor_pointer()
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_role_spawn(name.clone(), cx)))
                     .into_any_element()
             })
             .collect();
+        let note = may_start_note(spawn_on, !e.draft.can_spawn.is_empty());
+        v_flex()
+            .gap(px(13.))
+            .child(labeled("Orchestration", h_flex().flex_wrap().w_full().children(checks), cx))
+            .when(!others.is_empty(), |c| c.child(labeled("Other orchestration tools", h_flex().flex_wrap().gap(px(5.)).children(others), cx)))
+            .child(labeled(
+                "May start",
+                v_flex()
+                    .gap(px(6.))
+                    .when(spawn_on || !e.draft.can_spawn.is_empty(), |c| c.child(h_flex().flex_wrap().gap(px(5.)).children(may)))
+                    .children(note.map(|text| div().text_size(px(12.)).text_color(t.mu).child(text))),
+                cx,
+            ))
+            .into_any_element()
+    }
+
+    /// The tool servers of the role: required or optional, taken away, and added from the registry.
+    fn sec_servers(&self, e: &Editor, cx: &mut Context<Self>) -> AnyElement {
+        let t = tokens(cx);
         let registry: Vec<String> = self.mcp.iter().map(|s| s.name.clone()).collect();
-        let mcp_chips: Vec<AnyElement> = mcp_chips(&registry, &draft.mcp_servers)
-            .into_iter()
+        let rows: Vec<AnyElement> = e
+            .draft
+            .mcp_servers
+            .iter()
             .enumerate()
-            .map(|(ix, (name, in_registry))| {
-                let chosen = draft.mcp_servers.iter().find(|s| s.name == name);
-                let (on, optional) = (chosen.is_some(), chosen.is_some_and(|s| s.optional));
-                let label = if in_registry { name.clone() } else { format!("{name} (not in the registry)") };
-                let (toggle_name, optional_name) = (name.clone(), name);
+            .map(|(ix, server)| {
+                let in_registry = registry.contains(&server.name);
+                let (name_a, name_b, name_c) = (server.name.clone(), server.name.clone(), server.name.clone());
+                let policy = seg_group(
+                    vec![
+                        radio_item(("role-mcp-required", ix), "Required", None, !server.optional, true, cx)
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                if this.roles.editor.as_ref().is_some_and(|e| e.draft.mcp_servers.iter().any(|s| s.name == name_a && s.optional)) {
+                                    this.toggle_role_mcp_optional(name_a.clone(), cx);
+                                }
+                            }))
+                            .into_any_element(),
+                        radio_item(("role-mcp-optional", ix), "Optional", None, server.optional, true, cx)
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                if this.roles.editor.as_ref().is_some_and(|e| e.draft.mcp_servers.iter().any(|s| s.name == name_b && !s.optional)) {
+                                    this.toggle_role_mcp_optional(name_b.clone(), cx);
+                                }
+                            }))
+                            .into_any_element(),
+                    ],
+                    cx,
+                );
                 h_flex()
-                    .gap_0p5()
-                    .child(
-                        chip(("role-mcp", ix), label, on, Some(mono.clone()), cx)
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_role_mcp(toggle_name.clone(), cx))),
-                    )
-                    .when(on, |row| {
-                        row.child(
-                            chip(("role-mcp-optional", ix), "optional".to_string(), optional, None, cx)
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_role_mcp_optional(optional_name.clone(), cx))),
-                        )
-                    })
+                    .gap(px(8.))
+                    .items_center()
+                    .child(icon("plug", 13., t.mu))
+                    .child(div().w(px(110.)).flex_none().truncate().text_size(px(12.5)).text_color(t.tx).child(server.name.clone()))
+                    .child(policy)
+                    .when(!in_registry, |r| r.child(div().text_size(px(11.)).text_color(t.red).child("not in the registry")))
+                    .child(div().flex_1())
+                    .child(IconBtn::new(("role-mcp-remove", ix), "x", format!("Remove {}", server.name)).small().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.toggle_role_mcp(name_c.clone(), cx)
+                    })))
                     .into_any_element()
             })
             .collect();
-
-        let chips = |items: Vec<AnyElement>| h_flex().flex_wrap().gap_1().items_center().w_full().min_w_0().children(items);
-        // Groups wrap by themselves: two per line when the pane is wide enough, one otherwise.
-        let group = |content: Div| div().flex_grow(1.).flex_basis(px(260.)).min_w(px(260.)).max_w_full().child(content);
-        let card = h_flex()
-            .flex_wrap()
-            .gap_x_4()
-            .gap_y_3()
-            .p_3()
-            .rounded_lg()
-            .border_1()
-            .border_color(border)
-            .child(group(field("Tools", muted, chips(tool_chips))))
-            .child(group(field(
-                "Pre-approved, never asks",
-                muted,
-                v_flex()
-                    .gap_1()
-                    .child(Textarea::new(&editor.allowed).h(px(96.)).font_family(mono.clone()))
-                    .child(div().text_xs().text_color(muted).child("One pattern per line, like Bash(git log *).")),
-            )))
-            .child(group(field("Orchestration tools", muted, chips(metal_chips))))
-            .child(group(field(
-                "May spawn",
-                muted,
-                chips(spawn_chips).when(draft.can_spawn.is_empty(), |row| row.child(div().text_sm().text_color(muted).child("Nothing"))),
-            )))
-            .child(
-                div().w_full().child(field(
-                    "MCP servers",
-                    muted,
-                    h_flex()
-                        .flex_wrap()
-                        .gap_2()
-                        .items_center()
-                        .w_full()
-                        .min_w_0()
-                        .child(chips(mcp_chips))
-                        .when(registry.is_empty() && draft.mcp_servers.is_empty(), |row| row.child(div().text_sm().text_color(muted).child("None in the registry.")))
-                        .child(
-                            div()
-                                .id("role-open-registry")
-                                .text_xs()
-                                .text_color(cx.theme().link)
-                                .cursor_pointer()
-                                .child("Open registry")
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_role_registry(cx))),
-                        ),
-                )),
-            );
-
-        v_flex()
-            .gap_3()
-            .child(field("Title", muted, Input::new(&editor.title)))
-            .child(field(
-                "Description",
-                muted,
-                v_flex()
-                    .gap_1()
-                    .child(Input::new(&editor.description))
-                    .child(div().text_xs().text_color(muted).child("What other agents see when they choose a role to spawn.")),
-            ))
-            .child(dropdowns)
-            .child(field(
-                "System prompt",
-                muted,
-                v_flex().gap_1().child(mode_group.flex_wrap().max_w_full().min_w_0().whitespace_nowrap()).child(Textarea::new(&editor.prompt).h(px(260.)).font_family(mono.clone())),
-            ))
-            .child(card)
+        let free: Vec<String> = registry.iter().filter(|n| !e.draft.mcp_servers.iter().any(|s| &s.name == *n)).cloned().collect();
+        let view = cx.entity();
+        let add = if registry.is_empty() {
+            h_flex()
+                .gap(px(8.))
+                .items_center()
+                .child(div().text_size(px(12.)).text_color(t.mu).child("No tool servers yet."))
+                .child(Btn::new("role-open-registry", "Open Tool servers").kind(BtnKind::Ghost).size(BtnSize::Small).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_role_registry(cx))))
+                .into_any_element()
+        } else {
+            let select = Select::new("role-add-server", if free.is_empty() { "All servers added" } else { "Add server" }).width(170.).disabled(free.is_empty()).menu(move || {
+                free.iter()
+                    .map(|name| {
+                        let (view, pick) = (view.clone(), name.clone());
+                        MenuEntry::item(MenuOption::new(name.clone()).icon("plug").on_click(move |_, _, cx| {
+                            view.update(cx, |this, cx| this.toggle_role_mcp(pick.clone(), cx));
+                        }))
+                    })
+                    .collect()
+            });
+            h_flex()
+                .gap(px(8.))
+                .items_center()
+                .child(select)
+                .child(Btn::new("role-open-registry", "Open Tool servers").kind(BtnKind::Ghost).size(BtnSize::Small).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_role_registry(cx))))
+                .into_any_element()
+        };
+        labeled(
+            "Tool servers",
+            v_flex()
+                .gap(px(6.))
+                .children(rows)
+                .when(e.draft.mcp_servers.is_empty(), |c| c.child(div().text_size(px(12.)).text_color(t.mu).child("None. Agents with this role get no tool servers.")))
+                .child(add),
+            cx,
+        )
+        .into_any_element()
     }
 
-    fn render_matrix(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let (border, muted, warning, selected_bg) = (theme.border, theme.muted_foreground, theme.warning, theme.list_active);
-        let roles = &self.roles.roles;
-        let shown = self.roles.shown_name().filter(|_| self.roles.new_scope.is_none());
-        // One row per role, one column per tool group; the columns share the width.
-        let columns = matrix(roles);
-        let min_width = matrix_min_width(columns.len());
-        // The role column stays put; only the tool columns scroll sideways. Both halves use the same row height,
-        // so header and rows line up.
-        // A header is cut with an ellipsis when it does not fit; the tooltip has the whole name.
-        let head = h_flex().h(px(MATRIX_ROW_HEIGHT)).items_center().children(columns.iter().enumerate().map(|(ix, column)| {
-            let full = SharedString::from(column.label.clone());
-            div()
-                .id(("matrix-head", ix))
-                .flex_1()
-                .min_w(px(MATRIX_COLUMN_WIDTH))
-                .px_0p5()
-                .text_xs()
-                .text_color(muted)
-                .text_center()
-                .truncate()
-                .child(short_header(&column.label))
-                .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
-        }));
-        let row = |ix: usize| {
-            let on = shown.as_deref() == Some(roles[ix].name.as_str());
-            h_flex().h(px(MATRIX_ROW_HEIGHT)).items_center().border_t_1().border_color(border).rounded_sm().when(on, |row| row.bg(selected_bg))
+    // ---- rendering: the matrix -----------------------------------------------------
+
+    /// One cell of the matrix, as the legend draws it.
+    fn matrix_cell(cell: Cell, id: (&'static str, usize), tip: String, cx: &App) -> AnyElement {
+        let t = tokens(cx);
+        let mark: Stateful<Div> = match cell {
+            Cell::Approved => div().id(id).flex().items_center().justify_center().size(px(20.)).rounded(px(5.)).bg(t.ac).child(icon("check", 12., t.ac_on)),
+            Cell::Some => div()
+                .id(id)
+                .relative()
+                .overflow_hidden()
+                .size(px(20.))
+                .rounded(px(5.))
+                .border_2()
+                .border_color(t.ac)
+                .child(div().absolute().top_0().left_0().bottom_0().w(px(8.)).bg(t.ac)),
+            Cell::Asks => div()
+                .id(id)
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(18.))
+                .rounded(px(5.))
+                .border_2()
+                .border_color(t.ac)
+                .text_size(px(11.))
+                .font_weight(FontWeight::BOLD)
+                .text_color(t.ac)
+                .child("?"),
+            Cell::Blank => div().id(id).w(px(12.)).h(px(2.)).bg(t.line2),
         };
-        let names = roles.iter().enumerate().map(|(ix, role)| {
-            let on = shown.as_deref() == Some(role.name.as_str());
-            row(ix).child(
-                div()
-                    .w(px(MATRIX_ROLE_WIDTH))
-                    .flex_none()
-                    .min_w_0()
-                    .pr_1()
-                    .text_sm()
-                    .truncate()
-                    .when(on, |d| d.font_weight(FontWeight::SEMIBOLD))
-                    .child(role.title.clone()),
-            )
+        mark.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)).into_any_element()
+    }
+
+    /// The permission matrix: the legend, then one row per role on the shared table.
+    fn render_matrix_tab(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = tokens(cx);
+        let roles = &self.roles.roles;
+        let rows = matrix_rows(roles, self.roles.matrix_project_only);
+        if rows.is_empty() {
+            let (title, text) = if roles.is_empty() {
+                ("No roles loaded", "The matrix lists every role and what it may do. It fills when the sidecar has loaded the roles.")
+            } else {
+                ("No role of this project", "Roles saved in this project's .metal/roles appear here. Switch to All roles to see the others.")
+            };
+            return div().flex().flex_1().items_start().justify_center().p(px(40.)).child(empty_state("users", title, text, None, cx)).into_any_element();
+        }
+        let legend = h_flex().gap(px(20.)).items_center().flex_wrap().children([Cell::Approved, Cell::Some, Cell::Asks, Cell::Blank].into_iter().enumerate().map(|(ix, cell)| {
+            h_flex()
+                .gap(px(7.))
+                .items_center()
+                .text_size(px(12.))
+                .text_color(t.tx2)
+                .child(Self::matrix_cell(cell, ("matrix-legend", ix), cell.title().to_string(), cx))
+                .child(cell.title())
+        }));
+        let columns = matrix(roles);
+        let mut heads = vec![Column::new("Role", 150.), Column::new("Source", 92.)];
+        heads.extend(columns.iter().map(|c| Column::new(heading(&c.label), 78.).grow()));
+        let shown = self.roles.shown_name().filter(|_| self.roles.new_scope.is_none());
+        let selected = rows.iter().position(|&ix| shown.as_deref() == Some(roles[ix].name.as_str()));
+        let names: Vec<String> = rows.iter().map(|&ix| roles[ix].name.clone()).collect();
+        let view = cx.entity();
+        let mut table = DataTable::new("roles-matrix-table", heads).fixed_first().row_height(42.).selected(selected).on_row_click(move |pos, _, cx| {
+            if let Some(name) = names.get(pos) {
+                let name = name.clone();
+                view.update(cx, |this, cx| this.open_role_from_matrix(name, cx));
+            }
         });
-        let body = roles.iter().enumerate().map(|(ix, _)| {
-            row(ix).children(columns.iter().map(|column| {
+        for (pos, &ix) in rows.iter().enumerate() {
+            let role = &roles[ix];
+            let mut cells: Vec<AnyElement> = vec![
+                div().min_w_0().truncate().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.tx).child(role.title.clone()).into_any_element(),
+                div().text_size(px(11.)).text_color(t.fa).child(matrix_source(&role.source)).into_any_element(),
+            ];
+            for (col, column) in columns.iter().enumerate() {
                 let cell = column.cells[ix];
-                div().flex_1().min_w(px(MATRIX_COLUMN_WIDTH)).text_center().when(cell == Cell::Asks, |d| d.text_color(warning)).child(cell.mark())
-            }))
-        });
-        v_flex()
-            .gap_1()
-            .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(muted).child("Which role has which tool"))
-            .child(div().w_full().text_xs().text_color(muted).child(MATRIX_LEGEND))
-            .child(
-                h_flex()
-                    .w_full()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(border)
-                    .py_2()
-                    .child(
-                        v_flex()
-                            .flex_none()
-                            .w(px(MATRIX_ROLE_WIDTH))
-                            .pl_3()
-                            .child(div().h(px(MATRIX_ROW_HEIGHT)))
-                            .children(names),
-                    )
-                    .child(
-                        div()
-                            .id("roles-matrix")
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_x_scroll()
-                            .child(v_flex().w_full().min_w(px(min_width)).pr_3().child(head).children(body)),
-                    ),
-            )
+                let tip = format!("{} \u{b7} {}: {}", role.title, heading(&column.label), cell.title());
+                cells.push(div().flex().w_full().justify_center().child(Self::matrix_cell(cell, ("matrix-cell", pos * 100 + col), tip, cx)).into_any_element());
+            }
+            table = table.row(cells);
+        }
+        div()
+            .id("roles-matrix-scroll")
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .overflow_y_scroll()
+            .child(v_flex().gap(px(14.)).px(px(18.)).py(px(16.)).child(legend).child(table))
+            .into_any_element()
     }
 }
 
-/// The file of a role as the confirm names it.
+/// The text of the picker of the narrow layout: "Developer \u{b7} This project \u{b7} overrides global".
+fn picker_text(role: &RoleSummary) -> String {
+    let mut parts = vec![role.title.clone(), source_label(&role.source).to_string()];
+    parts.extend(role_sub_label(role).filter(|_| role.source != "global").map(str::to_string));
+    parts.join(" \u{b7} ")
+}
+
+/// The file of a role as the strip and the confirm name it.
 fn role_file(role: &RoleSummary) -> String {
     if role.path.is_empty() { format!("{}.md", role.name) } else { role.path.clone() }
-}
-
-/// Lets an absent input stand as an empty element.
-trait OrEmpty {
-    fn into_any_element_or_empty(self) -> AnyElement;
-}
-
-impl OrEmpty for Option<Input> {
-    fn into_any_element_or_empty(self) -> AnyElement {
-        match self {
-            Some(input) => input.into_any_element(),
-            None => div().into_any_element(),
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     // Not `super::*`: that would bring GPUI's `test` macro in and shadow the built-in attribute.
-    use super::super::Screen;
+    use super::super::Route;
     use super::{
-        Cell, Decision, Fields, Leave, matrix_min_width, roles_is_stacked, list_model, short_header, MATRIX_LEGEND, NameProblem, RoleInput, RoleMcpServer, RoleOptions, RoleScope, RoleSummary, account_choices, build_input,
-        builtin_note, can_save, chips_with_extras, decide_leave, default_model, discard_prompt, effort_choices, effort_from_value, effort_value, files_choices,
-        input_from, is_dirty, lines, lines_text, list_heading, matrix, mcp_chips, model_choices, name_problem, new_input, new_path, remove_scope, remove_text,
-        role_meta, roles_subtitle, save_target, source_label, sources_choices, sources_from_value, sources_value, toggled, toggled_mcp,
-        toggled_optional,
+        Cell, Decision, Fields, Leave, NameProblem, RoleInput, RoleMcpServer, RoleOptions, RoleScope, RoleSummary, Section, account_choices, active_section, build_input,
+        builtin_note, can_save, chips_with_extras, decide_leave, default_model, discard_body, discard_prompt, effort_choices, effort_from_value, effort_icon, effort_value, files_choices,
+        heading, input_from, is_dirty, lines, lines_text, matrix, matrix_rows, matrix_source, may_start_note, model_choices, model_effort, model_family, model_icon,
+        name_problem, new_input, new_path, other_metal_tools, remove_dialog, remove_label, remove_scope, remove_text, role_groups, role_origin, role_sub_label, roles_subtitle,
+        save_target, source_label, sources_choices, sources_from_value, sources_value, toggled, toggled_mcp, toggled_optional,
     };
 
     fn role(name: &str, source: &str) -> RoleSummary {
@@ -1729,44 +2369,10 @@ mod tests {
     }
 
     #[test]
-    fn the_list_stacks_when_the_editor_would_get_less_than_520() {
-        // window - sidebar and Master (520) - list (230) < 520 below 1270.
-        assert!(roles_is_stacked(1000.));
-        assert!(roles_is_stacked(1269.));
-        assert!(!roles_is_stacked(1270.));
-        assert!(!roles_is_stacked(1360.));
-    }
-
-    #[test]
-    fn the_matrix_keeps_a_width_per_column() {
-        assert_eq!(matrix_min_width(0), 0.);
-        assert_eq!(matrix_min_width(10), 720.);
-    }
-
-    #[test]
     fn sources_read_in_words() {
         assert_eq!(source_label("builtin"), "Built-in");
         assert_eq!(source_label("global"), "Global");
         assert_eq!(source_label("project"), "This project");
-    }
-
-    #[test]
-    fn a_row_names_model_effort_and_source() {
-        assert_eq!(role_meta(&role("dev", "global")), ("opus-5-5".to_string(), " \u{b7} high \u{b7} Global".to_string()));
-        assert_eq!(list_model("gpt-x"), "gpt-x");
-        assert_eq!(list_model("claude-sonnet-5-5"), "sonnet-5-5");
-        let mut plain = role("dev", "project");
-        plain.effort = None;
-        assert_eq!(role_meta(&plain).1, " \u{b7} default \u{b7} This project");
-    }
-
-    #[test]
-    fn the_subtitle_counts_roles_and_files_with_errors() {
-        assert_eq!(roles_subtitle(9, 0), "9 roles");
-        assert_eq!(roles_subtitle(1, 0), "1 role");
-        assert_eq!(roles_subtitle(9, 2), "9 roles \u{b7} 2 files with errors");
-        assert_eq!(roles_subtitle(9, 1), "9 roles \u{b7} 1 file with errors");
-        assert_eq!(list_heading(9), "Roles \u{b7} 9");
     }
 
     #[test]
@@ -1897,10 +2503,11 @@ mod tests {
         assert_eq!(effort_from_value("xhigh"), Some("xhigh".to_string()));
         assert_eq!(effort_value(None), "default");
         assert_eq!(effort_choices().len(), 6);
-        let accounts = account_choices(&strings(&["personal", "work"]), "inherit");
-        assert_eq!((accounts[0].value.as_str(), accounts[0].label.as_str()), ("inherit", "Project default"));
+        let accounts = account_choices(&strings(&["personal", "work"]), "inherit", Some("personal"));
+        assert_eq!((accounts[0].value.as_str(), accounts[0].label.as_str()), ("inherit", "Project default (personal)"));
+        assert_eq!(account_choices(&[], "inherit", None)[0].label, "Project default");
         assert_eq!(accounts.len(), 3);
-        assert_eq!(account_choices(&strings(&["work"]), "gone").last().map(|c| c.value.as_str()), Some("gone"));
+        assert_eq!(account_choices(&strings(&["work"]), "gone", None).last().map(|c| c.value.as_str()), Some("gone"));
         let models = model_choices(&strings(&["a"]), "old-model");
         assert_eq!(models.iter().map(|c| c.value.as_str()).collect::<Vec<_>>(), ["a", "old-model"]);
         assert_eq!(files_choices().iter().map(|c| c.label.as_str()).collect::<Vec<_>>(), ["Shared checkout", "Own worktree", "No files"]);
@@ -1918,7 +2525,6 @@ mod tests {
         assert_eq!(toggled(&strings(&["Read", "Edit"]), "Read"), strings(&["Edit"]));
         assert_eq!(chips_with_extras(&strings(&["Read", "Edit"]), &strings(&["Edit", "Odd"])), strings(&["Read", "Edit", "Odd"]));
         let have = vec![RoleMcpServer { name: "gone".into(), optional: true }, RoleMcpServer { name: "github".into(), optional: false }];
-        assert_eq!(mcp_chips(&strings(&["github", "linear"]), &have), vec![("github".to_string(), true), ("linear".to_string(), true), ("gone".to_string(), false)]);
         let flipped = toggled_optional(&have, "github");
         assert_eq!((flipped[0].optional, flipped[1].optional), (true, true));
         assert_eq!(toggled_mcp(&have, "gone").len(), 1);
@@ -1932,8 +2538,11 @@ mod tests {
         assert_eq!(decide_leave(&Leave::Select("a".into()), Some("a"), false, true), Decision::Nothing);
         assert_eq!(decide_leave(&Leave::Select("a".into()), Some("a"), true, true), Decision::Ask);
         assert_eq!(decide_leave(&Leave::NewRole, Some("a"), true, true), Decision::Nothing);
-        assert_eq!(decide_leave(&Leave::Screen(Screen::Registry), Some("a"), false, true), Decision::Ask);
+        assert_eq!(decide_leave(&Leave::Screen(Route::Servers), Some("a"), false, true), Decision::Ask);
         assert_eq!(decide_leave(&Leave::Close, None, true, false), Decision::Now);
+        // Cancel of an edited role asks only when there is something to drop.
+        assert_eq!(decide_leave(&Leave::Revert, Some("a"), false, true), Decision::Ask);
+        assert_eq!(decide_leave(&Leave::Revert, Some("a"), false, false), Decision::Nothing);
         assert_eq!(discard_prompt("developer"), "Discard your changes to developer?");
     }
 
@@ -1987,20 +2596,126 @@ mod tests {
     }
 
     #[test]
-    fn matrix_marks_and_headings() {
-        assert_eq!((Cell::Approved.mark(), Cell::Asks.mark(), Cell::Some.mark(), Cell::Blank.mark()), ("\u{25cf}", "\u{25cb}", "\u{25d0}", ""));
-        assert!(MATRIX_LEGEND.contains("\u{25d0} some commands pre-approved"));
-        assert_eq!(short_header("Read, Grep, Glob"), "Read");
-        assert_eq!(short_header("Edit, Write"), "Edit");
-        assert_eq!(short_header("Bash"), "Bash");
-        assert_eq!(short_header("WebSearch, WebFetch"), "Web");
-        assert_eq!(short_header("github (MCP)"), "github");
-        assert_eq!((short_header("spawn_agent"), short_header("ask_user"), short_header("memory_write")), ("spawn".to_string(), "ask_user".to_string(), "memory".to_string()));
-    }
-
-    #[test]
     fn the_new_role_file_is_previewed_in_its_scope() {
         assert_eq!(new_path("", RoleScope::Global), "~/.config/metal/roles/<name>.md");
         assert_eq!(new_path("reader", RoleScope::Project), ".metal/roles/reader.md");
+    }
+
+    #[test]
+    fn a_row_names_the_family_and_the_effort() {
+        assert_eq!(model_family("claude-sonnet-5-5"), "sonnet");
+        assert_eq!(model_family("claude-fable-5-2"), "fable");
+        assert_eq!(model_family("gpt-x"), "gpt-x");
+        assert_eq!(model_family("claude-3-5"), "3-5");
+        assert_eq!(model_effort(&role("dev", "global")), "opus \u{b7} high");
+        let mut plain = role("dev", "project");
+        plain.effort = None;
+        assert_eq!(model_effort(&plain), "opus \u{b7} default");
+        assert_eq!((model_icon("fable"), model_icon("opus"), model_icon("sonnet"), model_icon("haiku"), model_icon("x")), (Some("scroll"), Some("mountain"), Some("feather"), Some("zap"), None));
+        assert_eq!((effort_icon("default"), effort_icon("low"), effort_icon("xhigh"), effort_icon("max")), ("circle-dot", "signal-low", "signal", "flame"));
+    }
+
+    #[test]
+    fn the_list_groups_by_source_and_says_what_a_role_overrides() {
+        let mut dev = role("developer", "project");
+        dev.layers = strings(&["builtin", "global", "project"]);
+        let mut mine = role("mine", "global");
+        mine.layers = strings(&["global"]);
+        let mut tester = role("tester", "global");
+        tester.layers = strings(&["builtin", "global"]);
+        let lead = role("leader", "builtin");
+        let roles = vec![lead, mine.clone(), dev.clone(), tester.clone()];
+        assert_eq!(role_groups(&roles), vec![("This project", vec![2]), ("Global", vec![1, 3]), ("Built-in", vec![0])]);
+        assert_eq!(role_groups(&[]), Vec::<(&str, Vec<usize>)>::new());
+        assert_eq!(role_sub_label(&dev), Some("overrides global"));
+        assert_eq!(role_sub_label(&mine), Some("your role"));
+        assert_eq!(role_sub_label(&tester), Some("overrides built-in"));
+        assert_eq!(role_sub_label(&roles[0]), None);
+        dev.layers = strings(&["builtin", "project"]);
+        assert_eq!(role_sub_label(&dev), Some("overrides built-in"));
+    }
+
+    #[test]
+    fn the_editor_header_names_the_origin_and_the_remove_button() {
+        let mut dev = role("developer", "project");
+        dev.title = "Developer".into();
+        dev.path = ".metal/roles/developer.md".into();
+        dev.layers = strings(&["builtin", "global", "project"]);
+        assert_eq!(role_origin(&dev), "overrides the global Developer \u{b7} .metal/roles/developer.md");
+        assert_eq!(remove_label(&dev), "Remove override\u{2026}");
+        dev.layers = strings(&["builtin", "project"]);
+        assert_eq!(role_origin(&dev), "overrides the built-in Developer \u{b7} .metal/roles/developer.md");
+        dev.layers = strings(&["project"]);
+        assert_eq!(role_origin(&dev), ".metal/roles/developer.md");
+        assert_eq!(remove_label(&dev), "Remove\u{2026}");
+        dev.path.clear();
+        assert_eq!(role_origin(&dev), "");
+    }
+
+    #[test]
+    fn the_remove_dialog_says_what_is_deleted_and_what_is_used_instead() {
+        let mut dev = role("developer", "project");
+        dev.title = "Developer".into();
+        dev.path = ".metal/roles/developer.md".into();
+        dev.layers = strings(&["builtin", "global", "project"]);
+        let (title, body) = remove_dialog(&dev);
+        assert_eq!(title, "Remove the Developer override?");
+        assert_eq!(body, ".metal/roles/developer.md will be deleted, with everything in it. Your global Developer role will be used again.");
+        dev.layers = strings(&["project"]);
+        dev.path.clear();
+        let (title, body) = remove_dialog(&dev);
+        assert_eq!(title, "Remove Developer?");
+        assert!(body.starts_with("developer.md will be deleted") && body.ends_with("The role will no longer exist."));
+        assert!(discard_body(true).contains("new role") && discard_body(false).contains("goes back"));
+    }
+
+    #[test]
+    fn the_subtitle_follows_the_tab() {
+        assert!(roles_subtitle(false).contains("overrides a global one"));
+        assert!(roles_subtitle(true).starts_with("Who can do what"));
+    }
+
+    #[test]
+    fn the_index_marks_the_section_at_the_top() {
+        let tops = |v: &[f32]| v.iter().map(|t| Some(*t)).collect::<Vec<_>>();
+        assert_eq!(Section::ALL.len(), 7);
+        assert_eq!(Section::ALL.map(Section::label)[1], "Files and settings");
+        assert_eq!(active_section(&tops(&[0., 300., 600., 900., 1200., 1500., 1800.]), false, 0, 500.), 0);
+        assert_eq!(active_section(&tops(&[-320., -20., 280., 580., 880., 1180., 1480.]), false, 0, 500.), 1);
+        // At the end the last sections cannot reach the top: the one that was picked counts when it is in view.
+        assert_eq!(active_section(&tops(&[-1500., -1200., -900., -600., -300., 20., 300.]), true, 6, 500.), 6);
+        assert_eq!(active_section(&tops(&[-1500., -1200., -900., -600., -300., 20., 300.]), true, 2, 500.), 4);
+        assert_eq!(active_section(&tops(&[-1500., -1200., -900., -600., -300., 20., 300.]), false, 6, 500.), 4);
+        // Nothing laid out yet: the picked one.
+        assert_eq!(active_section(&[None; 7], false, 3, 500.), 3);
+    }
+
+    #[test]
+    fn orchestration_tools_have_words_and_the_rest_stay_reachable() {
+        let offered = strings(&["spawn_agent", "agent_status", "ask_user", "memory_read", "memory_write", "ask_agent", "artifact_put", "reply"]);
+        let have = strings(&["ask_user", "report_result"]);
+        assert_eq!(other_metal_tools(&offered, &have), strings(&["agent_status", "reply", "report_result"]));
+        assert_eq!(may_start_note(false, false), Some("Nothing \u{2014} Start agents is off for this role."));
+        assert!(may_start_note(true, false).is_some());
+        assert_eq!(may_start_note(true, true), None);
+        assert_eq!(may_start_note(false, true), None);
+    }
+
+    #[test]
+    fn the_matrix_headings_follow_the_design() {
+        assert_eq!(
+            ["Read, Grep, Glob", "Edit, Write", "Bash", "WebSearch, WebFetch", "github (MCP)", "spawn_agent", "ask_user", "memory_write"].map(heading),
+            ["Read files", "Edit files", "Shell", "Web", "github", "Start agents", "Ask user", "Write notes"]
+        );
+        assert_eq!([Cell::Approved, Cell::Some, Cell::Asks, Cell::Blank].map(Cell::title), ["Allowed without asking", "Partly pre-approved", "Asks first", "Not available"]);
+        assert_eq!(["builtin", "global", "project"].map(matrix_source), ["built-in", "global", "this project"]);
+    }
+
+    #[test]
+    fn the_matrix_can_be_cut_to_the_roles_of_this_project() {
+        let roles = vec![role("a", "builtin"), role("b", "project"), role("c", "global"), role("d", "project")];
+        assert_eq!(matrix_rows(&roles, false), vec![0, 1, 2, 3]);
+        assert_eq!(matrix_rows(&roles, true), vec![1, 3]);
+        assert!(matrix_rows(&[], true).is_empty());
     }
 }

@@ -4077,7 +4077,9 @@ dependencies = [
  "async-channel",
  "gpui-kit",
  "metal-protocol",
+ "serde",
  "serde_json",
+ "toml 0.8.23",
 ]
 
 [[package]]
