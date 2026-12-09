@@ -45,8 +45,11 @@ export class TaskBoard {
     stored: StoredTask[] = [],
     /** True for an agent of an earlier run that is not closed: a task it owns keeps its owner. */
     private keepOwner: (agentId: string) => boolean = () => false,
+    /** The highest task id ever issued (the store's counter): ids of deleted tasks are not issued again. */
+    highWater = 0,
   ) {
     this.runs.add(runId);
+    this.next = Math.max(this.next, highWater + 1);
     for (const s of stored) {
       this.items.set(s.task.id, s);
       this.next = Math.max(this.next, s.task.id + 1);
@@ -64,6 +67,10 @@ export class TaskBoard {
   get(id: number): Task | undefined {
     const s = this.items.get(id);
     return s ? this.wire(s) : undefined;
+  }
+
+  has(id: number): boolean {
+    return this.items.has(id);
   }
 
   stored(id: number): StoredTask {
@@ -151,9 +158,10 @@ export class TaskBoard {
 }
 
 /** The compact text list `task_list` returns. */
-export function formatTasks(tasks: Task[]): string {
+/** `linked` maps a task id to the name of the open agent started for it (spawn_agent task_id). */
+export function formatTasks(tasks: Task[], linked: ReadonlyMap<number, string> = new Map()): string {
   if (!tasks.length) return "No tasks.";
   return tasks
-    .map((t) => `#${t.id} [${t.status}] ${t.owner ? `(${t.owner}${t.ownerId ? ` ${t.ownerId}` : ""}) ` : ""}${t.title}${t.note ? ` - ${t.note}` : ""}`)
+    .map((t) => `#${t.id} [${t.status}] ${t.owner ? `(${t.owner}${t.ownerId ? ` ${t.ownerId}` : ""}) ` : ""}${t.title}${t.note ? ` - ${t.note}` : ""}${linked.has(t.id) ? ` [agent: ${linked.get(t.id)}]` : ""}`)
     .join("\n");
 }

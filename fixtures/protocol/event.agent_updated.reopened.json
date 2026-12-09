@@ -1,0 +1,34 @@
+{
+  "event": "agent.updated",
+  "agent": {
+    "id": "a2",
+    "parentId": "a1",
+    "role": "explorer",
+    "name": "Explorer #1",
+    "status": "running",
+    "account": "personal",
+    "model": "claude-haiku-5-5",
+    "effort": "low",
+    "cwd": "/work/project",
+    "depth": 1,
+    "task": "Fix the flaky test.",
+    "now": "thinking",
+    "sessionId": "0b1c",
+    "tools": [
+      "Read",
+      "Grep",
+      "Glob",
+      "Bash",
+      "report_result"
+    ],
+    "branch": null,
+    "workflowRun": null,
+    "workflowStep": null,
+    "workflowItem": null,
+    "run": "run-7",
+    "createdAt": "2026-12-07T09:00:00.000+01:00",
+    "nowSince": "2026-12-07T09:00:01.000+01:00",
+    "roleStale": false,
+    "reopened": 2
+  }
+}

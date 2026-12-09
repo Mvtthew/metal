@@ -112,6 +112,9 @@ impl DemoServer {
     fn set_status(&mut self, id: &str, status: AgentStatus, out: &mut Vec<String>) {
         if let Some(agent) = self.agent_mut(id) {
             agent.status = status;
+            if status == AgentStatus::Stopped {
+                agent.ending = Some("stopped".into());
+            }
             out.push(event(&Event::AgentUpdated { agent: agent.clone() }));
         }
     }
@@ -256,6 +259,7 @@ impl DemoServer {
         for id in &ids {
             if let Some(agent) = self.agent_mut(id) {
                 agent.status = AgentStatus::Stopped;
+                agent.ending = Some("stopped".into());
                 agent.now = "stopped by the user".into();
                 out.push(event(&Event::AgentUpdated { agent: agent.clone() }));
             }
@@ -312,7 +316,7 @@ impl DemoServer {
             out.push(event(&Event::UsageUpdated { usage: proto::UsageLive { agents: Vec::new(), ..usage.clone() } }));
         }
         if let Some(lines) = self.demo.snapshot.lines.as_mut() {
-            lines.run = proto::RunLines { added: 0, removed: 0, files: 0, commits: 0, branches: 0, source: proto::LinesSource::Git };
+            lines.run = proto::RunLines { added: 0, removed: 0, files: 0, commits: 0, branches: 0, source: proto::LinesSource::Git, stale: false };
             out.push(event(&Event::LinesUpdated { lines: lines.clone() }));
         }
         let run = self.demo.snapshot.usage.as_ref().map(|u| u.run.id.clone()).unwrap_or_default();

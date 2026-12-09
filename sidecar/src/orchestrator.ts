@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, statSync, watch, writeFile
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { prepareAttachments } from "./attachments";
-import { AgentSession, InputQueue, roleSignature, type AgentHost, type AskTarget, type OpenWork } from "./agent";
+import { AgentSession, ENDING_LABEL, InputQueue, roleSignature, type AgentHost, type AskTarget, type OpenWork } from "./agent";
 import { buildEnv, configRoot, loadAccounts, type Account } from "./env";
 import {
   DEFAULT_LIMITS,
@@ -32,10 +32,10 @@ import { McpManager, SdkMcpSessions, type McpSessions, type McpTiming } from "./
 import { builtinRegistryFile, checkServerName, globalRegistryFile, inputProblem, inputToServer, loadRegistry, missingRequired, parseRegistry, profileFile, profileImport, projectRegistryFile, readProfileServers, readRegistryFile, registryToml, serverToInput, type Missing, type RegistrySource } from "./mcp";
 import { KeychainSecretStore, MemorySecretStore, type SecretStore } from "./secrets";
 import { clip, ruleForAlways, summarizeCall } from "./permissions";
-import type { AccountState, AgentEvent, AgentInfo, AgentStatus, Approval, ApprovalDecision, Attachment, BackgroundTask, Event, QueuedMessage, Question, RoleSummary, SessionReset, Snapshot, ToolDetail, UsageWindow } from "./protocol";
+import type { AccountState, AgentEnding, AgentEvent, AgentInfo, AgentStatus, Approval, ApprovalDecision, Attachment, BackgroundTask, Event, QueuedMessage, Question, RoleSummary, SessionReset, Snapshot, ToolDetail, UsageWindow } from "./protocol";
 import { Router, RouterError, USER, type Outcome, type Party, type Resolution, type RoutedQuestion } from "./router";
 import { METAL_TOOLS, displayPath, guardRoleFile, loadRoleSet, parseRole, roleFileIn, roleFileText, roleVersion, checkRoleName, withoutFile, writeRoleFile, builtinRolesDir, type Role, type RoleSet } from "./roles";
-import { Store, type ResumeData, type StoredAgent } from "./store";
+import { Store, TASK_COUNTER, type ResumeData, type StoredAgent } from "./store";
 import {
   artifactsRoot,
   buildArtifacts,
@@ -50,7 +50,7 @@ import {
 } from "./artifacts";
 import { MAX_NOTE_VERSIONS, buildNotes, formatSearch, memoryRoot, recordOutsideVersions, toVersion, noteConflict, readNote, resolveNote, scanNotes, scanScope, searchNotes, startMemory, validateRoleName, writeNote, type AccessRow, type NoteConflict, type NoteVersionRow } from "./memory";
 import { TaskBoard, formatTasks, type Person } from "./tasks";
-import { WorktreeManager, hasCommit } from "./worktree";
+import { BranchGoneError, WorktreeManager, hasCommit } from "./worktree";
 import { GitQueue, GitService } from "./git";
 import { Searcher } from "./search";
 import { StatusWriter, type StatusData } from "./status";
@@ -74,6 +74,8 @@ interface QueuedStart {
   resume?: { fromUser: boolean };
   /** Set for an agent that was interrupted by a restart and is being resumed: it waits for a slot to open its session again. */
   restart?: { fromUser: boolean };
+  /** Set for an idle agent that has input and waits for a slot to take it (see AgentSession.tryWake): `refresh` calls `agent.wakeNow()`. Wake entries go before starts. */
+  wake?: boolean;
 }
 
 /** What an agent that was never opened leaves behind when it is paused, so that resume can put it back. */
@@ -101,6 +103,7 @@ interface FirstMessage {
 }
 
 const MASTER_TASK = "Talk to the user and coordinate the work.";
+
 /** A result for the Master longer than this is cut (see `cutForMaster`). */
 export const MASTER_RESULT_LIMIT = 1500;
 /** What is kept of a cut result: at most this many characters, ending at a line end. */
@@ -117,6 +120,10 @@ const MAX_TIMER_MS = 2 ** 31 - 1;
 
 const PROBE_MODEL = "claude-haiku-5-5";
 const PROBE_MAX_AGE_MS = 10 * 60_000;
+/** How long the result of an agent that owns a worktree waits for the note about the worktree. */
+const CLOSE_NOTE_MS = 5000;
+/** How long a reopen waits for the last result of the agent to reach its parent before it is refused. */
+const REOPEN_WAIT_MS = 10_000;
 
 interface PendingApproval {
   approval: Approval;
@@ -171,6 +178,12 @@ export class Orchestrator implements AgentHost {
   private suspended = new Set<AgentSession>();
   /** The agents each spawner started whose results it has not received yet: what `deliverResult` hands over, what `openWork` lists. */
   private awaited = new Map<AgentSession, Set<AgentSession>>();
+  /** Children their parent stopped with stop_agent: the parent is not told about the input they had not read. */
+  private stoppedByParent = new WeakSet<AgentSession>();
+  /** Ended agents that are being reopened (their worktree is looked at first, which takes a git call): a second message waits for the first. */
+  private reopening = new Map<AgentSession, Promise<void>>();
+  /** Task ids of agents that are being made (spawn_agent task_id): a second spawn for the same task is refused meanwhile. */
+  private linkingTasks = new Set<number>();
   /** Roles whose spawns need no fan-out approval for the rest of this run. */
   private fanOutAlways = new Set<string>();
   /** Spawns past the guard but not yet created, per spawner, so parallel calls are counted. */
@@ -255,6 +268,10 @@ export class Orchestrator implements AgentHost {
       gh?: () => string | null;
       /** Quiet time before a changed status file is written (default 200 ms), the least time between such writes (2000) and the heartbeat (30 000). Tests only. */
       status?: { coalesceMs?: number; minIntervalMs?: number; heartbeatMs?: number };
+      /** How long a result waits for the note about the owner's worktree (default 5000), and how long the look at a worktree with no open agent is reused (default 60 000). Tests only. */
+      worktrees?: { closeNoteMs?: number; idleInspectMs?: number };
+      /** How long a reopen waits for the agent's last result to reach its parent (default 10 000 ms). Tests only. */
+      reopenWaitMs?: number;
     } = {},
   ) {
     // The status file follows what the app is told: these events are the ones that can change it. It compares before it writes.
@@ -342,7 +359,7 @@ export class Orchestrator implements AgentHost {
     this.board ??= new TaskBoard(this.store.runId, this.store.loadTasks(), (id) => {
       const a = this.agents.get(id);
       return a !== undefined && !CLOSED.includes(a.info.status);
-    });
+    }, this.store.counter(TASK_COUNTER));
     const store = this.store;
     this.worktrees ??= new WorktreeManager(dir, {
       get runId() {
@@ -359,6 +376,7 @@ export class Orchestrator implements AgentHost {
         return a !== undefined && !CLOSED.includes(a.info.status);
       },
       queue: this.gitQueue,
+      idleInspectMs: this.opts.worktrees?.idleInspectMs,
       measure: async (row, i) => (await this.lines?.measure(row, i)) ?? null,
       beforeEnd: async (row, i) => void (await this.lines?.finalize(row, i)),
     });
@@ -385,6 +403,7 @@ export class Orchestrator implements AgentHost {
       attribution: (hash) => this.lines?.attribution(hash) ?? null,
       recordUserCommit: (c, branch) => this.lines?.recordUserCommit(c, branch),
       afterWrite: async () => {
+        this.worktrees?.invalidate(); // a git write may have changed any worktree that no agent works in
         await this.refreshWorktrees();
         await this.lines?.refreshProject();
       },
@@ -475,9 +494,12 @@ export class Orchestrator implements AgentHost {
         reportsItems: resume?.reportsItems ?? false,
         restored: {
           info: { ...info, status, now },
-          pending: status === "interrupted" ? (resume?.pending ?? []) : [],
+          pending: resume?.pending ?? [], // an ended agent keeps the input it never read, for a later reopen
           lastSeq: status === "interrupted" ? store.maxEventSeq(info.id) : 0,
           queue: status === "interrupted" ? (queues.get(info.id) ?? []) : [],
+          waiting: status === "interrupted" ? (resume?.waiting ?? null) : null,
+          lostBackground: status === "interrupted" ? (resume?.lostBackground ?? []) : [],
+          worktreeEnd: resume?.worktreeEnd ?? null,
         },
       });
       this.agents.set(info.id, agent);
@@ -628,9 +650,13 @@ export class Orchestrator implements AgentHost {
   }
 
   /** The user writes to an agent: delivered at once when it is idle, else queued (see AgentSession.sendFromUser). */
-  sendToAgent(agentId: string, text: string, attachments: string[] = [], now = false) {
+  sendToAgent(agentId: string, text: string, attachments: string[] = [], now = false): void | Promise<void> {
     const agent = this.agent(agentId);
     const prepared = this.prepareAttachments(attachments);
+    if (agent.isClosed || this.reopening.has(agent)) {
+      // An agent that has ended is reopened with the user's message (its context is kept); see `reopen`.
+      return this.reopen(agent, "you", () => void agent.sendFromUser(text, prepared, now)).then(() => this.logMessage(null, agent, "you", text));
+    }
     agent.sendFromUser(text, prepared, now);
     this.logMessage(null, agent, "you", text);
     this.resumeForMessage(agent);
@@ -955,7 +981,8 @@ export class Orchestrator implements AgentHost {
       agent.startResumed(fromUser);
       return;
     }
-    this.launch(agent, fromUser ? null : agent.info.task, agent.parent?.info.name ?? "you");
+    // Without a session of its own (stopped while queued, never started) the agent starts from its task; a reopened one gets the new message after it.
+    this.launch(agent, fromUser && !agent.isReopening ? null : agent.info.task, agent.parent?.info.name ?? "you");
   }
 
   private startFailed(agent: AgentSession, e: unknown) {
@@ -1108,7 +1135,7 @@ export class Orchestrator implements AgentHost {
 
   /** Saves the agent with what a resume needs and the wire shape does not hold. */
   private persist(agent: AgentSession) {
-    const resume: ResumeData = { persistent: agent.isPersistent, reportsItems: agent.reportsItems, pending: agent.pendingInput() };
+    const resume: ResumeData = { persistent: agent.isPersistent, reportsItems: agent.reportsItems, pending: agent.pendingInput(), waiting: agent.waitState(), lostBackground: agent.backgroundForResume(), worktreeEnd: agent.worktreeEnd };
     this.store?.saveAgent(agent.info, resume);
   }
 
@@ -1143,7 +1170,13 @@ export class Orchestrator implements AgentHost {
     return [...this.agents.values()].flatMap((a) => a.backgroundTasks());
   }
 
-  backgroundChanged(_agent: AgentSession) {
+  /** The longest a `wait` lasts (see AgentSession.waitCall). */
+  maxWaitMinutes(): number {
+    return this.limits.maxWaitMinutes;
+  }
+
+  backgroundChanged(agent: AgentSession) {
+    this.persist(agent); // the commands a resume must say were lost
     const tasks = this.backgroundTasks();
     const json = JSON.stringify(tasks);
     if (json === this.backgroundJson) return;
@@ -1226,12 +1259,12 @@ export class Orchestrator implements AgentHost {
     return extra ? [...role.allowedTools, ...extra] : role.allowedTools;
   }
 
-  async spawnChild(parent: AgentSession, roleName: string, task: string, inWorktreeOf?: string): Promise<AgentSession> {
+  async spawnChild(parent: AgentSession, roleName: string, task: string, inWorktreeOf?: string, taskId?: number): Promise<AgentSession> {
     const name = roleName.trim().toLowerCase();
     if (!parent.role.canSpawn.includes(name)) {
       throw new Error(`the ${parent.role.title} role may not start "${roleName}". Allowed: ${parent.role.canSpawn.join(", ") || "none"}.`);
     }
-    return this.startChild(parent, name, task, task, { inWorktreeOf, fanOut: true });
+    return this.startChild(parent, name, task, task, { inWorktreeOf, fanOut: true, taskId });
   }
 
   /**
@@ -1244,7 +1277,7 @@ export class Orchestrator implements AgentHost {
     roleName: string,
     task: string,
     message: string,
-    opts: { inWorktreeOf?: string; fanOut: boolean; workflow?: { run: string; step: string; item?: number; reportItems?: boolean } },
+    opts: { inWorktreeOf?: string; fanOut: boolean; taskId?: number; workflow?: { run: string; step: string; item?: number; reportItems?: boolean } },
   ): Promise<AgentSession> {
     const name = roleName;
     if (parent.info.depth + 1 > this.limits.maxDepth) {
@@ -1254,7 +1287,9 @@ export class Orchestrator implements AgentHost {
     const workplace = opts.inWorktreeOf ? this.workplaceOf(opts.inWorktreeOf) : undefined;
     const role = this.role(name);
     const open = this.openChildren(parent) + (this.reservedSpawns.get(parent) ?? 0);
+    if (opts.taskId !== undefined) this.checkTaskLink(opts.taskId);
     if (opts.fanOut) this.reservedSpawns.set(parent, (this.reservedSpawns.get(parent) ?? 0) + 1);
+    if (opts.taskId !== undefined) this.linkingTasks.add(opts.taskId);
     let child: AgentSession;
     try {
       if (opts.fanOut && needsFanOutApproval(open, this.limits, parent.role.name, this.fanOutAlways)) {
@@ -1266,8 +1301,9 @@ export class Orchestrator implements AgentHost {
           throw new Error("the user declined to start another agent. Continue your task with the agents you already have.");
         }
       }
-      child = await this.createAgent(role, parent, task, false, (account) => this.gate(account.name, parent), { text: message, from: parent.info.name }, workplace, opts.workflow);
+      child = await this.createAgent(role, parent, task, false, (account) => this.gate(account.name), { text: message, from: parent.info.name }, workplace, opts.workflow, false, opts.taskId);
     } finally {
+      if (opts.taskId !== undefined) this.linkingTasks.delete(opts.taskId);
       if (opts.fanOut) {
         const left = (this.reservedSpawns.get(parent) ?? 1) - 1;
         if (left > 0) this.reservedSpawns.set(parent, left);
@@ -1296,15 +1332,32 @@ export class Orchestrator implements AgentHost {
     void child.finished.then((text) => this.deliverResult(parent, child, text));
   }
 
-  /** A child ended: its result goes to its parent as a message, which wakes the parent when it is idle. Nothing goes when the parent stopped the child or has ended itself. */
+  /**
+   * A child ended: its result goes to its parent as a message, which wakes the parent when it is idle. Nothing goes when the
+   * parent stopped the child. A parent that has ended meanwhile cannot take it: that is written to the parent's log and to the
+   * log of the app, so the result does not vanish without a trace.
+   *
+   * `awaited` holds a child from the moment it is started until its result is delivered or given up, whatever state the child is
+   * in (a settled child whose result waits for its closing note is still counted by `openWork`). A child leaves the set only
+   * here (delivered, or the parent had ended), in `stopChild` (the parent stopped it) and in `agentClosed` when the parent
+   * itself ends (its open children are stopped without a result; the settled ones stay, to be reported as not delivered).
+   */
   private deliverResult(parent: AgentSession, child: AgentSession, text: string) {
     const set = this.awaited.get(parent);
     if (!set?.delete(child)) return; // stopped by its parent (stopChild), or already delivered
     if (set.size === 0) this.awaited.delete(parent);
-    if (!parent.isOpen && !parent.isInterrupted) return;
+    if (!parent.isOpen && !parent.isInterrupted) {
+      const note = `Result from ${child.info.name} was not delivered: ${parent.info.name} had ended`;
+      parent.noteSystem(note);
+      this.emit({ event: "log", level: "warn", message: note });
+      return;
+    }
     try {
       const n = /#(\d+)$/.exec(child.info.name)?.[1] ?? "1";
-      parent.receive(`Result from ${child.info.name}`, this.cutForMaster(parent, child, text, `results/${child.info.id}-${child.info.role}-${n}.md`), child.info.name);
+      const ending = child.info.ending ?? null;
+      const label = ending === null ? "" : ` (${ENDING_LABEL[ending]})`;
+      const closed = ending === null || ending === "reported" ? "" : `\n\n${child.info.name} is closed. message_agent reopens it with its context.`;
+      parent.receive(`Result from ${child.info.name}${label}`, this.cutForMaster(parent, child, text, `results/${child.info.id}-${child.info.role}-${n}.md`, closed), child.info.name);
     } catch {
       // the parent ended meanwhile
     }
@@ -1312,7 +1365,8 @@ export class Orchestrator implements AgentHost {
 
   openWork(agent: AgentSession): OpenWork[] {
     const out: OpenWork[] = [];
-    for (const c of this.awaited.get(agent) ?? []) if (c.isOpen || c.isInterrupted) out.push({ label: c.info.name, blocks: true });
+    // Every child whose result has not been delivered counts, also one that has settled and waits for its closing note: its result is on the way.
+    for (const c of this.awaited.get(agent) ?? []) out.push({ label: c.info.name, blocks: true });
     for (const id of this.runs.openRunsOf(agent)) out.push({ label: `run ${id}`, blocks: true });
     for (const q of this.router.all()) if (q.status === "pending" && q.askerId === agent.info.id) out.push({ label: `an answer from ${q.targetName}`, blocks: false });
     for (const a of this.agents.values()) if (a.parent === agent && a.info.workflowRun && (a.isOpen || a.isInterrupted)) out.push({ label: a.info.name, blocks: true });
@@ -1335,14 +1389,142 @@ export class Orchestrator implements AgentHost {
     const set = this.awaited.get(parent);
     set?.delete(child); // no result message follows
     if (set?.size === 0) this.awaited.delete(parent);
+    this.stoppedByParent.add(child); // and no "not delivered" note for the messages it had not read
     this.stop(child.info.id, `stopped by ${parent.info.name}`);
     return `Stopped ${child.info.name}.`;
   }
 
-  messageChild(parent: AgentSession, name: string, text: string): string {
-    const child = this.liveChild(parent, name);
-    child.receive(`Message from ${parent.info.name}`, text, parent.info.name);
+  /** One of `parent`'s own agents, running or ended, for message_agent. Throws with the tool's error text. */
+  private reachableChild(parent: AgentSession, name: string): AgentSession {
+    const child = this.childByName(parent, name);
+    if (!child) {
+      const names = this.childrenOf(parent).map((a) => a.name);
+      throw new Error(`you did not start an agent named "${name}". Your agents: ${names.join(", ") || "none"}.`);
+    }
+    return child;
+  }
+
+  messageChild(parent: AgentSession, name: string, text: string): string | Promise<string> {
+    const child = this.reachableChild(parent, name);
+    const send = () => child.receive(`Message from ${parent.info.name}`, text, parent.info.name);
+    if (child.isClosed || this.reopening.has(child)) return this.reopen(child, parent.info.name, send).then(() => `Reopened ${child.info.name} with your message.`);
+    send();
     return `Message sent to ${child.info.name}. It reads it when its current turn ends.`;
+  }
+
+  // ---- reopening an ended agent ----------------------------------------------
+
+  /** Why an ended agent cannot be reopened, or null. The text goes to the caller of message_agent or to the user. */
+  private reopenProblem(agent: AgentSession): string | null {
+    const name = agent.info.name;
+    if (this.closed) return `${name} cannot be reopened: the app is closing.`;
+    if (agent.isPersistent) return `${name} is a Master and never ends, so there is nothing to reopen. Write to Master in the chat: that starts a new one.`;
+    if (agent.info.workflowRun) return `${name} is an agent of workflow run ${agent.info.workflowRun}: its run owns it, so it cannot be reopened. Start a new agent instead.`;
+    if (!this.roles.has(agent.info.role)) return `${name} cannot be reopened: its role "${agent.info.role}" is no longer defined. Start a new agent instead.`;
+    if (!this.accounts.has(agent.info.account)) return `${name} cannot be reopened: its account "${agent.info.account}" is no longer configured. Start a new agent instead.`;
+    if (!agent.info.sessionId && !agent.info.task.trim()) return `${name} cannot be reopened: it has no saved session and no task to start again from. Start a new agent instead.`;
+    if (agent.parent && this.awaited.get(agent.parent)?.has(agent)) return `${name}'s last result has not reached ${agent.parent.info.name} yet. Try again in a moment.`;
+    return null;
+  }
+
+  /**
+   * An agent that has ended is opened again, with its context (same SDK session), id, name, role, account, folder and branch.
+   * `by` is the name of the agent that wrote to it, or "you" for the user; `deliver` puts the new message into the agent after it was
+   * reset. Refuses, with a reason as the error text, for what cannot be reopened (see `reopenProblem`) and when its worktree cannot be
+   * made again. Its result then reaches its parent as before (`awaitResult`), unless the parent has ended; its linked task goes back to
+   * doing. The session opens through the same steps as a resume: MCP pre-flight, account pause, concurrency cap and queue.
+   */
+  private async reopen(agent: AgentSession, by: string, deliver: () => void): Promise<void> {
+    for (let pending = this.reopening.get(agent); pending; pending = this.reopening.get(agent)) await pending.catch(() => {}); // one reopen at a time
+    if (!agent.isClosed) {
+      deliver(); // reopened by the one we waited for: this is an ordinary message now
+      return;
+    }
+    const work = this.doReopen(agent, by, deliver);
+    this.reopening.set(agent, work);
+    try {
+      await work;
+    } finally {
+      this.reopening.delete(agent);
+    }
+  }
+
+  private async doReopen(agent: AgentSession, by: string, deliver: () => void): Promise<void> {
+    await this.resultDelivered(agent);
+    const problem = this.reopenProblem(agent);
+    if (problem) throw new Error(problem);
+    const place = await this.restoreWorkplace(agent);
+    const again = this.reopenProblem(agent); // the state may have changed while git ran
+    if (again) throw new Error(again);
+    this.stoppedByParent.delete(agent);
+    // The cap is asked before the status changes: an agent that must wait goes straight to `queued` and never holds a slot it was not given.
+    const wait = this.gate(agent.account.name, agent);
+    const fresh = place?.fresh ? `Your earlier worktree had no changes and was removed; you have a fresh one at the same path, on the current ${place.base}.` : null;
+    if (fresh && !agent.info.sessionId) agent.addStartNote(fresh); // no session to say it in: it starts again from its task
+    agent.reopen(by, this.store?.maxEventSeq(agent.info.id) ?? 0, { wait, note: agent.info.sessionId ? fresh : null });
+    if (place) agent.setWorktreeEnd(null);
+    if (place && (place.path !== agent.info.cwd || place.branch !== agent.info.branch)) agent.setWorkplace(place.path, place.branch);
+    const parent = agent.parent;
+    if (parent) {
+      if (parent.isOpen || parent.isInterrupted) this.awaitResult(parent, agent);
+      else {
+        const note = `${agent.info.name} was reopened, but ${parent.info.name} has ended: its next result has no receiver`;
+        agent.noteSystem(`Its next result will not be delivered: ${parent.info.name} has ended`);
+        this.emit({ event: "log", level: "warn", message: note });
+      }
+    }
+    this.taskReopened(agent);
+    deliver();
+    if (agent.info.branch) this.queueWorktreeRefresh();
+    void this.restartPrepared(agent, by === "you").catch((e) => this.startFailed(agent, e));
+  }
+
+  /**
+   * An agent's last result may still be on its way to its parent (its closing note is waited for up to CLOSE_NOTE_MS). A message that
+   * comes in that gap waits for the delivery, at most `reopenWaitMs`; `reopenProblem` refuses if it has still not happened.
+   */
+  private async resultDelivered(agent: AgentSession): Promise<void> {
+    const parent = agent.parent;
+    if (!parent || !this.awaited.get(parent)?.has(agent)) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const limit = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, this.opts.reopenWaitMs ?? REOPEN_WAIT_MS);
+      timer.unref?.();
+    });
+    try {
+      await Promise.race([agent.finished, limit]); // `deliverResult` was attached to `finished` first: it has run when this continues
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /**
+   * The folder an ended agent works in is there again: a worktree whose folder is gone is made again from its branch. Returns the
+   * folder, branch and base (null for an agent in the project folder); `fresh` when the worktree had been removed as empty and a new one
+   * was made at the same path. Throws a refusal with the reason, for example when the branch is gone too.
+   */
+  private async restoreWorkplace(agent: AgentSession): Promise<{ path: string; branch: string; base: string; fresh: boolean } | null> {
+    const branch = agent.info.branch;
+    if (!branch) return null;
+    const name = agent.info.name;
+    const wt = this.worktrees;
+    if (!wt) throw new Error(`${name} cannot be reopened: it worked on branch ${branch}, but this project has no worktrees now. Start a new agent instead.`);
+    // An agent that shared another's worktree (in_worktree_of) needs the owner's: its row says who the owner is.
+    const owner = wt.get(branch)?.agentId ?? agent.info.id;
+    const who = this.agents.get(owner)?.info ?? agent.info;
+    try {
+      const row = await wt.restore(branch, { path: agent.info.cwd, agentId: who.id, agent: who.name, run: who.run ?? null }, { emptyBefore: agent.worktreeEnd === "empty" });
+      void this.refreshWorktrees();
+      return { path: row.path, branch: row.branch, base: row.base, fresh: row.fresh === true };
+    } catch (e) {
+      if (e instanceof BranchGoneError && agent.worktreeEnd === "merged") {
+        throw new Error(`${name} cannot be reopened: its branch ${branch} was merged and removed, so its work is already in the project. Start a new agent instead.`);
+      }
+      if (e instanceof BranchGoneError && agent.worktreeEnd === "discarded") {
+        throw new Error(`${name} cannot be reopened: its worktree and branch ${branch} were removed with force, so its work is gone. Start a new agent instead.`);
+      }
+      throw new Error(`${name} cannot be reopened: ${(e as Error).message}. Start a new agent instead.`);
+    }
   }
 
   suspendOnLimit(agent: AgentSession): boolean {
@@ -1356,13 +1538,18 @@ export class Orchestrator implements AgentHost {
     return [...this.agents.values()].find((a) => a.parent === parent && a.info.name.toLowerCase() === wanted);
   }
 
-  askQuestion(asker: AgentSession, target: AskTarget, text: string): { id: string; waitingFor: string } {
+  askQuestion(asker: AgentSession, target: AskTarget, text: string): { id: string; waitingFor: string } | Promise<{ id: string; waitingFor: string }> {
     let session: AgentSession | null = null;
     if (target.kind === "parent") {
       if (asker.parent) session = asker.parent;
     } else if (target.kind === "agent") {
       const wanted = target.name.trim().toLowerCase();
       session = [...this.agents.values()].find((a) => a.isOpen && a.info.name.toLowerCase() === wanted) ?? null;
+      // An ended child of the asker is reopened with the question; any other ended agent stays out of reach.
+      const ended = session ? undefined : [...this.agents.values()].find((a) => a.parent === asker && (a.isClosed || this.reopening.has(a)) && a.info.name.toLowerCase() === wanted);
+      if (ended && (ended.role.metalTools as string[]).includes("reply")) {
+        return this.reopen(ended, asker.info.name, () => {}).then(() => this.askQuestion(asker, target, text));
+      }
       if (!session) {
         const open = [...this.agents.values()].filter((a) => a.isOpen && a !== asker).map((a) => a.info.name);
         throw new Error(`there is no open agent named "${target.name}". Open agents: ${open.join(", ") || "none"}.`);
@@ -1408,12 +1595,18 @@ export class Orchestrator implements AgentHost {
   }
 
   agentClosed(agent: AgentSession, result: string): Promise<string> | void {
+    this.linkTask(agent, "closed", result);
     this.cancelApprovals(agent);
     this.parked.delete(agent);
     this.runs.parentClosed(agent);
     if (agent.parent) this.logMessage(agent, agent.parent, "result", result);
     // A parent that fails or is stopped while its children run takes them with it: nobody is left to receive their results.
-    this.awaited.delete(agent);
+    // A child that has settled already but whose result is not delivered yet stays in the set: its result is then recorded as not delivered.
+    const owed = this.awaited.get(agent);
+    if (owed) {
+      for (const c of [...owed]) if (c.isOpen || c.isInterrupted) owed.delete(c);
+      if (owed.size === 0) this.awaited.delete(agent);
+    }
     for (const child of [...this.agents.values()]) {
       if (child.parent === agent && !child.info.workflowRun && (child.isOpen || child.isInterrupted)) this.stop(child.info.id, `stopped: ${agent.info.name} ended`);
     }
@@ -1423,7 +1616,46 @@ export class Orchestrator implements AgentHost {
     this.heldStarts = this.heldStarts.filter((h) => h.agent !== agent);
     this.resolveHolds((h) => h.agentId === agent.info.id, "cancelled");
     this.refresh();
-    if (agent.info.branch) return this.worktreeClosed(agent);
+    if (agent.info.branch) return this.worktreeClosing(agent);
+  }
+
+  /**
+   * Input that an agent had not read when it ended is kept (see AgentSession.settle). Every agent that sent some is told, with a
+   * note in its inbox, unless it is the parent that stopped the agent; what the user had queued is reported in the app's log.
+   */
+  inputNotDelivered(agent: AgentSession, senders: string[], userMessages: number) {
+    const told = new Set<string>();
+    for (const name of senders) {
+      if (told.has(name) || name === "Metal" || name === "you") continue;
+      told.add(name);
+      const target = [...this.agents.values()].find((a) => a !== agent && a.isOpen && a.info.name === name);
+      if (!target || (target === agent.parent && this.stoppedByParent.has(agent))) continue;
+      try {
+        target.receiveNote(`Not delivered: ${agent.info.name} has ended. message_agent reopens it.`);
+      } catch {
+        // the sender ended meanwhile
+      }
+    }
+    if (userMessages > 0) {
+      const what = userMessages === 1 ? "A message you queued" : `${userMessages} messages you queued`;
+      this.emit({ event: "log", level: "warn", message: `${what} for ${agent.info.name} was not delivered: it has ended. ${userMessages === 1 ? "It is" : "They are"} kept in case it is reopened.` });
+    }
+  }
+
+  /**
+   * An idle agent has input and would start a turn. The Master is counted but never gated. Any other needs a free slot on its
+   * account and no wake entry ahead of it; refused, a wake entry is queued (once) and `refresh` calls `wakeNow` when a slot frees.
+   * An idle agent holds no slot, so the running agents always finish and free one: no deadlock.
+   */
+  mayWake(agent: AgentSession): boolean {
+    if (agent.isPersistent) return true;
+    const account = agent.account.name;
+    if (this.queue.some((q) => q.agent === agent && q.wake)) return false;
+    const wakesAhead = this.queue.some((q) => q.wake && q.account === account);
+    if (!wakesAhead && this.activeOn(account) < capFor(this.limits, account)) return true;
+    this.queue.push({ agent, account, task: null, from: "", wake: true });
+    this.syncCounts();
+    return false;
   }
 
   turnEnded(agent: AgentSession) {
@@ -1469,7 +1701,7 @@ export class Orchestrator implements AgentHost {
     return [...this.agents.values()].map((a) => ({ account: a.account.name, open: a.isOpen, status: a.info.status }));
   }
 
-  /** Agents holding a slot on an account. `except` is a spawner that is about to end its turn after starting its new child. */
+  /** Agents holding a slot on an account. `except` is an agent that is counted elsewhere (see `gate`). */
   private activeOn(account: string, except?: AgentSession): number {
     return countActive(
       [...this.agents.values()].filter((a) => a !== except).map((a) => ({ account: a.account.name, open: a.isOpen, status: a.info.status })),
@@ -1483,10 +1715,13 @@ export class Orchestrator implements AgentHost {
     return n;
   }
 
-  /** Null when a new agent may start now, otherwise the `now` line it waits with. */
-  private gate(account: string, spawner: AgentSession): string | null {
+  /**
+   * Null when a new agent may start now, otherwise the `now` line it waits with. A spawner is counted while its turn runs
+   * (the child starts when that turn ends); `except` is only an agent that is itself being started and already shows as starting.
+   */
+  private gate(account: string, except?: AgentSession): string | null {
     const pause = this.pauses.get(account);
-    const active = this.activeOn(account, spawner);
+    const active = this.activeOn(account, except);
     const cap = capFor(this.limits, account);
     const queuedAhead = this.queue.some((q) => q.account === account);
     if (pause || queuedAhead || active >= cap) return waitNote(account, active, cap, pause);
@@ -1517,7 +1752,8 @@ export class Orchestrator implements AgentHost {
         for (const entry of ready) {
           this.queue = this.queue.filter((q) => q !== entry);
           try {
-            if (entry.restart) this.startResumed(entry.agent, entry.restart.fromUser);
+            if (entry.wake) entry.agent.wakeNow();
+            else if (entry.restart) this.startResumed(entry.agent, entry.restart.fromUser);
             else if (entry.resume) entry.agent.continueAfterPause(entry.resume.fromUser);
             else this.launch(entry.agent, entry.task, entry.from);
           } catch (e) {
@@ -1663,6 +1899,7 @@ export class Orchestrator implements AgentHost {
     workplace?: { cwd: string; branch: string },
     workflow?: { run: string; step: string; item?: number; reportItems?: boolean },
     dormant = false,
+    taskId?: number,
   ): Promise<AgentSession> {
     const account = this.accountFor(role);
     await this.ensureAccount(account);
@@ -1692,6 +1929,7 @@ export class Orchestrator implements AgentHost {
       workflowStep: workflow?.step,
       workflowItem: workflow?.item,
       reportsItems: workflow?.reportItems,
+      taskId,
       run: this.store?.runId ?? null,
       createdAt: localTime(),
     });
@@ -2521,21 +2759,21 @@ export class Orchestrator implements AgentHost {
    * and the artifact's name. Other agents get the full text. When the artifact cannot be written the message carries the first
    * MASTER_FALLBACK_CHARS characters and the reason. `writer` is who the artifact is recorded as written by.
    */
-  private cutForMaster(parent: AgentSession, writer: AgentSession, text: string, name: string): string {
-    if (!parent.isPersistent || text.length <= MASTER_RESULT_LIMIT) return text;
+  private cutForMaster(parent: AgentSession, writer: AgentSession, text: string, name: string, tail = ""): string {
+    if (!parent.isPersistent || text.length <= MASTER_RESULT_LIMIT) return text + tail;
     try {
       this.artifactPut(writer, name, text, "report");
     } catch (e) {
       const why = (e as Error).message;
       const shown = text.slice(0, MASTER_FALLBACK_CHARS);
-      return text.length > MASTER_FALLBACK_CHARS ? `${shown}\n\n[Could not save the full text as an artifact (${why}); this is the first ${MASTER_FALLBACK_CHARS.toLocaleString("en-US")} of ${text.length.toLocaleString("en-US")} characters.]` : `${shown}\n\n[Could not save the full text as an artifact: ${why}.]`;
+      return (text.length > MASTER_FALLBACK_CHARS ? `${shown}\n\n[Could not save the full text as an artifact (${why}); this is the first ${MASTER_FALLBACK_CHARS.toLocaleString("en-US")} of ${text.length.toLocaleString("en-US")} characters.]` : `${shown}\n\n[Could not save the full text as an artifact: ${why}.]`) + tail;
     }
     let head = text.slice(0, MASTER_RESULT_HEAD);
     const lineEnd = head.lastIndexOf("\n");
     if (lineEnd > 0 && text[MASTER_RESULT_HEAD] !== "\n") head = head.slice(0, lineEnd);
-    // The worktree paragraph is at the end of the text: a cut must not lose it.
+    // The worktree paragraph is at the end of the text: a cut must not lose it. Nor the `tail` (the "is closed" line), which is not part of the text.
     const note = writer !== parent && writer.closingNote && !head.includes(writer.closingNote) ? `\n\n${writer.closingNote}` : "";
-    return `${head.trimEnd()}\n\n[Cut. ${text.length.toLocaleString("en-US")} characters in all; the full text is artifact ${name} (artifact_get).]${note}`;
+    return `${head.trimEnd()}\n\n[Cut. ${text.length.toLocaleString("en-US")} characters in all; the full text is artifact ${name} (artifact_get).]${note}${tail}`;
   }
 
   /** The report of a run that `agent` started: a message to it, which wakes it when it is idle. Nothing for an agent that has ended. */
@@ -2599,6 +2837,56 @@ export class Orchestrator implements AgentHost {
     return `Task #${task.id} is ${task.status}${task.owner ? `, owner ${task.owner}` : ""}.`;
   }
 
+  /** `spawn_agent` task_id: the task exists and no other open agent works on it. */
+  private checkTaskLink(id: number) {
+    if (!this.board) throw new Error("open a project first");
+    if (!this.board.get(id)) throw new Error(`task_id: there is no task #${id}. task_list shows the tasks on the board.`);
+    const other = [...this.agents.values()].find((a) => (a.isOpen || a.isInterrupted) && a.info.taskId === id);
+    if (other || this.linkingTasks.has(id)) throw new Error(`task_id: task #${id} is already linked to ${other?.info.name ?? "an agent that is being started"}.`);
+  }
+
+  /**
+   * Keeps the status of the task an agent was started for (`AgentInfo.taskId`): `doing` with the agent as owner when it starts,
+   * `done` when it reported, `blocked` with a note when it ended any other way. The task is left alone when it is gone, when
+   * it names another owner (or, after the start, a status other than `doing`: somebody moved it by hand). An agent saved
+   * as interrupted when the app closes never reaches `closed`, so its task stays as it is.
+   */
+  private linkTask(agent: AgentSession, event: "start" | "closed", result = "") {
+    const id = agent.info.taskId;
+    if (typeof id !== "number" || !this.board || this.closed) return;
+    const t = this.board.has(id) ? this.board.stored(id).task : undefined;
+    if (!t) return;
+    const me: Person = { id: agent.info.id, name: agent.info.name };
+    let patch: { status: TaskStatus; note?: string };
+    if (event === "start") {
+      // An earlier agent linked to this task that has ended (a retry after "blocked") hands the task over; any other owner keeps it.
+      const prev = t.ownerId !== null && t.ownerId !== me.id ? this.agents.get(t.ownerId) : undefined;
+      const handedOver = prev !== undefined && prev.info.taskId === id && !prev.isOpen && !prev.isInterrupted;
+      if ((t.ownerId !== null && t.ownerId !== me.id && !handedOver) || t.status === "done" || (t.status === "doing" && t.ownerId === me.id)) return;
+      patch = { status: "doing" };
+    } else {
+      if (t.ownerId !== me.id || t.status !== "doing") return;
+      const ending = agent.info.ending ?? null;
+      if (ending === "reported") patch = { status: "done" };
+      else if (ending === null) return;
+      else {
+        const what = { unreported: "ended without a report", failed: "failed", stopped: "was stopped" }[ending];
+        patch = { status: "blocked", note: `${agent.info.name} ${what}: ${result.replace(/\s+/g, " ").trim().slice(0, 200)}` };
+      }
+    }
+    this.saveTask(this.board.update(id, { ...patch, owner: me }, me));
+  }
+
+  /** A finished agent is reopened (message_agent): its task goes back to `doing`, if it still names the agent as owner. */
+  taskReopened(agent: AgentSession) {
+    const id = agent.info.taskId;
+    if (typeof id !== "number" || !this.board || !this.board.has(id)) return;
+    const t = this.board.stored(id).task;
+    if (t.ownerId !== agent.info.id || t.status === "doing") return;
+    const me: Person = { id: agent.info.id, name: agent.info.name };
+    this.saveTask(this.board.update(id, { status: "doing", owner: me }, me));
+  }
+
   /** The user adds a task. */
   taskCreateRequest(title: string, detail: string): { id: number } {
     if (!this.board) throw new Error("open a project first");
@@ -2656,7 +2944,9 @@ export class Orchestrator implements AgentHost {
   }
 
   taskList(_agent: AgentSession, status: TaskStatus | undefined): string {
-    return formatTasks(this.board?.list(status) ?? []);
+    const linked = new Map<number, string>();
+    for (const a of this.agents.values()) if ((a.isOpen || a.isInterrupted) && typeof a.info.taskId === "number") linked.set(a.info.taskId, a.info.name);
+    return formatTasks(this.board?.list(status) ?? [], linked);
   }
 
   // ---- usage and lines -----------------------------------------------------
@@ -2868,6 +3158,7 @@ export class Orchestrator implements AgentHost {
 
   private branchInUse(branch: string): boolean {
     for (const a of this.agents.values()) if ((a.isOpen || a.isInterrupted) && a.info.branch === branch) return true;
+    for (const a of this.reopening.keys()) if (a.info.branch === branch) return true; // an ended agent that is being reopened: its worktree must stay
     return false;
   }
 
@@ -2912,6 +3203,7 @@ export class Orchestrator implements AgentHost {
     this.addMemoryToStart(agent);
     this.addArtifactsToStart(agent);
     this.addWorkflowsToStart(agent);
+    this.linkTask(agent, "start");
     agent.start(text, from);
   }
 
@@ -2933,7 +3225,43 @@ export class Orchestrator implements AgentHost {
     await this.refreshWorktrees();
   }
 
-  /** An agent that works in a worktree has closed: remove the worktree when nothing is left to keep, and tell the spawner where the work is. */
+  /**
+   * An agent that works in a worktree has closed. What the spawner waits for is its result, so this never holds that back for long:
+   * an agent that shares another's worktree (in_worktree_of) has nothing to wait for, the cleanup runs on its own; the owner's
+   * closing note ("branch X, N commits ahead ...") is waited for CLOSE_NOTE_MS, then the result goes without it. The clean-up
+   * goes on in the background either way.
+   */
+  private worktreeClosing(agent: AgentSession): Promise<string> | void {
+    const wt = this.worktrees;
+    const branch = agent.info.branch;
+    const row = wt && branch ? wt.get(branch) : undefined;
+    if (!wt || !branch || !row) return;
+    const closing = this.worktreeClosed(agent);
+    if (row.agentId !== agent.info.id) {
+      closing.catch(() => {}); // a sharer: no note, nothing to wait for
+      return;
+    }
+    const limit = this.opts.worktrees?.closeNoteMs ?? CLOSE_NOTE_MS;
+    return new Promise<string>((resolve) => {
+      const timer = setTimeout(() => {
+        this.emit({ event: "log", level: "warn", message: `${agent.info.name}: its worktree ${branch} took longer than ${Math.round(limit / 1000)} s to close; the result goes without the note about it` });
+        resolve("");
+      }, limit);
+      timer.unref?.();
+      closing.then(
+        (note) => {
+          clearTimeout(timer);
+          resolve(note);
+        },
+        () => {
+          clearTimeout(timer);
+          resolve("");
+        },
+      );
+    });
+  }
+
+  /** The clean-up of a closed agent's worktree, and the note about it for the owner's result. Never waits for the list of worktrees. */
   private async worktreeClosed(agent: AgentSession): Promise<string> {
     const wt = this.worktrees;
     const branch = agent.info.branch;
@@ -2944,6 +3272,7 @@ export class Orchestrator implements AgentHost {
     let note = "";
     try {
       const removed = await wt.cleanup(branch);
+      if (removed) this.markWorktreeEnd(branch, "empty"); // the session is fine and nothing was lost: a reopen makes a fresh worktree
       if (owner) {
         if (removed) note = `Worktree: branch ${branch} had no commits and no changes, so it was removed.`;
         else {
@@ -2954,8 +3283,13 @@ export class Orchestrator implements AgentHost {
     } catch (e) {
       this.emit({ event: "log", level: "warn", message: `worktree ${branch}: ${(e as Error).message}` });
     }
-    await this.refreshWorktrees();
+    void this.refreshWorktrees(); // never awaited here: it never rejects, and the result must not wait for the list
     return note;
+  }
+
+  /** The ended agents that worked on `branch` are told (in their stored state) how the worktree went away, for a later reopen. */
+  private markWorktreeEnd(branch: string, end: "empty" | "merged" | "discarded") {
+    for (const a of this.agents.values()) if (a.info.branch === branch && a.isClosed) a.setWorktreeEnd(end);
   }
 
   private queueWorktreeRefresh() {
@@ -2999,6 +3333,7 @@ export class Orchestrator implements AgentHost {
   async worktreesRefresh(): Promise<null> {
     this.requireProject();
     await this.reconciling;
+    this.worktrees?.invalidate(); // changes made outside the app: look at every worktree again
     await this.refreshWorktrees();
     await this.afterGitWrite();
     return null;
@@ -3009,7 +3344,8 @@ export class Orchestrator implements AgentHost {
     try {
       await this.worktrees.merge(branch);
       // The merged branch is in the base now, so the worktree is clean and goes.
-      await this.worktrees.cleanup(branch).catch((e) => this.emit({ event: "log", level: "warn", message: `merged ${branch}, but could not remove it: ${(e as Error).message}` }));
+      const removed = await this.worktrees.cleanup(branch).catch((e) => (this.emit({ event: "log", level: "warn", message: `merged ${branch}, but could not remove it: ${(e as Error).message}` }), false));
+      if (removed) this.markWorktreeEnd(branch, "merged");
     } finally {
       await this.refreshWorktrees();
       await this.afterGitWrite();
@@ -3026,7 +3362,10 @@ export class Orchestrator implements AgentHost {
   async worktreeRemove(branch: string, force: boolean): Promise<null> {
     if (!this.worktrees) throw new Error("open a project first");
     try {
+      // Without force the removal is refused for commits and changes; with force it is looked at before, to tell an empty worktree from one with work.
+      const look = force ? await this.worktrees.inspect(branch).catch(() => null) : { ahead: 0, dirty: false };
       await this.worktrees.remove(branch, force);
+      this.markWorktreeEnd(branch, look && look.ahead === 0 && !look.dirty ? "empty" : "discarded");
     } finally {
       await this.refreshWorktrees();
       await this.afterGitWrite();
@@ -3161,7 +3500,7 @@ export class Orchestrator implements AgentHost {
       this.parked.set(agent, { kind: "start", text: first.text, from: first.from });
       return;
     }
-    const wait = parent ? this.gate(entry.account, parent) : null;
+    const wait = parent ? this.gate(entry.account) : null;
     if (wait === null) {
       this.launch(agent, first.text, first.from);
       return;

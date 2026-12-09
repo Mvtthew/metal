@@ -9,7 +9,8 @@
     "fanOutApproval": 4,
     "pauseAtPercent": 85,
     "asksPerPair": 5,
-    "askTimeoutMinutes": 10
+    "askTimeoutMinutes": 10,
+    "maxWaitMinutes": 120
   },
   "limitLayers": {
     "global": {

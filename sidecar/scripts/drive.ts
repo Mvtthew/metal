@@ -15,6 +15,16 @@
 //     [--resume-account <seconds>]      that many seconds after the first account is reported paused, send account.resume for it (once) and log a line
 //     [--pause "<role>=<seconds>"]      that many seconds after the first agent of that role is seen running, send agent.pause for it and log a line
 //     [--unpause <seconds>]             that many seconds after that pause was sent, send agent.resume for the same agent and log a line (needs --pause)
+//     [--send "<agent>[@<when>]=<text>"] (repeatable) send a user message to that agent (agent.send). <agent> is an id, a name ("Developer #2") or a role (first agent of it);
+//                                       <when> is "done" (default: the first time it is done, idle after a turn or stopped), "stopped", "running", "<N>s" (N seconds after it is first seen) or "T<N>" (N seconds after the driver started)
+//     [--stop "<agent>[@<when>]"]       (repeatable) agent.stop the agent, same <agent> and <when> forms (default when: "running")
+//     [--touch "<N>|w<N>=<path>[:<text>]"] (repeatable) write that file N seconds after the driver started, or ("w") N seconds after the first agent shows "waiting"
+//     [--until-quiet]                   do not exit when Master is idle: exit when Master is idle, no other agent is running, queued or waiting, no background task is open,
+//                                       every --send/--stop/--touch has fired, and that has held for 8 seconds
+//     [--new-session]                   send session.new before the message: a fresh Master and run instead of resuming the interrupted one
+//     [--max-seconds <N>]               exit after N seconds whatever happens
+// Extra output: agent lines carry {task=#N ending=.. reopened=N waiting=..}; "# slots" lines show who holds a slot per account (Master marked) and the count over time;
+// "# background", "# lines" (per agent), "# usage" (turns and tokens) lines; a final summary with the highest slot counts seen.
 // At start the driver prints the agents of earlier runs: one line per interrupted agent and a count of the rest, then one line per interrupted workflow run.
 // Also prints note, task, worktree and workflow changes (lines starting with #). A child run (a workflow step that runs
 // another workflow) is printed indented, two spaces per level, under the step that started it.
@@ -33,6 +43,7 @@ const flag = (name: string) => {
   const i = rest.indexOf(name);
   return i >= 0 ? rest[i + 1] : undefined;
 };
+const flagsAll = (name: string) => rest.flatMap((v, i) => (v === name && rest[i + 1] !== undefined ? [rest[i + 1]!] : []));
 const approve = flag("--approve") ?? "allow";
 const answer = flag("--answer"); // answers every question addressed to the user
 const say = flag("--say"); // e.g. "explorer=Also count the lines."
@@ -114,6 +125,34 @@ let lastNotes = "";
 let lastArtifacts = "";
 let mcpChecking = false;
 const printedChanges = new Set<string>();
+const infos = new Map<string, any>(); // latest AgentInfo of each agent
+const firstSeen = new Map<string, number>();
+const lastTags = new Map<string, string>();
+const untilQuiet = rest.includes("--until-quiet");
+const maxSeconds = flag("--max-seconds") !== undefined ? Number(flag("--max-seconds")) : undefined;
+let backgroundOpen = 0;
+let lastSlots = "";
+const maxSlots = new Map<string, { all: number; nonMaster: number }>();
+let lastUsageLine = "";
+let lastLines = "";
+let quietSince: number | null = null;
+type Action = { kind: "send" | "stop"; target: string; when: string; text?: string; fired: boolean; done?: boolean };
+const actions: Action[] = [];
+for (const spec of flagsAll("--send")) {
+  const eq = spec.indexOf("=");
+  if (eq < 0) { console.error('--send needs "<agent>[@<when>]=<text>"'); process.exit(2); }
+  const [target, when] = spec.slice(0, eq).split("@");
+  actions.push({ kind: "send", target: target!, when: when ?? "done", text: spec.slice(eq + 1), fired: false });
+}
+for (const spec of flagsAll("--stop")) {
+  const [target, when] = spec.split("@");
+  actions.push({ kind: "stop", target: target!, when: when ?? "running", fired: false });
+}
+const touches = flagsAll("--touch").map((spec) => {
+  const m = /^(w?)(\d+(?:\.\d+)?)=([^:]+)(?::(.*))?$/s.exec(spec);
+  if (!m) { console.error('--touch needs "<N>|w<N>=<path>[:<text>]"'); process.exit(2); }
+  return { afterWait: m[1] === "w", secs: Number(m[2]), path: m[3]!, text: m[4] ?? "", fired: false, armed: false };
+});
 const answeredGates = new Set<string>();
 const printedItems = new Map<string, string>();
 const printedPaused = new Map<string, boolean>();
@@ -136,23 +175,125 @@ function schedulePause(agent: any) {
   }, pauseAfter! * 1000);
 }
 
+function tags(a: any): string {
+  const t: string[] = [];
+  if (a.taskId != null) t.push(`task=#${a.taskId}`);
+  if (a.ending) t.push(`ending=${a.ending}`);
+  if (a.reopened) t.push(`reopened=${a.reopened}`);
+  if (a.waiting) t.push(`waiting=${JSON.stringify(a.waiting.reason)}${a.waiting.until ? ` until ${a.waiting.until}` : ""}`);
+  return t.length ? ` {${t.join(" ")}}` : "";
+}
+
+const SLOT = ["starting", "running", "needs_approval"];
+/** Who holds a slot (starting, running, needs_approval), per account, as the sidecar counts it (Master included, marked M). */
+function printSlots() {
+  const per = new Map<string, any[]>();
+  for (const a of infos.values()) if (SLOT.includes(a.status)) (per.get(a.account) ?? per.set(a.account, []).get(a.account)!).push(a);
+  const line = [...per.entries()].map(([acc, as]) => `${acc}=${as.length}[${as.map((a) => `${a.name}${a.role === "master" ? "(M)" : ""}:${a.status}`).join(", ")}]`).join(" ") || "none";
+  for (const [acc, as] of per) {
+    const m = maxSlots.get(acc) ?? { all: 0, nonMaster: 0 };
+    m.all = Math.max(m.all, as.length);
+    m.nonMaster = Math.max(m.nonMaster, as.filter((a) => a.role !== "master").length);
+    maxSlots.set(acc, m);
+  }
+  if (line !== lastSlots) console.log(`${stamp()} # slots ${line}`);
+  lastSlots = line;
+}
+
+function matchAgent(target: string): any | undefined {
+  const t = target.toLowerCase();
+  const all = [...infos.values()];
+  return all.find((a) => a.id.toLowerCase() === t) ?? all.find((a) => a.name.toLowerCase() === t) ?? all.find((a) => a.role.toLowerCase() === t) ?? all.find((a) => a.name.toLowerCase().startsWith(t));
+}
+
+function whenHolds(a: any, when: string): boolean {
+  if (when === "running") return a.status === "running";
+  if (when === "stopped") return a.status === "stopped";
+  if (when === "done") return a.status === "done" || a.status === "stopped" || a.status === "error";
+  const m = /^T(\d+(?:\.\d+)?)$/.exec(when);
+  if (m) return (Date.now() - t0) / 1000 >= Number(m[1]);
+  const n = /^(\d+(?:\.\d+)?)s$/.exec(when);
+  if (n) return (Date.now() - (firstSeen.get(a.id) ?? Date.now())) / 1000 >= Number(n[1]);
+  return false;
+}
+const seenRunning = new Set<string>();
+
+function checkActions() {
+  for (const act of actions) {
+    if (act.fired) continue;
+    const a = matchAgent(act.target);
+    if (!a || !whenHolds(a, act.when)) continue;
+    act.fired = true;
+    const attempt = (n: number): void => {
+      const what = act.kind === "send" ? call("agent.send", { agentId: a.id, text: act.text }) : call("agent.stop", { agentId: a.id });
+      void what.then((r) => {
+        console.log(`${stamp()}   (${act.kind === "send" ? `sent "${act.text}" to` : "stopped"} ${a.name} [was ${a.status}]${n ? ` try ${n + 1}` : ""}: ${r.ok ? "ok" : r.error})`);
+        // The sidecar refuses to reopen an agent whose last result has not reached its parent yet: try again shortly.
+        if (!r.ok && /Try again in a moment/.test(String(r.error)) && n < 10) setTimeout(() => attempt(n + 1), 1500);
+        else act.done = true;
+      });
+    };
+    attempt(0);
+  }
+  const waitingSeen = [...infos.values()].some((a) => a.waiting);
+  for (const t of touches) {
+    if (t.fired || t.armed) continue;
+    if (t.afterWait && !waitingSeen) continue;
+    t.armed = true;
+    setTimeout(() => {
+      t.fired = true;
+      void Bun.write(t.path, t.text + "\n").then(() => console.log(`${stamp()}   (wrote ${t.path})`));
+    }, t.secs * 1000);
+  }
+}
+
+/** --until-quiet: true when nothing is left that could still produce events. */
+function isQuiet(): boolean {
+  if (masterId === null) return false;
+  if (backgroundOpen > 0 || actions.some((a) => !a.done) || touches.some((t) => !t.fired)) return false;
+  for (const a of infos.values()) {
+    if (["running", "starting", "queued", "held", "needs_approval", "paused"].includes(a.status)) return false;
+    if (a.waiting) return false;
+  }
+  return infos.get(masterId)?.status === "idle";
+}
+setInterval(() => {
+  checkActions(); // time-based --send/--stop/--touch conditions do not wait for an event
+  if (!untilQuiet) return;
+  if (isQuiet()) {
+    quietSince ??= Date.now();
+    if (Date.now() - quietSince > 8000) finish();
+  } else quietSince = null;
+}, 1000);
+if (maxSeconds !== undefined) setTimeout(() => { console.log(`${stamp()} ! --max-seconds reached`); finish(); }, maxSeconds * 1000);
+
 function onEvent(e: any) {
   switch (e.event) {
     case "agent.created":
       counts.agents += 1;
       names.set(e.agent.id, e.agent.name);
-      console.log(`${stamp()} + ${e.agent.name} [${e.agent.role}, ${e.agent.account}, ${e.agent.model}] parent=${names.get(e.agent.parentId) ?? "-"} ${e.agent.status} - ${e.agent.now}`);
+      infos.set(e.agent.id, e.agent);
+      firstSeen.set(e.agent.id, Date.now());
+      console.log(`${stamp()} + ${e.agent.name} (${e.agent.id}) [${e.agent.role}, ${e.agent.account}, ${e.agent.model}] parent=${names.get(e.agent.parentId) ?? "-"} ${e.agent.status} - ${e.agent.now}${tags(e.agent)}`);
+      lastTags.set(e.agent.id, tags(e.agent));
       schedulePause(e.agent);
+      printSlots();
+      checkActions();
       break;
     case "agent.updated":
       schedulePause(e.agent);
-      console.log(`${stamp()}   ${e.agent.name}: ${e.agent.status} - ${e.agent.now}${e.agent.branch && e.agent.cwd !== lastCwd.get(e.agent.id) ? ` [branch ${e.agent.branch} in ${e.agent.cwd}]` : ""}`);
+      infos.set(e.agent.id, e.agent);
+      if (!firstSeen.has(e.agent.id)) firstSeen.set(e.agent.id, Date.now());
+      if (e.agent.status === "running") seenRunning.add(e.agent.id);
+      console.log(`${stamp()}   ${e.agent.name}: ${e.agent.status} - ${e.agent.now}${tags(e.agent)}${e.agent.branch && e.agent.cwd !== lastCwd.get(e.agent.id) ? ` [branch ${e.agent.branch} in ${e.agent.cwd}]` : ""}`);
       lastCwd.set(e.agent.id, e.agent.cwd);
+      printSlots();
+      checkActions();
       if (say && !said && e.agent.status === "running" && e.agent.role === say.split("=")[0]) {
         said = true;
         void call("agent.send", { agentId: e.agent.id, text: say.slice(say.indexOf("=") + 1) }).then((r) => console.log(`${stamp()}   (sent a message to ${e.agent.name}: ${r.ok ? "ok" : r.error})`));
       }
-      if (e.agent.id === masterId && (e.agent.status === "idle" || e.agent.status === "error" || e.agent.status === "stopped")) finish();
+      if (!untilQuiet && e.agent.id === masterId && (e.agent.status === "idle" || e.agent.status === "error" || e.agent.status === "stopped")) finish();
       if (e.agent.id === resumeId && resumed && ["idle", "done", "error", "stopped"].includes(e.agent.status)) finish();
       break;
     case "agent.event": {
@@ -250,6 +391,25 @@ function onEvent(e: any) {
     case "workflow.updated":
       onRun(e.run);
       break;
+    case "background.changed": {
+      backgroundOpen = e.tasks.length;
+      console.log(`${stamp()} # background ${e.tasks.length}: ${e.tasks.map((t: any) => `${names.get(t.agentId) ?? t.agentId} ${JSON.stringify(t.description).slice(0, 80)}`).join("; ")}`);
+      break;
+    }
+    case "lines.updated": {
+      const line = `run +${e.lines.run.added}/-${e.lines.run.removed} files=${e.lines.run.files} commits=${e.lines.run.commits}${e.lines.run.stale ? " STALE" : ""} | ` +
+        e.lines.agents.map((a: any) => `${names.get(a.agentId) ?? a.agentId}[${a.branch ?? "-"}] +${a.figure.added}/-${a.figure.removed} c=${a.figure.commits} ${a.figure.source}${a.figure.stale ? " STALE" : ""}`).join("; ");
+      if (line !== lastLines) console.log(`${stamp()} # lines ${line}`);
+      lastLines = line;
+      break;
+    }
+    case "usage.updated": {
+      const t = e.usage.run.totals;
+      const line = `turns=${t.turns} in=${t.input} out=${t.output} cacheRead=${t.cacheRead} cacheWrite=${t.cacheWrite}`;
+      if (line !== lastUsageLine) console.log(`${stamp()} # usage ${line}`);
+      lastUsageLine = line;
+      break;
+    }
     case "log":
       console.log(`${stamp()} ! ${e.level}: ${e.message}`);
       break;
@@ -413,6 +573,10 @@ if (resumeRunId) {
 } else if (workflowName) {
   await startWorkflow();
 } else {
+  if (rest.includes("--new-session")) {
+    const ns = await call("session.new", {});
+    console.log(`${stamp()} # session.new: ${ns.ok ? "ok" : ns.error}`);
+  }
   const sent = await call("master.send", { text: message });
   if (!sent.ok) {
     console.error("master.send failed:", sent.error);
@@ -423,6 +587,7 @@ if (resumeRunId) {
   names.set(sent.result.id, sent.result.name);
 }
 await finished;
-console.log(`${stamp()} done: ${JSON.stringify(counts)}`);
+console.log(`${stamp()} done: ${JSON.stringify(counts)}; highest slot counts: ${[...maxSlots.entries()].map(([k, v]) => `${k} all=${v.all} without Master=${v.nonMaster}`).join(", ") || "none"}; ${lastUsageLine}`);
 child.stdin.end();
 await child.exited;
+process.exit(0); // the --until-quiet timer would keep the process alive

@@ -4,8 +4,17 @@
 // the net change of the branch against where it left its base, committed and uncommitted together. An agent in the shared
 // project folder is measured from its own successful Edit and Write tool calls, because git cannot tell who wrote a line there.
 // History for the report is the sum over commits (churn), recorded once per hash, plus those edits.
+//
+// Where an agent's count starts. A worktree records the commit it was created at (`fork_sha`). Its figure is the net change of its
+// tree against a count base, which starts at that commit and moves forward when the agent takes foreign commits into its tree
+// (a reset or checkout onto someone else's commit, a pull, a rebase onto another branch): see `countBase`, fed by the worktree's
+// own HEAD reflog. Work that was pushed or merged elsewhere before the base moved is banked, so the figure keeps it. A figure that
+// could not be measured is kept and marked stale; so is one from a worktree that has no fork commit, and one whose agent merged
+// foreign work in with a true merge (the merged-in side is only approximated). Known limits: agents that share one folder through
+// in_worktree_of are credited to the folder's owner; true merges of foreign work are marked stale.
 import type { Database } from "bun:sqlite";
 import { existsSync, lstatSync, readFileSync, statSync } from "node:fs";
+import { lstat, readFile } from "node:fs/promises";
 import { basename, join, relative, resolve, sep } from "node:path";
 import { git, READ_TIMEOUT_MS } from "./git";
 import { localTime, type Event, type LinesFigure, type LinesLive, type LinesReport, type LinesReportParams } from "./protocol";
@@ -72,6 +81,8 @@ export interface TreeFigure {
 
 export const MAX_FILES = 2000;
 const MAX_UNTRACKED_BYTES = 1_000_000;
+/** Untracked files read at the same time by `treeFigure`. */
+const UNTRACKED_READS_AT_ONCE = 16;
 
 /** The records of `git diff --numstat -z --no-renames`: `added TAB removed TAB path NUL`; `-` for a binary file. */
 export function parseNumstat(out: string): { path: string; added: number; removed: number; binary: boolean }[] {
@@ -87,11 +98,11 @@ export function parseNumstat(out: string): { path: string; added: number; remove
 }
 
 /** An untracked file counts all its lines as added. A binary file (a NUL in its first 8000 bytes) or one over 1 MB counts as a file with no lines. */
-export function untrackedLines(file: string): number {
+export async function untrackedLines(file: string): Promise<number> {
   try {
-    const st = lstatSync(file); // a symlink is not followed: it could point out of the folder
+    const st = await lstat(file); // a symlink is not followed: it could point out of the folder
     if (!st.isFile() || st.size > MAX_UNTRACKED_BYTES) return 0;
-    const buf = readFileSync(file);
+    const buf = await readFile(file); // asynchronous: up to 2000 files must not block the event loop
     if (buf.subarray(0, 8000).includes(0)) return 0;
     return lineCount(buf.toString("utf8"));
   } catch {
@@ -115,10 +126,13 @@ export async function treeFigure(cwd: string, ref: string, skip: (path: string) 
   const others = await git(cwd, ["-c", "core.quotepath=off", "ls-files", "--others", "--exclude-standard", "-z"], t);
   if (others.code === 0) {
     const paths = others.stdout.split("\0").filter((p) => p !== "" && !isJunkPath(p) && !skip(p));
-    paths.forEach((p, i) => {
-      fig.paths.add(p);
-      if (i < MAX_FILES) fig.added += untrackedLines(join(cwd, p));
-    });
+    for (const p of paths) fig.paths.add(p);
+    // The first MAX_FILES files are read, a few at a time; the rest count as files with no lines.
+    const counted = paths.slice(0, MAX_FILES);
+    for (let i = 0; i < counted.length; i += UNTRACKED_READS_AT_ONCE) {
+      const batch = await Promise.all(counted.slice(i, i + UNTRACKED_READS_AT_ONCE).map((p) => untrackedLines(join(cwd, p))));
+      for (const n of batch) fig.added += n;
+    }
   }
   fig.files = Math.min(fig.paths.size, MAX_FILES);
   return fig;
@@ -168,6 +182,142 @@ export function editCounts(tool: "Edit" | "Write", input: Record<string, unknown
   return { added: d.added * times, removed: d.removed * times };
 }
 
+// ---- where the count starts ---------------------------------------------------
+
+export interface ReflogEntry {
+  /** The commit HEAD pointed at after the entry. */
+  hash: string;
+  /** The reflog message, e.g. "commit: fix typo" or "reset: moving to origin/dev". */
+  subject: string;
+}
+
+/** The lines of `git reflog show HEAD --format=%H%x1f%gs`, newest first as git prints them. */
+export function parseReflog(out: string): ReflogEntry[] {
+  const entries: ReflogEntry[] = [];
+  for (const line of out.split("\n")) {
+    if (line === "") continue;
+    const [hash = "", subject = ""] = line.split("\x1f");
+    if (/^[0-9a-f]{7,64}$/.test(hash)) entries.push({ hash, subject });
+  }
+  return entries;
+}
+
+type ReflogKind = "own" | "move" | "merge" | "abort" | "other";
+
+/**
+ * What a reflog message says happened. own: the agent made a commit (commit, amend, cherry-pick, revert, a rebase replaying its
+ * commits, am). move: HEAD went to a commit that need not be the agent's (reset, checkout, the start of a rebase, a fast-forward
+ * merge or pull). merge: a true merge. abort: a rebase was abandoned. other: nothing that changes who owns what.
+ */
+export function reflogKind(subject: string): ReflogKind {
+  const s = subject.trim();
+  if (/^commit \(merge\)/.test(s)) return "merge";
+  if (/^(commit|cherry-pick|revert|am)\b/.test(s)) return "own";
+  const rebase = /^(?:rebase|pull --rebase)(?: -i)?(?:=\w+)? \((\w+)\)/.exec(s);
+  if (rebase) {
+    const phase = rebase[1];
+    if (phase === "start") return "move";
+    if (phase === "abort") return "abort";
+    if (phase === "finish") return "other";
+    return "own"; // pick, reword, squash, fixup, edit, continue, exec
+  }
+  if (/^(reset|checkout):/.test(s)) return "move";
+  if (/^(pull|merge)\b/.test(s)) {
+    if (/Already up[ -]to[ -]date/i.test(s)) return "other";
+    return /Fast-forward/.test(s) ? "move" : "merge";
+  }
+  return "other";
+}
+
+/** The commits in a reflog that the agent made itself, newest first as given. */
+export function ownCommits(entries: ReflogEntry[]): string[] {
+  return entries.filter((e) => reflogKind(e.subject) === "own").map((e) => e.hash);
+}
+
+export interface CountBase {
+  /** The commit the lines are counted from: the net change of the tree against it is the agent's. */
+  base: string;
+  /** True when a true merge was seen: what the merged-in side brought is only approximated. */
+  stale: boolean;
+  /** The stretches the base moved away from, each from its base to the HEAD the agent left behind. Work in them is banked if it is kept elsewhere. */
+  segments: { base: string; head: string }[];
+  /** Every commit the agent made, in the order they were made, including those before a base move. */
+  own: string[];
+}
+
+/**
+ * Where to start counting an agent's lines, worked out from its worktree's HEAD reflog (`entries`, newest first, as
+ * `git reflog show HEAD --format=%H%x1f%gs` prints them). It starts at `forkSha`. Commits the agent makes leave it alone. A reset or
+ * checkout onto a commit that is not on the agent's own line since the base, a rebase that starts on another commit, and a
+ * fast-forward pull or merge move it to that commit: everything up to there is somebody else's. A true merge moves it to the
+ * merged-in parent when `parentsOf` can tell, and marks the figure stale either way. A rebase that is aborted puts it back.
+ * `isAncestor(a, b)` says whether a is an ancestor of b; it is only asked about a target that is not obviously the agent's own.
+ */
+export async function countBase(
+  forkSha: string,
+  entries: ReflogEntry[],
+  isAncestor: (ancestor: string, descendant: string) => boolean | Promise<boolean>,
+  parentsOf?: (hash: string) => string[] | Promise<string[]>,
+): Promise<CountBase> {
+  let base = forkSha;
+  let head = forkSha;
+  let stale = false;
+  let chain = new Set<string>(); // the agent's own commits since the base
+  const segments: { base: string; head: string }[] = [];
+  const own: string[] = [];
+  let rebase: { base: string; chain: Set<string>; segments: number } | null = null;
+  const moveTo = async (target: string) => {
+    const within = target === head || target === base || chain.has(target) || ((await isAncestor(base, target)) && (await isAncestor(target, head)));
+    if (!within) {
+      if (head !== base) segments.push({ base, head });
+      base = target;
+      chain = new Set();
+    }
+    head = target;
+  };
+  for (const e of [...entries].reverse()) {
+    switch (reflogKind(e.subject)) {
+      case "own":
+        chain.add(e.hash);
+        own.push(e.hash);
+        head = e.hash;
+        break;
+      case "move":
+        if (/^(?:rebase|pull --rebase)/.test(e.subject)) rebase = { base, chain: new Set(chain), segments: segments.length };
+        await moveTo(e.hash);
+        break;
+      case "merge": {
+        stale = true;
+        let parents: string[] = [];
+        try {
+          parents = (await parentsOf?.(e.hash)) ?? [];
+        } catch {
+          parents = [];
+        }
+        const foreign = parents[1];
+        if (foreign && foreign !== base) {
+          base = foreign;
+          chain = new Set([...chain, e.hash]);
+        }
+        head = e.hash;
+        break;
+      }
+      case "abort":
+        if (rebase) {
+          base = rebase.base;
+          chain = rebase.chain;
+          segments.length = rebase.segments;
+          rebase = null;
+        }
+        head = e.hash;
+        break;
+      default:
+        head = e.hash;
+    }
+  }
+  return { base, stale, segments, own };
+}
+
 // ---- the tracker --------------------------------------------------------------
 
 export interface LinesAgent {
@@ -190,6 +340,30 @@ interface Stat {
   files: number;
   commits: number;
   final: boolean;
+  stale: boolean;
+  /** The commit the figure is counted from; null for a row written before lines were counted from the fork commit. */
+  countFrom: string | null;
+  /** What was kept from before the count base moved (already part of added, removed and files). */
+  banked: Banked;
+}
+
+interface Banked {
+  added: number;
+  removed: number;
+  files: number;
+  /** How many base moves it covers (the segments of `countBase`). */
+  moves: number;
+}
+
+/** What a worktree's figure is counted from, and what it is made of. */
+interface Plan {
+  base: string;
+  stale: boolean;
+  /** No fork commit is known: the base is the merge base, as before. */
+  fallback: boolean;
+  segments: { base: string; head: string }[];
+  /** Commits the agent made itself (reflog), newest first. */
+  own: string[];
 }
 
 export interface LinesDeps {
@@ -210,13 +384,15 @@ export interface LinesDeps {
   now?: () => number;
 }
 
-const ZERO_FIGURE: LinesFigure = { added: 0, removed: 0, files: 0, commits: 0, source: "git" };
+const USER_DAYS = 30;
 
 export class LinesTracker {
   /** Measured this session, with the paths (for the run's distinct files). */
   /** How many times a worktree's figure was computed from git (tests read it to see that a clean worktree is not measured again). */
   computations = 0;
-  private measured = new Map<string, { head: string; dirty: boolean; fig: TreeFigure; mergeBase: string }>();
+  private measured = new Map<string, { head: string; dirty: boolean; fig: TreeFigure; plan: Plan; commits: number }>();
+  /** Every commit any agent made, by its reflog: the user's commits never include these. */
+  private ownHashes = new Set<string>();
   private pendingEdits = new Map<string, { agent: LinesAgent; path: string; added: number; removed: number }>();
   private projectFigure: { branch: string | null; fig: TreeFigure } = { branch: null, fig: { added: 0, removed: 0, files: 0, paths: new Set() } };
   private warned = new Set<string>();
@@ -248,37 +424,119 @@ export class LinesTracker {
     return r.code === 0 ? r.stdout.trim() : null;
   }
 
+  /** Where the count of a worktree starts, from its HEAD reflog (or, with no fork commit on record, the merge base). Null: no merge base either. */
+  private async plan(row: WorktreeRow): Promise<Plan | null> {
+    const t = { timeoutMs: READ_TIMEOUT_MS };
+    const rl = await git(row.path, ["reflog", "show", "HEAD", "--format=%H%x1f%gs"], t);
+    if (rl.code !== 0) throw new Error(`git reflog failed: ${rl.stderr.trim().split("\n")[0] || `exit ${rl.code}`}`);
+    const entries = parseReflog(rl.stdout);
+    if (!row.forkSha) {
+      const mb = await this.mergeBase(row);
+      return mb === null ? null : { base: mb, stale: true, fallback: true, segments: [], own: ownCommits(entries) };
+    }
+    const known = new Map<string, boolean>();
+    const isAncestor = async (a: string, b: string) => {
+      const key = `${a} ${b}`;
+      let v = known.get(key);
+      if (v === undefined) {
+        const r = await git(this.deps.project, ["merge-base", "--is-ancestor", a, b], t);
+        if (r.code > 1) throw new Error(`git merge-base failed: ${r.stderr.trim().split("\n")[0] || `exit ${r.code}`}`);
+        v = r.code === 0;
+        known.set(key, v);
+      }
+      return v;
+    };
+    const parentsOf = async (hash: string) => (await git(this.deps.project, ["rev-list", "--parents", "-n", "1", hash], t)).stdout.trim().split(" ").slice(1);
+    const cb = await countBase(row.forkSha, entries, isAncestor, parentsOf);
+    return { base: cb.base, stale: cb.stale, fallback: false, segments: cb.segments, own: cb.own.reverse() };
+  }
+
+  /** True when `head` is also reachable from a ref other than the branch of `row` (another branch, a remote branch): it was kept somewhere. */
+  private async keptElsewhere(row: WorktreeRow, head: string): Promise<boolean> {
+    const r = await git(this.deps.project, ["for-each-ref", "--contains", head, "--format=%(refname)"], { timeoutMs: READ_TIMEOUT_MS });
+    if (r.code !== 0) throw new Error(`git for-each-ref failed: ${r.stderr.trim().split("\n")[0] || `exit ${r.code}`}`);
+    return r.stdout.split("\n").some((ref) => ref !== "" && ref !== `refs/heads/${row.branch}` && !ref.startsWith("refs/stash"));
+  }
+
   /**
-   * The net change of a worktree's branch against where it left its base. Recomputed only when the tree is dirty or its HEAD
-   * changed since the last time; otherwise the last figure stands. Returns null when it cannot be measured.
+   * What the stretches the count base moved away from are worth. The work of a stretch is banked when its last HEAD is kept in
+   * another ref (it was pushed or merged); work that is nowhere else was thrown away and is not counted. Worked out once per base
+   * move; work pushed only after the move is not added later.
    */
-  async measure(row: WorktreeRow, i: { ahead: number; dirty: boolean }, force = false): Promise<{ files: number; added: number; removed: number } | null> {
+  private async bank(row: WorktreeRow, had: Stat | null, plan: Plan): Promise<Banked> {
+    const kept = had?.banked ?? { added: 0, removed: 0, files: 0, moves: 0 };
+    if (plan.segments.length === kept.moves) return kept;
+    const banked: Banked = { added: 0, removed: 0, files: 0, moves: plan.segments.length };
+    const paths = new Set<string>();
+    for (const seg of plan.segments) {
+      if (!(await this.keptElsewhere(row, seg.head))) continue;
+      const r = await git(this.deps.project, ["-c", "core.quotepath=off", "diff", "--numstat", "-z", "--no-renames", "--no-ext-diff", seg.base, seg.head], { timeoutMs: READ_TIMEOUT_MS });
+      if (r.code !== 0) throw new Error(`git diff failed: ${r.stderr.trim().split("\n")[0] || `exit ${r.code}`}`);
+      for (const n of parseNumstat(r.stdout)) {
+        banked.added += n.added;
+        banked.removed += n.removed;
+        paths.add(n.path);
+      }
+    }
+    banked.files = paths.size;
+    return banked;
+  }
+
+  /**
+   * The net change of a worktree's agent: its tree against the count base (see `countBase`), plus what was banked. Recomputed only
+   * when the tree is dirty or its HEAD changed since the last time; otherwise the last figure stands. A folder that is gone leaves
+   * the last stored figure, which becomes final. A measurement that fails keeps the stored figure and marks it stale (the next
+   * success clears that). Returns null only when nothing was ever stored and nothing could be measured.
+   */
+  async measure(row: WorktreeRow, i: { ahead: number; dirty: boolean }, force = false): Promise<{ files: number; added: number; removed: number; stale: boolean } | null> {
+    const had = this.stat(row.branch);
+    const stored = () => {
+      const now = this.stat(row.branch);
+      return now ? { files: now.files, added: now.added, removed: now.removed, stale: now.stale } : null;
+    };
+    if (!existsSync(row.path)) {
+      // The folder is gone (the agent or the user removed it): there is nothing left to measure.
+      this.markFinal(row.branch);
+      return stored();
+    }
     try {
-      const head = (await git(row.path, ["rev-parse", "HEAD"], { timeoutMs: READ_TIMEOUT_MS })).stdout.trim();
+      const headResult = await git(row.path, ["rev-parse", "HEAD"], { timeoutMs: READ_TIMEOUT_MS });
+      if (headResult.code !== 0) throw new Error(`git rev-parse failed: ${headResult.stderr.trim().split("\n")[0] || `exit ${headResult.code}`}`);
+      const head = headResult.stdout.trim();
       const last = this.measured.get(row.branch);
       let fig: TreeFigure;
-      let mb: string;
+      let plan: Plan;
+      let commits: number;
       if (!force && last && last.head === head && !i.dirty && !last.dirty) {
         fig = last.fig;
-        mb = last.mergeBase;
+        plan = last.plan;
+        commits = last.commits;
       } else {
-        const found = await this.mergeBase(row);
+        const moved = !last || last.head !== head || force;
+        const found = !moved && last ? last.plan : await this.plan(row);
         if (found === null) {
-          const stored = this.stat(row.branch);
-          return stored ? { files: stored.files, added: stored.added, removed: stored.removed } : null; // the last stored figure stands
+          this.markStale(row.branch); // an old worktree whose base is gone: the last stored figure stands
+          return stored();
         }
-        mb = found;
-        fig = await treeFigure(row.path, mb);
+        plan = found;
+        fig = await treeFigure(row.path, plan.base);
         this.computations += 1;
-        this.measured.set(row.branch, { head, dirty: i.dirty, fig, mergeBase: mb });
-        if (!last || last.head !== head || force) await this.collectCommits(row, mb);
+        commits = moved ? await this.collectCommits(row, plan, i.ahead) : (last?.commits ?? i.ahead);
+        this.measured.set(row.branch, { head, dirty: i.dirty, fig, plan, commits });
       }
-      this.saveStat(row, fig, i.ahead, force);
-      return { files: fig.files, added: fig.added, removed: fig.removed };
+      const banked = await this.bank(row, had, plan);
+      // An old worktree (no fork commit) is counted from the merge base, which reads 0 once its work is merged: the figure stored
+      // before stands then, and is not replaced by that 0.
+      if (plan.fallback && fig.added === 0 && fig.removed === 0 && had && had.added + had.removed > 0) {
+        this.markStale(row.branch);
+        return stored();
+      }
+      this.saveStat(row, fig, Math.max(commits, banked.moves > 0 ? (had?.commits ?? 0) : 0), { final: force, stale: plan.stale, countFrom: plan.fallback ? null : plan.base, banked });
+      return stored() ?? { files: fig.files, added: fig.added, removed: fig.removed, stale: plan.stale };
     } catch (e) {
       this.warnOnce(`measure:${row.branch}`, `lines of ${row.branch} not measured: ${(e as Error).message}`);
-      const stored = this.stat(row.branch);
-      return stored ? { files: stored.files, added: stored.added, removed: stored.removed } : null;
+      this.markStale(row.branch);
+      return stored();
     }
   }
 
@@ -290,19 +548,33 @@ export class LinesTracker {
     } catch {
       // measure reports its own problems
     }
+    this.markFinal(row.branch); // whatever the last measurement left stands, measured or not
   }
 
-  private saveStat(row: WorktreeRow, fig: TreeFigure, commits: number, final: boolean) {
+  private markFinal(branch: string) {
+    this.deps.db.query("UPDATE line_stats SET final = 1 WHERE branch = ? AND final = 0").run(branch);
+  }
+
+  /** A figure that could not be brought up to date keeps its numbers and is marked stale (never a final one). */
+  private markStale(branch: string) {
+    const r = this.deps.db.query("UPDATE line_stats SET stale = 1 WHERE branch = ? AND stale = 0 AND final = 0").run(branch);
+    if (r.changes > 0) this.changed();
+  }
+
+  private saveStat(row: WorktreeRow, fig: TreeFigure, commits: number, o: { final: boolean; stale: boolean; countFrom: string | null; banked: Banked }) {
     const had = this.stat(row.branch);
-    if (had?.final && !final) return; // a final figure is not replaced by a later measurement
+    if (had?.final && !o.final) return; // a final figure is not replaced by a later measurement
     const role = this.deps.roleOf(row.agentId) || had?.role || "";
+    const added = o.banked.added + fig.added;
+    const removed = o.banked.removed + fig.removed;
+    const files = Math.min(o.banked.files + fig.files, MAX_FILES);
     this.deps.db
       .query(
-        `INSERT OR REPLACE INTO line_stats (branch, run_id, agent_id, agent_name, role, base, added, removed, files, commits, updated_at, final)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT OR REPLACE INTO line_stats (branch, run_id, agent_id, agent_name, role, base, added, removed, files, commits, updated_at, final, stale, count_from, banked_added, banked_removed, banked_files, bank_moves)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(row.branch, row.runId, row.agentId, row.agent, role, row.base, fig.added, fig.removed, fig.files, commits, this.now(), final ? 1 : 0);
-    if (!had || had.added !== fig.added || had.removed !== fig.removed || had.files !== fig.files || had.commits !== commits) this.changed();
+      .run(row.branch, row.runId, row.agentId, row.agent, role, row.base, added, removed, files, commits, this.now(), o.final ? 1 : 0, o.stale ? 1 : 0, o.countFrom, o.banked.added, o.banked.removed, o.banked.files, o.banked.moves);
+    if (!had || had.added !== added || had.removed !== removed || had.files !== files || had.commits !== commits || had.stale !== o.stale) this.changed();
   }
 
   private stat(branch: string): Stat | null {
@@ -325,18 +597,43 @@ export class LinesTracker {
       .run(c.hash, kind, meta.runId, meta.agentId, meta.agentName, meta.role, meta.branch, c.at, localDay(c.at), c.added, c.removed, c.files, c.subject);
   }
 
-  /** The commits of a branch since it left its base, each recorded once. */
-  private async collectCommits(row: WorktreeRow, mb: string) {
-    const r = await git(this.deps.project, ["-c", "core.quotepath=off", "log", "--no-merges", "--numstat", "--no-renames", "--format=%x1e%H%x1f%aI%x1f%s", `${mb}..${row.branch}`], { timeoutMs: READ_TIMEOUT_MS });
-    if (r.code !== 0) return;
+  /**
+   * The commits the agent made itself (its reflog says so) that are in its tree since the fork, each recorded once. A commit that
+   * was first taken for the user's (their e-mail is on it) and is claimed here becomes the agent's. Commits in the range that the
+   * agent did not make (pulled in, the base it reset onto) are not recorded. Returns the number of the agent's commits in its tree.
+   */
+  private async collectCommits(row: WorktreeRow, plan: Plan, fallbackCount: number): Promise<number> {
+    for (const h of plan.own) this.ownHashes.add(h);
+    if (plan.own.length === 0) return 0;
+    const t = { timeoutMs: READ_TIMEOUT_MS };
+    const range = await git(row.path, ["rev-list", `${row.forkSha ?? plan.base}..HEAD`], t);
+    if (range.code !== 0) return fallbackCount;
+    const inTree = new Set(range.stdout.split("\n").filter((h) => h !== ""));
+    const mine = plan.own.filter((h) => inTree.has(h));
     const role = this.deps.roleOf(row.agentId) || null;
-    let added = 0;
-    for (const c of parseLog(r.stdout)) {
-      const before = (this.deps.db.query("SELECT 1 FROM line_commits WHERE hash = ?").get(c.hash) as unknown) !== null;
-      this.insertCommit(c, "agent", { runId: row.runId, agentId: row.agentId, agentName: row.agent, role, branch: row.branch });
-      if (!before) added += 1;
+    let changed = false;
+    for (let k = 0; k < mine.length; k += 100) {
+      const r = await git(
+        this.deps.project,
+        ["-c", "core.quotepath=off", "log", "--no-walk=unsorted", "--no-merges", "--numstat", "--no-renames", "--format=%x1e%H%x1f%aI%x1f%s", ...mine.slice(k, k + 100)],
+        t,
+      );
+      if (r.code !== 0) continue;
+      for (const c of parseLog(r.stdout)) {
+        const was = this.deps.db.query("SELECT kind FROM line_commits WHERE hash = ?").get(c.hash) as { kind: string } | null;
+        if (was === null) {
+          this.insertCommit(c, "agent", { runId: row.runId, agentId: row.agentId, agentName: row.agent, role, branch: row.branch });
+          changed = true;
+        } else if (was.kind === "user") {
+          this.deps.db
+            .query("UPDATE line_commits SET kind = 'agent', run_id = ?, agent_id = ?, agent_name = ?, role = ?, branch = ? WHERE hash = ? AND kind = 'user'")
+            .run(row.runId, row.agentId, row.agent, role, row.branch, c.hash);
+          changed = true;
+        }
+      }
     }
-    if (added > 0) this.changed();
+    if (changed) this.changed();
+    return mine.length;
   }
 
   /** The user's own commits of the last 30 days on the project's branch that no agent branch owns. Only looked at when HEAD moved. */
@@ -347,12 +644,13 @@ export class LinesTracker {
     if (!email) return;
     const r = await git(
       this.deps.project,
-      ["-c", "core.quotepath=off", "log", "--no-merges", "--numstat", "--no-renames", "--since=30.days.ago", "--format=%x1e%H%x1f%aI%x1f%s%x1f%ae", "HEAD", "--not", "--branches=metal/*"],
+      ["-c", "core.quotepath=off", "log", "--no-merges", "--numstat", "--no-renames", `--since=${USER_DAYS}.days.ago`, "--format=%x1e%H%x1f%aI%x1f%s%x1f%ae", "HEAD", "--not", "--branches=metal/*"],
       t,
     );
     if (r.code !== 0) return;
     this.lastUserHead = head;
-    for (const c of parseLog(r.stdout)) if (c.email.toLowerCase() === email) this.insertCommit(c, "user", { runId: null, agentId: null, agentName: null, role: "you", branch: null });
+    // Agents commit with the user's git identity: a commit that an agent's reflog claims is the agent's, whatever its e-mail says.
+    for (const c of parseLog(r.stdout)) if (c.email.toLowerCase() === email && !this.ownHashes.has(c.hash)) this.insertCommit(c, "user", { runId: null, agentId: null, agentName: null, role: "you", branch: null });
   }
 
   // ---- the project folder ---------------------------------------------------------
@@ -452,10 +750,10 @@ export class LinesTracker {
       .query("SELECT run_id, agent_id, SUM(added) AS added, SUM(removed) AS removed, COUNT(DISTINCT path) AS files FROM line_edits GROUP BY run_id, agent_id")
       .all() as { run_id: string; agent_id: string; added: number; removed: number; files: number }[];
     const nonzero = (f: { added: number; removed: number; files: number }) => f.added > 0 || f.removed > 0 || f.files > 0;
-    const figureOf = (s: Stat): LinesFigure => ({ added: s.added, removed: s.removed, files: s.files, commits: s.commits, source: "git" });
+    const figureOf = (s: Stat): LinesFigure => ({ added: s.added, removed: s.removed, files: s.files, commits: s.commits, source: "git", stale: s.stale });
     const agents: LinesLive["agents"] = [];
     for (const s of stats) if (nonzero(s)) agents.push({ agentId: s.agentId, branch: s.branch, figure: figureOf(s) });
-    for (const e of edits) if (nonzero(e)) agents.push({ agentId: e.agent_id, branch: null, figure: { added: e.added, removed: e.removed, files: e.files, commits: 0, source: "edits" } });
+    for (const e of edits) if (nonzero(e)) agents.push({ agentId: e.agent_id, branch: null, figure: { added: e.added, removed: e.removed, files: e.files, commits: 0, source: "edits", stale: false } });
     const mine = stats.filter((s) => s.runId === this.deps.runId && nonzero(s));
     const myEdits = edits.filter((e) => e.run_id === this.deps.runId && nonzero(e));
     // Distinct paths over the run: known where this session measured them, otherwise the figure's own count.
@@ -465,6 +763,7 @@ export class LinesTracker {
       const m = this.measured.get(s.branch);
       if (m) for (const p of m.fig.paths) paths.add(p);
       else unknownFiles += s.files;
+      if (m) unknownFiles += s.banked.files;
     }
     for (const r of this.deps.db.query("SELECT DISTINCT path FROM line_edits WHERE run_id = ?").all(this.deps.runId) as { path: string }[]) paths.add(r.path);
     const hasGit = mine.length > 0;
@@ -476,7 +775,13 @@ export class LinesTracker {
       commits: mine.reduce((n, s) => n + s.commits, 0),
       branches: mine.length,
       source: (hasGit && edited ? "mixed" : edited ? "edits" : "git") as LinesFigure["source"],
+      stale: mine.some((s) => s.stale),
     };
+    // The user's own commits of the last 30 days: a figure of their own, never part of the run, the agents or the branches.
+    const u = this.deps.db
+      .query("SELECT COUNT(*) AS commits, COALESCE(SUM(added), 0) AS added, COALESCE(SUM(removed), 0) AS removed, COALESCE(SUM(files), 0) AS files FROM line_commits WHERE kind = 'user' AND at >= ?")
+      .get(this.now() - USER_DAYS * 86_400_000) as { commits: number; added: number; removed: number; files: number };
+    const user: LinesFigure = { added: u.added, removed: u.removed, files: u.files, commits: u.commits, source: "git", stale: false };
     return {
       asOf: localTime(new Date(this.now())),
       run,
@@ -484,8 +789,9 @@ export class LinesTracker {
       branches: mine.map((s) => ({ branch: s.branch, agentId: s.agentId, agentName: s.agentName, base: s.base, figure: figureOf(s) })),
       projectFolder: {
         branch: this.projectFigure.branch,
-        figure: { added: this.projectFigure.fig.added, removed: this.projectFigure.fig.removed, files: this.projectFigure.fig.files, commits: 0, source: "git" },
+        figure: { added: this.projectFigure.fig.added, removed: this.projectFigure.fig.removed, files: this.projectFigure.fig.files, commits: 0, source: "git", stale: false },
       },
+      user,
     };
   }
 
@@ -501,6 +807,7 @@ export class LinesTracker {
       files: hits.reduce((n, h) => n + h.figure.files, 0),
       commits: hits.reduce((n, h) => n + h.figure.commits, 0),
       source: kinds.size > 1 ? "mixed" : (hits[0]!.figure.source as LinesFigure["source"]),
+      stale: hits.some((h) => h.figure.stale),
     };
   }
 
@@ -696,5 +1003,8 @@ function statOf(r: any): Stat {
     files: r.files,
     commits: r.commits,
     final: r.final === 1,
+    stale: r.stale === 1,
+    countFrom: r.count_from ?? null,
+    banked: { added: r.banked_added ?? 0, removed: r.banked_removed ?? 0, files: r.banked_files ?? 0, moves: r.bank_moves ?? 0 },
   };
 }

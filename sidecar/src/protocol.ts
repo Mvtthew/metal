@@ -26,6 +26,10 @@ export const Attachment = z.object({
 });
 export type Attachment = z.infer<typeof Attachment>;
 
+/** How an agent ended: it called report_result, its turn ended without one, it failed, or it was stopped. */
+export const AgentEnding = z.enum(["reported", "unreported", "failed", "stopped"]);
+export type AgentEnding = z.infer<typeof AgentEnding>;
+
 export const AgentInfo = z.object({
   id: z.string(),
   parentId: z.string().nullable(),
@@ -57,6 +61,14 @@ export const AgentInfo = z.object({
   nowSince: z.string().nullable().default(null),
   /** True when the role file changed since this agent's session was opened (agent.restart picks the change up). Optional when parsing (default false). */
   roleStale: z.boolean().default(false),
+  /** How the agent ended; null while it is open and for an agent whose role has no report_result that finished normally (the Master). Always sent; optional when parsing. */
+  ending: AgentEnding.nullable().optional(),
+  /** What the agent waits for after calling the `wait` tool, and until when (local time; null without a time). Null while it does not wait. Always sent; optional when parsing. */
+  waiting: z.object({ reason: z.string(), until: z.string().nullable() }).nullable().optional(),
+  /** The task on the board this agent works on (spawn_agent task_id); Metal moves it with the agent. Always sent; optional when parsing. */
+  taskId: z.number().int().nullable().optional(),
+  /** How many times the agent was reopened after it had ended (message_agent, or the user's message). Always sent; optional when parsing (default 0). */
+  reopened: z.number().int().optional(),
 });
 export type AgentInfo = z.infer<typeof AgentInfo>;
 
@@ -217,6 +229,8 @@ export const Limits = z.object({
   asksPerPair: z.number().int(),
   /** How long an asker waits for an answer. */
   askTimeoutMinutes: z.number().int(),
+  /** The longest an agent's `wait` call lasts, in minutes; a longer one is cut, one without a time ends after it. */
+  maxWaitMinutes: z.number().int(),
 });
 export type Limits = z.infer<typeof Limits>;
 
@@ -227,7 +241,7 @@ export type PartialLimits = z.infer<typeof PartialLimits>;
 export const LimitLayers = z.object({ global: PartialLimits, project: PartialLimits });
 export type LimitLayers = z.infer<typeof LimitLayers>;
 
-export const LimitKey = z.enum(["maxDepth", "maxConcurrent", "maxConcurrentByAccount", "fanOutApproval", "pauseAtPercent", "asksPerPair", "askTimeoutMinutes"]);
+export const LimitKey = z.enum(["maxDepth", "maxConcurrent", "maxConcurrentByAccount", "fanOutApproval", "pauseAtPercent", "asksPerPair", "askTimeoutMinutes", "maxWaitMinutes"]);
 export type LimitKey = z.infer<typeof LimitKey>;
 
 /** Which Mac notifications the user wants. Global (settings.toml `[notifications]`), no project layer. */
@@ -458,6 +472,10 @@ export const Worktree = z.object({
   removed: z.number().int().optional(),
   /** The commits that are not in the base, newest first, at most 10 (`ahead` counts all). Always sent; optional when parsing (default empty). */
   unmergedCommits: z.array(z.object({ hash: z.string(), short: z.string(), subject: z.string() })).optional(),
+  /** The project's HEAD commit the worktree was created at; lines are counted from it. Left out for a worktree made before it was recorded. */
+  forkSha: z.string().nullable().optional(),
+  /** The lines figure may be off (see LinesFigure.stale). Sent only when true. */
+  stale: z.boolean().optional(),
 });
 export type Worktree = z.infer<typeof Worktree>;
 
@@ -640,7 +658,8 @@ export type LimitShare = z.infer<typeof LimitShare>;
 export const LinesSource = z.enum(["git", "edits", "mixed"]);
 export type LinesSource = z.infer<typeof LinesSource>;
 
-export const LinesFigure = z.object({ added: z.number().int(), removed: z.number().int(), files: z.number().int(), commits: z.number().int(), source: LinesSource });
+/** `stale` (false when left out): the figure is the last one that could be measured, or an estimate (an old worktree, a merge of foreign work). */
+export const LinesFigure = z.object({ added: z.number().int(), removed: z.number().int(), files: z.number().int(), commits: z.number().int(), source: LinesSource, stale: z.boolean().optional() });
 export type LinesFigure = z.infer<typeof LinesFigure>;
 
 const Keyed = z.object({ key: z.string(), totals: UsageTotals });
@@ -733,10 +752,13 @@ export type UsagePrices = z.infer<typeof UsagePrices>;
 
 export const LinesLive = z.object({
   asOf: z.string(),
-  run: z.object({ added: z.number().int(), removed: z.number().int(), files: z.number().int(), commits: z.number().int(), branches: z.number().int(), source: LinesSource }),
+  /** The agents' unique net lines. `stale` is true when any figure that went into it is. The user's commits are not part of it. */
+  run: z.object({ added: z.number().int(), removed: z.number().int(), files: z.number().int(), commits: z.number().int(), branches: z.number().int(), source: LinesSource, stale: z.boolean().optional() }),
   agents: z.array(z.object({ agentId: z.string(), branch: z.string().nullable(), figure: LinesFigure })),
   branches: z.array(z.object({ branch: z.string(), agentId: z.string().nullable(), agentName: z.string(), base: z.string(), figure: LinesFigure })),
   projectFolder: z.object({ branch: z.string().nullable(), figure: LinesFigure }),
+  /** The user's own commits of the last 30 days, a figure of their own (never part of `run`, `agents` or `branches`). */
+  user: LinesFigure.optional(),
 });
 export type LinesLive = z.infer<typeof LinesLive>;
 

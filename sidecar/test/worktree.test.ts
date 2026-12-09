@@ -43,7 +43,8 @@ beforeEach(async () => {
   await g(project, "commit", "-m", "ignore .metal");
   open = new Set();
   rows = new Map();
-  mgr = new WorktreeManager(project, { runId: "run-1", store: store(), inUse: (b) => open.has(b) });
+  // idleInspectMs 0: every list looks again, as these tests change the folders by hand; the 60 s reuse has its own tests below.
+  mgr = new WorktreeManager(project, { runId: "run-1", store: store(), inUse: (b) => open.has(b), idleInspectMs: 0 });
 });
 
 afterEach(() => rmSync(dir, { recursive: true, force: true }));
@@ -83,7 +84,7 @@ test("state: active while open, then dirty, unmerged, clean", async () => {
   const row = await mgr.create("developer", { id: "a4", name: "Developer #1" });
   open.add(row.branch);
   let list = await mgr.list();
-  expect(list).toEqual([{ branch: row.branch, path: row.path, base: "main", agentId: "a4", agent: "Developer #1", state: "active", ahead: 0, dirty: false, files: 0, added: 0, removed: 0, unmergedCommits: [] }]);
+  expect(list).toEqual([{ branch: row.branch, path: row.path, base: "main", agentId: "a4", agent: "Developer #1", state: "active", ahead: 0, dirty: false, files: 0, added: 0, removed: 0, unmergedCommits: [], forkSha: row.forkSha }]);
   expect(list[0]!.path).toBe(row.path);
 
   // Commits and an untracked file: still active while the agent is open.
@@ -286,4 +287,127 @@ test("a junk-only worktree with unmerged commits is not removed without force", 
   expect(await mgr.cleanup(row.branch)).toBe(false);
   await expect(mgr.remove(row.branch, false)).rejects.toThrow(/not merged/);
   expect(existsSync(row.path)).toBe(true);
+});
+
+// ---- the look at a worktree with no open agent is reused for 60 s ---------------------------------------
+
+/** A manager with a clock the test moves, and counters for what it measured. */
+function reusing(extra: { measure?: (row: WorktreeRow, i: { ahead: number; dirty: boolean }) => Promise<null | { files: number; added: number; removed: number }> } = {}) {
+  const clock = { now: 1_000_000 };
+  const measured: string[] = [];
+  const m = new WorktreeManager(project, {
+    runId: "run-1",
+    store: store(),
+    inUse: (b) => open.has(b),
+    clock: () => clock.now,
+    measure: async (row, i) => {
+      measured.push(row.branch);
+      return (await extra.measure?.(row, i)) ?? { files: 1, added: i.ahead, removed: 0 };
+    },
+  });
+  return { m, clock, measured };
+}
+
+test("a worktree with no open agent is looked at in full at most every 60 s; its last look, with the figure, is reused in between", async () => {
+  const { m, clock, measured } = reusing();
+  const row = await m.create("developer", { id: "a1", name: "Developer #1" });
+  await commitFile(row.path, "b.txt", "two\n");
+  expect((await m.list())[0]).toMatchObject({ state: "unmerged", ahead: 1, dirty: false, added: 1 });
+  expect(measured).toHaveLength(1);
+
+  // Changed by hand 30 s later: not seen yet, and nothing is measured again.
+  await commitFile(row.path, "c.txt", "three\n");
+  clock.now += 30_000;
+  expect((await m.list())[0]).toMatchObject({ ahead: 1, added: 1, unmergedCommits: [{ subject: "add b.txt" }] });
+  expect(measured).toHaveLength(1);
+
+  // 60 s after the look: a new one.
+  clock.now += 30_000;
+  expect((await m.list())[0]).toMatchObject({ ahead: 2, added: 2 });
+  expect(measured).toHaveLength(2);
+});
+
+test("a worktree an agent works in is looked at in full every time, and a fresh look follows the agent's close", async () => {
+  const { m, measured } = reusing();
+  const row = await m.create("developer", { id: "a1", name: "Developer #1" });
+  open.add(row.branch);
+  expect((await m.list())[0]).toMatchObject({ state: "active", ahead: 0 });
+  await commitFile(row.path, "b.txt", "two\n");
+  expect((await m.list())[0]).toMatchObject({ state: "active", ahead: 1 });
+  await commitFile(row.path, "c.txt", "three\n");
+  open.delete(row.branch); // the agent closes: what it did last is seen at once, not the look made while it worked
+  expect((await m.list())[0]).toMatchObject({ state: "unmerged", ahead: 2 });
+  expect(measured).toHaveLength(3);
+});
+
+test("a merge, a remove, a cleanup and invalidate force a fresh look", async () => {
+  const { m, measured } = reusing();
+  const a = await m.create("developer", { id: "a1", name: "Developer #1" });
+  const b = await m.create("developer", { id: "a2", name: "Developer #2" });
+  await commitFile(a.path, "a1.txt", "x\n");
+  await commitFile(b.path, "b1.txt", "y\n");
+  expect(await m.list()).toHaveLength(2);
+  expect(measured).toHaveLength(2);
+  // Another commit by hand is not seen...
+  await commitFile(b.path, "b2.txt", "z\n");
+  expect((await m.list()).find((w) => w.branch === b.branch)).toMatchObject({ ahead: 1 });
+  // ...until a write asks for a new look at everything (the base moved, so every count may differ).
+  await m.merge(a.branch);
+  const after = await m.list();
+  expect(after.find((w) => w.branch === b.branch)).toMatchObject({ ahead: 2 });
+  // invalidate(branch) drops one look only.
+  await commitFile(b.path, "b3.txt", "w\n");
+  m.invalidate(a.branch);
+  expect((await m.list()).find((w) => w.branch === b.branch)).toMatchObject({ ahead: 2 });
+  m.invalidate();
+  expect((await m.list()).find((w) => w.branch === b.branch)).toMatchObject({ ahead: 3 });
+  // remove forces a look at that worktree: the list no longer has it.
+  await m.remove(b.branch, true);
+  expect((await m.list()).map((w) => w.branch)).not.toContain(b.branch);
+  void measured;
+});
+
+test("the lines are measured outside the git queue: a slow measure does not hold up a git write", async () => {
+  let release: () => void = () => {};
+  const gate = new Promise<void>((r) => (release = r));
+  const { m } = reusing({ measure: async () => (await gate, null) });
+  const row = await m.create("developer", { id: "a1", name: "Developer #1" });
+  await commitFile(row.path, "b.txt", "two\n");
+  const listing = m.list();
+  await Bun.sleep(100); // the look is done, the measure waits for the gate
+  const merged = await Promise.race([m.merge(row.branch).then(() => "merged"), Bun.sleep(3000).then(() => "held up")]);
+  expect(merged).toBe("merged");
+  release();
+  await listing;
+});
+
+// ---- restore: the worktree of a reopened agent ----------------------------------------------------------------
+
+test("restore makes the worktree again from its branch when the folder is gone, and keeps the stored row", async () => {
+  const row = await mgr.create("developer", { id: "a1", name: "Developer #1" });
+  await commitFile(row.path, "b.txt", "two\n");
+  rmSync(row.path, { recursive: true, force: true });
+  const back = await mgr.restore(row.branch, { path: row.path, agentId: "a1", agent: "Developer #1", run: "run-1" });
+  expect(back).toEqual(row);
+  expect(readFileSync(join(row.path, "b.txt"), "utf8")).toBe("two\n");
+  expect((await g(project, "worktree", "list", "--porcelain")).includes(row.path)).toBe(true);
+});
+
+test("restore leaves a folder that is still there alone, and registers a dropped row again", async () => {
+  const row = await mgr.create("developer", { id: "a1", name: "Developer #1" });
+  writeFileSync(join(row.path, "wip.txt"), "uncommitted\n");
+  expect(await mgr.restore(row.branch, { path: row.path, agentId: "a1", agent: "Developer #1", run: "run-1" })).toEqual(row);
+  expect(readFileSync(join(row.path, "wip.txt"), "utf8")).toBe("uncommitted\n");
+  rows.delete(row.branch);
+  mgr = new WorktreeManager(project, { runId: "run-2", store: store(), inUse: (b) => open.has(b) });
+  const again = await mgr.restore(row.branch, { path: row.path, agentId: "a1", agent: "Developer #1", run: "run-1" });
+  expect(again).toMatchObject({ branch: row.branch, path: row.path, agentId: "a1", agent: "Developer #1", runId: "run-1", base: "main", forkSha: row.forkSha });
+  expect(rows.get(row.branch)).toEqual(again);
+});
+
+test("restore refuses when the branch is gone too, and says so", async () => {
+  const row = await mgr.create("developer", { id: "a1", name: "Developer #1" });
+  await mgr.remove(row.branch, true);
+  await expect(mgr.restore(row.branch, { path: row.path, agentId: "a1", agent: "Developer #1", run: "run-1" })).rejects.toThrow(/gone and so is its branch/);
+  expect(existsSync(row.path)).toBe(false);
 });

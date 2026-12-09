@@ -509,6 +509,10 @@ impl Crew {
             created_at: None,
             now_since: None,
             role_stale: false,
+            ending: None,
+            waiting: None,
+            reopened: 0,
+            task_id: None,
         }
     }
 }
@@ -545,6 +549,7 @@ const A_CHROME1: &str = "a23";
 const A_EXPLORER2: &str = "a24";
 const A_EXPLORER3: &str = "a25";
 const A_SEARCH2: &str = "a26";
+const A_DEV3: &str = "a27";
 
 fn agents(c: &Clock, crew: &Crew) -> Vec<AgentInfo> {
     use AgentStatus::*;
@@ -560,7 +565,7 @@ fn agents(c: &Clock, crew: &Crew) -> Vec<AgentInfo> {
         // run-5, three days ago: finished.
         a("a6", None, "master", 0, Done, "personal", "Talk to the user and coordinate the work.", "Reported the release notes").run("run-5").created(c.day(3, 9, 12)),
         a("a7", Some("a6"), "leader", 1, Done, "personal", "Write the 0.13 release notes from the merged pull requests.", "Done: release notes in CHANGELOG.md").run("run-5").created(c.day(3, 9, 15)),
-        a("a8", Some("a7"), "planner", 2, Done, "personal", "Group the merged changes into added, changed and fixed.", "Plan written: changelog.md").run("run-5").created(c.day(3, 9, 22)),
+        a("a8", Some("a7"), "planner", 2, Done, "personal", "Group the merged changes into added, changed and fixed.", "Ended after writing changelog.md, no report sent").run("run-5").created(c.day(3, 9, 22)),
         a("a9", Some("a7"), "explorer", 2, Done, "personal", "List the pull requests merged since v0.13.0.", "Reported 14 merged pull requests").run("run-5").created(c.day(3, 9, 18)),
         a("a10", Some("a7"), "reviewer", 2, Done, "work", "Read CHANGELOG.md for wrong or missing entries.", "Reported two wrong links").run("run-5").created(c.day(3, 10, 3)),
         // run-6, yesterday: interrupted when Metal quit.
@@ -587,8 +592,32 @@ fn agents(c: &Clock, crew: &Crew) -> Vec<AgentInfo> {
         a(A_CHROME1, Some(A_LEADER), "webchrome", 1, Error, "personal", "Open localhost:8080/docs and check the 429 example renders.", "localhost:8080/docs refused the connection").run("run-7").created(c.ago(mins(50))),
         a(A_EXPLORER2, Some(A_LEADER), "explorer", 2, Held, "work", "Read the open Linear issues about rate limits.", "Waiting for tool server linear: sign-in needed on work").run("run-7").created(c.ago(mins(20))),
         a(A_EXPLORER3, Some(A_LEADER), "explorer", 3, Idle, "personal", "Find where API keys are validated.", "Idle: reported where API keys are checked").run("run-7").created(c.ago(mins(75))),
+        a(A_DEV3, Some(A_LEADER), "developer", 3, Idle, "personal", "Push the limiter branch and confirm the CI run is green.", "waiting for the CI run of the limiter branch").run("run-7").created(c.ago(mins(40))),
         a(A_SEARCH2, Some(A_MASTER), "websearch", 2, Starting, "personal", "Find how other services word their 429 bodies.", "starting").run("run-7").created(c.ago(20)),
     ];
+    // How the closed agents ended: a Master that finished normally has none; Planner #1 of run-5 ended without calling `report`.
+    for agent in list.iter_mut() {
+        agent.ending = match agent.status {
+            Done if agent.parent_id.is_none() => None,
+            Done if agent.id == "a8" => Some(s("unreported")),
+            Done => Some(s("reported")),
+            Error => Some(s("failed")),
+            Stopped => Some(s("stopped")),
+            _ => None,
+        };
+    }
+    // Developer #3 called `wait` for a CI run and is idle until it ends or the timer fires.
+    if let Some(dev3) = list.iter_mut().find(|a| a.id == A_DEV3) {
+        dev3.waiting = Some(Waiting { reason: s("the CI run of the limiter branch"), until: Some(c.ahead(mins(25))) });
+    }
+    // Developer #2 works on task 7, "Redis counter store behind CounterStore".
+    if let Some(dev2) = list.iter_mut().find(|a| a.id == A_DEV2) {
+        dev2.task_id = Some(7);
+    }
+    // Explorer #2 of run-5 reported, was reopened once to list the pull requests again and reported again: its card says "reopened ×1".
+    if let Some(explorer) = list.iter_mut().find(|a| a.id == "a9") {
+        explorer.reopened = 1;
+    }
     set_depths(&mut list);
     list
 }
@@ -833,6 +862,11 @@ fn events(c: &Clock) -> HashMap<String, Vec<AgentEvent>> {
         .turn(mins(73) - 10, "Turn 2 · 9k tokens · 21s")
         .done();
     let search2 = Log::new(c, A_SEARCH2).system(10, "Starting.").done();
+    let dev3 = Log::new(c, A_DEV3)
+        .user(mins(40), "Push the limiter branch and confirm the CI run is green.", Some("Leader #1"))
+        .tool(mins(39), "Bash", "Bash: git push origin metal/run-7/limiter")
+        .tool(mins(38), "wait", "wait: the CI run of the limiter branch · 25 min")
+        .done();
 
     // Two past agents, so an agent of an earlier run has a transcript too.
     let past_master = Log::new(c, "a11")
@@ -847,7 +881,7 @@ fn events(c: &Clock) -> HashMap<String, Vec<AgentEvent>> {
         .system(mins(1560), "Interrupted: Metal quit while editing.")
         .done();
 
-    [master, leader, planner, explorer1, dev1, dev2, tester1, search1, chrome1, explorer2, explorer3, reviewer1, search2, past_master, past_dev].into_iter().collect()
+    [master, leader, planner, explorer1, dev1, dev2, tester1, search1, chrome1, explorer2, explorer3, reviewer1, search2, dev3, past_master, past_dev].into_iter().collect()
 }
 
 // ---- needs you -------------------------------------------------------------------------------
@@ -967,6 +1001,7 @@ fn limits() -> (Limits, LimitLayers) {
         pause_at_percent: 80.,
         asks_per_pair: 5,
         ask_timeout_minutes: 10,
+        max_wait_minutes: 120,
     };
     let layers = LimitLayers {
         global: PartialLimits {
@@ -977,6 +1012,7 @@ fn limits() -> (Limits, LimitLayers) {
             pause_at_percent: Some(90.),
             asks_per_pair: Some(5),
             ask_timeout_minutes: Some(10),
+            max_wait_minutes: Some(120),
         },
         project: PartialLimits { max_concurrent_by_account: Some(BTreeMap::from([(s("personal"), 8)])), pause_at_percent: Some(80.), ..Default::default() },
     };
@@ -1377,6 +1413,8 @@ fn worktrees() -> Vec<Worktree> {
             added: 214,
             removed: 38,
             unmerged_commits: demo_usage::unmerged("metal/run-7/developer-2"),
+            fork_sha: Some(s("3b1f6c0a9d41e87f25c0b1d3a4e6f7081b2c3d4e")),
+            stale: true,
         },
         Worktree {
             branch: s("metal/run-6/developer-3"),
@@ -1391,6 +1429,8 @@ fn worktrees() -> Vec<Worktree> {
             added: 40,
             removed: 0,
             unmerged_commits: demo_usage::unmerged("metal/run-6/developer-3"),
+            fork_sha: None,
+            stale: false,
         },
     ]
 }
@@ -1718,7 +1758,7 @@ mod tests {
     fn crew_split_finds_the_live_tree_and_all_four_past_groups() {
         let demo = demo();
         let crew = crew_split(&demo.snapshot.agents);
-        assert_eq!(crew.live.len(), 13);
+        assert_eq!(crew.live.len(), 14);
         assert_eq!(crew.live[0].id, "a14");
         let titles: Vec<&str> = crew.past.iter().map(|g| g.title).collect();
         assert_eq!(titles, ["Interrupted", "Finished", "Stopped", "Failed"]);
@@ -1731,6 +1771,25 @@ mod tests {
         assert_eq!(crew.live.len() + crew.past.iter().map(|g| g.agents.len()).sum::<usize>(), demo.snapshot.agents.len());
         let ids: HashSet<&str> = demo.snapshot.agents.iter().map(|a| a.id.as_str()).collect();
         assert_eq!(ids.len(), demo.snapshot.agents.len());
+    }
+
+    #[test]
+    fn the_closed_agents_have_an_ending_that_matches_their_status() {
+        let demo = demo();
+        assert_eq!(demo.snapshot.agents.iter().filter(|a| a.ending.as_deref() == Some("unreported")).count(), 1);
+        for a in &demo.snapshot.agents {
+            match a.status {
+                AgentStatus::Error => assert_eq!(a.ending.as_deref(), Some("failed"), "{}", a.name),
+                AgentStatus::Stopped => assert_eq!(a.ending.as_deref(), Some("stopped"), "{}", a.name),
+                AgentStatus::Done if a.parent_id.is_some() => assert!(matches!(a.ending.as_deref(), Some("reported" | "unreported")), "{}", a.name),
+                _ => {}
+            }
+        }
+        // One idle agent waits, and one agent works on a task that is on the board.
+        let waiting = demo.snapshot.agents.iter().find(|a| a.waiting.is_some()).expect("a waiting agent");
+        assert_eq!((waiting.status, waiting.waiting.as_ref().map(|w| w.reason.starts_with("waiting"))), (AgentStatus::Idle, Some(false)));
+        let task_id = demo.snapshot.agents.iter().find_map(|a| a.task_id).expect("an agent with a task");
+        assert!(demo.snapshot.tasks.iter().any(|t| t.id == task_id));
     }
 
     #[test]

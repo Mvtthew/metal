@@ -8,7 +8,7 @@ use super::*;
 use crate::ui::components::{mono_font, Btn, BtnKind, BtnSize, Notice, NoticeKind, TagKind, live_figure, section_label, tag};
 use crate::ui::data::{KvList, agent_link};
 use crate::ui::forms::{IconMenu, MenuEntry, MenuOption, TextArea};
-use crate::ui::glyph::{Status as GlyphStatus, glyph, glyph_tip};
+use crate::ui::glyph::{Status as GlyphStatus, agent_word, glyph, glyph_tip};
 use crate::ui::icons::icon;
 use crate::ui::layout::{HeaderSpec, declare_header};
 use crate::ui::theme::{Tokens, tokens};
@@ -471,7 +471,7 @@ impl AppView {
                         .gap(px(6.))
                         .child(glyph(GlyphStatus::from(agent.status), 12., cx))
                         .child(agent_link(("wf-agent", i), agent.name.clone(), cx).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.open_agent(id.clone(), cx))))
-                        .child(div().text_size(px(11.5)).text_color(t.mu).child(agent.status.label()))
+                        .child(div().text_size(px(11.5)).text_color(t.mu).child(agent_word(agent).to_lowercase()))
                         .into_any_element()
                 })
                 .collect();

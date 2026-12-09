@@ -51,6 +51,7 @@ function makeOrchestrator() {
   events = [];
   return new Orchestrator((e) => events.push(e), {
     watch: { worktreePollMs: 50, notesDebounceMs: 30 },
+    worktrees: { idleInspectMs: 0 }, // the 60 s reuse of a look at an idle worktree is tested in worktree.test.ts and waiting.test.ts
     probe: async (_a, state) => {
       state.ok = true;
       state.checked = true;
@@ -371,7 +372,7 @@ test("a developer gets a worktree on metal/<run>/<role>-<n>; the list is sent; a
   expect(started).toHaveLength(1);
   expect(started[0]!.message).not.toContain("not a git repository");
   expect(existsSync(join(path, "a.txt"))).toBe(true);
-  expect(o.snapshot().worktrees).toEqual([{ branch, path, base: "main", agentId: child.info.id, agent: "Dev #1", state: "active", ahead: 0, dirty: false, files: 0, added: 0, removed: 0, unmergedCommits: [] }]);
+  expect(o.snapshot().worktrees).toEqual([{ branch, path, base: "main", agentId: child.info.id, agent: "Dev #1", state: "active", ahead: 0, dirty: false, files: 0, added: 0, removed: 0, unmergedCommits: [], forkSha: expect.stringMatching(/^[0-9a-f]{40}$/) }]);
   expect(last("worktrees.updated").worktrees).toHaveLength(1);
 
   // It stops without changing anything: the worktree and branch go, and the spawner is told.
@@ -379,7 +380,7 @@ test("a developer gets a worktree on metal/<run>/<role>-<n>; the list is sent; a
   const result = await child.finished;
   expect(result).toContain("had no commits and no changes, so it was removed");
   expect(existsSync(path)).toBe(false);
-  expect(last("worktrees.updated").worktrees).toEqual([]);
+  await until("the list without it", () => last("worktrees.updated").worktrees.length === 0); // the result no longer waits for the list
   expect((await g(project, "branch", "--list", branch)).trim()).toBe("");
 });
 
@@ -407,11 +408,12 @@ test("committed work is kept and reported; in_worktree_of puts a checker in that
   expect(result).toContain(`Worktree: branch ${dev.info.branch}, 1 commit ahead of main, no uncommitted changes`);
   expect(result).toContain(`in_worktree_of "${dev.info.id}"`);
   // Still used by the checker: active, not removable, not mergeable.
+  await until("the list after the close", () => o.snapshot().worktrees[0]?.ahead === 1); // the result no longer waits for the list
   expect(o.snapshot().worktrees[0]).toMatchObject({ state: "active", ahead: 1 });
   await expect(o.worktreeMerge(dev.info.branch!)).rejects.toThrow(/still working/);
   checker.stop("done");
   await checker.finished;
-  await Bun.sleep(100);
+  await until("the list after the checker closed", () => o.snapshot().worktrees[0]?.state === "unmerged"); // a sharer's close does not wait for the list
   expect(o.snapshot().worktrees[0]).toMatchObject({ state: "unmerged", ahead: 1, dirty: false, agentId: dev.info.id });
   expect(existsSync(wt)).toBe(true);
 
@@ -435,6 +437,7 @@ test("dirty work is kept after the agent closes, and worktree.remove with force 
   dev.stop("done");
   const result = await dev.finished;
   expect(result).toContain("UNCOMMITTED changes");
+  await until("the list after the close", () => o.snapshot().worktrees[0]?.state === "dirty"); // the result no longer waits for the list
   expect(o.snapshot().worktrees[0]).toMatchObject({ state: "dirty", dirty: true });
   await expect(o.worktreeMerge(dev.info.branch!)).rejects.toThrow(/uncommitted/);
   await expect(o.worktreeRemove(dev.info.branch!, false)).rejects.toThrow(/uncommitted/);
@@ -468,7 +471,7 @@ test("the memory, task and worktree tools are registered per role and call the h
   const master = await o.spawnChild(boss(), "dev", "x");
   const registered = (s: AgentSession) => ((s as any).metalServer().instance as any)._registeredTools as Record<string, { handler: (a: any, x: any) => Promise<any>; annotations?: any }>;
   const tools = registered(master);
-  expect(Object.keys(tools).sort()).toEqual(["artifact_get", "artifact_list", "artifact_put", "memory_read", "memory_search", "memory_write", "report_result", "task_create", "task_list", "task_update"]);
+  expect(Object.keys(tools).sort()).toEqual(["artifact_get", "artifact_list", "artifact_put", "memory_read", "memory_search", "memory_write", "report_result", "task_create", "task_list", "task_update", "wait"]);
   expect(tools.artifact_get!.annotations?.readOnlyHint).toBe(true);
   expect(tools.artifact_list!.annotations?.readOnlyHint).toBe(true);
   expect(tools.artifact_put!.annotations?.readOnlyHint).toBeUndefined();
@@ -734,6 +737,7 @@ test("the poll and the refresh show work done outside the app, and never remove 
   writeFileSync(join(wt, "wip.txt"), "wip");
   dev.stop("done");
   await dev.finished;
+  await until("the list after the close", () => o.snapshot().worktrees[0]?.state === "dirty"); // the result no longer waits for the list
   expect(o.snapshot().worktrees[0]).toMatchObject({ state: "dirty", ahead: 0, dirty: true });
 
   // Nothing changed: refresh answers null and sends nothing.

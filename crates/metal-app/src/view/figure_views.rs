@@ -22,6 +22,18 @@ pub fn lines_span(added: u64, removed: u64, cx: &App) -> Div {
         .child(div().text_color(t.red).child(figures::removed_label(removed)))
 }
 
+/// [`lines_span`] with the stale mark in front when the figure is stale (the sidebar's Code badge does the same).
+pub fn lines_span_stale(added: u64, removed: u64, stale: bool, cx: &App) -> Div {
+    let t = tokens(cx);
+    div()
+        .flex()
+        .flex_none()
+        .items_baseline()
+        .gap(px(2.))
+        .when(stale, |row| row.child(div().text_color(t.fa).child(figures::STALE_MARK)))
+        .child(lines_span(added, removed, cx))
+}
+
 /// A token figure (`1.71M`) that counts to its value.
 pub fn count_tokens(id: impl Into<ElementId>, tokens: u64) -> Counted {
     Counted::new(id, tokens as f64, |v| figures::tokens_short(v.round() as u64))

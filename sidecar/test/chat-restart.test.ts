@@ -58,7 +58,7 @@ test("restart mid-turn: the role is rebound, the session is resumed with a fresh
   expect(await approval).toBe("deny"); // pending approvals are cancelled
   expect(o.snapshot().approvals.at(-1)!.status).toBe("cancelled");
   expect(first.closed).toBe(1);
-  expect(master.info).toMatchObject({ model: "claude-opus-5-5", effort: "high", tools: ["Read", "Grep", "spawn_agent", "report_result", "reply", "stop_agent", "message_agent", "agent_status"], sessionId: "sess-1", roleStale: false });
+  expect(master.info).toMatchObject({ model: "claude-opus-5-5", effort: "high", tools: ["Read", "Grep", "spawn_agent", "report_result", "reply", "stop_agent", "message_agent", "agent_status", "wait"], sessionId: "sess-1", roleStale: false });
   await Bun.sleep(20);
   expect(chat.queries.length).toBe(2);
   const second = chat.queries.at(-1)!;

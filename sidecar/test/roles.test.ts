@@ -13,12 +13,15 @@ const ROLE = (name: string, extra = "", tools = "report_result, reply") =>
 const tmp = () => mkdtempSync(join(tmpdir(), "metal-roles-t-"));
 
 describe("tools that come with spawn_agent", () => {
-  test("spawn_agent brings stop_agent, message_agent and agent_status; the written list is kept as written", () => {
+  test("spawn_agent brings stop_agent, message_agent and agent_status; report_result brings wait; the written list is kept as written", () => {
     const role = parseRole(ROLE("lead", "can_spawn: [x]\n", "spawn_agent, report_result"), "lead.md", "project");
     expect(role.writtenMetalTools).toEqual(["spawn_agent", "report_result"]);
-    expect([...role.metalTools].sort()).toEqual(["agent_status", "message_agent", "report_result", "spawn_agent", "stop_agent"]);
+    expect([...role.metalTools].sort()).toEqual(["agent_status", "message_agent", "report_result", "spawn_agent", "stop_agent", "wait"]);
     const plain = parseRole(ROLE("plain", "", "report_result"), "plain.md", "project");
-    expect(plain.metalTools).toEqual(["report_result"]);
+    expect(plain.metalTools).toEqual(["report_result", "wait"]);
+    expect(plain.writtenMetalTools).toEqual(["report_result"]);
+    const master = parseRole(ROLE("boss", "can_spawn: [x]\n", "spawn_agent"), "boss.md", "project");
+    expect(master.metalTools).not.toContain("wait"); // no report_result: no wait
   });
 
   test("a file listing wait_agent loads without it", () => {

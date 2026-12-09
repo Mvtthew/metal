@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { Database } from "bun:sqlite";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AgentSession } from "../src/agent";
-import { DIFF_LINE_CAP, LinesTracker, diffCounts, editCounts, lineCount, parseLog, parseNumstat, textLines, treeFigure } from "../src/lines";
+import { DIFF_LINE_CAP, LinesTracker, countBase, diffCounts, editCounts, lineCount, parseLog, parseNumstat, parseReflog, reflogKind, textLines, treeFigure, untrackedLines, type ReflogEntry } from "../src/lines";
 import { Orchestrator } from "../src/orchestrator";
 import { Event as EventSchema, LinesLive, LinesReport, LinesReportParams, Snapshot, type Event } from "../src/protocol";
 import { Store } from "../src/store";
@@ -154,11 +155,11 @@ test("the figure of a worktree: commits, a staged change, an unstaged one, untra
   expect(i).toMatchObject({ ahead: 2, dirty: true });
   const fig = await tracker.measure(row, i);
   // Against the base: a.txt +2, b.txt +2, d.txt +4, old.txt -2; bin.dat and img.bin are files with no lines.
-  expect(fig).toEqual({ files: 6, added: 8, removed: 2 });
+  expect(fig).toEqual({ files: 6, added: 8, removed: 2, stale: false });
   const live = tracker.live();
-  expect(live.branches).toEqual([{ branch: row.branch, agentId: "a1.2", agentName: "Developer #1", base: "main", figure: { added: 8, removed: 2, files: 6, commits: 2, source: "git" } }]);
-  expect(live.run).toEqual({ added: 8, removed: 2, files: 6, commits: 2, branches: 1, source: "git" });
-  expect(live.agents).toEqual([{ agentId: "a1.2", branch: row.branch, figure: { added: 8, removed: 2, files: 6, commits: 2, source: "git" } }]);
+  expect(live.branches).toEqual([{ branch: row.branch, agentId: "a1.2", agentName: "Developer #1", base: "main", figure: { added: 8, removed: 2, files: 6, commits: 2, source: "git", stale: false } }]);
+  expect(live.run).toEqual({ added: 8, removed: 2, files: 6, commits: 2, branches: 1, source: "git", stale: false });
+  expect(live.agents).toEqual([{ agentId: "a1.2", branch: row.branch, figure: { added: 8, removed: 2, files: 6, commits: 2, source: "git", stale: false } }]);
   // The list a worktree is sent in carries the figure and the unmerged commits.
   const listed = (await mgr.list())[0]!;
   expect(listed).toMatchObject({ files: 6, added: 8, removed: 2, ahead: 2 });
@@ -176,14 +177,14 @@ test("a clean worktree is not measured again while its HEAD stays; a dirty one i
   writeFileSync(join(w, "b.txt"), lines(3, "b"));
   await commitAll(w, "b");
   const counted = () => (tracker as any).computations as number;
-  expect(await tracker.measure(row, await mgr.inspect(row.branch))).toEqual({ files: 1, added: 3, removed: 0 });
+  expect(await tracker.measure(row, await mgr.inspect(row.branch))).toEqual({ files: 1, added: 3, removed: 0, stale: false });
   const after = counted();
   expect(after).toBe(1);
   await tracker.measure(row, await mgr.inspect(row.branch));
   await tracker.measure(row, await mgr.inspect(row.branch));
   expect(counted()).toBe(after); // nothing changed: the last figure stands
   writeFileSync(join(w, "b.txt"), lines(4, "b"));
-  expect(await tracker.measure(row, await mgr.inspect(row.branch))).toEqual({ files: 1, added: 4, removed: 0 });
+  expect(await tracker.measure(row, await mgr.inspect(row.branch))).toEqual({ files: 1, added: 4, removed: 0, stale: false });
   expect(counted()).toBe(after + 1);
   await commitAll(w, "more b");
   await tracker.measure(row, await mgr.inspect(row.branch)); // dirty before, so it is measured again, now clean
@@ -192,7 +193,7 @@ test("a clean worktree is not measured again while its HEAD stays; a dirty one i
   expect(counted()).toBe(after + 2);
   writeFileSync(join(w, "c.txt"), "c\n");
   await commitAll(w, "c"); // HEAD moved
-  expect(await tracker.measure(row, await mgr.inspect(row.branch))).toEqual({ files: 2, added: 5, removed: 0 });
+  expect(await tracker.measure(row, await mgr.inspect(row.branch))).toEqual({ files: 2, added: 5, removed: 0, stale: false });
   store.close();
 });
 
@@ -244,7 +245,7 @@ test("the user's commits on the project's branch are recorded under their e-mail
     { subject: "base", kind: "user", role: "you", run_id: null, added: 7 },
     { subject: "my change", kind: "user", role: "you", run_id: null, added: 7 },
   ]);
-  expect(tracker.live().projectFolder).toEqual({ branch: "main", figure: { added: 0, removed: 0, files: 0, commits: 0, source: "git" } });
+  expect(tracker.live().projectFolder).toEqual({ branch: "main", figure: { added: 0, removed: 0, files: 0, commits: 0, source: "git", stale: false } });
   // The folder's own change: tracked and untracked files, not .metal.
   writeFileSync(join(project, "a.txt"), "one\ntwo\n");
   writeFileSync(join(project, "n.txt"), lines(3, "n"));
@@ -258,8 +259,8 @@ test("the user's commits on the project's branch are recorded under their e-mail
 test("no repository: zeros, no branch, nothing recorded, nothing thrown", async () => {
   const { store, tracker, events } = setup();
   await tracker.refreshProject();
-  expect(tracker.live().projectFolder).toEqual({ branch: null, figure: { added: 0, removed: 0, files: 0, commits: 0, source: "git" } });
-  expect(tracker.live().run).toEqual({ added: 0, removed: 0, files: 0, commits: 0, branches: 0, source: "git" });
+  expect(tracker.live().projectFolder).toEqual({ branch: null, figure: { added: 0, removed: 0, files: 0, commits: 0, source: "git", stale: false } });
+  expect(tracker.live().run).toEqual({ added: 0, removed: 0, files: 0, commits: 0, branches: 0, source: "git", stale: false });
   // A worktree row that does not exist is not measured and does not throw.
   const row = { branch: "metal/run-1/x-1", path: join(base, "nowhere"), base: "main", agent: "X #1", runId: "run-1", agentId: "a1.9" };
   expect(await tracker.measure(row, { ahead: 0, dirty: false })).toBeNull();
@@ -350,8 +351,8 @@ test("successful Edit and Write calls of an agent in the shared folder are count
   call("t7", "Bash", { command: "sed -i s/a/b/ a.txt" }); // a shell command is not counted
   const live = o.snapshot().lines!;
   Snapshot.parse(o.snapshot());
-  expect(live.agents).toEqual([{ agentId: "a1.1", branch: null, figure: { added: 2 + 3 + 1 + 4, removed: 1 + 3, files: 3, commits: 0, source: "edits" } }]);
-  expect(live.run).toEqual({ added: 10, removed: 4, files: 3, commits: 0, branches: 0, source: "edits" });
+  expect(live.agents).toEqual([{ agentId: "a1.1", branch: null, figure: { added: 2 + 3 + 1 + 4, removed: 1 + 3, files: 3, commits: 0, source: "edits", stale: false } }]);
+  expect(live.run).toEqual({ added: 10, removed: 4, files: 3, commits: 0, branches: 0, source: "edits", stale: false });
   expect(live.projectFolder.branch).toBeNull(); // not a repository
   const stored = (o as any).store.database.query("SELECT path, added, removed FROM line_edits ORDER BY id").all();
   expect(stored.map((r: any) => r.path)).toEqual(["a.txt", "r.txt", "a.txt", join("new", "n.txt")]);
@@ -378,6 +379,39 @@ test("lines.updated is sent at most once per throttle, only when the figures cha
   store.close();
 });
 
+test("untrackedLines reads asynchronously and keeps its rules: a NUL in the first 8000 bytes, over 1 MB, a symlink and a missing file count no lines", async () => {
+  writeFileSync(join(base, "ok.txt"), "a\nb\nc\n");
+  const pending = untrackedLines(join(base, "ok.txt"));
+  expect(pending).toBeInstanceOf(Promise); // it does not read the file before it returns
+  expect(await pending).toBe(3);
+  writeFileSync(join(base, "bin.dat"), Buffer.from([65, 10, 0, 66, 10]));
+  expect(await untrackedLines(join(base, "bin.dat"))).toBe(0);
+  writeFileSync(join(base, "late-nul.txt"), "x\n".repeat(5000) + "\0"); // the NUL is past the first 8000 bytes: counted
+  expect(await untrackedLines(join(base, "late-nul.txt"))).toBe(5001); // the NUL itself is a last line without a newline
+  writeFileSync(join(base, "big.txt"), "x\n".repeat(500_001)); // 1,000,002 bytes
+  expect(await untrackedLines(join(base, "big.txt"))).toBe(0);
+  writeFileSync(join(base, "edge.txt"), "x".repeat(999_999) + "\n"); // 1,000,000 bytes: still read
+  expect(await untrackedLines(join(base, "edge.txt"))).toBe(1);
+  symlinkSync(join(base, "ok.txt"), join(base, "link.txt"));
+  expect(await untrackedLines(join(base, "link.txt"))).toBe(0);
+  expect(await untrackedLines(join(base, "missing.txt"))).toBe(0);
+});
+
+test("treeFigure reads the untracked files without blocking the event loop", async () => {
+  await repo();
+  mkdirSync(join(project, "many"));
+  for (let i = 0; i < 600; i++) writeFileSync(join(project, "many", `f${i}.txt`), "x\ny\n");
+  let ticks = 0;
+  const timer = setInterval(() => (ticks += 1), 1);
+  try {
+    const fig = await treeFigure(project, "HEAD");
+    expect(fig.added).toBe(1200);
+  } finally {
+    clearInterval(timer);
+  }
+  expect(ticks).toBeGreaterThan(0); // timers ran while the files were read
+});
+
 test("treeFigure counts the 2001st untracked file and later as files with no lines, and follows no symlink out of the folder", async () => {
   await repo();
   mkdirSync(join(project, "many"));
@@ -389,4 +423,266 @@ test("treeFigure counts the 2001st untracked file and later as files with no lin
   expect(fig.paths.size).toBeGreaterThan(2000);
   expect(fig.added).toBeLessThanOrEqual(2000);
   void readFileSync;
+});
+
+// ---- where the count starts -------------------------------------------------
+
+/** Reflog entries as a list oldest first: [hash, subject]. countBase takes them newest first, as git prints them. */
+const reflog = (...e: [string, string][]): ReflogEntry[] => e.map(([hash, subject]) => ({ hash, subject })).reverse();
+const never = () => false;
+
+test("countBase: commits leave the base alone; a reset, checkout, pull, rebase or merge onto foreign work moves it", async () => {
+  const F = "f0";
+  const start: [string, string] = [F, ""];
+  // Own commits: commit, amend, cherry-pick, revert, rebase picks.
+  expect(await countBase(F, reflog(start, ["c1", "commit: a"], ["c2", "commit (amend): a"], ["c3", "cherry-pick: x"], ["c4", "revert: y"]), never)).toEqual({ base: F, stale: false, segments: [], own: ["c1", "c2", "c3", "c4"] });
+  expect(await countBase(F, [], never)).toEqual({ base: F, stale: false, segments: [], own: [] });
+  // A reset to a foreign commit: the work before it is a segment (to be banked if it was kept), the base moves.
+  expect(await countBase(F, reflog(start, ["c1", "commit: a"], ["X", "reset: moving to origin/dev"]), never)).toEqual({ base: "X", stale: false, segments: [{ base: F, head: "c1" }], own: ["c1"] });
+  // Nothing was made before the reset: no segment.
+  expect(await countBase(F, reflog(start, ["X", "reset: moving to origin/dev"], ["c1", "commit: a"]), never)).toMatchObject({ base: "X", segments: [], own: ["c1"] });
+  // A checkout of a foreign commit.
+  expect(await countBase(F, reflog(start, ["c1", "commit: a"], ["X", "checkout: moving from metal/run-1/developer-1 to origin/dev"]), never)).toMatchObject({ base: "X", segments: [{ base: F, head: "c1" }] });
+  // A checkout that does not move HEAD (a new branch) and a reset back to the agent's own earlier commit change nothing.
+  expect(await countBase(F, reflog(start, ["c1", "commit: a"], ["c1", "checkout: moving from main to topic"], [F, "reset: moving to HEAD~1"]), never)).toMatchObject({ base: F, segments: [] });
+  expect(await countBase(F, reflog(start, ["c1", "commit: a"], ["c2", "commit: b"], ["c1", "reset: moving to HEAD~1"], ["c3", "commit: c"]), never)).toMatchObject({ base: F, segments: [], own: ["c1", "c2", "c3"] });
+  // A target between the base and the HEAD (not in the reflog as a commit of its own) is the agent's line, by ancestry.
+  const line = (a: string, b: string) => (a === F && b === "mid") || (a === "mid" && b === "c2") || (a === F && b === "c2");
+  expect(await countBase(F, reflog(start, ["c1", "commit: a"], ["c2", "commit: b"], ["mid", "reset: moving to mid"]), line)).toMatchObject({ base: F, segments: [] });
+  // A fast-forward pull or merge, with and without work before it.
+  expect(await countBase(F, reflog(start, ["c1", "commit: a"], ["P", "pull: Fast-forward"]), never)).toMatchObject({ base: "P", segments: [{ base: F, head: "c1" }] });
+  expect(await countBase(F, reflog(start, ["P", "merge origin/dev: Fast-forward"]), never)).toMatchObject({ base: "P", segments: [] });
+  expect(await countBase(F, reflog(start, ["P", "pull: Already up to date."]), never)).toMatchObject({ base: F });
+  // A rebase onto foreign work: the base is where it starts; its picks are the agent's; finish changes nothing; abort puts it back.
+  const rebased = await countBase(F, reflog(start, ["c1", "commit: a"], ["X", "rebase (start): checkout origin/dev"], ["c1b", "rebase (pick): a"], ["c1b", "rebase (finish): returning to refs/heads/metal/run-1/developer-1"]), never);
+  expect(rebased).toEqual({ base: "X", stale: false, segments: [{ base: F, head: "c1" }], own: ["c1", "c1b"] });
+  const aborted = await countBase(F, reflog(start, ["c1", "commit: a"], ["X", "rebase (start): checkout origin/dev"], ["c1", "rebase (abort): returning to refs/heads/metal/run-1/developer-1"]), never);
+  expect(aborted).toMatchObject({ base: F, segments: [], stale: false });
+  // A true merge: stale; the base goes to the merged-in parent when it can be told, else it stays.
+  const merged = reflog(start, ["c1", "commit: a"], ["M", "merge origin/dev: Merge made by the 'ort' strategy."]);
+  expect(await countBase(F, merged, never, (h) => (h === "M" ? ["c1", "P2"] : []))).toMatchObject({ base: "P2", stale: true, segments: [] });
+  expect(await countBase(F, merged, never)).toMatchObject({ base: F, stale: true });
+  expect(await countBase(F, reflog(start, ["M", "commit (merge): fix conflicts"]), never, () => ["f0", "P2"])).toMatchObject({ base: "P2", stale: true });
+  // A second move: both stretches are kept.
+  expect(await countBase(F, reflog(start, ["c1", "commit: a"], ["X", "reset: moving to origin/dev"], ["c2", "commit: b"], ["Y", "reset: moving to origin/dev"]), never)).toMatchObject({ base: "Y", segments: [{ base: F, head: "c1" }, { base: "X", head: "c2" }] });
+});
+
+test("reflogKind and parseReflog read git's messages", () => {
+  const kinds = (subjects: string[]) => subjects.map(reflogKind);
+  expect(kinds(["commit: x", "commit (initial): x", "commit (amend): x", "cherry-pick: x", "revert: x", "rebase (pick): x", "rebase (squash): x", "rebase -i (fixup): x", "am: x", "pull --rebase (pick): x"])).toEqual(Array(10).fill("own"));
+  expect(kinds(["reset: moving to x", "checkout: moving from a to b", "rebase (start): checkout x", "pull: Fast-forward", "merge x: Fast-forward", "pull --rebase (start): checkout x"])).toEqual(Array(6).fill("move"));
+  expect(kinds(["commit (merge): x", "merge x: Merge made by the 'ort' strategy.", "pull: Merge made by the 'ort' strategy."])).toEqual(Array(3).fill("merge"));
+  expect(kinds(["rebase (abort): returning to refs/heads/x", "rebase (finish): returning to refs/heads/x", "", "branch: Created from HEAD"])).toEqual(["abort", "other", "other", "other"]);
+  expect(parseReflog("abc1234\x1fcommit: x\n0000000\x1f\n\nnot a hash\x1fx\n")).toEqual([{ hash: "abc1234", subject: "commit: x" }, { hash: "0000000", subject: "" }]);
+});
+
+async function sha(cwd: string, ref = "HEAD") {
+  return (await g(cwd, "rev-parse", ref)).trim();
+}
+
+/** Someone else's work: a commit on top of the project's HEAD, left as `ref` (a remote branch). The project's checkout is not changed. */
+async function foreignRef(ref: string, files: Record<string, string>) {
+  const branch = (await g(project, "symbolic-ref", "--short", "HEAD")).trim();
+  await g(project, "checkout", "-q", "-b", "tmp-foreign");
+  for (const [name, text] of Object.entries(files)) writeFileSync(join(project, name), text);
+  await commitAll(project, `foreign ${ref}`);
+  await g(project, "update-ref", ref, "HEAD");
+  await g(project, "checkout", "-q", branch);
+  await g(project, "branch", "-D", "tmp-foreign");
+}
+
+const dev = (n: number) => ({ id: `a1.${n + 1}`, name: `Developer #${n}` });
+const inspectOf = (mgr: WorktreeManager, row: { branch: string }) => mgr.inspect(row.branch);
+
+test("a worktree records the commit it was created at; the figure of an agent that reset to a newer remote branch is only its own lines", async () => {
+  await repo();
+  const { store, tracker, mgr } = setup();
+  await foreignRef("refs/remotes/origin/main", { "other.txt": lines(50, "x") }); // others' merged work; the local main is behind it
+  const row = await mgr.create("developer", dev(1));
+  expect(row.forkSha).toBe(await sha(project));
+  const w = row.path;
+  await g(w, "reset", "--hard", "origin/main");
+  writeFileSync(join(w, "mine.txt"), lines(3, "m"));
+  await commitAll(w, "mine");
+  // From the merge base with the stale local main this would be 53 lines.
+  expect(await tracker.measure(row, await inspectOf(mgr, row))).toEqual({ files: 1, added: 3, removed: 0, stale: false });
+  expect(store.database.query("SELECT count_from, banked_added, stale FROM line_stats").get()).toEqual({ count_from: await sha(project, "origin/main"), banked_added: 0, stale: 0 });
+  // Only the agent's own commit is recorded as its commit, not the foreign one it reset onto.
+  expect(store.database.query("SELECT subject, kind FROM line_commits").all()).toEqual([{ subject: "mine", kind: "agent" }]);
+  store.close();
+});
+
+test("an agent that has no commits and has not changed anything shows nothing, whatever the base is", async () => {
+  await repo();
+  const { store, tracker, mgr } = setup();
+  await foreignRef("refs/remotes/origin/main", { "other.txt": lines(1001, "x") });
+  const row = await mgr.create("developer", dev(1));
+  await g(row.path, "reset", "--hard", "origin/main");
+  expect(await tracker.measure(row, await inspectOf(mgr, row))).toMatchObject({ files: 0, added: 0, removed: 0 });
+  store.close();
+});
+
+test("two worktrees reset to the same pull request branch: the PR counts for neither, the commit on top counts once", async () => {
+  await repo();
+  const { store, tracker, mgr } = setup();
+  await foreignRef("refs/remotes/origin/pr-7", { "pr.txt": lines(200, "p") });
+  const one = await mgr.create("developer", dev(1));
+  const two = await mgr.create("developer", dev(2));
+  for (const r of [one, two]) await g(r.path, "reset", "--hard", "origin/pr-7");
+  writeFileSync(join(one.path, "on-top.txt"), lines(2, "t"));
+  await commitAll(one.path, "on top");
+  expect(await tracker.measure(one, await inspectOf(mgr, one))).toMatchObject({ added: 2, removed: 0 });
+  expect(await tracker.measure(two, await inspectOf(mgr, two))).toMatchObject({ added: 0, removed: 0 });
+  expect(tracker.live().run).toMatchObject({ added: 2, removed: 0, branches: 1, commits: 1, stale: false }); // the other has no lines: not a branch of the figure
+  store.close();
+});
+
+test("work that was pushed before the agent reset onto a newer base is banked; work that was thrown away is not", async () => {
+  await repo();
+  const { store, tracker, mgr } = setup();
+  const row = await mgr.create("developer", dev(1));
+  const gone = await mgr.create("developer", dev(2));
+  for (const [r, name] of [[row, "kept.txt"], [gone, "lost.txt"]] as const) {
+    writeFileSync(join(r.path, name), lines(3, "k"));
+    await commitAll(r.path, `add ${name}`);
+    await tracker.measure(r, await inspectOf(mgr, r));
+  }
+  expect(tracker.live().run.added).toBe(6);
+  await g(project, "update-ref", "refs/remotes/origin/feature", await sha(row.path)); // pushed; the other one was not
+  await foreignRef("refs/remotes/origin/main", { "other.txt": lines(40, "x") });
+  for (const r of [row, gone]) {
+    await g(r.path, "reset", "--hard", "origin/main");
+    writeFileSync(join(r.path, "after.txt"), "one\n");
+    await commitAll(r.path, "after the reset");
+  }
+  expect(await tracker.measure(row, await inspectOf(mgr, row))).toMatchObject({ added: 4, removed: 0, files: 2 }); // 3 banked + 1 now
+  expect(await tracker.measure(gone, await inspectOf(mgr, gone))).toMatchObject({ added: 1, removed: 0 });
+  expect(store.database.query("SELECT branch, banked_added, bank_moves FROM line_stats ORDER BY branch").all()).toEqual([
+    { branch: row.branch, banked_added: 3, bank_moves: 1 },
+    { branch: gone.branch, banked_added: 0, bank_moves: 1 },
+  ]);
+  // Measured again with nothing new: nothing is banked a second time.
+  writeFileSync(join(row.path, "more.txt"), "x\n");
+  expect(await tracker.measure(row, await inspectOf(mgr, row))).toMatchObject({ added: 5 });
+  store.close();
+});
+
+test("merging the branch into the base outside the app and then cleaning up keeps the real figure; an old worktree row is not zeroed either", async () => {
+  await repo();
+  const { store, tracker, mgr } = setup();
+  const row = await mgr.create("developer", dev(1));
+  writeFileSync(join(row.path, "b.txt"), lines(3, "b"));
+  await commitAll(row.path, "b");
+  await g(project, "merge", "--no-ff", "--no-edit", row.branch); // by the user, in a terminal: the base now has everything
+  expect(await mgr.cleanup(row.branch)).toBe(true);
+  expect(store.database.query("SELECT added, removed, files, final, stale FROM line_stats").all()).toEqual([{ added: 3, removed: 0, files: 1, final: 1, stale: 0 }]);
+  expect(tracker.live().run).toMatchObject({ added: 3, stale: false });
+
+  // A row from before the fork commit was recorded: counted from the merge base, sent as stale, and its figure survives the merge.
+  const old = { ...(await mgr.create("developer", dev(2))), forkSha: null };
+  writeFileSync(join(old.path, "c.txt"), lines(4, "c"));
+  await commitAll(old.path, "c");
+  expect(await tracker.measure(old, await inspectOf(mgr, old))).toMatchObject({ added: 4, stale: true });
+  await g(project, "merge", "--no-ff", "--no-edit", old.branch);
+  await tracker.finalize(old, { ahead: 0, dirty: false });
+  expect(store.database.query("SELECT added, final, stale FROM line_stats WHERE branch = ?").get(old.branch)).toEqual({ added: 4, final: 1, stale: 1 });
+  store.close();
+});
+
+test("a worktree folder the agent deleted keeps the last figure, which becomes final and is not marked stale", async () => {
+  await repo();
+  const { store, tracker, mgr } = setup();
+  const row = await mgr.create("developer", dev(1));
+  writeFileSync(join(row.path, "b.txt"), lines(3, "b"));
+  await commitAll(row.path, "b");
+  await tracker.measure(row, await inspectOf(mgr, row));
+  rmSync(row.path, { recursive: true, force: true });
+  expect(await tracker.measure(row, { ahead: 1, dirty: false })).toEqual({ files: 1, added: 3, removed: 0, stale: false });
+  expect(store.database.query("SELECT added, final, stale FROM line_stats").get()).toEqual({ added: 3, final: 1, stale: 0 });
+  expect(existsSync(row.path)).toBe(false);
+  expect(tracker.live().run).toMatchObject({ added: 3 });
+  store.close();
+});
+
+test("a failed measurement keeps the figure and marks it stale; the next success clears the mark", async () => {
+  await repo();
+  const { store, tracker, mgr, events, logs } = setup();
+  const row = await mgr.create("developer", dev(1));
+  writeFileSync(join(row.path, "b.txt"), lines(3, "b"));
+  await commitAll(row.path, "b");
+  await tracker.measure(row, await inspectOf(mgr, row));
+  const pointer = readFileSync(join(row.path, ".git"), "utf8");
+  writeFileSync(join(row.path, ".git"), "gitdir: /nonexistent/metal-test\n"); // git cannot read the folder
+  events.length = 0;
+  expect(await tracker.measure(row, { ahead: 1, dirty: true })).toEqual({ files: 1, added: 3, removed: 0, stale: true });
+  expect(logs.some((l) => l.includes("not measured"))).toBe(true);
+  expect(tracker.live().run).toMatchObject({ added: 3, stale: true });
+  expect(tracker.live().agents[0]!.figure.stale).toBe(true);
+  expect(events.at(-1)).toMatchObject({ event: "lines.updated", lines: { run: { added: 3, stale: true } } });
+  writeFileSync(join(row.path, ".git"), pointer);
+  expect(await tracker.measure(row, await inspectOf(mgr, row))).toEqual({ files: 1, added: 3, removed: 0, stale: false });
+  expect(tracker.live().run.stale).toBe(false);
+  // The list sends the stored figure, not 0, while a measurement fails.
+  writeFileSync(join(row.path, ".git"), "gitdir: /nonexistent/metal-test\n");
+  expect(await tracker.measure(row, { ahead: 1, dirty: true })).toMatchObject({ added: 3, stale: true });
+  writeFileSync(join(row.path, ".git"), pointer);
+  store.close();
+});
+
+test("the user's commits are a figure of their own, never in the run total; a commit first taken for the user's that a reflog claims becomes the agent's", async () => {
+  await repo();
+  const { store, tracker, mgr } = setup();
+  await tracker.refreshProject(); // the user's "base" commit: 7 lines
+  expect(tracker.live().user).toEqual({ added: 7, removed: 0, files: 3, commits: 1, source: "git", stale: false });
+  const row = await mgr.create("developer", dev(1));
+  writeFileSync(join(row.path, "b.txt"), lines(3, "b"));
+  await commitAll(row.path, "b"); // committed with the user's identity
+  const hash = await sha(row.path);
+  tracker.recordUserCommit({ hash, at: Date.now(), subject: "b", added: 3, removed: 0, files: 1 }, row.branch); // seen first as the user's
+  expect(tracker.live().user).toMatchObject({ added: 10, commits: 2 });
+  await tracker.measure(row, await inspectOf(mgr, row));
+  expect(store.database.query("SELECT kind, agent_id, branch FROM line_commits WHERE hash = ?").get(hash)).toEqual({ kind: "agent", agent_id: "a1.2", branch: row.branch });
+  const live = tracker.live();
+  expect(live.user).toMatchObject({ added: 7, commits: 1 });
+  expect(live.run).toMatchObject({ added: 3, commits: 1 });
+  expect(live.agents.map((a) => a.figure.added)).toEqual([3]);
+  expect(live.branches.map((b) => b.figure.added)).toEqual([3]);
+  LinesLive.parse(live);
+  // Later the commit is on the project's branch with the user's e-mail, and its branch is gone: it is not taken for the user's again.
+  store.database.query("DELETE FROM line_commits WHERE hash = ?").run(hash);
+  await g(project, "merge", "--ff-only", row.branch);
+  await g(project, "worktree", "remove", "--force", row.path);
+  await g(project, "branch", "-d", row.branch);
+  await tracker.refreshProject();
+  expect(store.database.query("SELECT COUNT(*) AS n FROM line_commits WHERE hash = ?").get(hash)).toEqual({ n: 0 });
+  store.close();
+});
+
+test("a project database from before the fork commit opens; its rows are sent as stale", async () => {
+  mkdirSync(join(project, ".metal"), { recursive: true });
+  const old = new Database(join(project, ".metal", "state.db"));
+  old.exec(`
+    CREATE TABLE worktrees (branch TEXT PRIMARY KEY, path TEXT NOT NULL, base TEXT NOT NULL, agent TEXT NOT NULL, run_id TEXT NOT NULL, agent_id TEXT NOT NULL);
+    CREATE TABLE line_stats (
+      branch TEXT PRIMARY KEY, run_id TEXT NOT NULL, agent_id TEXT NOT NULL, agent_name TEXT NOT NULL, role TEXT NOT NULL, base TEXT NOT NULL,
+      added INTEGER NOT NULL, removed INTEGER NOT NULL, files INTEGER NOT NULL, commits INTEGER NOT NULL, updated_at INTEGER NOT NULL, final INTEGER NOT NULL DEFAULT 0
+    );
+    INSERT INTO worktrees VALUES ('metal/run-1/developer-1', '/x', 'main', 'Developer #1', 'run-1', 'a1.2');
+    INSERT INTO line_stats VALUES ('metal/run-1/developer-1', 'run-1', 'a1.2', 'Developer #1', 'developer', 'main', 40, 5, 3, 2, 1, 0);
+  `);
+  old.close();
+  const store = new Store(project);
+  expect(store.loadWorktrees()).toEqual([{ branch: "metal/run-1/developer-1", path: "/x", base: "main", agent: "Developer #1", runId: "run-1", agentId: "a1.2" }]);
+  store.saveWorktree({ ...store.loadWorktrees()[0]!, forkSha: "abc" });
+  expect(store.loadWorktrees()[0]!.forkSha).toBe("abc");
+  expect(store.runId).toBe("run-1");
+  const tracker = new LinesTracker({ db: store.database, project, runId: store.runId, emit: () => {}, log: () => {}, ledger: () => null, syncNow: () => {}, roleOf: () => "", roleTitle: () => null, throttleMs: 0 });
+  const live = tracker.live();
+  expect(live.run).toMatchObject({ added: 40, removed: 5, files: 3, stale: true });
+  expect(live.branches[0]!.figure.stale).toBe(true);
+  store.close();
+  new Store(project).close(); // opening it again changes nothing
+  const again = new Store(project);
+  expect(again.database.query("SELECT stale FROM line_stats").get()).toEqual({ stale: 1 });
+  again.close();
 });

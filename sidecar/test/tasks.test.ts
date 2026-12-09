@@ -63,3 +63,37 @@ test("list filters by status and formats compactly", () => {
   expect(formatTasks(b.list())).toBe("#1 [todo] one\n#2 [blocked] (Developer #1 a4) two - waits");
   expect(formatTasks([])).toBe("No tasks.");
 });
+
+test("ids are not reused after a restart: the store's counter keeps the highest id", async () => {
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { Store } = await import("../src/store");
+  const dir = mkdtempSync(join(tmpdir(), "metal-counter-"));
+  try {
+    let store = new Store(dir);
+    let b = new TaskBoard("run-1", store.loadTasks(), undefined, store.counter("task_id"));
+    for (const title of ["one", "two", "three"]) store.saveTask(b.stored(b.create({ title, createdBy: "m" }).id));
+    expect(store.counter("task_id")).toBe(3);
+    b.delete(3);
+    store.deleteTask(3);
+    store.close();
+    store = new Store(dir);
+    b = new TaskBoard("run-2", store.loadTasks(), undefined, store.counter("task_id"));
+    expect(b.create({ title: "four", createdBy: "m" }).id).toBe(4);
+    // A counter of 0 (a database from before it existed) falls back to the highest stored id.
+    expect(new TaskBoard("run-3", store.loadTasks(), undefined, 0).create({ title: "x", createdBy: "m" }).id).toBe(3);
+    store.raiseCounter("task_id", 2); // a lower value is ignored
+    expect(store.counter("task_id")).toBe(3);
+    store.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("formatTasks shows the open agent a task is linked to", () => {
+  const b = new TaskBoard("run-1");
+  b.create({ title: "one", createdBy: "m" });
+  b.create({ title: "two", createdBy: "m" });
+  expect(formatTasks(b.list(), new Map([[2, "Developer #1"]]))).toBe("#1 [todo] one\n#2 [todo] two [agent: Developer #1]");
+});

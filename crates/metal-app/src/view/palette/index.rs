@@ -14,7 +14,7 @@ use super::super::workflows::{run_glyph, run_status_label, run_title, waits_at_g
 use super::rank::{Action, Group, IconSpec, Item, words};
 use super::recent::{self, RecentItem};
 use crate::resume_time;
-use crate::ui::glyph::Status;
+use crate::ui::glyph::{Status, agent_word};
 
 /// The state of the window as the palette reads it.
 pub struct Facts<'a> {
@@ -91,8 +91,9 @@ fn writer_line(writers: &[proto::Access], fallback_time: &str, now: i64) -> Stri
     }
 }
 
-fn status_text(status: AgentStatus) -> &'static str {
-    status.label()
+/// The word of an agent's status for the palette (lowercase, as its other status words): "waiting", "ended without a report".
+fn status_text(agent: &AgentInfo) -> String {
+    agent_word(agent).to_lowercase()
 }
 
 /// "+214 −38".
@@ -103,14 +104,14 @@ pub fn lines_text(added: u64, removed: u64) -> String {
 // ---- the items ---------------------------------------------------------------------------------
 
 fn agent_item(a: &AgentInfo, f: &Facts) -> Item {
-    let detail = if !a.now.trim().is_empty() { a.now.trim().to_string() } else if !a.task.trim().is_empty() { first_chars(&a.task, 80) } else { status_text(a.status).to_string() };
+    let detail = if !a.now.trim().is_empty() { a.now.trim().to_string() } else if !a.task.trim().is_empty() { first_chars(&a.task, 80) } else { status_text(a) };
     let mut item = Item::new(Group::Agents, format!("agent:{}", a.id), &a.name, IconSpec::Status(Status::from(a.status)), Action::Agent(a.id.clone()))
-        .secondary([a.role.clone(), a.now.clone(), first_chars(&a.task, 80), a.branch.clone().unwrap_or_default(), a.account.clone(), status_text(a.status).to_string()])
+        .secondary([a.role.clone(), a.now.clone(), first_chars(&a.task, 80), a.branch.clone().unwrap_or_default(), a.account.clone(), status_text(a)])
         .detail(detail)
         .time(a.created_at.as_deref().and_then(epoch));
     item.open = a.status.is_open();
     item.waiting = a.status == AgentStatus::NeedsApproval;
-    item.recent_detail = Some(format!("agent \u{b7} {}", status_text(a.status)));
+    item.recent_detail = Some(format!("agent \u{b7} {}", status_text(a)));
     let _ = f;
     item
 }
@@ -236,6 +237,7 @@ fn limit_key_name(key: proto::LimitKey) -> &'static str {
         proto::LimitKey::PauseAtPercent => "pauseAtPercent",
         proto::LimitKey::AsksPerPair => "asksPerPair",
         proto::LimitKey::AskTimeoutMinutes => "askTimeoutMinutes",
+        proto::LimitKey::MaxWaitMinutes => "maxWaitMinutes",
     }
 }
 
@@ -271,7 +273,7 @@ pub fn area_detail(route: Route, f: &Facts) -> String {
         Route::NeedsYou => "nothing waiting".into(),
         Route::Tasks => format!("{} open", f.open_tasks),
         Route::Code => match code_badge(f.lines, f.to_merge, f.git.map_or(0, |g| g.dirty)) {
-            CodeBadge::Lines { added, removed } => lines_text(added, removed),
+            CodeBadge::Lines { added, removed, .. } => lines_text(added, removed),
             other => code_badge_text(&other).unwrap_or_default(),
         },
         Route::Workflows if f.reviews > 0 => format!("{} to review", f.reviews),
@@ -486,6 +488,10 @@ pub(super) mod fixtures {
             created_at: Some("2026-12-07T21:52:00.000+01:00".into()),
             now_since: None,
             role_stale: false,
+            ending: None,
+            waiting: None,
+            reopened: 0,
+            task_id: None,
         }
     }
 

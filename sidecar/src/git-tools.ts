@@ -343,22 +343,22 @@ export class GitTools {
     const base = header.oid !== null ? "HEAD" : EMPTY_TREE;
     const nm = await this.read(root, ["diff", "--numstat", "-z", "--no-ext-diff", base], { maxBytes: 4 * MIB });
     const numbers = nm.code === 0 ? parseNumstatZ(nm.stdout) : new Map<string, { added: number; removed: number; binary: boolean }>();
-    const files: GitFile[] = entries
-      .map((e) => {
-        let n = numbers.get(e.path) ?? { added: 0, removed: 0, binary: false };
-        if (e.worktree === "?") n = untrackedFigure(join(root, e.path));
-        return {
-          path: e.path,
-          oldPath: e.oldPath,
-          index: e.index,
-          worktree: e.worktree,
-          added: n.added,
-          removed: n.removed,
-          binary: n.binary,
-          agents: t.branch === null ? this.deps.editors(e.path) : [],
-        };
-      })
-      .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+    const files: GitFile[] = [];
+    for (const e of entries) {
+      let n = numbers.get(e.path) ?? { added: 0, removed: 0, binary: false };
+      if (e.worktree === "?") n = await untrackedFigure(join(root, e.path)); // one at a time: the list is not cut at 2000
+      files.push({
+        path: e.path,
+        oldPath: e.oldPath,
+        index: e.index,
+        worktree: e.worktree,
+        added: n.added,
+        removed: n.removed,
+        binary: n.binary,
+        agents: t.branch === null ? this.deps.editors(e.path) : [],
+      });
+    }
+    files.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
     return { header, files };
   }
 
@@ -1066,7 +1066,7 @@ export class GitTools {
 }
 
 /** The figures of an untracked file: its lines, or `binary` when it has a NUL in its first 8000 bytes. */
-function untrackedFigure(file: string): { added: number; removed: number; binary: boolean } {
+async function untrackedFigure(file: string): Promise<{ added: number; removed: number; binary: boolean }> {
   try {
     const st = lstatSync(file);
     if (st.isFile()) {
@@ -1082,5 +1082,5 @@ function untrackedFigure(file: string): { added: number; removed: number; binary
   } catch {
     return { added: 0, removed: 0, binary: false };
   }
-  return { added: untrackedLines(file), removed: 0, binary: false };
+  return { added: await untrackedLines(file), removed: 0, binary: false };
 }

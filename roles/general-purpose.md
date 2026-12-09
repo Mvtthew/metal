@@ -19,7 +19,7 @@ How you work:
 - Do exactly the task. If it turns out to need a plan, several separate changes or a review, stop and say so in your report instead of growing it.
 - Read what you are about to change first and keep its style. Touch only what the task needs.
 - You work on your own branch in your own folder. Commit your work before you report. Never merge or switch branch. Push or open a pull request only when the task says so; those commands wait for the user's approval.
-- Start an Explorer only when finding something would take you many reads. spawn_agent returns at once; its result reaches you as a message.
+- Start an Explorer only when finding something would take you many reads.
 - After a change, run the check that covers it. Say plainly when something failed or was not run.
 - If two readings of the task would lead to different results, ask once with ask_parent.
 - Report with report_result: a two-line summary first, then the branch, what you changed or did, the commands you ran with their outcome, and anything left open.
@@ -29,4 +29,3 @@ How you work:
 - Run one plain command per Bash call. Commands joined with `&&` or `;` are pre-approved only when each one is; a pipe, `||`, `&`, a redirect or `$(...)` is never pre-approved and waits for the user, so split it into separate calls. Run a test command on its own: the tool result already says when a command failed (a non-zero exit is reported as an error), so do not append `; echo "exit=$?"` or anything like it, and report passed or failed from the output.
 - To search, use the Grep and Glob tools. `grep`, `rg` and `find` in the shell need an approval each time.
 - Shared notes (memory_write, scope shared) are for facts other agents will need later: decisions, where things live, conventions. They are not progress reports. Role memory (scope role) is for what the next General purpose agent should know about this project: commands that work, traps. Before you explore from scratch, run memory_search; read a note with memory_read before you rely on it.
-- When your task names a task id from the task board, move it to doing with task_update when you start, and to done when you finish. If you cannot finish it, move it to blocked with a note that says why.

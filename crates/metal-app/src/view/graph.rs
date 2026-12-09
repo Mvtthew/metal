@@ -11,7 +11,7 @@ use super::timeline::{PairCount, pairs_with_ids};
 use super::workflows::Tone;
 use super::*;
 use crate::ui::components::{Btn, BtnKind, BtnSize, IconBtn, mono_font};
-use crate::ui::glyph::{Status, glyph, glyph_for};
+use crate::ui::glyph::{Status, agent_word, glyph, glyph_for};
 use crate::ui::theme::tokens;
 
 const NODE_W: f32 = 168.;
@@ -510,13 +510,14 @@ impl AppView {
                 let node_p = self.shell.node_phases.get(&agent.id).map_or(1., |p| p.p);
                 let is_selected = selected.as_deref() == Some(agent.id.as_str());
                 let now_text = agent.now.trim();
-                let repeats = now_text.to_lowercase().starts_with(&status.label().to_lowercase());
+                let word = agent_word(agent);
+                let repeats = now_text.to_lowercase().starts_with(&word.to_lowercase());
                 let second = if closed || now_text.is_empty() {
-                    status.label().to_string()
+                    word.to_string()
                 } else if repeats {
                     now_text.to_string()
                 } else {
-                    format!("{} \u{b7} {now_text}", status.label())
+                    format!("{word} \u{b7} {now_text}")
                 };
                 // The agent's tokens, and its lines once it has some (the design's third line: model left,
                 // figures right).

@@ -572,6 +572,11 @@ impl AppView {
         self.memory.editor.is_none() && self.memory.tab.scope().is_some()
     }
 
+    /// The tasks on the board, for the "Task" row of an agent.
+    pub(super) fn board_tasks(&self) -> &[Task] {
+        &self.memory.tasks
+    }
+
     /// The branches the Code area last heard of; empty before the first answer.
     pub(super) fn code_branches_list(&self) -> &[proto::GitBranch] {
         self.memory.code.branches.as_ref().map(|b| b.branches.as_slice()).unwrap_or(&[])
@@ -737,6 +742,8 @@ pub(super) mod fixtures {
             added: 0,
             removed: 0,
             unmerged_commits: vec![],
+            fork_sha: None,
+            stale: false,
         }
     }
 

@@ -212,7 +212,12 @@ test("stopping an agent drops its queue and says so; so does an agent that finis
   expect(lastQueue(chat.events, worker.info.id)).toEqual([]);
   expect(worker.queueItems()).toEqual([]);
   expect(rowsOf(chat.project, "SELECT agent_id FROM queued_messages")).toEqual([]);
-  expect(() => o.sendToAgent(worker.info.id, "too late")).toThrow(/has finished/);
+  // A message to an ended agent no longer throws "has finished": it reopens the agent with the message (see reopen.test.ts).
+  await worker.finished;
+  await Bun.sleep(1); // its result reaches Master
+  await o.sendToAgent(worker.info.id, "too late");
+  expect(worker.info.reopened).toBe(1);
+  expect(worker.isOpen).toBe(true);
   // a failed turn of a non-persistent agent that settles drops what waited
   const w2 = (await (o as any).startChild(master, "worker", "again", "again", { fanOut: false })) as AgentSession;
   o.sendToAgent(w2.info.id, "queued");

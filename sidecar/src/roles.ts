@@ -7,7 +7,7 @@ import { z } from "zod";
 import { configRoot } from "./env";
 import { noteUpdatedAt } from "./memory";
 
-export const METAL_TOOLS = ["spawn_agent", "agent_status", "report_result", "ask_user", "ask_parent", "ask_agent", "reply", "stop_agent", "message_agent", "memory_read", "memory_write", "memory_search", "artifact_put", "artifact_get", "artifact_list", "task_create", "task_update", "task_list", "workflow_list", "workflow_read", "workflow_create", "workflow_update", "workflow_run", "workflow_status"] as const;
+export const METAL_TOOLS = ["spawn_agent", "agent_status", "report_result", "ask_user", "ask_parent", "ask_agent", "reply", "stop_agent", "message_agent", "memory_read", "memory_write", "memory_search", "artifact_put", "artifact_get", "artifact_list", "task_create", "task_update", "task_list", "workflow_list", "workflow_read", "workflow_create", "workflow_update", "workflow_run", "workflow_status", "wait"] as const;
 
 /** What a role name looks like; the file is `<name>.md`. */
 export const ROLE_NAME = /^[a-z][a-z0-9-]*$/;
@@ -71,7 +71,14 @@ export function parseRole(text: string, file: string, source: RoleSource): Role 
   if (!parsed.success) throw new Error(`${file}: ${z.prettifyError(parsed.error)}`);
   const f = parsed.data;
   // stop_agent, message_agent and agent_status go with spawn_agent: whoever can start an agent can also stop it, write to it and list it.
-  const metalTools = [...new Set([...f.metal_tools, ...(f.metal_tools.includes("spawn_agent") ? (["stop_agent", "message_agent", "agent_status"] as const) : [])])];
+  // wait goes with report_result: whoever can finish with a result can also wait for something without spending tokens.
+  const metalTools = [
+    ...new Set([
+      ...f.metal_tools,
+      ...(f.metal_tools.includes("spawn_agent") ? (["stop_agent", "message_agent", "agent_status"] as const) : []),
+      ...(f.metal_tools.includes("report_result") ? (["wait"] as const) : []),
+    ]),
+  ];
   const seen = new Set<string>();
   for (const u of f.mcp_servers) {
     if (seen.has(u.name)) throw new Error(`${file}: mcp_servers lists "${u.name}" twice`);

@@ -67,6 +67,7 @@ impl AppView {
             self.master_input.update(cx, |input, cx| input.set_placeholder(text, window, cx));
         }
         let agent_text = match self.selected_agent() {
+            Some(agent) if agent.can_reopen() => format!("Reopen and send to {}\u{2026} (\u{2318}\u{21b5} sends)", agent.name),
             Some(agent) => format!("Message {}\u{2026} (\u{2318}\u{21b5} sends)", agent.name),
             None => "Message this agent\u{2026} (\u{2318}\u{21b5} sends)".to_string(),
         };

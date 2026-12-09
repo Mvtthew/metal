@@ -1091,6 +1091,10 @@ mod tests {
             created_at: None,
             now_since: None,
             role_stale: false,
+            ending: None,
+            waiting: None,
+            reopened: 0,
+            task_id: None,
         }
     }
 

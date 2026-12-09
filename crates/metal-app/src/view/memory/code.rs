@@ -90,7 +90,11 @@ pub fn worktree_tags(worktree: &Worktree) -> Vec<(&'static str, TagKind)> {
 /// The Changes column: `4 files · +214 −38 · 5 commits`.
 pub fn changes_text(worktree: &Worktree) -> String {
     let text = figures::worktree_changes(worktree.files, worktree.added, worktree.removed, worktree.ahead);
-    if text == "\u{2014}" { "no changes".into() } else { text }
+    if text == "\u{2014}" {
+        "no changes".into()
+    } else {
+        figures::stale_text(text, worktree.stale)
+    }
 }
 
 /// Merge needs a worktree no agent works in and nothing uncommitted.
@@ -544,6 +548,8 @@ mod tests {
         let mut counted = worktree(WorktreeState::Active, 5, true);
         (counted.files, counted.added, counted.removed) = (4, 214, 38);
         assert_eq!(changes_text(&counted), "4 files \u{b7} +214 \u{2212}38 \u{b7} 5 commits");
+        counted.stale = true;
+        assert_eq!(changes_text(&counted), "~4 files \u{b7} +214 \u{2212}38 \u{b7} 5 commits");
     }
 
     #[test]

@@ -1,0 +1,37 @@
+{
+  "event": "agent.updated",
+  "agent": {
+    "id": "a3",
+    "parentId": "a1",
+    "role": "developer",
+    "name": "Developer #1",
+    "status": "idle",
+    "account": "personal",
+    "model": "claude-haiku-5-5",
+    "effort": "low",
+    "cwd": "/work/project",
+    "depth": 1,
+    "task": "Fix the flaky test and confirm it in CI.",
+    "now": "waiting for the CI run",
+    "sessionId": "0b1c",
+    "tools": [
+      "Read",
+      "Edit",
+      "Bash",
+      "report_result",
+      "wait"
+    ],
+    "branch": null,
+    "workflowRun": null,
+    "workflowStep": null,
+    "workflowItem": null,
+    "run": "run-7",
+    "createdAt": "2026-12-07T09:00:00.000+01:00",
+    "nowSince": "2026-12-07T09:00:01.000+01:00",
+    "roleStale": false,
+    "waiting": {
+      "reason": "the CI run",
+      "until": "2026-12-07T09:30:00.000+01:00"
+    }
+  }
+}

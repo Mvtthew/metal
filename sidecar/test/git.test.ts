@@ -111,7 +111,7 @@ test("the batch 1 fixtures parse, round trip, and agree: Σ agents = run totals 
   const dir = resolve(import.meta.dir, "..", "..", "fixtures", "protocol");
   const read = (f: string) => JSON.parse(readFileSync(join(dir, f), "utf8"));
   const names = [
-    "event.usage_updated.json", "event.lines_updated.json", "event.git_updated.json", "event.worktrees_updated.lines.json",
+    "event.usage_updated.json", "event.lines_updated.json", "event.lines_updated.stale.json", "event.git_updated.json", "event.worktrees_updated.lines.json",
     "request.usage_report.json", "response.usage_report.json", "request.usage_export.json", "response.usage_export.json",
     "request.usage_prices.json", "response.usage_prices.json", "request.lines_report.json", "response.lines_report.json",
     "files/prices.example.toml", "files/usage_export.example.csv",

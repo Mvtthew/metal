@@ -7,7 +7,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use metal_protocol::{LinesLive, LinesReport, ReportBucket, ReportScope};
 
-use super::super::figure_views::lines_span;
+use super::super::figure_views::{lines_span, lines_span_stale};
 use super::super::figures;
 use super::super::resume_time;
 use super::super::shell::time_label;
@@ -251,14 +251,14 @@ impl AppView {
                         .children(agent.map(|x| glyph(Status::from(x.status), 12., cx)))
                         .child(div().flex_none().w(px(88.)).truncate().text_size(px(12.)).text_color(t.tx2).child(name))
                         .child(div().flex_1().min_w_0().flex().child(bar(a.figure.added as f32 / max as f32, t.chart[0], 6., cx)))
-                        .child(div().flex_none().w(px(104.)).flex().justify_end().font_family(mono_font(cx)).text_size(px(11.)).child(lines_span(a.figure.added, a.figure.removed, cx)))
+                        .child(div().flex_none().w(px(104.)).flex().justify_end().font_family(mono_font(cx)).text_size(px(11.)).child(lines_span_stale(a.figure.added, a.figure.removed, a.figure.stale, cx)))
                         .into_any_element()
                 })
                 .collect();
             let mut branches: Vec<AnyElement> = lines
                 .branches
                 .iter()
-                .map(|b| div().flex().gap(px(5.)).child(div().text_color(t.tx2).child(short_branch(&b.branch).to_string())).child(lines_span(b.figure.added, b.figure.removed, cx)).into_any_element())
+                .map(|b| div().flex().gap(px(5.)).child(div().text_color(t.tx2).child(short_branch(&b.branch).to_string())).child(lines_span_stale(b.figure.added, b.figure.removed, b.figure.stale, cx)).into_any_element())
                 .collect();
             let folder = &lines.project_folder;
             branches.push(
@@ -266,7 +266,7 @@ impl AppView {
                     .flex()
                     .gap(px(5.))
                     .child(div().text_color(t.tx2).child(format!("{} (you)", folder.branch.as_deref().unwrap_or("project folder"))))
-                    .child(lines_span(folder.figure.added, folder.figure.removed, cx))
+                    .child(lines_span_stale(folder.figure.added, folder.figure.removed, folder.figure.stale, cx))
                     .into_any_element(),
             );
             let title = self.usage.as_ref().map(|u| format!("Live \u{b7} run #{}", u.run.number)).unwrap_or_else(|| "Live".into());
@@ -398,17 +398,18 @@ mod tests {
     }
 
     fn row(id: &str, added: u64, removed: u64) -> AgentLines {
-        AgentLines { agent_id: id.into(), branch: None, figure: LinesFigure { added, removed, files: 1, commits: 0, source: LinesSource::Edits } }
+        AgentLines { agent_id: id.into(), branch: None, figure: LinesFigure { added, removed, files: 1, commits: 0, source: LinesSource::Edits, stale: false } }
     }
 
     #[test]
     fn the_live_card_lists_the_runs_agents_by_size() {
         let lines = LinesLive {
             as_of: "x".into(),
-            run: RunLines { added: 0, removed: 0, files: 0, commits: 0, branches: 0, source: LinesSource::Git },
+            run: RunLines { added: 0, removed: 0, files: 0, commits: 0, branches: 0, source: LinesSource::Git, stale: false },
             agents: vec![row("a1", 10, 0), row("a2", 214, 38), row("old", 900, 0)],
             branches: vec![],
-            project_folder: FolderLines { branch: None, figure: LinesFigure { added: 0, removed: 0, files: 0, commits: 0, source: LinesSource::Git } },
+            project_folder: FolderLines { branch: None, figure: LinesFigure::default() },
+            user: LinesFigure::default(),
         };
         let ids = ["a1".to_string(), "a2".to_string()];
         let rows = live_rows(&lines, Some(&ids));

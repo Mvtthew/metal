@@ -15,7 +15,7 @@ use super::figure_views::lines_span;
 use super::figures;
 use super::{AppView, resume_time, settings};
 use crate::ui::components::{IconBtn, TagKind, key_hint, list_row, mono_font, section_label, tag};
-use crate::ui::glyph::{Status, glyph, glyph_for, glyph_tip};
+use crate::ui::glyph::{Status, agent_word, glyph, glyph_for, glyph_tip};
 use crate::ui::icons::icon;
 use crate::ui::motion;
 use crate::ui::theme::tokens;
@@ -178,7 +178,16 @@ impl AppView {
                 Route::Code,
                 route == Route::Code,
                 Some(match figures::code_badge(self.lines.as_ref(), counts[1], self.git.as_ref().map_or(0, |g| g.dirty)) {
-                    figures::CodeBadge::Lines { added, removed } => lines_span(added, removed, cx).text_size(px(11.)).font_family(mono.clone()).into_any_element(),
+                    figures::CodeBadge::Lines { added, removed, stale } => div()
+                        .flex()
+                        .flex_none()
+                        .items_baseline()
+                        .gap(px(2.))
+                        .text_size(px(11.))
+                        .font_family(mono.clone())
+                        .when(stale, |row| row.child(div().text_color(t.fa).child(figures::STALE_MARK)))
+                        .child(lines_span(added, removed, cx))
+                        .into_any_element(),
                     other => badge(figures::code_badge_text(&other).unwrap_or_default()),
                 }),
                 cx,
@@ -312,7 +321,15 @@ impl AppView {
         let row = list_row(SharedString::from(format!("agent-{}", agent.id)), selected, cx)
             .when(cursor && !selected, |row| row.bg(t.s3))
             .pl(px(6. + 14. * indent as f32))
-            .child(glyph_for(SharedString::from(format!("crew-g-{}", agent.id)), Status::from(agent.status), 14.))
+            .child({
+                // The tooltip of the glyph is the status word ("Waiting" for an idle agent that called `wait`).
+                let word = agent_word(agent);
+                div()
+                    .id(SharedString::from(format!("crew-gt-{}", agent.id)))
+                    .flex_none()
+                    .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(word).build(window, cx))
+                    .child(glyph_for(SharedString::from(format!("crew-g-{}", agent.id)), Status::from(agent.status), 14.))
+            })
             .child(div().min_w_0().truncate().text_color(if closed { t.fa } else if selected { t.tx } else { t.tx2 }).child(agent.name.clone()))
             .when(agent_waits(needs, &agent.id), |row| row.child(div().flex_none().size(px(6.)).rounded_full().bg(t.amb)))
             .when(agent.role_stale && !closed, |row| row.child(super::background::role_changed_tag(SharedString::from(format!("crew-stale-{}", agent.id)), cx)))

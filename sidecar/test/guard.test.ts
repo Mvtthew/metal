@@ -48,7 +48,7 @@ describe("limits", () => {
   test("missing files give the defaults", () => {
     const { root, project } = dirs(null, null);
     expect(loadLimits(project, root)).toEqual(DEFAULT_LIMITS);
-    expect(DEFAULT_LIMITS).toEqual({ maxDepth: 4, maxConcurrent: 3, maxConcurrentByAccount: {}, fanOutApproval: 4, pauseAtPercent: 85, asksPerPair: 5, askTimeoutMinutes: 10 });
+    expect(DEFAULT_LIMITS).toEqual({ maxDepth: 4, maxConcurrent: 3, maxConcurrentByAccount: {}, fanOutApproval: 4, pauseAtPercent: 85, asksPerPair: 5, askTimeoutMinutes: 10, maxWaitMinutes: 120 });
   });
 
   test("global settings, overridden key by key by the project", () => {
@@ -64,6 +64,7 @@ describe("limits", () => {
       pauseAtPercent: 90.5,
       asksPerPair: 5,
       askTimeoutMinutes: 10,
+      maxWaitMinutes: 120,
     });
   });
 
@@ -83,7 +84,7 @@ describe("limits layers and editing", () => {
   const parse = (text: string) => parseLimitsTable((Bun.TOML.parse(text) as { limits?: unknown }).limits, "t.toml");
 
   test("the new keys load and are validated", () => {
-    expect(parseLimitsTable({ asks_per_pair: 7, ask_timeout_minutes: 2 }, "f")).toEqual({ asksPerPair: 7, askTimeoutMinutes: 2 });
+    expect(parseLimitsTable({ asks_per_pair: 7, ask_timeout_minutes: 2, max_wait_minutes: 30 }, "f")).toEqual({ asksPerPair: 7, askTimeoutMinutes: 2, maxWaitMinutes: 30 });
     expect(() => parseLimitsTable({ asks_per_pair: 0 }, "f")).toThrow(/asks_per_pair/);
     expect(() => parseLimitsTable({ ask_timeout_minutes: 1.5 }, "f")).toThrow(/ask_timeout_minutes/);
   });
@@ -223,6 +224,26 @@ describe("queue", () => {
 
   test("a paused account starts nothing, the others go on", () => {
     expect(ids(pickStartable(q("a1", "b1"), ctx(limits(), {}, ["a"])))).toEqual(["b1"]);
+  });
+
+  test("wake entries go before new starts on the same account", () => {
+    const queue = [{ account: "a", id: "start1" }, { account: "a", id: "wake1", wake: true }, { account: "a", id: "start2" }, { account: "a", id: "wake2", wake: true }];
+    const names = (r: { id: string }[]) => r.map((x) => x.id);
+    expect(names(pickStartable(queue, ctx(limits({ maxConcurrent: 3 }))))).toEqual(["wake1", "wake2", "start1"]);
+    expect(names(pickStartable(queue, ctx(limits({ maxConcurrent: 2 }), { a: 1 })))).toEqual(["wake1"]);
+    // a wake that does not fit holds back the starts behind it; another account is not held back
+    expect(names(pickStartable([...queue, { account: "b", id: "bstart" }], ctx(limits({ maxConcurrent: 1 }), { a: 1 })))).toEqual(["bstart"]);
+  });
+
+  test("the cap holds for wakes: none is picked above it", () => {
+    const queue = [{ account: "a", id: "wake1", wake: true }];
+    expect(pickStartable(queue, ctx(limits({ maxConcurrent: 2 }), { a: 2 }))).toEqual([]);
+    expect(pickStartable(queue, ctx(limits({ maxConcurrent: 2 }), { a: 1 }))).toHaveLength(1);
+  });
+
+  test("a pause keeps back starts but not wakes", () => {
+    const queue = [{ account: "a", id: "start1" }, { account: "a", id: "wake1", wake: true }];
+    expect(pickStartable(queue, ctx(limits(), {}, ["a"])).map((x) => x.id)).toEqual(["wake1"]);
   });
 });
 

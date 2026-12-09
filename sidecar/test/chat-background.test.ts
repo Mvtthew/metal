@@ -1,6 +1,8 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import type { Event } from "../src/protocol";
-import { inputs, sdk, useChat } from "./chat-harness";
+import { NUDGE } from "../src/agent";
+import type { AgentSession } from "../src/agent";
+import { inputs, sdk, until, useChat } from "./chat-harness";
 
 // Background tasks: what the SDK says about them, the list per run, stopping them (with and without telling the agent), and what closes them.
 
@@ -149,9 +151,9 @@ test("closing the query ends the tasks: stop, suspend, restart and settle clear 
   expect(lastList()).toEqual([]);
   // settle through a finished session
   const w2 = (await (o as any).startChild(master, "worker", "t2", "t2", { fanOut: false })) as any;
+  w2.reportResult("done"); // refused while a command runs, so the report comes first and the command starts after it
   list(w2, [{ id: "w2", description: "serve 2" }]);
   expect(lastList()!.length).toBe(1);
-  w2.reportResult("done");
   sdk.result(w2);
   expect(w2.info.status).toBe("done");
   expect(lastList()).toEqual([]);
@@ -165,4 +167,192 @@ test("suspending for shutdown clears the list too", async () => {
   expect(lastList()).toEqual([]);
   const again = chat.make();
   expect(again.openProject(chat.project).backgroundTasks).toEqual([]);
+});
+
+// ---- a running background command is open work ------------------------------------------------------------
+
+/** A worker of the Master with a session, whose first turn is open. */
+async function worker(o: any, master: AgentSession): Promise<AgentSession> {
+  const w = (await o.startChild(master, "worker", "t", "t", { fanOut: false })) as AgentSession;
+  sdk.init(w, `sess-${w.info.id}`);
+  return w;
+}
+
+/** What the SDK says when a background command ends: the update, the notification, the empty list. */
+function ends(a: any, id: string, summary = 'Background command "sleep 300" completed (exit code 0)', output = "/tmp/tasks/b1.output") {
+  sdk.system(a, "task_updated", { task_id: id, patch: { status: "completed" } });
+  sdk.system(a, "task_notification", { task_id: id, status: "completed", output_file: output, summary });
+  sdk.system(a, "background_tasks_changed", { tasks: [] });
+}
+
+test("an agent whose turn ends with a background command running idles: not nudged, not settled; the model's own turn then ends it", async () => {
+  const { o, master } = await chat.withMaster();
+  const w = await worker(o, master);
+  list(w, [{ id: "b1", description: "sleep 300" }]);
+  const before = inputs(w).length;
+  sdk.result(w);
+  expect(w.info).toMatchObject({ status: "idle", now: "waiting for background: sleep 300" });
+  expect(inputs(w).slice(before)).toEqual([]);
+  expect(inputs(w)).not.toContain(NUDGE);
+  sdk.result(w); // a second turn end changes nothing either
+  expect(w.info.status).toBe("idle");
+  list(w, [{ id: "b1", description: "sleep 300" }, { id: "b2", description: "tail -f log" }]);
+  sdk.result(w);
+  expect(w.info.now).toBe("waiting for background: sleep 300 (+1 more)");
+  expect(w.backgroundTasks().map((t) => t.taskId)).toEqual(["b1", "b2"]);
+});
+
+test("report_result is refused while a background command of the agent runs, naming it; it works once the command is gone", async () => {
+  const { o, master } = await chat.withMaster();
+  const w = await worker(o, master);
+  list(w, [{ id: "b1", description: "npm run bench" }]);
+  expect(w.reportResult("done")).toBe("Not recorded: still open: your background command 'npm run bench'. End your turn: you are woken when it ends. Or stop it first, if you no longer need it.");
+  sdk.result(w);
+  expect(w.info.status).toBe("idle"); // not reported, not settled
+  await o.backgroundStopRequest(w.info.id, "b1", false);
+  expect(w.reportResult("done")).toBe("Result recorded. End your turn now.");
+});
+
+test("a turn the session starts by itself when the command ends is accounted: running, a system line, then the normal end of turn", async () => {
+  const { o, master } = await chat.withMaster();
+  const w = await worker(o, master);
+  list(w, [{ id: "b1", description: "sleep 300" }]);
+  sdk.result(w);
+  expect(w.info.status).toBe("idle");
+  const before = inputs(w).length;
+  const turns = chat.events.filter((e) => e.event === "usage.updated").length;
+  ends(w, "b1");
+  expect(w.info.status).toBe("idle"); // the CLI has not started its turn yet
+  sdk.init(w, "sess-w1"); // a new init, same session: nothing pushed by Metal
+  expect(w.info).toMatchObject({ status: "running", now: "thinking" });
+  expect(w.events.filter((e) => e.kind === "system").at(-1)!.text).toBe('Background command ended: Background command "sleep 300" completed (exit code 0)');
+  sdk.text(w, "msg_x", "The benchmark finished: 42 ops/s.");
+  expect(w.info.status).toBe("running");
+  expect(w.reportResult("42 ops/s")).toBe("Result recorded. End your turn now.");
+  sdk.result(w);
+  expect(w.info).toMatchObject({ status: "done", now: "finished" });
+  expect(w.info.ending).toBe("reported");
+  expect(inputs(w).slice(before)).toEqual([]); // Metal pushed nothing
+  expect(chat.events.filter((e) => e.event === "usage.updated").length).toBeGreaterThanOrEqual(turns);
+  expect(await w.finished).toBe("42 ops/s");
+});
+
+test("a self-started turn that ends without a report is nudged like any other; one that starts a second command idles again", async () => {
+  const { o, master } = await chat.withMaster();
+  const w = await worker(o, master);
+  list(w, [{ id: "b1", description: "step one" }]);
+  sdk.result(w);
+  ends(w, "b1", "step one done");
+  sdk.text(w, "m1", "Starting step two."); // no init at all: the first model message starts the turn
+  expect(w.info.status).toBe("running");
+  list(w, [{ id: "b2", description: "step two" }]);
+  sdk.result(w);
+  expect(w.info).toMatchObject({ status: "idle", now: "waiting for background: step two" });
+  ends(w, "b2", "step two done");
+  sdk.text(w, "m2", "All done, I think.");
+  expect(w.info.status).toBe("running");
+  const before = inputs(w).length;
+  sdk.result(w); // no report, no command left
+  expect(inputs(w).slice(before)).toEqual([NUDGE]);
+});
+
+test("without a turn of its own after 3 s, the notice is delivered as a message through the normal wake path", async () => {
+  const { o, master } = await chat.withMaster();
+  const w = await worker(o, master);
+  w.selfStartGraceMs = 30;
+  list(w, [{ id: "b1", description: "sleep 300" }]);
+  sdk.result(w);
+  const before = inputs(w).length;
+  ends(w, "b1");
+  expect(inputs(w).slice(before)).toEqual([]);
+  await until("the fallback message", () => inputs(w).length > before);
+  expect(inputs(w).slice(before)).toEqual(['[Background command ended]\nBackground command "sleep 300" completed (exit code 0)\nOutput file: /tmp/tasks/b1.output']);
+  expect(w.info.status).toBe("running");
+  const line = w.events.filter((e) => e.kind === "user").at(-1)!;
+  expect(line.from).toBe("Metal");
+  expect(line.text).toStartWith("Background command ended: ");
+});
+
+test("the fallback goes through the concurrency gate: a refused wake leaves the agent idle until a slot is free", async () => {
+  const { o, master } = await chat.withMaster();
+  const w = await worker(o, master);
+  w.selfStartGraceMs = 10;
+  list(w, [{ id: "b1", description: "sleep 300" }]);
+  sdk.result(w);
+  const gate = spyOn(o as any, "mayWake").mockReturnValue(false);
+  const before = inputs(w).length;
+  ends(w, "b1");
+  await until("the refused wake", () => w.info.now === "has input, waits for a slot");
+  expect(inputs(w).slice(before)).toEqual([]);
+  gate.mockRestore();
+  w.wakeNow();
+  expect(inputs(w).at(-1)).toStartWith("[Background command ended]");
+  expect(w.info.status).toBe("running");
+});
+
+test("a self-started turn is not held back by the cap: it runs although no slot is free", async () => {
+  // Metal learns of it only when it has begun (comment at AgentSession.maybeSelfStart).
+  const { o, master } = await chat.withMaster();
+  const w = await worker(o, master);
+  list(w, [{ id: "b1", description: "sleep 300" }]);
+  sdk.result(w);
+  const gate = spyOn(o as any, "mayWake").mockReturnValue(false);
+  ends(w, "b1");
+  sdk.text(w, "m1", "back");
+  expect(w.info.status).toBe("running");
+  expect(gate).not.toHaveBeenCalled();
+  gate.mockRestore();
+});
+
+test("a stopped agent ignores a late notification: no fallback message, no turn, no new life", async () => {
+  const { o, master } = await chat.withMaster();
+  const w = await worker(o, master);
+  w.selfStartGraceMs = 15;
+  list(w, [{ id: "b1", description: "sleep 300" }]);
+  sdk.result(w);
+  ends(w, "b1"); // the fallback timer is running
+  o.stop(w.info.id);
+  expect(w.info.status).toBe("stopped");
+  const before = inputs(w).length;
+  const events = w.events.length;
+  await Bun.sleep(60);
+  expect(inputs(w).length).toBe(before);
+  expect(w.info.status).toBe("stopped");
+  // and the notice that comes after the stop
+  list(w, [{ id: "b2", description: "late" }]);
+  ends(w, "b2");
+  sdk.init(w, "sess-w1");
+  sdk.text(w, "m1", "hello?");
+  await Bun.sleep(40);
+  expect(w.info.status).toBe("stopped");
+  expect(inputs(w).length).toBe(before);
+  expect(w.events.slice(events).some((e) => e.text.startsWith("Background command ended"))).toBe(false);
+  expect(o.snapshot().backgroundTasks.filter((t) => t.agentId === w.info.id)).toEqual([]);
+});
+
+test("a command the user stopped leaves no notice behind", async () => {
+  const { o, master } = await chat.withMaster();
+  const w = await worker(o, master);
+  w.selfStartGraceMs = 15;
+  list(w, [{ id: "b1", description: "sleep 300" }]);
+  sdk.result(w);
+  await o.backgroundStopRequest(w.info.id, "b1", false);
+  const before = inputs(w).length;
+  sdk.system(w, "task_notification", { task_id: "b1", status: "stopped", summary: "stopped", output_file: "/tmp/x" });
+  await Bun.sleep(50);
+  expect(inputs(w).length).toBe(before);
+  expect(w.info.status).toBe("idle");
+});
+
+test("the command's end while a turn is open adds nothing: the turn gets it", async () => {
+  const { o, master } = await chat.withMaster();
+  const w = await worker(o, master);
+  w.selfStartGraceMs = 15;
+  list(w, [{ id: "b1", description: "sleep 300" }]);
+  const before = inputs(w).length;
+  ends(w, "b1"); // the first turn is still open
+  await Bun.sleep(50);
+  expect(inputs(w).length).toBe(before);
+  expect(w.info.status).toBe("running");
+  expect(w.events.some((e) => e.text.startsWith("Background command ended"))).toBe(false);
 });

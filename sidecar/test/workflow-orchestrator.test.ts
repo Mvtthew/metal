@@ -379,12 +379,18 @@ test("a step whose agent cannot be started fails with the reason (depth cap), wi
 
 test("the concurrency cap queues step agents like any other agent", async () => {
   projectFile("par", `steps:\n${AGENT("a", "one")}${AGENT("b", "two")}`);
-  await open();
-  o.limits.maxConcurrent = 1; // the Master is idle between turns for this purpose: a spawner does not count while it waits
+  const masterInfo = await open();
+  o.limits.maxConcurrent = 1;
   await o.workflowStartRequest("par", "");
   const a = await agentOf("a");
   const b = await agentOf("b");
-  expect([a.info.status, b.info.status].sort()).toEqual(["queued", "starting"]);
+  // The Master (the spawner) still works and holds the only slot: both agents wait for its turn to end.
+  expect([a.info.status, b.info.status]).toEqual(["queued", "queued"]);
+  const master = sessions().get(masterInfo.id)! as any;
+  expect(started.filter((s) => s.agent !== "Master")).toEqual([]); // nothing started while the Master worked
+  master.turnOpen = false;
+  master.setStatus("idle", "waiting for a message"); // its turn ended: it holds no slot, so the queue drains (start is replaced here, so the started agents stay "queued" and both may go)
+  expect(started.filter((s) => s.agent !== "Master").length).toBeGreaterThanOrEqual(1);
   expect(step("b").status).toBe("running"); // a queued agent's step is running
 });
 

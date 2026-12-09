@@ -82,6 +82,13 @@
         "commits": 0,
         "source": "git"
       }
+    },
+    "user": {
+      "added": 212,
+      "removed": 40,
+      "files": 18,
+      "commits": 5,
+      "source": "git"
     }
   }
 }

@@ -269,11 +269,12 @@ test("a result that arrives for an interrupted parent is kept, survives another 
   const c = sessions(o).get("a1.3")!; // the grandchild, resumed alone
   await o.resumeAgent("a1.3");
   await waitFor("its session", () => opened.length === 1);
+  (c as any).reported = "the sub report"; // it called report_result
   (c as any).settle("done", "the sub report", "finished");
   await c.finished;
   const parent = sessions(o).get("a1.2")!;
   expect(parent.info.status).toBe("interrupted");
-  expect(parent.pendingInput()).toEqual(["[Result from Checker #2]\nthe sub report"]);
+  expect(parent.pendingInput()).toEqual(["[Result from Checker #2 (reported)]\nthe sub report"]);
   o.shutdown();
   all.pop();
   opened = [];
@@ -281,13 +282,13 @@ test("a result that arrives for an interrupted parent is kept, survives another 
   o = makeOrchestrator();
   o.openProject(project);
   const again = sessions(o).get("a1.2")!;
-  expect(again.pendingInput()).toEqual(["[Result from Checker #2]\nthe sub report"]);
+  expect(again.pendingInput()).toEqual(["[Result from Checker #2 (reported)]\nthe sub report"]);
   expect(sessions(o).get("a1.3")!.info.status).toBe("done");
   await o.resumeAgent("a1.2");
   await waitFor("its session", () => opened.find((x) => x.id === "a1.2"));
   expect(opened.find((x) => x.id === "a1.2")!.options.resume).toBe("sess-child");
   // Its child is closed now, so there is no hint about open agents; the kept result follows the first line.
-  expect(inputs(again)).toEqual(["The app was restarted. A command that was running at that moment was cut off: run it again if you still need its result. Continue where you stopped.\n\n[Result from Checker #2]\nthe sub report"]);
+  expect(inputs(again)).toEqual(["The app was restarted. A command that was running at that moment was cut off: run it again if you still need its result. Continue where you stopped.\n\n[Result from Checker #2 (reported)]\nthe sub report"]);
   expect(again.pendingInput()).toEqual([]);
 });
 

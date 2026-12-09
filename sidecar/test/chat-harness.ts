@@ -161,3 +161,14 @@ export function endTurn(a: AgentSession) {
   sdk.result(a);
   expect(a.info.status === "idle" || a.info.status === "running").toBe(true);
 }
+
+/** Polls until `f` returns something truthy (at most `ms`), then returns it; throws with `what` otherwise. For tests that wait for a timer. */
+export async function until<T>(what: string, f: () => T | undefined | false | null, ms = 3000): Promise<T> {
+  const end = Date.now() + ms;
+  for (;;) {
+    const v = f();
+    if (v) return v;
+    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
+    await Bun.sleep(5);
+  }
+}

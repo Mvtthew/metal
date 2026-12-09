@@ -10,13 +10,13 @@ use proto::{AccountState, AgentInfo, AgentStatus};
 use super::chat_ui::{ChatKind, composer_events, paste_hook};
 use super::needs::{NeedItem, NeedKind};
 use super::shell::{HEADER_HEIGHT, PastGroup, Route, RunTab, STRIP_HEIGHT, agents_breakdown, crew_split, duration_label, guard, names_list, reset_short, time_label, window_label, Guard};
-use super::figure_views::{count_cost, count_number, count_tokens, lines_span, lines_span_counting, with_tip};
+use super::figure_views::{count_cost, count_number, count_tokens, lines_span, lines_span_counting, lines_span_stale, with_tip};
 use super::figures;
 use super::{AppView, markdown, resume_time, settings, workflows};
 use crate::ui::layout::{AreaScreen, HeaderSpec, HeaderTab, declare_header, is_narrow};
 use crate::ui::{HBarRow, HBars, KvList};
 use crate::ui::components::{Btn, BtnKind, BtnSize, IconBtn, Notice, NoticeKind, bar_id, card, empty_state, live_figure, mono_font, progress_id, seg_group, seg_item, section_label, tab, tab_row};
-use crate::ui::glyph::{Status, glyph, glyph_for};
+use crate::ui::glyph::{Status, agent_word, agent_word_color, ended_unreported, glyph, glyph_for};
 use crate::ui::icons::icon;
 use crate::ui::theme::tokens;
 
@@ -193,9 +193,11 @@ impl AppView {
             None => live_figure("Cost estimate", dash(), None, cx).id("run-cost"),
         };
         let lines_figure = match self.lines.as_ref().map(|l| &l.run) {
-            Some(run) => live_figure("Lines changed", lines_span_counting("run-fig-lines", run.added, run.removed, cx), Some(figures::run_lines_sub(run.added, run.removed, run.files, run.branches).into()), cx),
+            Some(run) => live_figure("Lines changed", lines_span_counting("run-fig-lines", run.added, run.removed, cx), Some(figures::stale_sub(figures::run_lines_sub(run.added, run.removed, run.files, run.branches), run.stale).into()), cx),
             None => live_figure("Lines changed", dash(), None, cx),
         };
+        // The user's own commits are a figure of their own: never part of the run's lines, the agents' or the badge.
+        let you_figure = self.lines.as_ref().map(|l| &l.user).filter(|u| u.added + u.removed > 0).map(|u| live_figure("You", lines_span_counting("run-fig-lines-you", u.added, u.removed, cx), Some(figures::user_lines_sub(u).into()), cx));
         let grid = div()
             .flex()
             .flex_col()
@@ -207,7 +209,8 @@ impl AppView {
                     .gap(px(8.))
                     .child(div().flex_1().min_w_0().child(lines_figure))
                     .child(div().flex_1().min_w_0().child(live_figure("Agents", count_number("run-fig-agents", members.len() as u64), Some(agents_breakdown(&live_agents).into()), cx))),
-            );
+            )
+            .children(you_figure.map(|f| div().flex().gap(px(8.)).child(div().flex_1().min_w_0().child(f)).child(div().flex_1().min_w_0())));
         let per_minute = self.usage.as_ref().map(|u| self.render_tokens_per_minute(&u.per_minute, now, cx));
         let by_agent = self.usage.as_ref().map(|_| self.render_tokens_by_agent(cx));
 
@@ -435,7 +438,7 @@ impl AppView {
         let mut spec = HeaderSpec::new().back("Back", cx.listener(|this, _: &ClickEvent, _, cx| this.go_back_or_master(cx)));
         if let Some(agent) = self.selected_agent() {
             let status = Status::from(agent.status);
-            spec = spec.title_badge(div().flex().items_center().gap(px(6.)).child(glyph(status, 14., cx)).child(status_label_word(status, cx)));
+            spec = spec.title_badge(div().flex().items_center().gap(px(6.)).child(glyph(status, 14., cx)).child(status_label_word(agent, cx)));
         }
         declare_header(cx, spec);
         div().flex().flex_1().min_w_0().h_full().justify_center().child(div().flex().flex_col().w_full().max_w(px(900.)).h_full().child(self.render_agent_tab(needs, cx))).into_any_element()
@@ -467,7 +470,7 @@ impl AppView {
         let own = figures::agent_lines(self.lines.as_ref(), &agent.id);
         let lines_card = match (owner, own, &self.lines) {
             (Some(w), _, _) => live_figure("Lines", dash(), Some(format!("in {}'s worktree", w.agent_name).into()), cx),
-            (None, Some(f), _) => live_figure("Lines", lines_span_counting(&format!("agent-fig-lines-{}", agent.id), f.added, f.removed, cx).text_size(px(15.)), Some(figures::files_label(f.files).into()), cx),
+            (None, Some(f), _) => live_figure("Lines", lines_span_counting(&format!("agent-fig-lines-{}", agent.id), f.added, f.removed, cx).text_size(px(15.)), Some(figures::stale_sub(figures::files_label(f.files), f.stale).into()), cx),
             (None, None, Some(_)) if agent.status != AgentStatus::Running => live_figure("Lines", lines_span(0, 0, cx).text_size(px(15.)), Some("no changes".into()), cx),
             (None, None, _) => live_figure("Lines", dash(), None, cx),
         };
@@ -585,7 +588,8 @@ impl AppView {
             .gap_y(px(6.))
             .child(div().flex_none().child(glyph_for(SharedString::from(format!("head-g-{}", agent.id)), status, 14.)))
             .child(div().min_w_0().truncate().text_size(px(14.)).font_weight(FontWeight::BOLD).text_color(t.tx).child(agent.name.clone()))
-            .child(div().flex_none().child(status_label_word(status, cx)))
+            .child(div().flex_none().child(status_label_word(agent, cx)))
+            .when(agent.reopened > 0, |row| row.child(div().flex_none().text_size(px(11.5)).text_color(t.mu).child(reopened_text(agent.reopened))))
             .when(agent.role_stale && open, |row| row.child(super::background::role_changed_tag(SharedString::from(format!("agent-role-changed-{}", agent.id)), cx)))
             .child(buttons.ml_auto());
 
@@ -603,9 +607,16 @@ impl AppView {
             .children(started.map(|s| format!("at {s}")))
             .child(format!("\u{b7} depth {}", agent.depth));
 
-        let now_line = (!agent.now.trim().is_empty()).then(|| {
-            div().flex().items_start().gap(px(6.)).text_size(px(12.5)).text_color(t.tx2).child(div().pt(px(2.)).child(icon("square-pen", 13., t.mu))).child(div().flex_1().min_w_0().child(agent.now.clone()))
-        });
+        // An agent that called `wait` says what it waits for (from `waiting`, not from the free text of `now`).
+        let now_line = match (&agent.waiting, agent.now.trim().is_empty()) {
+            (Some(waiting), _) => Some(
+                div().flex().items_start().gap(px(6.)).text_size(px(12.5)).text_color(t.tx2).child(div().pt(px(2.)).child(icon("clock", 13., t.mu))).child(div().flex_1().min_w_0().child(waiting_text(waiting))),
+            ),
+            (None, false) => Some(
+                div().flex().items_start().gap(px(6.)).text_size(px(12.5)).text_color(t.tx2).child(div().pt(px(2.)).child(icon("square-pen", 13., t.mu))).child(div().flex_1().min_w_0().child(agent.now.clone())),
+            ),
+            (None, true) => None,
+        };
 
         let figures = self.render_agent_figures(agent, cx);
 
@@ -620,6 +631,7 @@ impl AppView {
             .gap(px(5.))
             .children(agent.branch.clone().map(|b| row("Branch", mono_text(b))))
             .child(row("Folder", mono_text(settings::shorten_home(&agent.cwd, home.as_deref()))))
+            .children(agent.task_id.map(|id| row("Task", div().child(task_text(id, self.board_tasks())).into_any_element())))
             .children(workflows::agent_workflow_line(agent, self.workflows.runs()).map(|line| row("Workflow", div().child(line).into_any_element())))
             .child(row("Tools", div().child(tools_line(&agent.tools, TOOLS_SHOWN)).into_any_element()));
 
@@ -684,8 +696,10 @@ impl AppView {
             self.chat_scroller(ChatKind::Agent, "activity", vec![div().flex().flex_col().gap(px(4.)).text_size(px(12.5)).children(events).into_any_element()], cx).min_h(px(80.)).into_any_element()
         };
         let name = agent.name.clone();
-        let send = IconBtn::new("send-agent", "arrow-up", format!("Send to {name}")).secondary();
-        let send = if open { send.on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.send_to_selected(window, cx))) } else { send };
+        let reopens = agent.can_reopen();
+        let takes = agent.takes_messages();
+        let send = IconBtn::new("send-agent", "arrow-up", if reopens { "Reopen and send".to_string() } else { format!("Send to {name}") }).secondary();
+        let send = if takes { send.on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.send_to_selected(window, cx))) } else { send };
         let editing = self.chat.composer(ChatKind::Agent).editing.is_some();
         let busy = open && self.composer_busy(ChatKind::Agent);
         let message_box = div()
@@ -702,9 +716,9 @@ impl AppView {
                     .gap(px(6.))
                     .children(self.render_edit_banner(ChatKind::Agent, cx))
                     .children(self.render_attachments(ChatKind::Agent, cx))
-                    .child(Textarea::new(&self.agent_input).disabled(!open).on_paste(paste_hook(ChatKind::Agent, cx))),
+                    .child(Textarea::new(&self.agent_input).disabled(!takes).on_paste(paste_hook(ChatKind::Agent, cx))),
             )
-            .when(open && !editing, |row| row.child(self.render_attach_button(ChatKind::Agent, cx)))
+            .when(takes && !editing, |row| row.child(self.render_attach_button(ChatKind::Agent, cx)))
             .when(busy && !editing, |row| {
                 row.child(
                     IconBtn::new("interrupt-send-agent", "zap", format!("Interrupt {name} and send (\u{2325}\u{21b5})"))
@@ -752,7 +766,7 @@ impl AppView {
             None => with_tip("strip-cost", "Estimate at per-token API prices; the sidecar sends none yet", div().text_color(t.mu).child("\u{2248}$\u{2014} est.")),
         };
         let strip_lines = match self.lines.as_ref().map(|l| &l.run) {
-            Some(run) => with_tip("strip-lines", "Lines the agents of this run added and removed", lines_span(run.added, run.removed, cx)),
+            Some(run) => with_tip("strip-lines", if run.stale { "Lines the agents of this run added and removed (stale: the last figure that could be measured)" } else { "Lines the agents of this run added and removed" }, lines_span_stale(run.added, run.removed, run.stale, cx)),
             None => dim("+\u{2014} \u{2212}\u{2014}", "Lines changed are not reported by this sidecar", "strip-lines"),
         };
         let accounts: Vec<AnyElement> = self
@@ -829,10 +843,31 @@ impl AppView {
     }
 }
 
-/// The word of a status in its colour, for the Agent tab.
-fn status_label_word(status: Status, cx: &App) -> Div {
-    let t = tokens(cx);
-    div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(t.status(status)).child(status.label())
+/// The word of an agent's status in its colour, for the Agent tab and the Past aside.
+fn status_label_word(agent: &AgentInfo, cx: &App) -> Div {
+    div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(agent_word_color(agent, cx)).child(agent_word(agent))
+}
+
+/// "reopened ×2": how often the agent was reopened after it had ended.
+pub fn reopened_text(times: u32) -> String {
+    format!("reopened \u{d7}{times}")
+}
+
+/// "waiting for the CI run", then "checks again at 09:30" when the wait has a timer (local time as the sidecar writes it).
+pub fn waiting_text(waiting: &proto::Waiting) -> String {
+    let until = waiting.until.as_deref().and_then(resume_time::parse_iso).map(|t| format!("{:02}:{:02}", t.hour, t.minute));
+    match until {
+        Some(clock) => format!("waiting for {} \u{b7} checks again at {clock}", waiting.reason),
+        None => format!("waiting for {}", waiting.reason),
+    }
+}
+
+/// "#7 Redis counter store"; just "#7" when the task is not on the board (any more).
+pub fn task_text(id: u64, tasks: &[proto::Task]) -> String {
+    match tasks.iter().find(|t| t.id == id) {
+        Some(task) => format!("#{id} {}", task.title),
+        None => format!("#{id}"),
+    }
 }
 
 // ---- the Past view ------------------------------------------------------------------------------
@@ -907,6 +942,7 @@ impl AppView {
                             .flex()
                             .items_center()
                             .gap(px(12.))
+                            .w_full()
                             .h(px(36.))
                             .px(px(12.))
                             .rounded(px(8.))
@@ -924,12 +960,24 @@ impl AppView {
                                     .child(glyph_for(SharedString::from(format!("row-g-{}", agent.id)), Status::from(agent.status), 14.))
                                     .child(div().truncate().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(t.tx).child(agent.name.clone())),
                             )
-                            .child(div().flex_none().w(px(100.)).truncate().text_size(px(12.)).text_color(t.mu).child(agent.role.clone()))
-                            .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(t.tx2).child(last_note(agent)))
+                            .child(div().flex_none().w(px(90.)).truncate().text_size(px(12.)).text_color(t.mu).child(agent.role.clone()))
+                            // The last note takes all the width the other columns leave; it is cut only at the row's edge.
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .text_size(px(12.))
+                                    .when(ended_unreported(agent.status, agent.ending.as_deref()), |col| col.child(div().flex_none().text_color(t.amb_tx).child("No report")))
+                                    .child(div().min_w_0().truncate().text_color(t.tx2).child(last_note(agent))),
+                            )
                             .child(
                                 div()
                                     .flex_none()
-                                    .w(px(120.))
+                                    .w(px(80.))
                                     .text_size(px(11.5))
                                     .text_color(t.mu)
                                     .child(agent.created_at.as_deref().and_then(|c| time_label(c, now)).unwrap_or_else(|| "\u{2014}".into())),
@@ -979,7 +1027,7 @@ impl AppView {
                 ))
                 .into_any_element()
         } else {
-            div().flex().flex_col().gap(px(16.)).px(px(18.)).py(px(14.)).children(groups).into_any_element()
+            div().flex().flex_col().w_full().gap(px(16.)).px(px(18.)).py(px(14.)).children(groups).into_any_element()
         };
 
         let mut screen = AreaScreen::new("crew-past").narrow(narrow).detail(list);
@@ -1013,7 +1061,7 @@ impl AppView {
         };
         let mut facts = facts.row("Last turn", last_note(agent)).row("Tokens", tokens_text);
         if let Some(f) = figures::agent_lines(self.lines.as_ref(), &agent.id) {
-            facts = facts.row("Lines", div().child(lines_span(f.added, f.removed, cx)).child(format!("{} \u{b7} {}", figures::files_label(f.files), if f.source == proto::LinesSource::Edits { "counted from its edits" } else { "from git" })));
+            facts = facts.row("Lines", div().child(lines_span(f.added, f.removed, cx)).child(figures::stale_sub(format!("{} \u{b7} {}", figures::files_label(f.files), if f.source == proto::LinesSource::Edits { "counted from its edits" } else { "from git" }), f.stale)));
         }
         let waiting: Vec<AnyElement> = self.needs().iter().filter(|n| n.agent_id.as_deref() == Some(agent.id.as_str())).map(|n| self.render_need_card(n, "past", cx)).collect();
         div()
@@ -1028,7 +1076,8 @@ impl AppView {
                     .gap(px(8.))
                     .child(glyph_for(SharedString::from(format!("title-g-{}", agent.id)), status, 14.))
                     .child(div().min_w_0().truncate().text_size(px(14.)).font_weight(FontWeight::BOLD).text_color(t.tx).child(agent.name.clone()))
-                    .child(div().flex_none().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(t.status(status)).child(status.label())),
+                    .child(div().flex_none().child(status_label_word(agent, cx)))
+                    .when(agent.reopened > 0, |row| row.child(div().flex_none().text_size(px(11.5)).text_color(t.mu).child(reopened_text(agent.reopened)))),
             )
             .child(div().text_size(px(12.)).line_height(relative(1.4)).text_color(t.mu).child(format!(
                 "{} \u{b7} {model} \u{b7} {}{}{}",
@@ -1123,7 +1172,7 @@ mod tests {
 
 #[cfg(test)]
 mod past_tests {
-    use super::{aside_agent, group_status, last_note};
+    use super::{aside_agent, group_status, last_note, reopened_text, task_text, waiting_text};
     use crate::ui::glyph::Status;
     use super::super::shell::PastGroup;
     use metal_protocol::{AgentInfo, AgentStatus};
@@ -1150,6 +1199,10 @@ mod past_tests {
             workflow_item: None,
             run: None,
             created_at: None,
+            ending: None,
+            waiting: None,
+            reopened: 0,
+            task_id: None,
             now_since: None,
             role_stale: false,
         }
@@ -1160,6 +1213,24 @@ mod past_tests {
         assert_eq!(last_note(&agent("a", "Editing docs/api.md", "Write docs")), "Editing docs/api.md");
         assert_eq!(last_note(&agent("a", "  ", "\n Write docs\nmore")), "Write docs");
         assert_eq!(last_note(&agent("a", "", "")), "");
+    }
+
+    #[test]
+    fn waiting_names_the_reason_once_and_the_time_when_there_is_one() {
+        use metal_protocol::Waiting;
+        let w = |reason: &str, until: Option<&str>| Waiting { reason: reason.into(), until: until.map(String::from) };
+        assert_eq!(waiting_text(&w("the CI run", None)), "waiting for the CI run");
+        assert_eq!(waiting_text(&w("the CI run", Some("2026-12-07T09:30:00.000+01:00"))), "waiting for the CI run \u{b7} checks again at 09:30");
+        assert_eq!(waiting_text(&w("the CI run", Some("soon"))), "waiting for the CI run");
+    }
+
+    #[test]
+    fn the_task_row_has_the_title_or_just_the_number() {
+        use metal_protocol::{Task, TaskStatus};
+        let task = Task { id: 7, title: "Redis counter store".into(), detail: None, status: TaskStatus::Doing, owner_id: None, owner: None, created_by: "x".into(), note: None, created_at: "t".into(), updated_at: "t".into() };
+        assert_eq!(task_text(7, std::slice::from_ref(&task)), "#7 Redis counter store");
+        assert_eq!(task_text(8, &[task]), "#8");
+        assert_eq!(reopened_text(2), "reopened \u{d7}2");
     }
 
     #[test]

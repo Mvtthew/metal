@@ -231,7 +231,7 @@ pub fn tick(held: &mut UsageLive, now: i64, offset: i32, n: usize) -> UsageLive 
 // ---- lines and git --------------------------------------------------------------------------
 
 fn figure(added: u64, removed: u64, files: u64, commits: u64, source: LinesSource) -> LinesFigure {
-    LinesFigure { added, removed, files, commits, source }
+    LinesFigure { added, removed, files, commits, source, stale: false }
 }
 
 /// The figures of the workflow runs of the sample (`w3` live, `w2` finished), for [`live`].
@@ -243,13 +243,14 @@ pub fn workflow_lines() -> [(&'static str, LinesFigure); 2] {
 /// shared folder (counted from their edits), the interrupted Developer #3's worktree, and the
 /// folder's own changes. The run total leaves the folder out.
 pub fn lines(now: i64, offset: i32) -> LinesLive {
-    let dev2 = figure(214, 38, 4, 2, LinesSource::Git);
+    // Developer #2's figure is the last one that could be measured: it is shown as stale.
+    let dev2 = LinesFigure { stale: true, ..figure(214, 38, 4, 2, LinesSource::Git) };
     let dev1 = figure(96, 12, 3, 0, LinesSource::Edits);
     let tester = figure(41, 0, 2, 0, LinesSource::Edits);
     let dev3 = figure(40, 0, 1, 1, LinesSource::Git);
     LinesLive {
         as_of: iso_at(now, offset),
-        run: RunLines { added: 351, removed: 50, files: 9, commits: 2, branches: 2, source: LinesSource::Mixed },
+        run: RunLines { added: 351, removed: 50, files: 9, commits: 2, branches: 2, source: LinesSource::Mixed, stale: true },
         agents: vec![
             AgentLines { agent_id: "a19".into(), branch: Some("metal/run-7/developer-2".into()), figure: dev2.clone() },
             AgentLines { agent_id: "a18".into(), branch: None, figure: dev1 },
@@ -261,6 +262,8 @@ pub fn lines(now: i64, offset: i32) -> LinesLive {
             BranchLines { branch: "metal/run-6/developer-3".into(), agent_id: Some("a13".into()), agent_name: "Developer #3".into(), base: "main".into(), figure: dev3 },
         ],
         project_folder: FolderLines { branch: Some("main".into()), figure: figure(26, 3, 4, 0, LinesSource::Git) },
+        // The user's own commits of the last 30 days: a figure of their own, not part of the run's.
+        user: figure(212, 40, 18, 5, LinesSource::Git),
     }
 }
 

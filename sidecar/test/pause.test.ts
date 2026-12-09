@@ -110,6 +110,7 @@ async function child(parent: AgentSession, role = "checker", task = "do it") {
 }
 
 async function end(agent: AgentSession, text = "all good") {
+  (agent as any).reported = text; // it called report_result
   (agent as any).settle("done", text, "finished");
   await agent.finished;
   await Bun.sleep(1);
@@ -253,13 +254,13 @@ test("a question and a child's result are kept while paused and delivered in ord
   expect(master.info.status).toBe("paused");
   await end(c, "The report.");
   expect(inputs(master)).toEqual([]);
-  expect(master.events.filter((e) => e.kind === "user").map((e) => e.text)).toEqual(["Question q1.1 from Other #1: Which file?\nAnswer with the reply tool, id \"q1.1\".", "Result from Checker #1: The report."]);
+  expect(master.events.filter((e) => e.kind === "user").map((e) => e.text)).toEqual(["Question q1.1 from Other #1: Which file?\nAnswer with the reply tool, id \"q1.1\".", "Result from Checker #1 (reported): The report."]);
 
   await o.resumeAgent(master.info.id);
   expect(status(master)).toBe("running");
   // One child is done, the other (which asked) is not: the Master is told that agents are still open.
   expect(inputs(master)).toEqual([
-    "You were paused by the user. Continue where you stopped. Agents you started are still open; their results will arrive as messages.\n\n[Question q1.1 from Other #1]\nWhich file?\nAnswer with the reply tool, id \"q1.1\".\n\n[Result from Checker #1]\nThe report.",
+    "You were paused by the user. Continue where you stopped. Agents you started are still open; their results will arrive as messages.\n\n[Question q1.1 from Other #1]\nWhich file?\nAnswer with the reply tool, id \"q1.1\".\n\n[Result from Checker #1 (reported)]\nThe report.",
   ]);
 });
 

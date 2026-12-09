@@ -48,8 +48,8 @@ test("spawn_agent returns at once; an idle parent is woken by the child's result
   const before = inputs(master).length;
   await finish(w, "R1");
   expect(master.info.status).toBe("running");
-  expect(inputs(master).slice(before)).toEqual(["[Result from Worker #1]\nR1"]);
-  expect(userLines(master).at(-1)).toMatchObject({ from: "Worker #1", text: "Result from Worker #1: R1" });
+  expect(inputs(master).slice(before)).toEqual(["[Result from Worker #1 (reported)]\nR1"]);
+  expect(userLines(master).at(-1)).toMatchObject({ from: "Worker #1", text: "Result from Worker #1 (reported): R1" });
 });
 
 test("a result that arrives mid-turn is not pushed into the session; it goes out when the turn ends", async () => {
@@ -58,9 +58,9 @@ test("a result that arrives mid-turn is not pushed into the session; it goes out
   const before = inputs(master).length;
   await finish(w, "R1");
   expect(inputs(master).slice(before)).toEqual([]);
-  expect(master.pendingInput()).toEqual(["[Result from Worker #1]\nR1"]);
+  expect(master.pendingInput()).toEqual(["[Result from Worker #1 (reported)]\nR1"]);
   sdk.result(master);
-  expect(inputs(master).slice(before)).toEqual(["[Result from Worker #1]\nR1"]);
+  expect(inputs(master).slice(before)).toEqual(["[Result from Worker #1 (reported)]\nR1"]);
   expect(master.pendingInput()).toEqual([]);
   expect(master.info.status).toBe("running");
 });
@@ -73,7 +73,7 @@ test("two results that arrive during a turn are one message", async () => {
   await finish(b, "B");
   await finish(a, "A");
   sdk.result(master);
-  expect(inputs(master).slice(before)).toEqual(["[Result from Worker #2]\nB\n\n[Result from Worker #1]\nA"]);
+  expect(inputs(master).slice(before)).toEqual(["[Result from Worker #2 (reported)]\nB\n\n[Result from Worker #1 (reported)]\nA"]);
 });
 
 test("a result and a queued user message are one message, the result first", async () => {
@@ -84,18 +84,18 @@ test("a result and a queued user message are one message, the result first", asy
   await finish(w, "R1");
   expect(inputs(master).slice(before)).toEqual([]);
   sdk.result(master);
-  expect(inputs(master).slice(before)).toEqual(["[Result from Worker #1]\nR1\n\nand one more thing"]);
+  expect(inputs(master).slice(before)).toEqual(["[Result from Worker #1 (reported)]\nR1\n\nand one more thing"]);
   expect(master.queueItems()).toEqual([]);
 });
 
 test("the result carries the worktree note of the child", async () => {
   const { o, master } = await idleMaster();
-  spyOn(o as any, "worktreeClosed").mockResolvedValue("Its worktree has 2 commits that are not merged.");
+  spyOn(o as any, "worktreeClosing").mockResolvedValue("Its worktree has 2 commits that are not merged.");
   const w = await spawn(o, master);
   w.info.branch = "metal/run-1/worker-1";
   const before = inputs(master).length;
   await finish(w, "R1");
-  expect(inputs(master).slice(before)).toEqual(["[Result from Worker #1]\nR1\n\nIts worktree has 2 commits that are not merged."]);
+  expect(inputs(master).slice(before)).toEqual(["[Result from Worker #1 (reported)]\nR1\n\nIts worktree has 2 commits that are not merged."]);
 });
 
 test("a turn that ends without a report is nudged once, then closed with its last message", async () => {
@@ -136,7 +136,7 @@ test("no nudge while an agent it started is open; none for a role without report
   expect(inputs(lead).slice(before)).toEqual([]);
   // the child's result wakes it; it reports and finishes
   await finish(w, "W");
-  expect(inputs(lead).slice(before)).toEqual(["[Result from Worker #1]\nW"]);
+  expect(inputs(lead).slice(before)).toEqual(["[Result from Worker #1 (reported)]\nW"]);
   expect(lead.reportResult("done")).toBe("Result recorded. End your turn now.");
   sdk.result(lead);
   expect(lead.info.status).toBe("done");
@@ -227,14 +227,14 @@ test("the inbox survives an app restart", async () => {
   const { o, master } = await chat.withMaster(); // the first turn is open
   const w = await spawn(o, master);
   await finish(w, "R1");
-  expect(master.pendingInput()).toEqual(["[Result from Worker #1]\nR1"]);
+  expect(master.pendingInput()).toEqual(["[Result from Worker #1 (reported)]\nR1"]);
   o.shutdown();
   chat.orchestrators.splice(chat.orchestrators.indexOf(o), 1);
   const o2 = chat.make();
   o2.openProject(chat.project);
   const again = sessions(o2).get(master.info.id)!;
   expect(again.info.status).toBe("interrupted");
-  expect(again.pendingInput()).toEqual(["[Result from Worker #1]\nR1"]);
+  expect(again.pendingInput()).toEqual(["[Result from Worker #1 (reported)]\nR1"]);
 });
 
 test("a result for an interrupted parent is kept: the child that finishes after a restart is still awaited", async () => {
@@ -253,7 +253,7 @@ test("a result for an interrupted parent is kept: the child that finishes after 
   (child as any).settle("done", "late result", "finished");
   await child.finished;
   await Bun.sleep(1);
-  expect(restored.pendingInput()).toEqual(["[Result from Worker #1]\nlate result"]);
+  expect(restored.pendingInput()).toEqual(["[Result from Worker #1 (reported)]\nlate result"]);
 });
 
 test("an agent parked by a usage limit keeps its inbox until the limit resets", async () => {
@@ -374,14 +374,14 @@ test("a result of exactly 1,500 characters reaches Master whole; 1,501 is cut an
   const { o, master } = await idleMaster();
   const w = await spawn(o, master);
   await finish(w, "x".repeat(1500));
-  expect(inputs(master).at(-1)).toBe(`[Result from Worker #1]\n${"x".repeat(1500)}`);
+  expect(inputs(master).at(-1)).toBe(`[Result from Worker #1 (reported)]\n${"x".repeat(1500)}`);
   sdk.result(master);
   const w2 = await spawn(o, master);
   const long = lines(400); // 1,501+ characters, with line ends
   expect(long.length).toBeGreaterThan(1500);
   await finish(w2, long);
   const got = inputs(master).at(-1) as string;
-  const body = got.slice("[Result from Worker #2]\n".length);
+  const body = got.slice("[Result from Worker #2 (reported)]\n".length);
   const [head, note] = body.split("\n\n");
   expect(head!.length).toBeLessThanOrEqual(1200);
   expect(long.startsWith(head!)).toBe(true);
@@ -402,7 +402,7 @@ test("a parent that is not Master gets the full result", async () => {
   const w = await spawn(o, lead);
   sdk.result(lead); // idle, waiting for the Worker
   await finish(w, lines(2000));
-  expect(inputs(lead).at(-1)).toBe(`[Result from Worker #1]\n${lines(2000)}`);
+  expect(inputs(lead).at(-1)).toBe(`[Result from Worker #1 (reported)]\n${lines(2000)}`);
   expect(existsSync(join(chat.project, ".metal", "artifacts", "results"))).toBe(false);
 });
 
@@ -414,7 +414,7 @@ test("when the artifact cannot be written Master gets the first 20,000 character
   const w = await spawn(o, master);
   const long = "z".repeat(25_000);
   await finish(w, long);
-  expect(inputs(master).at(-1)).toBe(`[Result from Worker #1]\n${"z".repeat(20_000)}\n\n[Could not save the full text as an artifact (the disk is full); this is the first 20,000 of 25,000 characters.]`);
+  expect(inputs(master).at(-1)).toBe(`[Result from Worker #1 (reported)]\n${"z".repeat(20_000)}\n\n[Could not save the full text as an artifact (the disk is full); this is the first 20,000 of 25,000 characters.]`);
 });
 
 test("a run report for Master is cut the same way", async () => {
@@ -444,4 +444,199 @@ test("a role with tools: [] is given no built-in tools", async () => {
   const { master } = await chat.withMaster();
   expect(master.role.tools).toEqual([]);
   expect(chat.queries.find((q) => q.owner === master)!.options.tools).toEqual([]);
+});
+
+// ---- how a child ended: the label of its result --------------------------------
+
+const CLOSED_LINE = (name: string) => `${name} is closed. message_agent reopens it with its context.`;
+
+test("a result is labelled by how the child ended: reported, ended without a report, failed, stopped", async () => {
+  const { o, master } = await idleMaster();
+  const after = (n: number) => inputs(master).slice(n);
+
+  // reported: no closing line
+  let n = inputs(master).length;
+  const w1 = await spawn(o, master);
+  await finish(w1, "R1");
+  expect(w1.info.ending).toBe("reported");
+  expect(after(n)).toEqual(["[Result from Worker #1 (reported)]\nR1"]);
+  sdk.result(master);
+
+  // ended without a report: nudged once, then closed with its last text
+  n = inputs(master).length;
+  const w2 = await spawn(o, master);
+  sdk.text(w2, "m1", "all I have");
+  sdk.result(w2); // nudged
+  sdk.result(w2); // closed
+  await w2.finished;
+  await Bun.sleep(1);
+  expect(w2.info.ending).toBe("unreported");
+  expect(after(n)).toEqual([`[Result from Worker #2 (ended without a report)]\n${"all I have"}\n\n${CLOSED_LINE("Worker #2")}`]);
+  sdk.result(master);
+
+  // failed
+  n = inputs(master).length;
+  const w3 = await spawn(o, master);
+  sdk.text(w3, "m2", "half done");
+  sdk.result(w3, "error_max_turns");
+  await w3.finished;
+  await Bun.sleep(1);
+  expect(w3.info).toMatchObject({ status: "error", ending: "failed" });
+  expect(after(n)).toEqual([`[Result from Worker #3 (failed)]\nhalf done\n\n${CLOSED_LINE("Worker #3")}`]);
+  sdk.result(master);
+
+  // stopped by the user (a parent that stops its child gets no result at all)
+  n = inputs(master).length;
+  const w4 = await spawn(o, master);
+  o.stop(w4.info.id, "stopped by you");
+  await w4.finished;
+  await Bun.sleep(1);
+  expect(w4.info).toMatchObject({ status: "stopped", ending: "stopped" });
+  expect(after(n)).toEqual([`[Result from Worker #4 (stopped)]\nstopped by you\n\n${CLOSED_LINE("Worker #4")}`]);
+});
+
+test("ending is null while an agent is open and for a role without report_result that finished normally", async () => {
+  const { o, master } = await idleMaster();
+  expect(master.info.ending).toBeNull();
+  const plain = await spawn(o, master, "plain");
+  expect(plain.info.ending).toBeNull();
+  sdk.text(plain, "p1", "the answer");
+  sdk.result(plain);
+  await plain.finished;
+  await Bun.sleep(1);
+  expect(plain.info).toMatchObject({ status: "done", ending: null });
+  // no label and no closing line: there is nothing to say about how it ended
+  expect(inputs(master).at(-1)).toBe("[Result from Plain #1]\nthe answer");
+});
+
+test("a Master cut keeps the closing line of a child that did not report", async () => {
+  const { o, master } = await idleMaster();
+  const w = await spawn(o, master);
+  const long = lines(400);
+  expect(long.length).toBeGreaterThan(1500);
+  sdk.text(w, "m1", long);
+  sdk.result(w, "error_max_turns"); // failed
+  await w.finished;
+  await Bun.sleep(1);
+  const got = inputs(master).at(-1) as string;
+  expect(got.startsWith("[Result from Worker #1 (failed)]\n")).toBe(true);
+  expect(got).toContain("[Cut. ");
+  expect(got.endsWith(`\n\n${CLOSED_LINE("Worker #1")}`)).toBe(true);
+  // the artifact holds the child's text only
+  expect(readFileSync(join(chat.project, ".metal", "artifacts", "results", `${w.info.id}-worker-1.md`), "utf8")).toBe(long);
+});
+
+// ---- the concurrency cap holds for wakes and for spawners ------------------------
+
+/** Agents that hold a slot now, with or without the Master. */
+const slotsHeld = (o: Orchestrator, withMaster = true) =>
+  [...sessions(o).values()].filter((a) => a.isOpen && ["starting", "running", "needs_approval"].includes(a.info.status) && (withMaster || !a.isPersistent));
+
+test("five idle parents woken at cap 2 never run more than 2 at a time; the others wait with a wake entry", async () => {
+  const { o, master } = await idleMaster();
+  o.limits.maxConcurrent = 20;
+  o.limits.fanOutApproval = 100;
+  const leads: AgentSession[] = [];
+  const workers: AgentSession[] = [];
+  for (let i = 0; i < 5; i++) {
+    const lead = await spawn(o, master, "lead");
+    workers.push(await spawn(o, lead));
+    sdk.result(lead); // the turn ends with the Worker open: idle, waiting
+    leads.push(lead);
+  }
+  o.limits.maxConcurrent = 2;
+  let peak = 0;
+  const watch = () => (peak = Math.max(peak, slotsHeld(o, false).length));
+  for (const [i, w] of workers.entries()) {
+    await finish(w, "r");
+    // the Workers that were started before the cap went down are still running; a woken Lead takes only a slot that is free
+    expect(slotsHeld(o, false).length).toBeLessThanOrEqual(Math.max(2, workers.length - 1 - i));
+  }
+  peak = 0;
+  // all five Workers are done: two Leads run, three wait for a slot with their result in the inbox
+  expect(leads.map((l) => l.info.status)).toEqual(["running", "running", "idle", "idle", "idle"]);
+  expect(leads.slice(2).map((l) => l.info.now)).toEqual(["has input, waits for a slot", "has input, waits for a slot", "has input, waits for a slot"]);
+  expect(leads[2]!.pendingInput()).toEqual(["[Result from Worker #3 (reported)]\nr"]);
+  expect(o.snapshot().accounts.map((a) => a.queued)).toEqual([3]);
+  // they are woken in order, one for each slot that frees
+  for (let i = 0; i < 5; i++) {
+    const lead = leads[i]!;
+    expect(lead.info.status).toBe("running");
+    lead.reportResult(`lead ${i + 1} done`);
+    sdk.result(lead);
+    await lead.finished;
+    await Bun.sleep(1);
+    watch();
+    sdk.result(master); // the Master (counted, never held) was woken by the result and ends its turn
+    expect(slotsHeld(o, false).length).toBeLessThanOrEqual(2);
+    if (i < 3) expect(leads[i + 2]!.info.status).toBe("running");
+  }
+  expect(peak).toBeLessThanOrEqual(2);
+  expect(leads.map((l) => l.info.status)).toEqual(["done", "done", "done", "done", "done"]);
+  expect(o.snapshot().accounts.map((a) => a.queued)).toEqual([0]);
+});
+
+test("cap 1: Master -> Leader -> Developer completes; each child starts when its spawner's turn ends", async () => {
+  const { o, master } = await chat.withMaster(); // the Master's first turn is open: it holds the only slot
+  o.limits.maxConcurrent = 1;
+  const lead = (await o.spawnChild(master, "lead", "plan it")) as AgentSession;
+  expect(lead.info.status).toBe("queued");
+  expect(lead.info.now).toContain("waits for a slot");
+  sdk.result(master); // the spawner's turn ends: it is idle, holds no slot, the Leader starts
+  expect(lead.info.status).toBe("running");
+  sdk.init(lead, "sess-lead");
+  const dev = (await o.spawnChild(lead, "worker", "build it")) as AgentSession;
+  expect(dev.info.status).toBe("queued");
+  expect(slotsHeld(o).map((a) => a.info.name)).toEqual(["Lead #1"]);
+  sdk.result(lead); // idle, waiting for the Developer: the Developer starts
+  expect(lead.info.status).toBe("idle");
+  expect(dev.info.status).toBe("running");
+  sdk.init(dev, "sess-dev");
+  expect(slotsHeld(o).map((a) => a.info.name)).toEqual(["Worker #1"]);
+  await finish(dev, "built");
+  // the Leader is woken by the result: a slot is free
+  expect(lead.info.status).toBe("running");
+  expect(inputs(lead).at(-1)).toBe("[Result from Worker #1 (reported)]\nbuilt");
+  expect(slotsHeld(o).map((a) => a.info.name)).toEqual(["Lead #1"]);
+  await finish(lead, "all built");
+  // the Master is woken by the Leader's result
+  expect(master.info.status).toBe("running");
+  expect(inputs(master).at(-1)).toBe("[Result from Lead #1 (reported)]\nall built");
+});
+
+test("the Master is counted but never held: a user message and a result reach it while the cap is full", async () => {
+  const { o, master } = await idleMaster();
+  o.limits.maxConcurrent = 1;
+  const w = await spawn(o, master); // holds the only slot
+  expect(w.info.status).toBe("running");
+  await o.sendToMaster("are you there?");
+  expect(master.info.status).toBe("running");
+  expect(master.info.now).not.toContain("slot");
+  expect(inputs(master).at(-1)).toBe("are you there?");
+  sdk.result(master);
+  expect(master.info.status).toBe("idle");
+  // a result wakes it too, though it makes two agents on a cap of one
+  const w2 = await spawn(o, master);
+  expect(w2.info.status).toBe("queued"); // the cap is full: the new Worker waits
+  await finish(w, "R");
+  expect(master.info.status).toBe("running");
+  expect(slotsHeld(o).length).toBeLessThanOrEqual(2); // the Master and the Worker that took the free slot
+});
+
+test("a user message to an idle agent at a full cap stays queued, visibly, until a slot frees", async () => {
+  const { o, master } = await idleMaster();
+  o.limits.maxConcurrent = 20;
+  const lead = await spawn(o, master, "lead");
+  const w = await spawn(o, lead);
+  sdk.result(lead); // idle, waiting for the Worker
+  o.limits.maxConcurrent = 1;
+  expect(w.info.status).toBe("running"); // holds the only slot
+  o.sendToAgent(lead.info.id, "change of plan");
+  expect(lead.info).toMatchObject({ status: "idle", now: "has input, waits for a slot" });
+  expect(lead.queueItems().map((i) => i.text)).toEqual(["change of plan"]);
+  expect(userLines(lead).some((e) => e.text === "change of plan")).toBe(false); // recorded at delivery
+  await finish(w, "r");
+  expect(lead.info.status).toBe("running");
+  expect(lead.queueItems()).toEqual([]);
+  expect(inputs(lead).at(-1)).toContain("change of plan");
 });

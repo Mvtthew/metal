@@ -4,7 +4,7 @@
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use metal_protocol::AgentStatus;
+use metal_protocol::{AgentInfo, AgentStatus};
 
 use super::theme::tokens;
 
@@ -89,6 +89,34 @@ impl From<AgentStatus> for Status {
             AgentStatus::Stopped => Status::Stopped,
         }
     }
+}
+
+/// The word of an agent's status. An idle agent that called `wait` is "Waiting"; a closed agent that ended
+/// without a report is "Ended without a report"; everything else is the word of its status.
+pub fn status_word(status: AgentStatus, ending: Option<&str>, waiting: bool) -> &'static str {
+    if ended_unreported(status, ending) {
+        "Ended without a report"
+    } else if status == AgentStatus::Idle && waiting {
+        "Waiting"
+    } else {
+        Status::from(status).label()
+    }
+}
+
+/// True for a closed agent whose ending is `unreported`: its word is shown in the warning tone.
+pub fn ended_unreported(status: AgentStatus, ending: Option<&str>) -> bool {
+    !status.is_open() && ending == Some("unreported")
+}
+
+/// [`status_word`] of an agent.
+pub fn agent_word(agent: &AgentInfo) -> &'static str {
+    status_word(agent.status, agent.ending.as_deref(), agent.waiting.is_some())
+}
+
+/// The colour of [`agent_word`]: the warning tone for an agent that ended without a report, else the status colour.
+pub fn agent_word_color(agent: &AgentInfo, cx: &App) -> Hsla {
+    let t = tokens(cx);
+    if ended_unreported(agent.status, agent.ending.as_deref()) { t.amb_tx } else { t.status(Status::from(agent.status)) }
 }
 
 /// The glyph of a status at `size` pt (use 10, 12 or 14), in the status colour of the current
@@ -302,6 +330,24 @@ mod tests {
                 assert!(Tokens::for_mode(dark).status(status).a > 0.0);
             }
         }
+    }
+
+    #[test]
+    fn the_word_of_an_agent_follows_waiting_and_ending() {
+        use super::{ended_unreported, status_word};
+        use AgentStatus::*;
+        assert_eq!(status_word(Idle, None, false), "Idle");
+        assert_eq!(status_word(Idle, None, true), "Waiting");
+        // `waiting` only turns an idle agent into a waiting one.
+        assert_eq!(status_word(Running, None, true), "Running");
+        assert_eq!(status_word(Done, Some("unreported"), false), "Ended without a report");
+        assert_eq!(status_word(Done, Some("reported"), false), "Done");
+        assert_eq!(status_word(Done, None, false), "Done");
+        assert_eq!(status_word(Error, Some("failed"), false), "Error");
+        assert_eq!(status_word(Stopped, Some("stopped"), false), "Stopped");
+        // An open agent has no ending to report.
+        assert_eq!(status_word(Idle, Some("unreported"), false), "Idle");
+        assert!(ended_unreported(Done, Some("unreported")) && !ended_unreported(Done, Some("reported")) && !ended_unreported(Running, Some("unreported")));
     }
 
     #[test]

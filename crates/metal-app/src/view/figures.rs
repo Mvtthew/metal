@@ -246,8 +246,8 @@ pub fn run_lines_sub(added: u64, removed: u64, files: u64, branches: u64) -> Str
 /// What the sidebar's Code item says.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CodeBadge {
-    /// The run's lines, drawn green and red.
-    Lines { added: u64, removed: u64 },
+    /// The run's lines, drawn green and red; `stale` puts a "~" in front (see [`STALE_MARK`]).
+    Lines { added: u64, removed: u64, stale: bool },
     /// Worktrees with work waiting to merge.
     ToMerge(usize),
     /// Files of the project folder with uncommitted changes, while no agent changed lines.
@@ -260,11 +260,30 @@ pub enum CodeBadge {
 /// project folder with uncommitted changes, else "clean".
 pub fn code_badge(lines: Option<&LinesLive>, to_merge: usize, changed: u32) -> CodeBadge {
     match lines {
-        Some(l) if l.run.added + l.run.removed > 0 => CodeBadge::Lines { added: l.run.added, removed: l.run.removed },
+        Some(l) if l.run.added + l.run.removed > 0 => CodeBadge::Lines { added: l.run.added, removed: l.run.removed, stale: l.run.stale },
         _ if to_merge > 0 => CodeBadge::ToMerge(to_merge),
         _ if changed > 0 => CodeBadge::Changed(changed),
         _ => CodeBadge::Clean,
     }
+}
+
+/// Put in front of a lines figure that may be off: the last one that could be measured, or an estimate.
+pub const STALE_MARK: &str = "~";
+
+/// `text` with the stale mark in front when `stale`: `~+214 \u{2212}38`.
+pub fn stale_text(text: String, stale: bool) -> String {
+    if stale { format!("{STALE_MARK}{text}") } else { text }
+}
+
+/// The sub line of a lines figure; a stale one says so.
+pub fn stale_sub(sub: String, stale: bool) -> String {
+    if stale { format!("{sub} \u{b7} stale") } else { sub }
+}
+
+/// The sub line of the user's own lines (the "You" figure of the run panel): `5 commits · last 30 days`.
+pub fn user_lines_sub(user: &LinesFigure) -> String {
+    let commits = if user.commits == 1 { "1 commit".to_string() } else { format!("{} commits", user.commits) };
+    format!("{commits} \u{b7} last 30 days")
 }
 
 /// The words of a [`CodeBadge`] that is not drawn as lines: "2 to merge", "3 changed", "clean".
@@ -740,23 +759,24 @@ mod tests {
     }
 
     fn folder_figure(added: u64) -> LinesFigure {
-        LinesFigure { added, removed: 0, files: 0, commits: 0, source: metal_protocol::LinesSource::Git }
+        LinesFigure { added, ..Default::default() }
     }
 
     fn lines_live(added: u64, removed: u64) -> LinesLive {
         LinesLive {
             as_of: "x".into(),
-            run: metal_protocol::RunLines { added, removed, files: 0, commits: 0, branches: 0, source: metal_protocol::LinesSource::Git },
+            run: metal_protocol::RunLines { added, removed, files: 0, commits: 0, branches: 0, source: metal_protocol::LinesSource::Git, stale: false },
             agents: vec![],
             branches: vec![],
             project_folder: metal_protocol::FolderLines { branch: None, figure: folder_figure(0) },
+            user: LinesFigure::default(),
         }
     }
 
     #[test]
     fn the_code_badge_has_four_states() {
-        assert_eq!(code_badge(Some(&lines_live(351, 50)), 2, 5), CodeBadge::Lines { added: 351, removed: 50 });
-        assert_eq!(code_badge(Some(&lines_live(0, 4)), 0, 0), CodeBadge::Lines { added: 0, removed: 4 });
+        assert_eq!(code_badge(Some(&lines_live(351, 50)), 2, 5), CodeBadge::Lines { added: 351, removed: 50, stale: false });
+        assert_eq!(code_badge(Some(&lines_live(0, 4)), 0, 0), CodeBadge::Lines { added: 0, removed: 4, stale: false });
         assert_eq!(code_badge(Some(&lines_live(0, 0)), 2, 3), CodeBadge::ToMerge(2));
         assert_eq!(code_badge(None, 1, 0), CodeBadge::ToMerge(1));
         // No agent lines, nothing to merge, but the folder has uncommitted changes: say how many files.
@@ -765,6 +785,24 @@ mod tests {
         assert_eq!(code_badge_text(&CodeBadge::Changed(3)).as_deref(), Some("3 changed"));
         assert_eq!(code_badge(Some(&lines_live(0, 0)), 0, 0), CodeBadge::Clean);
         assert_eq!(code_badge(None, 0, 0), CodeBadge::Clean);
+    }
+
+    #[test]
+    fn a_stale_run_gets_a_stale_badge_and_sub_line() {
+        let mut live = lines_live(351, 50);
+        live.run.stale = true;
+        assert_eq!(code_badge(Some(&live), 2, 5), CodeBadge::Lines { added: 351, removed: 50, stale: true });
+        // The user's own lines never make the badge: with only those, the badge is what the worktrees and the folder say.
+        live.run = metal_protocol::RunLines { added: 0, removed: 0, files: 0, commits: 0, branches: 0, source: metal_protocol::LinesSource::Git, stale: true };
+        live.user = LinesFigure { added: 212, removed: 40, commits: 5, ..Default::default() };
+        assert_eq!(code_badge(Some(&live), 0, 0), CodeBadge::Clean);
+        assert_eq!(code_badge(Some(&live), 2, 0), CodeBadge::ToMerge(2));
+        assert_eq!(stale_sub("9 files \u{b7} 2 branches".into(), true), "9 files \u{b7} 2 branches \u{b7} stale");
+        assert_eq!(stale_sub("9 files \u{b7} 2 branches".into(), false), "9 files \u{b7} 2 branches");
+        assert_eq!(stale_text("+214 \u{2212}38".into(), true), "~+214 \u{2212}38");
+        assert_eq!(stale_text("+214 \u{2212}38".into(), false), "+214 \u{2212}38");
+        assert_eq!(user_lines_sub(&live.user), "5 commits \u{b7} last 30 days");
+        assert_eq!(user_lines_sub(&LinesFigure { commits: 1, ..Default::default() }), "1 commit \u{b7} last 30 days");
     }
 
     #[test]

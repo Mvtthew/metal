@@ -112,6 +112,15 @@ pub fn rows(accounts: &[AccountState]) -> Vec<Row> {
         None,
         "",
     ));
+    out.push(fixed(
+        LimitKey::MaxWaitMinutes,
+        "Longest an agent may wait",
+        "Minutes. A longer wait is cut; one without a time ends after this long and wakes the agent.",
+        10,
+        1,
+        None,
+        "",
+    ));
     out
 }
 
@@ -124,6 +133,7 @@ fn default_value(key: LimitKey) -> f64 {
         LimitKey::PauseAtPercent => 85.,
         LimitKey::AsksPerPair => 5.,
         LimitKey::AskTimeoutMinutes => 10.,
+        LimitKey::MaxWaitMinutes => 120.,
     }
 }
 
@@ -139,6 +149,7 @@ fn layer_value(layer: &PartialLimits, key: LimitKey, account: Option<&str>) -> O
         LimitKey::PauseAtPercent => layer.pause_at_percent,
         LimitKey::AsksPerPair => layer.asks_per_pair.map(f64::from),
         LimitKey::AskTimeoutMinutes => layer.ask_timeout_minutes.map(f64::from),
+        LimitKey::MaxWaitMinutes => layer.max_wait_minutes.map(f64::from),
     }
 }
 
@@ -154,6 +165,7 @@ fn effective_value(limits: &Limits, key: LimitKey, account: Option<&str>) -> f64
         LimitKey::PauseAtPercent => limits.pause_at_percent,
         LimitKey::AsksPerPair => limits.asks_per_pair.into(),
         LimitKey::AskTimeoutMinutes => limits.ask_timeout_minutes.into(),
+        LimitKey::MaxWaitMinutes => limits.max_wait_minutes.into(),
     }
 }
 
@@ -785,6 +797,7 @@ mod tests {
             pause_at_percent: 90.,
             asks_per_pair: 5,
             ask_timeout_minutes: 15,
+            max_wait_minutes: 120,
         }
     }
 
@@ -822,7 +835,7 @@ mod tests {
     #[test]
     fn rows_list_accounts_first_with_their_help() {
         let all = rows(&[account("work"), account("personal")]);
-        assert_eq!(all.len(), 7);
+        assert_eq!(all.len(), 8);
         assert_eq!(all[0].label, "Agents running at once, work");
         assert_eq!(all[0].help, "More wait in the queue. Now: 3 running, 1 queued.");
         assert_eq!(all[1].account.as_deref(), Some("personal"));
@@ -830,7 +843,9 @@ mod tests {
         assert_eq!((pause.step, pause.min, pause.max, pause.unit), (5, 5, Some(100), "%"));
         let timeout = find(&all, LimitKey::AskTimeoutMinutes, None);
         assert_eq!((timeout.step, timeout.min, timeout.max), (5, 5, None));
-        assert_eq!(rows(&[]).len(), 5);
+        let wait = find(&all, LimitKey::MaxWaitMinutes, None);
+        assert_eq!((wait.step, wait.min, wait.max), (10, 1, None));
+        assert_eq!(rows(&[]).len(), 6);
     }
 
     #[test]

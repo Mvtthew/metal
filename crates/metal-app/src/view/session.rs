@@ -241,6 +241,10 @@ mod tests {
             created_at: Some("2026-12-07T21:52:00.000+01:00".into()),
             now_since: None,
             role_stale: false,
+            ending: None,
+            waiting: None,
+            reopened: 0,
+            task_id: None,
         }
     }
 

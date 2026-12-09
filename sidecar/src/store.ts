@@ -18,6 +18,8 @@ export interface WorktreeRow {
   agent: string;
   runId: string;
   agentId: string;
+  /** The project's HEAD commit the worktree was created at; lines are counted from it. Null or missing for a row from before it was recorded. */
+  forkSha?: string | null;
 }
 
 /** The number in a run id: 7 for "run-7". */
@@ -45,6 +47,12 @@ export interface ResumeData {
   reportsItems: boolean;
   /** Input not delivered yet (kept while paused or interrupted, held before the start), in the form it is sent to the session. */
   pending: string[];
+  /** The agent called `wait`: what for, whether it gave minutes, the minutes waited and the epoch time (ms) it ends. Absent: not waiting. */
+  waiting?: { reason: string; timed: boolean; span: number; expiresMs: number } | null;
+  /** Background commands that ran (or died with the session) when the agent was saved: a resume tells the agent they are lost. */
+  lostBackground?: string[];
+  /** How the worktree of an ended agent went away, when it was removed under it (see `AgentSession.worktreeEnd`). Absent: it was not. */
+  worktreeEnd?: "empty" | "merged" | "discarded" | null;
 }
 
 /** An agent row of an earlier run, ids mapped. */
@@ -82,6 +90,9 @@ export function normalizeInfo(i: AgentInfo): AgentInfo {
 /** Rows read by one query of an iterator. */
 const PAGE_ROWS = 500;
 
+/** The counter that keeps the highest task id ever stored, so a deleted task's id is not issued again. */
+export const TASK_COUNTER = "task_id";
+
 export class Store {
   private db: Database;
   private run: { id: string; number: number };
@@ -110,6 +121,7 @@ export class Store {
       CREATE TABLE IF NOT EXISTS artifact_access (name TEXT NOT NULL, kind TEXT NOT NULL, run_id TEXT NOT NULL, agent_id TEXT, agent TEXT NOT NULL, at INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS artifact_access_name ON artifact_access (name);
       CREATE TABLE IF NOT EXISTS tasks (id INTEGER PRIMARY KEY, owner_run TEXT, data TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS counters (name TEXT PRIMARY KEY, value INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS workflow_runs (number INTEGER PRIMARY KEY, id TEXT NOT NULL, status TEXT NOT NULL, data TEXT NOT NULL, results TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS workflow_reviews (name TEXT PRIMARY KEY, hash TEXT NOT NULL, by TEXT NOT NULL, agent_id TEXT NOT NULL, time TEXT NOT NULL, is_new INTEGER NOT NULL, previous TEXT);
       CREATE TABLE IF NOT EXISTS tool_calls (
@@ -174,6 +186,17 @@ export class Store {
     if (!runColumns.some((c) => c.name === "title")) this.db.exec("ALTER TABLE runs ADD COLUMN title TEXT");
     const columns = this.db.query("PRAGMA table_info(workflow_runs)").all() as { name: string }[];
     if (!columns.some((c) => c.name === "reported")) this.db.exec("ALTER TABLE workflow_runs ADD COLUMN reported TEXT NOT NULL DEFAULT '{}'");
+    const worktreeColumns = this.db.query("PRAGMA table_info(worktrees)").all() as { name: string }[];
+    if (!worktreeColumns.some((c) => c.name === "fork_sha")) this.db.exec("ALTER TABLE worktrees ADD COLUMN fork_sha TEXT");
+    const statColumns = this.db.query("PRAGMA table_info(line_stats)").all() as { name: string }[];
+    if (!statColumns.some((c) => c.name === "stale")) {
+      this.db.exec("ALTER TABLE line_stats ADD COLUMN stale INTEGER NOT NULL DEFAULT 0");
+      // Figures written before the lines were counted from the fork commit may be wrong: they are sent as stale until measured again.
+      this.db.exec("UPDATE line_stats SET stale = 1");
+    }
+    for (const [name, def] of [["count_from", "TEXT"], ["banked_added", "INTEGER NOT NULL DEFAULT 0"], ["banked_removed", "INTEGER NOT NULL DEFAULT 0"], ["banked_files", "INTEGER NOT NULL DEFAULT 0"], ["bank_moves", "INTEGER NOT NULL DEFAULT 0"]] as const) {
+      if (!statColumns.some((c) => c.name === name)) this.db.exec(`ALTER TABLE line_stats ADD COLUMN ${name} ${def}`);
+    }
     repairStrayRuns(this.db);
     this.run = this.pickRun();
     this.openMessageSeq = this.maxMessageSeq();
@@ -553,6 +576,18 @@ export class Store {
 
   saveTask(stored: StoredTask) {
     this.db.query("INSERT OR REPLACE INTO tasks (id, owner_run, data) VALUES (?, ?, ?)").run(stored.task.id, stored.ownerRun, JSON.stringify(stored.task));
+    this.raiseCounter(TASK_COUNTER, stored.task.id);
+  }
+
+  /** A named high-water mark that must survive deletions, for example the highest task id ever issued (`task_id`). 0 when never set. */
+  counter(name: string): number {
+    const row = this.db.query("SELECT value FROM counters WHERE name = ?").get(name) as { value: number } | null;
+    return row?.value ?? 0;
+  }
+
+  /** Raises the counter; a lower value is ignored. */
+  raiseCounter(name: string, value: number) {
+    this.db.query("INSERT INTO counters (name, value) VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET value = MAX(value, excluded.value)").run(name, value);
   }
 
   deleteTask(id: number) {
@@ -570,8 +605,8 @@ export class Store {
 
   saveWorktree(w: WorktreeRow) {
     this.db
-      .query("INSERT OR REPLACE INTO worktrees (branch, path, base, agent, run_id, agent_id) VALUES (?, ?, ?, ?, ?, ?)")
-      .run(w.branch, w.path, w.base, w.agent, w.runId, w.agentId);
+      .query("INSERT OR REPLACE INTO worktrees (branch, path, base, agent, run_id, agent_id, fork_sha) VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run(w.branch, w.path, w.base, w.agent, w.runId, w.agentId, w.forkSha ?? null);
   }
 
   deleteWorktree(branch: string) {
@@ -579,8 +614,16 @@ export class Store {
   }
 
   loadWorktrees(): WorktreeRow[] {
-    const rows = this.db.query("SELECT branch, path, base, agent, run_id, agent_id FROM worktrees").all() as any[];
-    return rows.map((r) => ({ branch: r.branch, path: r.path, base: r.base, agent: r.agent, runId: r.run_id, agentId: presentAgentId(r.agent_id as string, r.run_id) }));
+    const rows = this.db.query("SELECT branch, path, base, agent, run_id, agent_id, fork_sha FROM worktrees").all() as any[];
+    return rows.map((r) => ({
+      branch: r.branch,
+      path: r.path,
+      base: r.base,
+      agent: r.agent,
+      runId: r.run_id,
+      agentId: presentAgentId(r.agent_id as string, r.run_id),
+      ...(r.fork_sha ? { forkSha: r.fork_sha as string } : {}),
+    }));
   }
 
   /**

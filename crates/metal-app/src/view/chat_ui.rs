@@ -1213,7 +1213,7 @@ impl AppView {
                 self.request(Command::MasterSend { text, attachments, now });
             }
             ChatKind::Agent => {
-                let Some(agent) = self.selected_agent().filter(|a| a.status.is_open()) else { return };
+                let Some(agent) = self.selected_agent().filter(|a| a.takes_messages()) else { return };
                 let agent_id = agent.id.clone();
                 self.request(Command::AgentSend { agent_id, text, attachments, now });
             }

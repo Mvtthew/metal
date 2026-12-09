@@ -227,7 +227,8 @@
       "fanOutApproval": 4,
       "pauseAtPercent": 85,
       "asksPerPair": 5,
-      "askTimeoutMinutes": 10
+      "askTimeoutMinutes": 10,
+      "maxWaitMinutes": 120
     },
     "limitLayers": {
       "global": {
@@ -846,6 +847,13 @@
           "commits": 0,
           "source": "git"
         }
+      },
+      "user": {
+        "added": 0,
+        "removed": 0,
+        "files": 0,
+        "commits": 0,
+        "source": "git"
       }
     },
     "git": {

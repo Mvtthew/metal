@@ -15,6 +15,7 @@ export const DEFAULT_LIMITS: Limits = {
   pauseAtPercent: 85,
   asksPerPair: 5,
   askTimeoutMinutes: 10,
+  maxWaitMinutes: 120,
 };
 
 // ---- loading limits ---------------------------------------------------------
@@ -25,6 +26,7 @@ const INT_KEYS = {
   fan_out_approval: "fanOutApproval",
   asks_per_pair: "asksPerPair",
   ask_timeout_minutes: "askTimeoutMinutes",
+  max_wait_minutes: "maxWaitMinutes",
 } as const;
 
 /** Reads one `[limits]` table. Throws an error naming the file and the key for a bad value. */
@@ -110,6 +112,7 @@ const SCALAR_KEYS: [toml: string, key: Exclude<LimitKey, "maxConcurrentByAccount
   ["pause_at_percent", "pauseAtPercent"],
   ["asks_per_pair", "asksPerPair"],
   ["ask_timeout_minutes", "askTimeoutMinutes"],
+  ["max_wait_minutes", "maxWaitMinutes"],
 ];
 
 /**
@@ -251,7 +254,8 @@ const SLOT_STATUSES: readonly AgentStatus[] = ["starting", "running", "needs_app
 
 /**
  * An agent holds a slot while it is open and working. A spawner that waits for its children is idle, so it holds none
- * and a deep tree cannot deadlock at the cap.
+ * and a deep tree cannot deadlock at the cap; an idle agent that has input and waits for a slot (a queued wake) holds none either,
+ * so the agents that run always finish and free one.
  */
 export function holdsSlot(a: SlotAgent): boolean {
   return a.open && SLOT_STATUSES.includes(a.status);
@@ -268,22 +272,25 @@ export function capFor(limits: Limits, account: string): number {
 }
 
 /**
- * Which queued items may start now. First in, first out per account; accounts are independent.
- * The cap only gates starting agents: a spawner that wakes up when its child finishes simply
- * runs again, so the count may briefly exceed the cap. That is accepted.
+ * Which queued items may start now. First in, first out per account; accounts are independent. Wake entries (an idle agent that
+ * has input and waits for a slot) go before new starts on the same account: an agent that already has a context and a parent
+ * waiting for it finishes before another begins. The cap holds for wakes too (see `AgentSession.tryWake`), so the count never
+ * exceeds it except for the Master, which is counted and never gated. An account's pause keeps back starts, not wakes: a pause
+ * stops new work, and a wake continues work that was already going.
  */
-export function pickStartable<T extends { account: string }>(
+export function pickStartable<T extends { account: string; wake?: boolean }>(
   queue: readonly T[],
   ctx: { limits: Limits; active: (account: string) => number; paused: (account: string) => boolean },
 ): T[] {
   const picked: T[] = [];
   const taken = new Map<string, number>();
   const full = new Set<string>();
-  for (const item of queue) {
+  const ordered = [...queue.filter((i) => i.wake), ...queue.filter((i) => !i.wake)];
+  for (const item of ordered) {
     const acc = item.account;
     if (full.has(acc)) continue;
     const used = ctx.active(acc) + (taken.get(acc) ?? 0);
-    if (ctx.paused(acc) || used >= capFor(ctx.limits, acc)) {
+    if ((ctx.paused(acc) && !item.wake) || used >= capFor(ctx.limits, acc)) {
       full.add(acc); // later items of this account wait behind this one
       continue;
     }

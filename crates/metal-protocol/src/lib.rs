@@ -150,6 +150,42 @@ pub struct AgentInfo {
     /// The role file changed since this agent's session was opened; `agent.restart` picks the change up.
     #[serde(default)]
     pub role_stale: bool,
+    /// How the agent ended: `reported`, `unreported` (ended without a report), `failed` or `stopped`; `None` while it is open and for a
+    /// Master that finished normally. Absent from older sidecars.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ending: Option<String>,
+    /// What the agent waits for after calling `wait`; `None` while it does not wait. Absent from older sidecars.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<Waiting>,
+    /// The task on the board this agent works on; Metal moves it with the agent. Absent from older sidecars.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<u64>,
+    /// How many times the agent was reopened after it had ended. Absent from older sidecars (0).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub reopened: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+impl AgentInfo {
+    /// A message reopens this agent: it has ended (done, failed or stopped), is no step of a workflow run and is not Master (it has a parent).
+    pub fn can_reopen(&self) -> bool {
+        !self.status.is_open() && self.workflow_run.is_none() && self.parent_id.is_some()
+    }
+
+    /// True while a message can reach the agent: it is open, or a message reopens it.
+    pub fn takes_messages(&self) -> bool {
+        self.status.is_open() || self.can_reopen()
+    }
+}
+
+/// An agent that called `wait`: what it waits for and until when (local ISO time; `None` when it waits for a message only).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Waiting {
+    pub reason: String,
+    pub until: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -433,6 +469,13 @@ pub struct Limits {
     pub asks_per_pair: u32,
     /// Minutes an ask waits for a reply before the asker is told to go on without it.
     pub ask_timeout_minutes: u32,
+    /// Longest a `wait` call lasts, in minutes; a longer one is cut, one without a time ends after it. Absent from older sidecars.
+    #[serde(default = "default_max_wait_minutes")]
+    pub max_wait_minutes: u32,
+}
+
+fn default_max_wait_minutes() -> u32 {
+    120
 }
 
 /// What one settings file sets: every key that is not set is absent.
@@ -453,6 +496,8 @@ pub struct PartialLimits {
     pub asks_per_pair: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ask_timeout_minutes: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_wait_minutes: Option<u32>,
 }
 
 /// The limits each settings file sets, nothing merged. `Limits` is the merged result.
@@ -512,6 +557,7 @@ pub enum LimitKey {
     PauseAtPercent,
     AsksPerPair,
     AskTimeoutMinutes,
+    MaxWaitMinutes,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -872,6 +918,17 @@ pub struct Worktree {
     /// The commits the base does not have, newest first, at most 10 (`ahead` counts all).
     #[serde(default)]
     pub unmerged_commits: Vec<UnmergedCommit>,
+    /// The project's HEAD commit the worktree was created at; lines are counted from it. Absent
+    /// for a worktree made before it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork_sha: Option<String>,
+    /// The lines figure may be off (see `LinesFigure::stale`). Sent only when true.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub stale: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// One commit of a worktree's branch that is not in its base.
@@ -1374,21 +1431,26 @@ pub struct UsageLive {
 }
 
 /// Where lines were counted: from git, from the agents' own edit calls, or both.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LinesSource {
+    #[default]
     Git,
     Edits,
     Mixed,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct LinesFigure {
     pub added: u64,
     pub removed: u64,
     pub files: u64,
     pub commits: u64,
     pub source: LinesSource,
+    /// The figure is the last one that could be measured, or an estimate (an old worktree, a merge
+    /// of foreign work). Absent from an older sidecar (false).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub stale: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1399,6 +1461,9 @@ pub struct RunLines {
     pub commits: u64,
     pub branches: u64,
     pub source: LinesSource,
+    /// True when any figure that went into the run's is stale.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub stale: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1434,6 +1499,10 @@ pub struct LinesLive {
     pub agents: Vec<AgentLines>,
     pub branches: Vec<BranchLines>,
     pub project_folder: FolderLines,
+    /// The user's own commits of the last 30 days: a figure of their own, never part of `run`,
+    /// `agents` or `branches`. Absent from an older sidecar (all zero).
+    #[serde(default)]
+    pub user: LinesFigure,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -3693,6 +3762,21 @@ mod tests {
         assert_eq!(lines.agents[2].figure.source, LinesSource::Edits);
         assert_eq!(lines.branches[0].agent_name, "Developer #2");
         assert_eq!(lines.project_folder.branch.as_deref(), Some("main"));
+        assert!(!lines.run.stale && !lines.agents[0].figure.stale);
+        assert_eq!((lines.user.added, lines.user.removed, lines.user.commits), (212, 40, 5));
+
+        // The stale fixture: the flags survive a round trip; an older sidecar leaves them out (false) and `user` too (zero).
+        let text = by_name("event.lines_updated.stale.json");
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let Ok(Incoming::Event(Event::LinesUpdated { lines })) = parse_line(&text) else { panic!("not lines.updated") };
+        assert_eq!(floats(serde_json::to_value(Event::LinesUpdated { lines: lines.clone() }).unwrap()), floats(value));
+        assert!(lines.run.stale && lines.agents[0].figure.stale && lines.branches[0].figure.stale);
+        assert!(!lines.agents[1].figure.stale);
+        assert_eq!(lines.user.commits, 5);
+        let mut old: serde_json::Value = serde_json::from_str(&by_name("event.lines_updated.json")).unwrap();
+        old["lines"].as_object_mut().unwrap().remove("user");
+        let Ok(Event::LinesUpdated { lines }) = serde_json::from_value::<Event>(old) else { panic!("not lines.updated") };
+        assert_eq!(lines.user, LinesFigure::default());
 
         let text = by_name("event.git_updated.json");
         let value: serde_json::Value = serde_json::from_str(&text).unwrap();
@@ -3716,6 +3800,9 @@ mod tests {
         let old = r#"{"branch":"b","path":"/p","base":"main","agentId":null,"agent":"x","state":"dirty","ahead":1,"dirty":true}"#;
         let worktree: Worktree = serde_json::from_str(old).unwrap();
         assert_eq!((worktree.files, worktree.added, worktree.removed, worktree.unmerged_commits.len()), (0, 0, 0, 0));
+        assert_eq!((worktree.fork_sha.as_deref(), worktree.stale), (None, false));
+        let new: Worktree = serde_json::from_str(r#"{"branch":"b","path":"/p","base":"main","agentId":null,"agent":"x","state":"dirty","ahead":1,"dirty":true,"forkSha":"abc","stale":true}"#).unwrap();
+        assert_eq!((new.fork_sha.as_deref(), new.stale), (Some("abc"), true));
     }
 
     #[test]
@@ -3953,6 +4040,10 @@ mod tests {
             "event.background_changed.json",
             "event.background_changed.empty.json",
             "event.agent_updated.stale.json",
+            "event.agent_updated.ended_unreported.json",
+            "event.agent_updated.task.json",
+            "event.agent_updated.waiting.json",
+            "event.agent_updated.reopened.json",
         ] {
             let value: serde_json::Value = serde_json::from_str(&by_name(name)).unwrap();
             let event: Event = serde_json::from_value(value.clone()).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -3971,7 +4062,28 @@ mod tests {
         let Ok(Incoming::Event(Event::AgentUpdated { agent })) = parse_line(&by_name("event.agent_updated.stale.json")) else { panic!("not agent.updated") };
         assert_eq!((agent.now_since.as_deref(), agent.role_stale), (Some("2026-12-07T09:00:01.000+01:00"), true));
         let Ok(Incoming::Event(Event::AgentUpdated { agent })) = parse_line(&by_name("event.agent_updated.json")) else { panic!("not agent.updated") };
-        assert_eq!((agent.now_since, agent.role_stale), (None, false));
+        assert_eq!((agent.now_since, agent.role_stale, agent.ending), (None, false, None));
+        let Ok(Incoming::Event(Event::AgentUpdated { agent })) = parse_line(&by_name("event.agent_updated.ended_unreported.json")) else { panic!("not agent.updated") };
+        assert_eq!((agent.status, agent.ending.as_deref()), (AgentStatus::Done, Some("unreported")));
+        assert_eq!(agent.waiting, None);
+        let Ok(Incoming::Event(Event::AgentUpdated { agent })) = parse_line(&by_name("event.agent_updated.waiting.json")) else { panic!("not agent.updated") };
+        let waiting = agent.waiting.expect("waiting");
+        assert_eq!((agent.status, waiting.reason.as_str(), waiting.until.as_deref()), (AgentStatus::Idle, "the CI run", Some("2026-12-07T09:30:00.000+01:00")));
+        let Ok(Incoming::Event(Event::AgentUpdated { agent })) = parse_line(&by_name("event.agent_updated.task.json")) else { panic!("not agent.updated") };
+        assert_eq!(agent.task_id, Some(3));
+        assert_eq!(agent.reopened, 0);
+        let Ok(Incoming::Event(Event::AgentUpdated { agent })) = parse_line(&by_name("event.agent_updated.reopened.json")) else { panic!("not agent.updated") };
+        assert_eq!((agent.status, agent.reopened), (AgentStatus::Running, 2));
+        // A message reaches an open agent, and reopens an ended one that is no workflow step and has a parent (Master has none).
+        let mut agent = agent;
+        assert!(agent.takes_messages() && !agent.can_reopen());
+        agent.status = AgentStatus::Done;
+        assert!(agent.can_reopen() && agent.takes_messages());
+        agent.workflow_run = Some("w1".into());
+        assert!(!agent.can_reopen() && !agent.takes_messages());
+        agent.workflow_run = None;
+        agent.parent_id = None;
+        assert!(!agent.can_reopen());
     }
 
     #[test]

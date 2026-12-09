@@ -1,0 +1,97 @@
+{
+  "event": "lines.updated",
+  "lines": {
+    "asOf": "2026-12-07T22:06:40.000+01:00",
+    "run": {
+      "added": 351,
+      "removed": 50,
+      "files": 9,
+      "commits": 7,
+      "branches": 2,
+      "source": "mixed",
+      "stale": true
+    },
+    "agents": [
+      {
+        "agentId": "a7.6",
+        "branch": "metal/run-7/developer-2",
+        "figure": {
+          "added": 214,
+          "removed": 38,
+          "files": 4,
+          "commits": 5,
+          "source": "git",
+          "stale": true
+        }
+      },
+      {
+        "agentId": "a7.5",
+        "branch": "metal/run-7/developer-1",
+        "figure": {
+          "added": 96,
+          "removed": 12,
+          "files": 3,
+          "commits": 2,
+          "source": "git"
+        }
+      },
+      {
+        "agentId": "a7.7",
+        "branch": null,
+        "figure": {
+          "added": 41,
+          "removed": 0,
+          "files": 2,
+          "commits": 0,
+          "source": "edits"
+        }
+      }
+    ],
+    "branches": [
+      {
+        "branch": "metal/run-7/developer-2",
+        "agentId": "a7.6",
+        "agentName": "Developer #2",
+        "base": "main",
+        "figure": {
+          "added": 214,
+          "removed": 38,
+          "files": 4,
+          "commits": 5,
+          "source": "git",
+          "stale": true
+        }
+      },
+      {
+        "branch": "metal/run-7/developer-1",
+        "agentId": "a7.5",
+        "agentName": "Developer #1",
+        "base": "main",
+        "figure": {
+          "added": 96,
+          "removed": 12,
+          "files": 3,
+          "commits": 2,
+          "source": "git"
+        }
+      }
+    ],
+    "projectFolder": {
+      "branch": "main",
+      "figure": {
+        "added": 14,
+        "removed": 3,
+        "files": 3,
+        "commits": 0,
+        "source": "git"
+      }
+    },
+    "user": {
+      "added": 212,
+      "removed": 40,
+      "files": 18,
+      "commits": 5,
+      "source": "git"
+    }
+  }
+}
