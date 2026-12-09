@@ -163,6 +163,10 @@ pub struct AgentInfo {
     /// How many times the agent was reopened after it had ended. Absent from older sidecars (0).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub reopened: u32,
+    /// The context size of the agent's last turn in tokens (input, cache read and cache creation of its last model message); `None`
+    /// before its first turn. Absent from older sidecars.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u64>,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -890,8 +894,11 @@ pub enum WorktreeState {
     Active,
     /// No agent, but uncommitted changes.
     Dirty,
-    /// No agent, clean, but commits not merged into the base.
+    /// No agent, clean, but commits that are neither merged into the base nor pushed.
     Unmerged,
+    /// The folder was removed to save disk (clean, and its work is merged or pushed); the branch
+    /// and the row are kept, and reopening the agent makes the folder again.
+    Removed,
 }
 
 /// A git worktree one Developer works in.
@@ -925,6 +932,55 @@ pub struct Worktree {
     /// The lines figure may be off (see `LinesFigure::stale`). Sent only when true.
     #[serde(default, skip_serializing_if = "is_false")]
     pub stale: bool,
+    /// What the folder takes on disk, measured in the background. Absent until measured, and for
+    /// a removed worktree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
+    /// Local time when the folder was removed. Only for state `Removed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removed_at: Option<String>,
+    /// The commit the worktree was at when its folder was removed. Only for state `Removed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_sha: Option<String>,
+}
+
+/// Free space on the volume that holds the worktrees. While `low`, new worktrees wait and the
+/// app shows a warning.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiskState {
+    pub free_bytes: u64,
+    pub threshold_bytes: u64,
+    pub low: bool,
+    /// What the listed worktrees take together (the sizes measured so far).
+    pub worktrees_bytes: u64,
+}
+
+/// How the last run of the project's worktree setup command went.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeSetupResult {
+    pub branch: String,
+    pub agent: String,
+    pub ok: bool,
+    pub timed_out: bool,
+    /// None when the command was killed (a timeout).
+    pub exit_code: Option<i32>,
+    /// The last ~4 kB of its output.
+    pub output: String,
+    pub seconds: f64,
+    /// Local time when it ended.
+    pub at: String,
+}
+
+/// The project's worktree setup (`[worktree] setup` in `.metal/project.toml`): the command,
+/// whether the user approved exactly this command for this project, and how its last run went.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeSetup {
+    pub command: Option<String>,
+    pub approved: bool,
+    pub last_result: Option<WorktreeSetupResult>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -1309,6 +1365,12 @@ pub struct Snapshot {
     pub notes: Vec<Note>,
     pub tasks: Vec<Task>,
     pub worktrees: Vec<Worktree>,
+    /// Free space on the volume of the worktrees. Absent from an older sidecar.
+    #[serde(default)]
+    pub disk: Option<DiskState>,
+    /// The worktree setup command of the project and its approval. Absent from an older sidecar.
+    #[serde(default)]
+    pub worktree_setup: Option<WorktreeSetup>,
     /// Absent from a sidecar that predates artifacts.
     #[serde(default)]
     pub artifacts: Vec<Artifact>,
@@ -2309,6 +2371,10 @@ pub enum Command {
     /// Removes the worktree and its branch. `force` also drops unmerged commits and uncommitted changes.
     #[serde(rename = "worktree.remove")]
     WorktreeRemove { branch: String, force: bool },
+    /// Approves exactly this setup command for this project. Refused when the command in
+    /// `.metal/project.toml` is not this one any more. The answer is null; `worktree.setup.updated` follows.
+    #[serde(rename = "worktree.setup.approve")]
+    WorktreeSetupApprove { command: String },
     /// Starts a run of a library workflow; the answer is a [`WorkflowStarted`] or an error text.
     #[serde(rename = "workflow.start")]
     WorkflowStart { name: String, input: String },
@@ -2522,6 +2588,13 @@ pub enum Event {
     /// The whole list of worktrees.
     #[serde(rename = "worktrees.updated")]
     WorktreesUpdated { worktrees: Vec<Worktree> },
+    /// Free space of the volume of the worktrees: when it crosses the low-disk threshold, and
+    /// while it is low whenever the figures change.
+    #[serde(rename = "disk.updated")]
+    DiskUpdated { disk: DiskState },
+    /// The worktree setup command, its approval or its last result changed.
+    #[serde(rename = "worktree.setup.updated")]
+    WorktreeSetupUpdated { setup: WorktreeSetup },
     /// The whole workflow library.
     #[serde(rename = "workflows.updated")]
     WorkflowsUpdated { workflows: Vec<WorkflowDef> },
@@ -3806,6 +3879,47 @@ mod tests {
     }
 
     #[test]
+    fn removed_worktrees_disk_and_setup_decode_and_round_trip() {
+        let text = by_name("event.worktrees_updated.removed.json");
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let Ok(Incoming::Event(Event::WorktreesUpdated { worktrees })) = parse_line(&text) else { panic!("not worktrees.updated") };
+        assert_eq!(serde_json::to_value(Event::WorktreesUpdated { worktrees: worktrees.clone() }).unwrap(), value);
+        assert_eq!((worktrees[0].state, worktrees[0].size_bytes), (WorktreeState::Unmerged, Some(734_003_200)));
+        assert_eq!(worktrees[1].state, WorktreeState::Removed);
+        assert_eq!((worktrees[1].size_bytes, worktrees[1].removed_at.as_deref()), (None, Some("2026-12-09T10:41:07.512+01:00")));
+        assert_eq!(worktrees[1].head_sha.as_deref(), Some("c0ffee11d8b0f4c1e9a77d3b5c6e1f20a98b7c6d"));
+
+        let text = by_name("event.disk_updated.json");
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let Ok(Incoming::Event(Event::DiskUpdated { disk })) = parse_line(&text) else { panic!("not disk.updated") };
+        assert_eq!(serde_json::to_value(Event::DiskUpdated { disk: disk.clone() }).unwrap(), value);
+        assert!(disk.low && disk.free_bytes < disk.threshold_bytes);
+
+        for name in ["event.worktree_setup_updated.json", "event.worktree_setup_updated.failed.json"] {
+            let text = by_name(name);
+            let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+            let Ok(Incoming::Event(Event::WorktreeSetupUpdated { setup })) = parse_line(&text) else { panic!("not worktree.setup.updated") };
+            assert_eq!(serde_json::to_value(Event::WorktreeSetupUpdated { setup: setup.clone() }).unwrap(), value, "{name}");
+            if name.ends_with("failed.json") {
+                let result = setup.last_result.expect("a result");
+                assert_eq!((setup.approved, result.ok, result.exit_code, result.timed_out), (true, false, Some(1), false));
+            } else {
+                assert_eq!((setup.approved, setup.last_result.is_none()), (false, true));
+            }
+        }
+
+        let snapshot: Snapshot = serde_json::from_value(result_of("response.snapshot.json")).unwrap();
+        assert!(snapshot.disk.is_some_and(|d| !d.low));
+        assert!(snapshot.worktree_setup.is_some_and(|s| s.approved));
+        let mut old = result_of("response.snapshot.json");
+        for key in ["disk", "worktreeSetup"] {
+            old.as_object_mut().unwrap().remove(key);
+        }
+        let old: Snapshot = serde_json::from_value(old).unwrap();
+        assert!(old.disk.is_none() && old.worktree_setup.is_none());
+    }
+
+    #[test]
     fn the_round_three_snapshot_carries_usage_lines_and_git() {
         let snapshot: Snapshot = serde_json::from_value(result_of("response.snapshot.json")).unwrap();
         let usage = snapshot.usage.expect("usage");
@@ -4044,6 +4158,7 @@ mod tests {
             "event.agent_updated.task.json",
             "event.agent_updated.waiting.json",
             "event.agent_updated.reopened.json",
+            "event.agent_updated.context.json",
         ] {
             let value: serde_json::Value = serde_json::from_str(&by_name(name)).unwrap();
             let event: Event = serde_json::from_value(value.clone()).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -4074,6 +4189,9 @@ mod tests {
         assert_eq!(agent.reopened, 0);
         let Ok(Incoming::Event(Event::AgentUpdated { agent })) = parse_line(&by_name("event.agent_updated.reopened.json")) else { panic!("not agent.updated") };
         assert_eq!((agent.status, agent.reopened), (AgentStatus::Running, 2));
+        assert_eq!(agent.context_tokens, None);
+        let Ok(Incoming::Event(Event::AgentUpdated { agent })) = parse_line(&by_name("event.agent_updated.context.json")) else { panic!("not agent.updated") };
+        assert_eq!(agent.context_tokens, Some(84_212));
         // A message reaches an open agent, and reopens an ended one that is no workflow step and has a parent (Master has none).
         let mut agent = agent;
         assert!(agent.takes_messages() && !agent.can_reopen());

@@ -1,4 +1,4 @@
-import { localTime, type RoleError, type RoleInput, type RoleOptions, type RoleScope, type NoteVersion, type Artifact, type ArtifactKind, type Hold, type McpImportServer, type McpScope, type McpServerInput, type LimitKey, type LimitLayers, type Limits, type Message, type MessageKind, type NotificationKey, type Notifications, type Note, type NoteScope, type Task, type TaskStatus, type Workflow, type WorkflowEdit, type WorkflowInput, type WorkflowSource, type Worktree } from "./protocol";
+import { localTime, type RoleError, type RoleInput, type RoleOptions, type RoleScope, type NoteVersion, type Artifact, type ArtifactKind, type Hold, type McpImportServer, type McpScope, type McpServerInput, type LimitKey, type LimitLayers, type Limits, type Message, type MessageKind, type NotificationKey, type Notifications, type Note, type NoteScope, type Task, type TaskStatus, type Workflow, type WorkflowEdit, type WorkflowInput, type WorkflowSource, type Worktree, type DiskState, type WorktreeSetup } from "./protocol";
 // Owns one project's run: accounts, roles, the agent tree and the approvals inbox.
 import { query } from "@anthropic-ai/claude-agent-sdk";
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, watch, writeFileSync, type FSWatcher } from "node:fs";
@@ -51,6 +51,8 @@ import {
 import { MAX_NOTE_VERSIONS, buildNotes, formatSearch, memoryRoot, recordOutsideVersions, toVersion, noteConflict, readNote, resolveNote, scanNotes, scanScope, searchNotes, startMemory, validateRoleName, writeNote, type AccessRow, type NoteConflict, type NoteVersionRow } from "./memory";
 import { TaskBoard, formatTasks, type Person } from "./tasks";
 import { BranchGoneError, WorktreeManager, hasCommit } from "./worktree";
+import { LOW_DISK_BYTES, folderBytes, freeBytes, lowDiskNote, sizeText, worktreeVolume } from "./disk";
+import { approve as approveSetup, isApproved as setupApproved, readSetupCommand, runSetupCommand, setupLine, untrackedTop, type SetupResult } from "./worktree-setup";
 import { GitQueue, GitService } from "./git";
 import { Searcher } from "./search";
 import { StatusWriter, type StatusData } from "./status";
@@ -104,10 +106,10 @@ interface FirstMessage {
 
 const MASTER_TASK = "Talk to the user and coordinate the work.";
 
-/** A result for the Master longer than this is cut (see `cutForMaster`). */
-export const MASTER_RESULT_LIMIT = 1500;
-/** What is kept of a cut result: at most this many characters, ending at a line end. */
-const MASTER_RESULT_HEAD = 1200;
+/** A result for the Master longer than this is cut (see `cutForMaster`). Was 1,500 up to 1.3.0. */
+export const MASTER_RESULT_LIMIT = 1000;
+/** What is kept of a cut result: at most this many characters, ending at a line end. Was 1,200 up to 1.3.0. */
+const MASTER_RESULT_HEAD = 600;
 /** What is kept when the full text could not be saved. */
 const MASTER_FALLBACK_CHARS = 20_000;
 const RESUME_MESSAGE = "The usage limit has reset. Continue your task.";
@@ -122,6 +124,8 @@ const PROBE_MODEL = "claude-haiku-5-5";
 const PROBE_MAX_AGE_MS = 10 * 60_000;
 /** How long the result of an agent that owns a worktree waits for the note about the worktree. */
 const CLOSE_NOTE_MS = 5000;
+/** Milliseconds between the checks of the free disk space and of the setup command in `.metal/project.toml` (and the idle inspect of the worktrees). */
+const DISK_CHECK_MS = 60_000;
 /** How long a reopen waits for the last result of the agent to reach its parent before it is refused. */
 const REOPEN_WAIT_MS = 10_000;
 
@@ -205,6 +209,15 @@ export class Orchestrator implements AgentHost {
   private reconciling: Promise<void> = Promise.resolve();
   private worktreePoll: ReturnType<typeof setInterval> | null = null;
   private worktreePolling = false;
+  /** Free space of the volume of the worktrees as last measured, and what was last sent (see `checkDisk`). */
+  private disk: DiskState | null = null;
+  private diskKey = "ok";
+  /** False for a project that is not a git repository with a commit: no worktrees are made there, so a low disk holds nothing back. */
+  private canMakeWorktrees = true;
+  private diskTimer: ReturnType<typeof setInterval> | null = null;
+  /** How the last run of the setup command went, and the state last sent to the app (as JSON). */
+  private setupResult: SetupResult | null = null;
+  private setupJson: string | null = null;
   /** The notes last sent to the app (as JSON), so a change on disk that is already known sends nothing. */
   private notesJson: string | null = null;
   private notesWatcher: FSWatcher | null = null;
@@ -269,7 +282,11 @@ export class Orchestrator implements AgentHost {
       /** Quiet time before a changed status file is written (default 200 ms), the least time between such writes (2000) and the heartbeat (30 000). Tests only. */
       status?: { coalesceMs?: number; minIntervalMs?: number; heartbeatMs?: number };
       /** How long a result waits for the note about the owner's worktree (default 5000), and how long the look at a worktree with no open agent is reused (default 60 000). Tests only. */
-      worktrees?: { closeNoteMs?: number; idleInspectMs?: number };
+      worktrees?: { closeNoteMs?: number; idleInspectMs?: number; sizeMs?: number };
+      /** The free space in bytes of the volume of the worktrees (default: statfs), the low-disk threshold (default 1 GB), the size of a folder in bytes (default `du -sk`) and the milliseconds between disk checks (default 60 000). Tests only. */
+      disk?: { free?: () => number | null; thresholdBytes?: number; size?: (path: string) => Promise<number | null>; pollMs?: number };
+      /** The setup command's time limit in ms (default 10 minutes) and the folder of the approval file (default the config folder). Tests only. */
+      setup?: { timeoutMs?: number; configRoot?: string };
       /** How long a reopen waits for the agent's last result to reach its parent (default 10 000 ms). Tests only. */
       reopenWaitMs?: number;
     } = {},
@@ -377,6 +394,9 @@ export class Orchestrator implements AgentHost {
       },
       queue: this.gitQueue,
       idleInspectMs: this.opts.worktrees?.idleInspectMs,
+      size: this.opts.disk?.size ?? folderBytes,
+      sizeMs: this.opts.worktrees?.sizeMs,
+      onSize: () => void this.refreshWorktrees(),
       measure: async (row, i) => (await this.lines?.measure(row, i)) ?? null,
       beforeEnd: async (row, i) => void (await this.lines?.finalize(row, i)),
     });
@@ -435,6 +455,16 @@ export class Orchestrator implements AgentHost {
     this.emit({ event: "artifacts.updated", artifacts: snapshot.artifacts });
     this.watchArtifacts();
     this.watchWorkflows();
+    this.checkDisk();
+    void hasCommit(dir).then((yes) => (this.canMakeWorktrees = yes));
+    this.setupJson = JSON.stringify(this.setupState()); // the snapshot carries it; only a change is sent
+    if (!this.diskTimer) {
+      this.diskTimer = setInterval(() => {
+        this.checkDisk();
+        this.emitSetupState();
+      }, this.opts.disk?.pollMs ?? DISK_CHECK_MS);
+      this.diskTimer.unref?.();
+    }
     // Worktrees of earlier runs: drop what is gone, remove clean leftovers, then send the list.
     this.reconciling = this.worktrees
       .reconcile()
@@ -565,6 +595,8 @@ export class Orchestrator implements AgentHost {
       artifacts: this.project ? this.artifacts() : [],
       tasks: this.board?.list() ?? [],
       worktrees: this.worktreeList.map((w) => ({ ...w })),
+      ...(this.disk ? { disk: { ...this.disk } } : {}),
+      ...(this.project ? { worktreeSetup: this.setupState() } : {}),
       workflows: structuredClone(this.workflows),
       workflowRuns: this.runs.recent(),
       waitCyclesRefused: 0, // nothing waits for an answer any more, so no ask is refused for a cycle (the wire field stays)
@@ -1078,6 +1110,8 @@ export class Orchestrator implements AgentHost {
     this.closed = true;
     if (this.worktreePoll) clearInterval(this.worktreePoll);
     this.worktreePoll = null;
+    if (this.diskTimer) clearInterval(this.diskTimer);
+    this.diskTimer = null;
     this.gitService?.stop();
     this.stopWatchingNotes();
     this.stopWatchingArtifacts();
@@ -1279,13 +1313,31 @@ export class Orchestrator implements AgentHost {
     message: string,
     opts: { inWorktreeOf?: string; fanOut: boolean; taskId?: number; workflow?: { run: string; step: string; item?: number; reportItems?: boolean } },
   ): Promise<AgentSession> {
+    const pins: string[] = []; // worktrees made again for this agent: they stay while it is made
+    try {
+      return await this.startChildNow(parent, roleName, task, message, opts, pins);
+    } finally {
+      for (const branch of pins) this.worktrees?.unpin(branch);
+    }
+  }
+
+  private async startChildNow(
+    parent: AgentSession,
+    roleName: string,
+    task: string,
+    message: string,
+    opts: { inWorktreeOf?: string; fanOut: boolean; taskId?: number; workflow?: { run: string; step: string; item?: number; reportItems?: boolean } },
+    pins: string[],
+  ): Promise<AgentSession> {
     const name = roleName;
     if (parent.info.depth + 1 > this.limits.maxDepth) {
       throw new Error(`spawn depth limit of ${this.limits.maxDepth} reached`);
     }
     if (!task.trim()) throw new Error("the task is empty");
-    const workplace = opts.inWorktreeOf ? this.workplaceOf(opts.inWorktreeOf) : undefined;
+    const workplace = opts.inWorktreeOf ? await this.workplaceOf(opts.inWorktreeOf, pins) : undefined;
     const role = this.role(name);
+    // An agent that needs a new worktree waits while the disk is nearly full (one that works in an existing folder does not).
+    const diskNote = !workplace && role.isolation === "worktree" && this.worktrees && this.canMakeWorktrees ? (this.checkDisk()?.low ? lowDiskNote(this.disk!.freeBytes) : null) : null;
     const open = this.openChildren(parent) + (this.reservedSpawns.get(parent) ?? 0);
     if (opts.taskId !== undefined) this.checkTaskLink(opts.taskId);
     if (opts.fanOut) this.reservedSpawns.set(parent, (this.reservedSpawns.get(parent) ?? 0) + 1);
@@ -1301,7 +1353,8 @@ export class Orchestrator implements AgentHost {
           throw new Error("the user declined to start another agent. Continue your task with the agents you already have.");
         }
       }
-      child = await this.createAgent(role, parent, task, false, (account) => this.gate(account.name), { text: message, from: parent.info.name }, workplace, opts.workflow, false, opts.taskId);
+      child = await this.createAgent(role, parent, task, false, (account) => (diskNote !== null && this.disk?.low ? lowDiskNote(this.disk.freeBytes) : this.gate(account.name)), { text: message, from: parent.info.name }, workplace, opts.workflow, false, opts.taskId);
+      if (workplace?.note) child.addStartNote(workplace.note);
     } finally {
       if (opts.taskId !== undefined) this.linkingTasks.delete(opts.taskId);
       if (opts.fanOut) {
@@ -1357,7 +1410,7 @@ export class Orchestrator implements AgentHost {
       const ending = child.info.ending ?? null;
       const label = ending === null ? "" : ` (${ENDING_LABEL[ending]})`;
       const closed = ending === null || ending === "reported" ? "" : `\n\n${child.info.name} is closed. message_agent reopens it with its context.`;
-      parent.receive(`Result from ${child.info.name}${label}`, this.cutForMaster(parent, child, text, `results/${child.info.id}-${child.info.role}-${n}.md`, closed), child.info.name);
+      parent.receive(`Result from ${child.info.name}${label}`, this.cutForMaster(parent, child, text, `results/${child.info.id}-${child.info.role}-${n}.md`, closed), child.info.name, false, true);
     } catch {
       // the parent ended meanwhile
     }
@@ -1406,10 +1459,10 @@ export class Orchestrator implements AgentHost {
 
   messageChild(parent: AgentSession, name: string, text: string): string | Promise<string> {
     const child = this.reachableChild(parent, name);
-    const send = () => child.receive(`Message from ${parent.info.name}`, text, parent.info.name);
+    const send = () => child.receiveMessage(parent.info.name, text);
     if (child.isClosed || this.reopening.has(child)) return this.reopen(child, parent.info.name, send).then(() => `Reopened ${child.info.name} with your message.`);
     send();
-    return `Message sent to ${child.info.name}. It reads it when its current turn ends.`;
+    return `Message sent to ${child.info.name}. It reads it at its next tool call, or when its turn ends.`;
   }
 
   // ---- reopening an ended agent ----------------------------------------------
@@ -1460,8 +1513,10 @@ export class Orchestrator implements AgentHost {
     // The cap is asked before the status changes: an agent that must wait goes straight to `queued` and never holds a slot it was not given.
     const wait = this.gate(agent.account.name, agent);
     const fresh = place?.fresh ? `Your earlier worktree had no changes and was removed; you have a fresh one at the same path, on the current ${place.base}.` : null;
-    if (fresh && !agent.info.sessionId) agent.addStartNote(fresh); // no session to say it in: it starts again from its task
-    agent.reopen(by, this.store?.maxEventSeq(agent.info.id) ?? 0, { wait, note: agent.info.sessionId ? fresh : null });
+    const restored = place?.restored && place.marked && !place.fresh ? "Your worktree folder had been removed; it is back at the same path, on the same branch, with your commits." : null;
+    const notes = [fresh ?? restored, place?.setup ?? null].filter((n): n is string => !!n);
+    if (!agent.info.sessionId) for (const n of notes) agent.addStartNote(n); // no session to say it in: it starts again from its task
+    agent.reopen(by, this.store?.maxEventSeq(agent.info.id) ?? 0, { wait, note: agent.info.sessionId && notes.length > 0 ? notes.join(" ") : null });
     if (place) agent.setWorktreeEnd(null);
     if (place && (place.path !== agent.info.cwd || place.branch !== agent.info.branch)) agent.setWorkplace(place.path, place.branch);
     const parent = agent.parent;
@@ -1503,7 +1558,7 @@ export class Orchestrator implements AgentHost {
    * folder, branch and base (null for an agent in the project folder); `fresh` when the worktree had been removed as empty and a new one
    * was made at the same path. Throws a refusal with the reason, for example when the branch is gone too.
    */
-  private async restoreWorkplace(agent: AgentSession): Promise<{ path: string; branch: string; base: string; fresh: boolean } | null> {
+  private async restoreWorkplace(agent: AgentSession): Promise<{ path: string; branch: string; base: string; fresh: boolean; restored: boolean; marked: boolean; setup: string | null } | null> {
     const branch = agent.info.branch;
     if (!branch) return null;
     const name = agent.info.name;
@@ -1513,9 +1568,22 @@ export class Orchestrator implements AgentHost {
     const owner = wt.get(branch)?.agentId ?? agent.info.id;
     const who = this.agents.get(owner)?.info ?? agent.info;
     try {
-      const row = await wt.restore(branch, { path: agent.info.cwd, agentId: who.id, agent: who.name, run: who.run ?? null }, { emptyBefore: agent.worktreeEnd === "empty" });
+      const known = wt.get(branch);
+      if ((!known || known.removedAt != null || !existsSync(known.path)) && this.checkDisk()?.low) {
+        throw new Error(`there is not enough disk space to make its worktree again (${sizeText(this.disk!.freeBytes)} free). Free some space, for example by removing worktrees in the Code screen`);
+      }
+      const row = await wt.restore(branch, { path: agent.info.cwd, agentId: who.id, agent: who.name, run: who.run ?? null }, { emptyBefore: agent.worktreeEnd === "empty", pin: true });
+      let setup: string | null = null;
+      try {
+        if (row.restored) {
+          this.lines?.reopened(branch); // its figure was kept as final while the folder was gone
+          setup = await this.runSetup(row, agent);
+        }
+      } finally {
+        wt.unpin(branch); // the agent is being reopened: `reopening` keeps the worktree from here on
+      }
       void this.refreshWorktrees();
-      return { path: row.path, branch: row.branch, base: row.base, fresh: row.fresh === true };
+      return { path: row.path, branch: row.branch, base: row.base, fresh: row.fresh === true, restored: row.restored === true, marked: row.wasMarked === true, setup };
     } catch (e) {
       if (e instanceof BranchGoneError && agent.worktreeEnd === "merged") {
         throw new Error(`${name} cannot be reopened: its branch ${branch} was merged and removed, so its work is already in the project. Start a new agent instead.`);
@@ -1723,7 +1791,7 @@ export class Orchestrator implements AgentHost {
     const pause = this.pauses.get(account);
     const active = this.activeOn(account, except);
     const cap = capFor(this.limits, account);
-    const queuedAhead = this.queue.some((q) => q.account === account);
+    const queuedAhead = this.queue.some((q) => q.account === account && !this.diskBlocked(q));
     if (pause || queuedAhead || active >= cap) return waitNote(account, active, cap, pause);
     return null;
   }
@@ -1744,7 +1812,9 @@ export class Orchestrator implements AgentHost {
       do {
         this.refreshAgain = false;
         this.queue = this.queue.filter((q) => q.agent.isOpen);
-        const ready = pickStartable(this.queue, {
+        this.checkDisk();
+        // An entry that needs a new worktree waits while the disk is low, without holding back the ones behind it.
+        const ready = pickStartable(this.queue.filter((q) => !this.diskBlocked(q)), {
           limits: this.limits,
           active: (account) => this.activeOn(account),
           paused: (account) => this.pauses.isPaused(account),
@@ -1763,13 +1833,74 @@ export class Orchestrator implements AgentHost {
         }
         for (const entry of this.queue) {
           const pause = this.pauses.get(entry.account);
-          entry.agent.setQueuedNow(waitNote(entry.account, this.activeOn(entry.account), capFor(this.limits, entry.account), pause));
+          entry.agent.setQueuedNow(this.diskBlocked(entry) ? lowDiskNote(this.disk!.freeBytes) : waitNote(entry.account, this.activeOn(entry.account), capFor(this.limits, entry.account), pause));
         }
         this.syncCounts();
       } while (this.refreshAgain);
     } finally {
       this.refreshing = false;
     }
+  }
+
+  /** A queue entry that would make a new worktree while the disk is low. */
+  private diskBlocked(entry: { agent: AgentSession; wake?: boolean; resume?: unknown; restart?: unknown }): boolean {
+    return this.disk?.low === true && this.canMakeWorktrees && !entry.wake && !entry.resume && !entry.restart && entry.agent.role.isolation === "worktree" && !entry.agent.info.branch;
+  }
+
+  /**
+   * Measures the free space of the volume the worktrees live on. Sends `disk.updated` when it crosses the threshold, and while it is low
+   * whenever the figures change; when it recovers, agents that waited for a worktree start. Cheap: called before each worktree is made, in
+   * the periodic check and with every refresh of the list.
+   */
+  private checkDisk(): DiskState | null {
+    if (!this.project || this.closed) return this.disk;
+    let free: number | null;
+    try {
+      free = this.opts.disk?.free ? this.opts.disk.free() : freeBytes(worktreeVolume(this.project));
+    } catch {
+      free = null;
+    }
+    if (free === null) return this.disk;
+    const thresholdBytes = this.opts.disk?.thresholdBytes ?? LOW_DISK_BYTES;
+    const worktreesBytes = this.worktreeList.reduce((sum, w) => sum + (w.state === "removed" ? 0 : (w.sizeBytes ?? 0)), 0);
+    const was = this.disk?.low === true;
+    const next: DiskState = { freeBytes: free, thresholdBytes, low: free < thresholdBytes, worktreesBytes };
+    this.disk = next;
+    const key = next.low ? JSON.stringify(next) : "ok";
+    if (key !== this.diskKey) {
+      this.diskKey = key;
+      if (next.low && !was) this.emit({ event: "log", level: "warn", message: `low disk space: ${Math.round(free / 1024 ** 2)} MB free. New worktrees wait until there is more.` });
+      this.emit({ event: "disk.updated", disk: { ...next } });
+    }
+    if (was && !next.low) this.refresh(); // agents that waited for a worktree may start
+    return next;
+  }
+
+  /** The setup command of the project, whether the user approved exactly it, and how it last went. */
+  private setupState(): WorktreeSetup {
+    const command = this.project ? readSetupCommand(this.project) : null;
+    return { command, approved: command !== null && this.project !== null && setupApproved(this.project, command, this.opts.setup?.configRoot), lastResult: this.setupResult ? { ...this.setupResult } : null };
+  }
+
+  /** Sends `worktree.setup.updated` when the command (edited by hand), its approval or its last result changed. */
+  private emitSetupState() {
+    if (!this.project || this.closed) return;
+    const state = this.setupState();
+    const json = JSON.stringify(state);
+    if (json === this.setupJson) return;
+    this.setupJson = json;
+    this.emit({ event: "worktree.setup.updated", setup: state });
+  }
+
+  /** The user approves exactly this command for this project. */
+  worktreeSetupApprove(command: string): null {
+    const project = this.requireProject();
+    const current = readSetupCommand(project);
+    if (current === null) throw new Error("there is no setup command in .metal/project.toml");
+    if (current !== command) throw new Error("the setup command in .metal/project.toml is not the one you were shown any more. Look at it again.");
+    approveSetup(project, command, this.opts.setup?.configRoot);
+    this.emitSetupState();
+    return null;
   }
 
   private syncCounts() {
@@ -3163,14 +3294,56 @@ export class Orchestrator implements AgentHost {
   }
 
   /** The folder and branch of an agent's worktree, for a spawn with in_worktree_of. Throws a message for the spawner. */
-  private workplaceOf(agentId: string): { cwd: string; branch: string } {
+  private async workplaceOf(agentId: string, pins: string[]): Promise<{ cwd: string; branch: string; note?: string }> {
     const target = this.agents.get(agentId.trim());
     if (!target) throw new Error(`in_worktree_of: there is no agent "${agentId}" in this run`);
     const row = target.info.branch ? this.worktrees?.get(target.info.branch) : undefined;
     if (!target.info.branch) throw new Error(`in_worktree_of: ${target.info.name} does not work in a worktree of its own`);
     if (!row) throw new Error(`in_worktree_of: the worktree of ${target.info.name} (${target.info.branch}) has been removed`);
+    if (row.removedAt != null && this.worktrees) {
+      // Its folder was removed to save disk, with the branch kept: it is made again for the new agent.
+      if (this.checkDisk()?.low) throw new Error(`in_worktree_of: the worktree of ${target.info.name} was removed to save disk space and there is not enough free space to make it again (${sizeText(this.disk!.freeBytes)} free)`);
+      const wt = this.worktrees;
+      try {
+        const made = await wt.restore(row.branch, { path: row.path, agentId: row.agentId, agent: row.agent, run: row.runId }, { pin: true });
+        pins.push(row.branch);
+        this.lines?.reopened(row.branch);
+        const setup = made.restored ? await this.runSetup(made, null) : null;
+        void this.refreshWorktrees();
+        return { cwd: made.path, branch: made.branch, ...(setup ? { note: setup } : {}) };
+      } catch (e) {
+        throw new Error(`in_worktree_of: the worktree of ${target.info.name} (${row.branch}) was removed to save disk space and could not be made again: ${(e as Error).message}`);
+      }
+    }
     if (!existsSync(row.path)) throw new Error(`in_worktree_of: the worktree of ${target.info.name} (${row.branch}) has been removed`);
     return { cwd: row.path, branch: row.branch };
+  }
+
+  /**
+   * Runs the project's setup command in a new or restored worktree and returns the line the agent gets about it (null: no command). Never
+   * throws, and a failed or timed out command does not block anything. Runs outside the git queue. The top-level untracked paths it creates are
+   * stored on the worktree's row: they never make it dirty and do not count as lines.
+   */
+  private async runSetup(row: { branch: string; path: string; agent: string }, agent: AgentSession | null): Promise<string | null> {
+    const project = this.project;
+    if (!project || this.closed) return null;
+    const command = readSetupCommand(project);
+    if (command === null) return null;
+    if (!setupApproved(project, command, this.opts.setup?.configRoot)) {
+      this.emitSetupState();
+      return setupLine(command, "approved-missing");
+    }
+    agent?.preparing("running the worktree setup");
+    this.emit({ event: "log", level: "info", message: `worktree setup for ${row.branch}: running ${command}` });
+    const before = await untrackedTop(row.path);
+    const ran = await runSetupCommand({ command, project, worktree: row.path, timeoutMs: this.opts.setup?.timeoutMs });
+    const after = await untrackedTop(row.path);
+    this.worktrees?.addSetupPaths(row.branch, [...after].filter((p) => !before.has(p)));
+    const result: SetupResult = { branch: row.branch, agent: row.agent, ok: ran.ok, timedOut: ran.timedOut, exitCode: ran.exitCode, output: ran.output, seconds: ran.seconds, at: localTime() };
+    this.setupResult = result;
+    this.emitSetupState();
+    if (!ran.ok) this.emit({ event: "log", level: "warn", message: `worktree setup for ${row.branch} ${ran.timedOut ? "timed out" : `failed (exit ${ran.exitCode})`}` });
+    return setupLine(command, result);
   }
 
   /** Starts an agent. One whose role wants a worktree gets it first. */
@@ -3214,13 +3387,21 @@ export class Orchestrator implements AgentHost {
       agent.addStartNote("Note: this project is not a git repository with at least one commit, so you work directly in the shared project folder, not on a branch of your own. Do not run git commands that change the repository.");
       return;
     }
+    // Checked again right before the folder is made. The start waits for space in the queue; this only catches a disk that filled up in between.
+    if (this.checkDisk()?.low) throw new Error(`low disk space (${sizeText(this.disk!.freeBytes)} free)`);
+    let made: string | null = null;
     try {
-      const row = await this.worktrees.create(agent.role.name, { id: agent.info.id, name: agent.info.name });
+      const row = await this.worktrees.create(agent.role.name, { id: agent.info.id, name: agent.info.name }, { pin: true });
+      made = row.branch;
       agent.setWorkplace(row.path, row.branch);
+      const setup = await this.runSetup(row, agent);
+      if (setup) agent.addStartNote(setup);
     } catch (e) {
       this.emit({ event: "log", level: "warn", message: `no worktree for ${agent.info.name}: ${(e as Error).message}` });
       agent.addStartNote(`Note: a worktree of your own could not be made (${(e as Error).message.split("\n")[0]}), so you work directly in the shared project folder. Do not run git commands that change the repository.`);
       return;
+    } finally {
+      if (made) this.worktrees.unpin(made);
     }
     await this.refreshWorktrees();
   }
@@ -3271,11 +3452,15 @@ export class Orchestrator implements AgentHost {
     const owner = row.agentId === agent.info.id;
     let note = "";
     try {
-      const removed = await wt.cleanup(branch);
-      if (removed) this.markWorktreeEnd(branch, "empty"); // the session is fine and nothing was lost: a reopen makes a fresh worktree
+      const result = await wt.cleanup(branch);
+      if (result === "deleted") this.markWorktreeEnd(branch, "empty"); // the session is fine and nothing was lost: a reopen makes a fresh worktree
+      if (result === null) wt.invalidateSize(branch); // it stays: its size is measured again now that its agent is gone
       if (owner) {
-        if (removed) note = `Worktree: branch ${branch} had no commits and no changes, so it was removed.`;
-        else {
+        if (result === "deleted") note = `Worktree: branch ${branch} had no commits and no changes, so it was removed.`;
+        else if (result === "removed") {
+          const i = await wt.inspect(branch);
+          note = `Worktree: branch ${branch}, ${i.ahead} commit${i.ahead === 1 ? "" : "s"} ahead of ${row.base}, already merged or pushed elsewhere, no uncommitted changes. The folder was removed to save disk space; the branch is kept. Starting an agent with in_worktree_of "${agent.info.id}" or reopening ${agent.info.name} makes the folder again.`;
+        } else {
           const i = await wt.inspect(branch);
           note = `Worktree: branch ${branch}, ${i.ahead} commit${i.ahead === 1 ? "" : "s"} ahead of ${row.base}, ${i.dirty ? "UNCOMMITTED changes in the folder" : "no uncommitted changes"}. To have this work tested or reviewed, start the agent with in_worktree_of "${agent.info.id}".`;
         }
@@ -3308,6 +3493,7 @@ export class Orchestrator implements AgentHost {
       this.worktreeJson = json;
       this.worktreeList = list;
       this.emit({ event: "worktrees.updated", worktrees: list.map((w) => ({ ...w })) });
+      this.checkDisk(); // the sizes it sums changed
     });
     this.worktreeChain = run.catch(() => {});
     return run.catch((e) => this.emit({ event: "log", level: "warn", message: `worktrees not listed: ${(e as Error).message}` }));
@@ -3333,9 +3519,12 @@ export class Orchestrator implements AgentHost {
   async worktreesRefresh(): Promise<null> {
     this.requireProject();
     await this.reconciling;
+    await this.worktrees?.reconcile().catch((e) => this.emit({ event: "log", level: "warn", message: `worktrees not reconciled: ${(e as Error).message}` }));
     this.worktrees?.invalidate(); // changes made outside the app: look at every worktree again
     await this.refreshWorktrees();
     await this.afterGitWrite();
+    this.checkDisk();
+    this.emitSetupState();
     return null;
   }
 
@@ -3344,8 +3533,8 @@ export class Orchestrator implements AgentHost {
     try {
       await this.worktrees.merge(branch);
       // The merged branch is in the base now, so the worktree is clean and goes.
-      const removed = await this.worktrees.cleanup(branch).catch((e) => (this.emit({ event: "log", level: "warn", message: `merged ${branch}, but could not remove it: ${(e as Error).message}` }), false));
-      if (removed) this.markWorktreeEnd(branch, "merged");
+      const removed = await this.worktrees.cleanup(branch).catch((e) => (this.emit({ event: "log", level: "warn", message: `merged ${branch}, but could not remove it: ${(e as Error).message}` }), null));
+      if (removed === "deleted") this.markWorktreeEnd(branch, "merged");
     } finally {
       await this.refreshWorktrees();
       await this.afterGitWrite();
@@ -3369,6 +3558,7 @@ export class Orchestrator implements AgentHost {
     } finally {
       await this.refreshWorktrees();
       await this.afterGitWrite();
+      this.checkDisk(); // space may be free again: agents that waited for a worktree start
     }
     return null;
   }

@@ -370,20 +370,20 @@ test("a step agent that ends without a report is nudged, then closed; the step s
 
 const lines = (n: number) => Array.from({ length: n }, (_, i) => `line ${i}`).join("\n");
 
-test("a result of exactly 1,500 characters reaches Master whole; 1,501 is cut and saved as an artifact", async () => {
+test("a result of exactly 1,000 characters reaches Master whole; 1,001 is cut and saved as an artifact", async () => {
   const { o, master } = await idleMaster();
   const w = await spawn(o, master);
-  await finish(w, "x".repeat(1500));
-  expect(inputs(master).at(-1)).toBe(`[Result from Worker #1 (reported)]\n${"x".repeat(1500)}`);
+  await finish(w, "x".repeat(1000));
+  expect(inputs(master).at(-1)).toBe(`[Result from Worker #1 (reported)]\n${"x".repeat(1000)}`);
   sdk.result(master);
   const w2 = await spawn(o, master);
-  const long = lines(400); // 1,501+ characters, with line ends
-  expect(long.length).toBeGreaterThan(1500);
+  const long = lines(400); // 1,001+ characters, with line ends
+  expect(long.length).toBeGreaterThan(1000);
   await finish(w2, long);
   const got = inputs(master).at(-1) as string;
   const body = got.slice("[Result from Worker #2 (reported)]\n".length);
   const [head, note] = body.split("\n\n");
-  expect(head!.length).toBeLessThanOrEqual(1200);
+  expect(head!.length).toBeLessThanOrEqual(600);
   expect(long.startsWith(head!)).toBe(true);
   expect(long[head!.length]).toBe("\n"); // cut at a line end
   expect(note).toBe(`[Cut. ${long.length.toLocaleString("en-US")} characters in all; the full text is artifact results/${w2.info.id}-worker-2.md (artifact_get).]`);
@@ -392,8 +392,8 @@ test("a result of exactly 1,500 characters reaches Master whole; 1,501 is cut an
   // exactly one character over the limit
   sdk.result(master);
   const w3 = await spawn(o, master);
-  await finish(w3, "y".repeat(1501));
-  expect(inputs(master).at(-1)).toContain("[Cut. 1,501 characters in all;");
+  await finish(w3, "y".repeat(1001));
+  expect(inputs(master).at(-1)).toContain("[Cut. 1,001 characters in all;");
 });
 
 test("a parent that is not Master gets the full result", async () => {

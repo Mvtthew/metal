@@ -165,7 +165,7 @@ impl AppView {
     fn render_where(&self, cx: &mut Context<Self>) -> Div {
         let t = tokens(cx);
         let mut list = div().flex().flex_col().gap(px(2.)).px(px(8.)).pb(px(10.)).child(self.place_row("where-folder", None, cx));
-        for (ix, w) in self.memory.worktrees.iter().enumerate() {
+        for (ix, w) in self.memory.worktrees.iter().enumerate().filter(|(_, w)| has_folder(w)) {
             list = list.child(self.place_row(("where-worktree", ix), Some(w.branch.clone()), cx));
         }
         div()
@@ -199,7 +199,7 @@ impl AppView {
             Some(b) => format!("{} \u{b7} {b}", self.place_title(&Some(b.clone()))),
         };
         let places: Vec<(Place, String)> = std::iter::once((None, "Project folder".to_string()))
-            .chain(self.memory.worktrees.iter().map(|w| (Some(w.branch.clone()), format!("{} \u{b7} {}", w.agent, w.branch))))
+            .chain(self.memory.worktrees.iter().filter(|w| has_folder(w)).map(|w| (Some(w.branch.clone()), format!("{} \u{b7} {}", w.agent, w.branch))))
             .collect();
         let current = self.memory.code.place.clone();
         Select::new("where-picker", label).menu(move || {

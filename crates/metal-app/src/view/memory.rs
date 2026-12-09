@@ -77,7 +77,8 @@ impl Tab {
 /// How many items each tab has, in the order of [`Tab::ALL`].
 pub fn tab_counts(notes: &[Note], tasks: &[Task], artifacts: &[Artifact], worktrees: &[Worktree]) -> [usize; 5] {
     let in_scope = |scope| notes.iter().filter(|n| n.scope == scope).count();
-    [in_scope(NoteScope::Shared), in_scope(NoteScope::Role), tasks.len(), artifacts.len(), worktrees.len()]
+    // A removed worktree has no folder: the number is of those on disk.
+    [in_scope(NoteScope::Shared), in_scope(NoteScope::Role), tasks.len(), artifacts.len(), worktrees.iter().filter(|w| w.state != WorktreeState::Removed).count()]
 }
 
 /// Epoch seconds of a time string; 0 when it cannot be read.
@@ -313,6 +314,8 @@ pub struct State {
     pending: HashMap<u64, Call>,
     /// The branch whose removal waits for a yes.
     confirm: Option<String>,
+    /// The "Removed (N)" group of the Worktrees tab is open.
+    removed_open: bool,
     /// The form beside the board (add or edit).
     task_form: Option<TaskForm>,
     task_confirm: Option<TaskConfirm>,
@@ -341,6 +344,7 @@ impl Default for State {
             tasks: Vec::new(),
             artifacts: Vec::new(),
             worktrees: Vec::new(),
+            removed_open: false,
             artifact_selected: None,
             artifact_body: None,
             selected: None,
@@ -638,7 +642,7 @@ impl AppView {
 
     /// How many worktrees hold work not yet merged (uncommitted changes or commits ahead), for the sidebar.
     pub(super) fn worktrees_with_work(&self) -> usize {
-        self.memory.worktrees.iter().filter(|w| w.dirty || w.ahead > 0).count()
+        self.memory.worktrees.iter().filter(|w| w.state != WorktreeState::Removed && (w.dirty || w.ahead > 0)).count()
     }
 
     /// The numbers on the area headers: notes of the shared scope, of roles, tasks, artifacts, worktrees.
@@ -744,6 +748,9 @@ pub(super) mod fixtures {
             unmerged_commits: vec![],
             fork_sha: None,
             stale: false,
+            size_bytes: None,
+            removed_at: None,
+            head_sha: None,
         }
     }
 
@@ -784,6 +791,8 @@ mod tests {
         ];
         let tasks = vec![task(1, TaskStatus::Todo, ""), task(2, TaskStatus::Done, "")];
         assert_eq!(tab_counts(&notes, &tasks, &[], &[worktree(WorktreeState::Dirty, 0, true)]), [2, 1, 2, 0, 1]);
+        // A removed worktree is not on disk: it is not counted.
+        assert_eq!(tab_counts(&notes, &tasks, &[], &[worktree(WorktreeState::Dirty, 0, true), worktree(WorktreeState::Removed, 3, false)])[4], 1);
         let labels: Vec<&str> = Tab::ALL.iter().map(|t| t.label()).collect();
         assert_eq!(labels, ["Shared notes", "Role notes", "Tasks", "Artifacts", "Worktrees"]);
         let area: Vec<Tab> = Tab::ALL.into_iter().filter(|t| t.is_notes_area()).collect();

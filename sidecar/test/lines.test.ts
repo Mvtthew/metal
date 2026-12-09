@@ -574,7 +574,7 @@ test("merging the branch into the base outside the app and then cleaning up keep
   writeFileSync(join(row.path, "b.txt"), lines(3, "b"));
   await commitAll(row.path, "b");
   await g(project, "merge", "--no-ff", "--no-edit", row.branch); // by the user, in a terminal: the base now has everything
-  expect(await mgr.cleanup(row.branch)).toBe(true);
+  expect(await mgr.cleanup(row.branch)).toBe("deleted");
   expect(store.database.query("SELECT added, removed, files, final, stale FROM line_stats").all()).toEqual([{ added: 3, removed: 0, files: 1, final: 1, stale: 0 }]);
   expect(tracker.live().run).toMatchObject({ added: 3, stale: false });
 

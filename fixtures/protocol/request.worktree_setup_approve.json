@@ -1,0 +1,1 @@
+{ "id": 31, "method": "worktree.setup.approve", "params": { "command": "bun install --frozen-lockfile" } }

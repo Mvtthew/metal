@@ -633,6 +633,7 @@ impl AppView {
             .child(row("Folder", mono_text(settings::shorten_home(&agent.cwd, home.as_deref()))))
             .children(agent.task_id.map(|id| row("Task", div().child(task_text(id, self.board_tasks())).into_any_element())))
             .children(workflows::agent_workflow_line(agent, self.workflows.runs()).map(|line| row("Workflow", div().child(line).into_any_element())))
+            .children(agent.context_tokens.map(|n| row("Context", div().when(context_is_high(n), |d| d.text_color(t.amb_tx)).child(context_text(n)).into_any_element())))
             .child(row("Tools", div().child(tools_line(&agent.tools, TOOLS_SHOWN)).into_any_element()));
 
         let waiting = self.render_agent_waiting(agent, needs, cx);
@@ -860,6 +861,20 @@ pub fn waiting_text(waiting: &proto::Waiting) -> String {
         Some(clock) => format!("waiting for {} \u{b7} checks again at {clock}", waiting.reason),
         None => format!("waiting for {}", waiting.reason),
     }
+}
+
+/// The context size of an agent's last turn for the detail row: "84k" (thousands, rounded), "1.2M" from a million, the plain number below 1,000.
+pub fn context_text(tokens: u64) -> String {
+    match tokens {
+        0..=999 => tokens.to_string(),
+        1_000..=999_499 => format!("{}k", (tokens + 500) / 1000),
+        _ => format!("{:.1}M", tokens as f64 / 1_000_000.0),
+    }
+}
+
+/// The context is large enough to cost a lot on every turn: the row is amber above 150k tokens.
+pub fn context_is_high(tokens: u64) -> bool {
+    tokens > 150_000
 }
 
 /// "#7 Redis counter store"; just "#7" when the task is not on the board (any more).
@@ -1172,7 +1187,7 @@ mod tests {
 
 #[cfg(test)]
 mod past_tests {
-    use super::{aside_agent, group_status, last_note, reopened_text, task_text, waiting_text};
+    use super::{aside_agent, context_is_high, context_text, group_status, last_note, reopened_text, task_text, waiting_text};
     use crate::ui::glyph::Status;
     use super::super::shell::PastGroup;
     use metal_protocol::{AgentInfo, AgentStatus};
@@ -1202,6 +1217,7 @@ mod past_tests {
             ending: None,
             waiting: None,
             reopened: 0,
+            context_tokens: None,
             task_id: None,
             now_since: None,
             role_stale: false,
@@ -1231,6 +1247,16 @@ mod past_tests {
         assert_eq!(task_text(7, std::slice::from_ref(&task)), "#7 Redis counter store");
         assert_eq!(task_text(8, &[task]), "#8");
         assert_eq!(reopened_text(2), "reopened \u{d7}2");
+    }
+
+    #[test]
+    fn the_context_row_reads_in_thousands_and_turns_amber_above_150k() {
+        assert_eq!(context_text(84_212), "84k");
+        assert_eq!(context_text(999), "999");
+        assert_eq!(context_text(1_000), "1k");
+        assert_eq!(context_text(150_000), "150k");
+        assert_eq!(context_text(1_200_000), "1.2M");
+        assert!(!context_is_high(150_000) && context_is_high(150_001));
     }
 
     #[test]

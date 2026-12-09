@@ -440,12 +440,13 @@ pub struct Notice {
     icon: Option<&'static str>,
     actions: Vec<AnyElement>,
     on_dismiss: Option<ClickFn>,
+    detail: Option<AnyElement>,
 }
 
 impl Notice {
     /// A notice of `kind` with a message; `id` must be unique among siblings.
     pub fn new(id: impl Into<ElementId>, kind: NoticeKind, message: impl Into<SharedString>) -> Self {
-        Self { id: id.into(), kind, lead: None, message: message.into(), icon: None, actions: Vec::new(), on_dismiss: None }
+        Self { id: id.into(), kind, lead: None, message: message.into(), icon: None, actions: Vec::new(), on_dismiss: None, detail: None }
     }
     /// A bold phrase before the message ("release-check.yaml changed on disk").
     pub fn lead(mut self, lead: impl Into<SharedString>) -> Self {
@@ -455,6 +456,11 @@ impl Notice {
     /// Replaces the icon of the kind with another Lucide icon ("square-pen" for unsaved changes).
     pub fn icon(mut self, name: &'static str) -> Self {
         self.icon = Some(name);
+        self
+    }
+    /// An element under the message, in the same column: a command in mono, a list.
+    pub fn detail(mut self, detail: impl IntoElement) -> Self {
+        self.detail = Some(detail.into_any_element());
         self
     }
     /// Adds an action, usually a small [`Btn`] (`BtnKind::Ghost` or `Default`).
@@ -510,7 +516,8 @@ impl RenderOnce for Notice {
                     .min_w_0()
                     .line_height(relative(1.4))
                     .when_some(self.lead, |d, lead| d.child(div().flex().font_weight(FontWeight::SEMIBOLD).mr(px(4.)).child(lead)))
-                    .child(self.message),
+                    .child(self.message)
+                    .children(self.detail),
             )
             .children(self.actions)
             .when_some(on_dismiss, |d, f| {

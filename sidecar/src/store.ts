@@ -20,6 +20,21 @@ export interface WorktreeRow {
   agentId: string;
   /** The project's HEAD commit the worktree was created at; lines are counted from it. Null or missing for a row from before it was recorded. */
   forkSha?: string | null;
+  /** Epoch ms when the folder was removed to save disk (A1); the branch and this row are kept so a reopen can make the folder again. Null or missing: the folder exists. */
+  removedAt?: number | null;
+  /** The commit the worktree was at when its folder was removed; the branch is made again from it when it was deleted meanwhile. */
+  headSha?: string | null;
+  /** Top-level untracked paths the project's setup command created (`dir/` for a folder): they never make the worktree dirty and do not count as lines. */
+  setupPaths?: string[];
+}
+
+function parseSetupPaths(text: string): string[] {
+  try {
+    const v = JSON.parse(text);
+    return Array.isArray(v) ? v.filter((p): p is string => typeof p === "string") : [];
+  } catch {
+    return [];
+  }
 }
 
 /** The number in a run id: 7 for "run-7". */
@@ -188,6 +203,9 @@ export class Store {
     if (!columns.some((c) => c.name === "reported")) this.db.exec("ALTER TABLE workflow_runs ADD COLUMN reported TEXT NOT NULL DEFAULT '{}'");
     const worktreeColumns = this.db.query("PRAGMA table_info(worktrees)").all() as { name: string }[];
     if (!worktreeColumns.some((c) => c.name === "fork_sha")) this.db.exec("ALTER TABLE worktrees ADD COLUMN fork_sha TEXT");
+    for (const [name, def] of [["removed_at", "INTEGER"], ["head_sha", "TEXT"], ["setup_paths", "TEXT"]] as const) {
+      if (!worktreeColumns.some((c) => c.name === name)) this.db.exec(`ALTER TABLE worktrees ADD COLUMN ${name} ${def}`);
+    }
     const statColumns = this.db.query("PRAGMA table_info(line_stats)").all() as { name: string }[];
     if (!statColumns.some((c) => c.name === "stale")) {
       this.db.exec("ALTER TABLE line_stats ADD COLUMN stale INTEGER NOT NULL DEFAULT 0");
@@ -605,8 +623,8 @@ export class Store {
 
   saveWorktree(w: WorktreeRow) {
     this.db
-      .query("INSERT OR REPLACE INTO worktrees (branch, path, base, agent, run_id, agent_id, fork_sha) VALUES (?, ?, ?, ?, ?, ?, ?)")
-      .run(w.branch, w.path, w.base, w.agent, w.runId, w.agentId, w.forkSha ?? null);
+      .query("INSERT OR REPLACE INTO worktrees (branch, path, base, agent, run_id, agent_id, fork_sha, removed_at, head_sha, setup_paths) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(w.branch, w.path, w.base, w.agent, w.runId, w.agentId, w.forkSha ?? null, w.removedAt ?? null, w.headSha ?? null, w.setupPaths && w.setupPaths.length > 0 ? JSON.stringify(w.setupPaths) : null);
   }
 
   deleteWorktree(branch: string) {
@@ -614,7 +632,7 @@ export class Store {
   }
 
   loadWorktrees(): WorktreeRow[] {
-    const rows = this.db.query("SELECT branch, path, base, agent, run_id, agent_id, fork_sha FROM worktrees").all() as any[];
+    const rows = this.db.query("SELECT branch, path, base, agent, run_id, agent_id, fork_sha, removed_at, head_sha, setup_paths FROM worktrees").all() as any[];
     return rows.map((r) => ({
       branch: r.branch,
       path: r.path,
@@ -623,6 +641,9 @@ export class Store {
       runId: r.run_id,
       agentId: presentAgentId(r.agent_id as string, r.run_id),
       ...(r.fork_sha ? { forkSha: r.fork_sha as string } : {}),
+      ...(typeof r.removed_at === "number" ? { removedAt: r.removed_at as number } : {}),
+      ...(r.head_sha ? { headSha: r.head_sha as string } : {}),
+      ...(r.setup_paths ? { setupPaths: parseSetupPaths(r.setup_paths as string) } : {}),
     }));
   }
 

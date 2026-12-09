@@ -1,0 +1,39 @@
+{
+  "event": "worktrees.updated",
+  "worktrees": [
+    {
+      "branch": "metal/run-9/developer-1",
+      "path": "/Users/me/harbor/.metal/worktrees/run-9-developer-1",
+      "base": "main",
+      "agentId": "a9.2",
+      "agent": "Developer #1",
+      "state": "unmerged",
+      "ahead": 2,
+      "dirty": false,
+      "files": 3,
+      "added": 120,
+      "removed": 14,
+      "unmergedCommits": [
+        { "hash": "a41c9e2d8b0f4c1e9a77d3b5c6e1f20a98b7c6d5", "short": "a41c9e2", "subject": "Add the rate limiter" }
+      ],
+      "sizeBytes": 734003200
+    },
+    {
+      "branch": "metal/run-9/developer-2",
+      "path": "/Users/me/harbor/.metal/worktrees/run-9-developer-2",
+      "base": "main",
+      "agentId": "a9.3",
+      "agent": "Developer #2",
+      "state": "removed",
+      "ahead": 1,
+      "dirty": false,
+      "files": 2,
+      "added": 41,
+      "removed": 3,
+      "unmergedCommits": [],
+      "forkSha": "7fd03b1c2a9e4d5f6a7b8c9d0e1f2a3b4c5d6e7f",
+      "removedAt": "2026-12-09T10:41:07.512+01:00",
+      "headSha": "c0ffee11d8b0f4c1e9a77d3b5c6e1f20a98b7c6d"
+    }
+  ]
+}

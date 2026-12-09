@@ -1,0 +1,4 @@
+{
+  "event": "disk.updated",
+  "disk": { "freeBytes": 612368384, "thresholdBytes": 1073741824, "low": true, "worktreesBytes": 4294967296 }
+}

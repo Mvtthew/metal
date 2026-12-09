@@ -20,6 +20,7 @@ pub type Place = Option<String>;
 pub const DEV2_BRANCH: &str = "metal/run-7/developer-2";
 /// The branch of the interrupted agent's worktree, which nobody works in.
 pub const DEV3_BRANCH: &str = "metal/run-6/developer-3";
+pub const DEV4_BRANCH: &str = "metal/run-6/developer-4";
 
 /// The sentence of the sidecar when an agent holds the worktree.
 fn held(agent: &str, branch: &str) -> String {
@@ -407,6 +408,23 @@ impl DemoGit {
             working: vec![],
             blocked: None,
         };
+        let readme = DFile::modified(
+            "README.md",
+            vec![],
+            vec![hunk(12, 12, "## Limits", &[(' ', ""), ('-', "Requests are not limited."), ('+', "Requests are limited per API key; see `docs/limits.md`."), ('+', "Over the limit you get a 429 with a Retry-After header."), (' ', "")])],
+        );
+        let dev4 = Tree {
+            place: Some(DEV4_BRANCH.into()),
+            current: DEV4_BRANCH.into(),
+            head: "3b1f6c0".into(),
+            upstream: None,
+            ahead: 0,
+            base: Some("main".into()),
+            ahead_of_base: 0,
+            files: vec![readme],
+            working: vec![],
+            blocked: None,
+        };
 
         let mut logs: HashMap<String, Vec<GitCommit>> = HashMap::new();
         let dev2_commit = |short: &str, subject: &str, ago: i64, lines, files| commit(short, subject, Some(("a19", "Developer #2", "run-7")), at(ago), lines, files, false);
@@ -426,6 +444,7 @@ impl DemoGit {
             commit("0e9d2a7", "Initial import", None, at(hour(900)), (1840, 0), 41, false),
         ];
         logs.insert("release/0.13".into(), main_log[4..].to_vec());
+        logs.insert(DEV4_BRANCH.into(), main_log.clone());
         logs.insert("fix/cors-preflight".into(), vec![commit("2c8e5b9", "Allow credentials on preflight", None, at(hour(70)), (9, 2), 1, false), main_log[6].clone(), main_log[7].clone()]);
         logs.insert("main".into(), main_log);
 
@@ -462,10 +481,11 @@ impl DemoGit {
             branch("main", true, Some("origin/main"), 2),
             agent_branch(DEV2_BRANCH, "a19", "Developer #2", 2, true, (214, 38), "run-7-developer-2"),
             agent_branch(DEV3_BRANCH, "a13", "Developer #3", 1, false, (40, 0), "run-6-developer-3"),
+            GitBranch { agent_id: None, ..agent_branch(DEV4_BRANCH, "", "Developer #4", 0, false, (2, 1), "run-6-developer-4") },
             branch("release/0.13", false, Some("origin/release/0.13"), 0),
             branch("fix/cors-preflight", false, None, 0),
         ];
-        Self { trees: vec![folder, dev2, dev3], logs, branches, made: 0 }
+        Self { trees: vec![folder, dev2, dev3, dev4], logs, branches, made: 0 }
     }
 
     fn tree(&self, place: &Place) -> Result<&Tree, String> {
@@ -688,7 +708,7 @@ impl DemoGit {
 
 #[cfg(test)]
 mod tests {
-    use super::{DEV2_BRANCH, DEV3_BRANCH, DemoGit, Place, diff_hash, reindexed};
+    use super::{DEV2_BRANCH, DEV3_BRANCH, DEV4_BRANCH, DemoGit, Place, diff_hash, reindexed};
     use core::prelude::v1::test;
     use metal_protocol::{GitDiffSide, GitItem};
 
@@ -857,7 +877,7 @@ mod tests {
     fn the_branches_are_the_worktrees_and_two_plain_ones() {
         let git = demo();
         let branches = git.branches();
-        assert_eq!(branches.branches.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["main", DEV2_BRANCH, DEV3_BRANCH, "release/0.13", "fix/cors-preflight"]);
+        assert_eq!(branches.branches.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["main", DEV2_BRANCH, DEV3_BRANCH, DEV4_BRANCH, "release/0.13", "fix/cors-preflight"]);
         assert!(branches.branches[1].in_use && !branches.branches[2].in_use);
         assert_eq!(branches.branches[1].lines.map(|l| (l.added, l.removed)), Some((214, 38)));
         let place: Place = None;

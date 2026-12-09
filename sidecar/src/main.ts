@@ -94,6 +94,8 @@ async function dispatch(req: Request): Promise<unknown> {
       return orchestrator.worktreeMerge(req.params.branch);
     case "worktree.remove":
       return orchestrator.worktreeRemove(req.params.branch, req.params.force);
+    case "worktree.setup.approve":
+      return orchestrator.worktreeSetupApprove(req.params.command);
     case "workflow.start":
       return orchestrator.workflowStartRequest(req.params.name, req.params.input);
     case "workflow.stop":

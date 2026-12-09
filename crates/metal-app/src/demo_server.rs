@@ -467,6 +467,15 @@ impl DemoServer {
             }
             // Looking at the worktrees again changes nothing in the sample.
             Command::WorktreesRefresh {} => out.push(ok(id, Value::Null)),
+            // Approving the setup command: it is approved for good, as in the sidecar, and the app is told.
+            Command::WorktreeSetupApprove { command } => match self.demo.snapshot.worktree_setup.as_mut() {
+                Some(setup) if setup.command.as_deref() == Some(command.as_str()) => {
+                    setup.approved = true;
+                    out.push(event(&Event::WorktreeSetupUpdated { setup: setup.clone() }));
+                    out.push(ok(id, Value::Null));
+                }
+                _ => out.push(failed(id, "The setup command in .metal/project.toml has changed. Review it and approve again.")),
+            },
             // The Code area: reads come from the sample; stage, unstage, commit and discard change it.
             Command::GitRefresh {} => out.push(ok(id, Value::Null)),
             Command::GitStatus { branch } => out.push(answer(id, self.git.status(&branch))),
@@ -683,6 +692,23 @@ mod tests {
         assert!(search(&mut server, "REDIS store").hits.len() <= found.hits.len());
         assert!(search(&mut server, "zzzzzz-nothing").hits.is_empty());
         assert!(search(&mut server, "   ").hits.is_empty());
+    }
+
+    #[test]
+    fn approving_the_setup_command_flips_it_and_announces_it() {
+        let variants = demo::Variants { setup_unapproved: true, ..Default::default() };
+        let mut server = DemoServer::new(demo::build_with(1_796_656_800, 3600, variants), 1_796_656_800);
+        let command = server.demo.snapshot.worktree_setup.as_ref().and_then(|s| s.command.clone()).unwrap();
+        assert!(!server.demo.snapshot.worktree_setup.as_ref().unwrap().approved);
+        // Another command than the one in the file is refused.
+        let lines = server.handle(5, Command::WorktreeSetupApprove { command: "rm -rf /".into() });
+        let Ok(Incoming::Response(response)) = parse_line(&lines[0]) else { panic!("a response") };
+        assert!(!response.ok && !server.demo.snapshot.worktree_setup.as_ref().unwrap().approved);
+        let lines = server.handle(6, Command::WorktreeSetupApprove { command });
+        let Ok(Incoming::Event(metal_protocol::Event::WorktreeSetupUpdated { setup })) = parse_line(&lines[0]) else { panic!("the update comes first") };
+        assert!(setup.approved);
+        let Ok(Incoming::Response(response)) = parse_line(&lines[1]) else { panic!("then the answer") };
+        assert!(response.ok);
     }
 
     #[test]

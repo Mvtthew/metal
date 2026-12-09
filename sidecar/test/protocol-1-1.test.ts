@@ -32,7 +32,7 @@ test("old agent events and infos get the defaults", () => {
 test("the new events and responses parse unchanged", () => {
   for (const f of [
     "agent_event_assistant.block", "agent_event_tool.call", "agent_event_tool_result.call", "agent_event_user.attachments",
-    "agent_delta", "agent_queue", "agent_queue.empty", "background_changed", "background_changed.empty", "agent_updated.stale", "agent_updated.ended_unreported", "agent_updated.waiting", "agent_updated.task", "agent_updated.reopened",
+    "agent_delta", "agent_queue", "agent_queue.empty", "background_changed", "background_changed.empty", "agent_updated.stale", "agent_updated.ended_unreported", "agent_updated.waiting", "agent_updated.task", "agent_updated.reopened", "agent_updated.context",
   ]) {
     const v = read(`event.${f}.json`);
     expect(Event.parse(v), f).toEqual(v);

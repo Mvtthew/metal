@@ -113,14 +113,14 @@ test("a clean worktree with no commits is removed together with its branch; othe
   writeFileSync(join(dirty.path, "x.txt"), "x");
   await commitFile(ahead.path, "c.txt", "c\n");
   open.add(clean.branch);
-  expect(await mgr.cleanup(clean.branch)).toBe(false); // an agent is still in it
+  expect(await mgr.cleanup(clean.branch)).toBe(null); // an agent is still in it
   open.clear();
-  expect(await mgr.cleanup(clean.branch)).toBe(true);
+  expect(await mgr.cleanup(clean.branch)).toBe("deleted");
   expect(existsSync(clean.path)).toBe(false);
   expect((await g(project, "branch", "--list", clean.branch)).trim()).toBe("");
   expect(rows.has(clean.branch)).toBe(false);
-  expect(await mgr.cleanup(dirty.branch)).toBe(false);
-  expect(await mgr.cleanup(ahead.branch)).toBe(false);
+  expect(await mgr.cleanup(dirty.branch)).toBe(null);
+  expect(await mgr.cleanup(ahead.branch)).toBe(null);
   expect(existsSync(dirty.path) && existsSync(ahead.path)).toBe(true);
 });
 
@@ -134,7 +134,7 @@ test("merge makes a merge commit, then the worktree is clean and can be removed"
   expect(readFileSync(join(project, "b.txt"), "utf8")).toBe("two\n");
   expect((await g(project, "log", "-1", "--format=%p")).trim().split(" ")).toHaveLength(2); // a merge commit
   expect(await mgr.inspect(row.branch)).toEqual({ ahead: 0, dirty: false, junk: false });
-  expect(await mgr.cleanup(row.branch)).toBe(true);
+  expect(await mgr.cleanup(row.branch)).toBe("deleted");
   expect(existsSync(row.path)).toBe(false);
 });
 
@@ -187,7 +187,7 @@ test("remove is refused while active, and without force when dirty or unmerged",
   await expect(mgr.remove(row.branch, true)).rejects.toThrow(/no worktree/);
 });
 
-test("reconcile drops rows whose folder is gone and removes clean leftovers", async () => {
+test("reconcile marks rows whose folder is gone as removed (the branch is kept) and removes clean leftovers", async () => {
   const gone = await mgr.create("developer", { id: "a4", name: "Developer #1" });
   const keep = await mgr.create("developer", { id: "a5", name: "Developer #2" });
   const leftover = await mgr.create("developer", { id: "a6", name: "Developer #3" });
@@ -195,11 +195,17 @@ test("reconcile drops rows whose folder is gone and removes clean leftovers", as
   await Bun.spawn(["rm", "-rf", gone.path]).exited;
   const next = new WorktreeManager(project, { runId: "run-2", store: store(), inUse: () => false });
   await next.reconcile();
-  expect(rows.has(gone.branch)).toBe(false);
+  expect(rows.get(gone.branch)?.removedAt).toBeGreaterThan(0); // the folder is gone but its branch exists: the row stays, marked
+  expect(rows.get(gone.branch)?.headSha).toBe((await g(project, "rev-parse", gone.branch)).trim());
   expect(rows.has(leftover.branch)).toBe(false);
   expect(existsSync(leftover.path)).toBe(false);
   expect(rows.has(keep.branch)).toBe(true);
-  expect((await next.list()).map((w) => [w.branch, w.state, w.agentId])).toEqual([[keep.branch, "unmerged", null]]);
+  expect((await next.list()).map((w) => [w.branch, w.state, w.agentId]).sort()).toEqual([[gone.branch, "removed", null], [keep.branch, "unmerged", null]].sort());
+  // Once its branch is gone too, nothing is left to restore from: the row is dropped.
+  await g(project, "branch", "-D", gone.branch);
+  rows.get(gone.branch)!.headSha = null;
+  await next.reconcile();
+  expect(rows.has(gone.branch)).toBe(false);
 });
 
 test("isJunkPath: cache folders anywhere in the path, .pyc files and .DS_Store", () => {
@@ -240,7 +246,7 @@ test("a worktree with only junk untracked is not dirty, merges and is removed", 
   expect((await mgr.list())[0]).toMatchObject({ state: "unmerged", dirty: false });
   await mgr.merge(row.branch);
   expect(readFileSync(join(project, "b.txt"), "utf8")).toBe("two\n");
-  expect(await mgr.cleanup(row.branch)).toBe(true);
+  expect(await mgr.cleanup(row.branch)).toBe("deleted");
   expect(existsSync(row.path)).toBe(false);
   expect((await g(project, "branch", "--list", row.branch)).trim()).toBe("");
 });
@@ -250,7 +256,7 @@ test("a junk-only worktree with no commits is removed by cleanup, at open and by
   const b = await mgr.create("developer", { id: "a5", name: "Developer #2" });
   const c = await mgr.create("developer", { id: "a6", name: "Developer #3" });
   for (const r of [a, b, c]) addJunk(r.path);
-  expect(await mgr.cleanup(a.branch)).toBe(true);
+  expect(await mgr.cleanup(a.branch)).toBe("deleted");
   expect(existsSync(a.path)).toBe(false);
   await mgr.remove(b.branch, false);
   expect(existsSync(b.path)).toBe(false);
@@ -269,8 +275,8 @@ test("junk plus a real untracked file, or a changed tracked file, is dirty and k
   writeFileSync(join(tracked.path, "a.txt"), "changed\n");
   expect(await mgr.inspect(real.branch)).toMatchObject({ dirty: true, junk: true });
   expect(await mgr.inspect(tracked.branch)).toMatchObject({ dirty: true, junk: true });
-  expect(await mgr.cleanup(real.branch)).toBe(false);
-  expect(await mgr.cleanup(tracked.branch)).toBe(false);
+  expect(await mgr.cleanup(real.branch)).toBe(null);
+  expect(await mgr.cleanup(tracked.branch)).toBe(null);
   await expect(mgr.remove(real.branch, false)).rejects.toThrow(/uncommitted/);
   await expect(mgr.merge(real.branch)).rejects.toThrow(/uncommitted changes/);
   expect(existsSync(join(real.path, "new.txt"))).toBe(true);
@@ -284,7 +290,7 @@ test("a junk-only worktree with unmerged commits is not removed without force", 
   const row = await mgr.create("developer", { id: "a4", name: "Developer #1" });
   await commitFile(row.path, "b.txt", "two\n");
   addJunk(row.path);
-  expect(await mgr.cleanup(row.branch)).toBe(false);
+  expect(await mgr.cleanup(row.branch)).toBe(null);
   await expect(mgr.remove(row.branch, false)).rejects.toThrow(/not merged/);
   expect(existsSync(row.path)).toBe(true);
 });
@@ -388,7 +394,7 @@ test("restore makes the worktree again from its branch when the folder is gone, 
   await commitFile(row.path, "b.txt", "two\n");
   rmSync(row.path, { recursive: true, force: true });
   const back = await mgr.restore(row.branch, { path: row.path, agentId: "a1", agent: "Developer #1", run: "run-1" });
-  expect(back).toEqual(row);
+  expect(back).toEqual({ ...row, restored: true });
   expect(readFileSync(join(row.path, "b.txt"), "utf8")).toBe("two\n");
   expect((await g(project, "worktree", "list", "--porcelain")).includes(row.path)).toBe(true);
 });

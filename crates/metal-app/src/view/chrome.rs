@@ -335,6 +335,45 @@ impl AppView {
             }
         }
 
+        if let Some(disk) = self.disk.as_ref().filter(|d| d.low && !dismissed(memory::code::LOW_DISK_KEY)) {
+            notices.push(
+                Notice::new("notice-low-disk", NoticeKind::Warning, memory::code::low_disk_text(disk))
+                    .action(Btn::new("notice-low-disk-open", "Open worktrees").kind(BtnKind::Ghost).size(BtnSize::Small).icon("git-branch").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        if this.open_screen(super::shell::Route::Code, cx) {
+                            this.set_code_tab(memory::code::CodeTab::Worktrees, cx);
+                        }
+                    })))
+                    .on_dismiss(dismiss_listener(memory::code::LOW_DISK_KEY.to_string(), cx))
+                    .into_any_element(),
+            );
+        }
+
+        if let Some(command) = self.worktree_setup.as_ref().and_then(super::settings::setup_to_approve) {
+            let key = super::settings::setup_dismiss_key(command);
+            if !dismissed(&key) {
+                let (approve, later) = (command.to_string(), key);
+                let mono = crate::ui::components::mono_font(cx);
+                let detail = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .pt(px(4.))
+                    .child(div().rounded(px(6.)).bg(t.s2).px(px(8.)).py(px(5.)).font_family(mono).text_size(px(12.)).text_color(t.tx).child(command.to_string()))
+                    .child(div().text_color(t.mu).child(super::settings::SETUP_APPROVE_NOTE));
+                notices.push(
+                    Notice::new("notice-worktree-setup", NoticeKind::Warning, super::settings::SETUP_ASK)
+                        .icon("terminal")
+                        .detail(detail)
+                        .action(Btn::new("notice-setup-approve", "Approve").size(BtnSize::Small).icon("check").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.approve_worktree_setup(approve.clone(), cx))))
+                        .action(Btn::new("notice-setup-later", "Not now").kind(BtnKind::Ghost).size(BtnSize::Small).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.shell.dismissed.insert(later.clone());
+                            cx.notify();
+                        })))
+                        .into_any_element(),
+                );
+            }
+        }
+
         (!notices.is_empty()).then(|| {
             div().id("notices").flex().flex_col().flex_none().gap(px(8.)).px(px(18.)).py(px(12.)).border_b_1().border_color(t.line).children(notices).into_any_element()
         })

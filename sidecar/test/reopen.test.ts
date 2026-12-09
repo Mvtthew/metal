@@ -507,7 +507,7 @@ test("an agent with no saved session and no task cannot be reopened", async () =
 test("a running agent and an unknown name are handled as before", async () => {
   const { o, master } = await chat.withMaster();
   const w = await spawn(o, master);
-  expect(o.messageChild(master, "Worker #1", "hi")).toBe("Message sent to Worker #1. It reads it when its current turn ends.");
+  expect(o.messageChild(master, "Worker #1", "hi")).toBe("Message sent to Worker #1. It reads it at its next tool call, or when its turn ends.");
   expect(() => o.messageChild(master, "Nobody #9", "hi")).toThrow(/did not start/);
   expect(w.info.reopened).toBe(0);
   // stop_agent still refuses an ended agent

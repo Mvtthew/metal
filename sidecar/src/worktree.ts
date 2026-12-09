@@ -3,8 +3,9 @@
 import { existsSync, realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { GitQueue } from "./git";
+import { SIZE_MEASURE_MS } from "./disk";
 import type { WorktreeRow } from "./store";
-import type { Worktree } from "./protocol";
+import { localTime, type Worktree } from "./protocol";
 
 /** `restore` found neither the folder nor the branch: the work on it cannot be brought back. */
 export class BranchGoneError extends Error {}
@@ -107,12 +108,18 @@ export function isJunkPath(path: string): boolean {
   return name === ".DS_Store" || name.endsWith(".pyc");
 }
 
+/** True when `path` (an untracked path as `git status` lists it) is one of the paths the project's setup command created (`dir/` for a folder). */
+export function isSetupPath(path: string, setupPaths: readonly string[] | undefined): boolean {
+  if (!setupPaths || setupPaths.length === 0) return false;
+  return setupPaths.some((p) => (p.endsWith("/") ? path === p.slice(0, -1) || path.startsWith(p) : path === p));
+}
+
 /**
  * Reads the output of `git status --porcelain -z`. Anything but an untracked file makes the worktree
- * dirty; an untracked path counts only when it is not junk. A directory entry such as `__pycache__/`
- * (git without `--untracked-files=all`) is judged by its own path.
+ * dirty; an untracked path counts only when it is not junk and `ignore` does not name it (the paths a setup command created).
+ * A directory entry such as `__pycache__/` (git without `--untracked-files=all`) is judged by its own path.
  */
-export function readStatus(porcelainZ: string): { dirty: boolean; junk: boolean } {
+export function readStatus(porcelainZ: string, ignore?: (path: string) => boolean): { dirty: boolean; junk: boolean } {
   const entries = porcelainZ.split("\0").filter((e) => e !== "");
   let dirty = false;
   let junk = false;
@@ -122,6 +129,7 @@ export function readStatus(porcelainZ: string): { dirty: boolean; junk: boolean 
     const path = entry.slice(3);
     if (xy[0] === "R" || xy[0] === "C" || xy[1] === "R" || xy[1] === "C") i++; // the next entry is the original path
     if (xy === "??") {
+      if (ignore?.(path)) continue;
       if (isJunkPath(path)) junk = true;
       else dirty = true;
     } else if (xy !== "!!") dirty = true;
@@ -130,8 +138,12 @@ export function readStatus(porcelainZ: string): { dirty: boolean; junk: boolean 
 }
 
 /** Commits on `branch` that are not in `base`, and whether the worktree has uncommitted changes (untracked files count, generated junk does not). */
-export async function inspect(project: string, row: Pick<WorktreeRow, "branch" | "path" | "base">): Promise<Inspection> {
-  const status = readStatus(await gitOk(row.path, ["--no-optional-locks", "status", "--porcelain", "-z", "--untracked-files=all"]));
+export async function inspect(project: string, row: Pick<WorktreeRow, "branch" | "path" | "base"> & Partial<Pick<WorktreeRow, "removedAt" | "setupPaths">>): Promise<Inspection> {
+  // A worktree whose folder was removed has no changes to look at: only its commits.
+  const status =
+    row.removedAt != null
+      ? { dirty: false, junk: false }
+      : readStatus(await gitOk(row.path, ["--no-optional-locks", "status", "--porcelain", "-z", "--untracked-files=all"]), (p) => isSetupPath(p, row.setupPaths));
   let ahead: number;
   const count = await git(project, ["rev-list", "--count", `${row.base}..${row.branch}`]);
   if (count.code === 0) ahead = Number(count.stdout.trim());
@@ -201,12 +213,21 @@ interface Seen {
   figure: Figure | null | undefined;
 }
 
+type Listed = Exclude<RawState, "clean"> | "removed";
+
+/** What `cleanup` did: the worktree and its branch were deleted (it had nothing on it), only the folder was removed (the work is safe elsewhere), or nothing. */
+export type CleanupResult = "deleted" | "removed" | null;
+
 export class WorktreeManager {
   private rows = new Map<string, WorktreeRow>();
   /** The last full look at each worktree, reused for one with no open agent (see `list`). */
   private seen = new Map<string, Seen>();
   /** git changes run one at a time (per repository, shared with the git service), so two of them never fight over a lock file. */
   private queue: GitQueue;
+  /** Worktrees that were just made or restored for an agent that does not have them yet (its setup command may run): never removed meanwhile. */
+  private pinned = new Set<string>();
+  /** The size of each worktree folder on disk, with when it was measured (0: measure again at the next list). */
+  private sizes = new Map<string, { bytes: number | null; at: number; pending: boolean }>();
 
   constructor(
     readonly project: string,
@@ -227,6 +248,12 @@ export class WorktreeManager {
       clock?: () => number;
       /** Called before a merge or a remove acts, while the branch still exists: the last chance to measure and record it. Must not throw. */
       beforeEnd?: (row: WorktreeRow, i: Inspection) => Promise<void>;
+      /** The size of a folder in bytes (default none: sizes are not sent). Runs outside the git queue. */
+      size?: (path: string) => Promise<number | null>;
+      /** A size was measured: the list should be sent again. */
+      onSize?: () => void;
+      /** How long a measured size is kept (default SIZE_MEASURE_MS). */
+      sizeMs?: number;
     },
   ) {
     this.queue = deps.queue ?? new GitQueue();
@@ -235,6 +262,20 @@ export class WorktreeManager {
 
   private serial<T>(fn: () => Promise<T>): Promise<T> {
     return this.queue.run(fn);
+  }
+
+  private now(): number {
+    return (this.deps.clock ?? Date.now)();
+  }
+
+  /** An agent works in the worktree, or it was just made for one that does not have it yet. */
+  private busy(branch: string): boolean {
+    return this.deps.inUse(branch) || this.pinned.has(branch);
+  }
+
+  /** The agent has the worktree now (or it never will): it may be cleaned up again. */
+  unpin(branch: string) {
+    this.pinned.delete(branch);
   }
 
   get(branch: string): WorktreeRow | undefined {
@@ -246,10 +287,14 @@ export class WorktreeManager {
     return [...this.rows.values()];
   }
 
-  /** Creates the branch and the worktree from the project's current HEAD. */
-  create(role: string, agent: { id: string; name: string }): Promise<WorktreeRow> {
+  /** Creates the branch and the worktree from the project's current HEAD. With `pin` it stays pinned (never cleaned up) until `unpin`. */
+  create(role: string, agent: { id: string; name: string }, opts: { pin?: boolean } = {}): Promise<WorktreeRow> {
     const n = numberOf(agent.name);
-    return this.serial(() => this.makeFresh(branchName(this.deps.runId, role, n), worktreePath(this.project, this.deps.runId, role, n), { id: agent.id, name: agent.name, run: this.deps.runId }));
+    return this.serial(async () => {
+      const row = await this.makeFresh(branchName(this.deps.runId, role, n), worktreePath(this.project, this.deps.runId, role, n), { id: agent.id, name: agent.name, run: this.deps.runId });
+      if (opts.pin) this.pinned.add(row.branch);
+      return row;
+    });
   }
 
   /** Inside the git queue: a new branch `branch` and a worktree at `path`, both from the project's current HEAD, with their row. */
@@ -265,21 +310,24 @@ export class WorktreeManager {
   }
 
   /**
-   * Makes the worktree of `branch` again for an agent that is reopened: when its folder is gone (and git no longer lists it), `git worktree
-   * add <same path> <branch>` checks the existing branch out there. The stored row is reused; one that was dropped is registered again
-   * (`fallback` says which agent and run it belonged to; the base is the project's current branch and the fork point the merge base of
-   * the branch with HEAD). A folder that is still there is left as it is. Throws a reason when the branch is gone too, or git refuses.
+   * Makes the worktree of `branch` again for an agent that is reopened (or that is started in it): when its folder is gone (removed to save
+   * disk, or by hand; git no longer lists it), `git worktree add <same path> <branch>` checks the existing branch out there. A branch that was
+   * deleted meanwhile is made again from the commit the worktree was removed at (`headSha`), when that still exists. The stored row is
+   * reused and its removal mark cleared; one that was dropped is registered again (`fallback` says which agent and run it belonged to; the
+   * base is the project's current branch and the fork point the merge base of the branch with HEAD). A folder that is still there is left as it
+   * is. Throws a reason when the branch is gone too, or git refuses. With `pin` it stays pinned until `unpin`.
    * With `emptyBefore` (the worktree was removed because it had no commits and no changes) a branch that is gone too is made again, with
-   * its folder, from the project's current HEAD; the row is then returned with `fresh: true`.
+   * its folder, from the project's current HEAD; the row is then returned with `fresh: true`. `restored` says that a folder was made.
    */
   restore(
     branch: string,
     fallback: { path: string; agentId: string; agent: string; run: string | null },
-    opts: { emptyBefore?: boolean } = {},
-  ): Promise<WorktreeRow & { fresh?: boolean }> {
+    opts: { emptyBefore?: boolean; pin?: boolean } = {},
+  ): Promise<WorktreeRow & { fresh?: boolean; restored?: boolean; wasMarked?: boolean }> {
     return this.serial(async () => {
       this.invalidate(branch);
       let row = this.rows.get(branch);
+      const wasMarked = row?.removedAt != null;
       const path = row?.path ?? fallback.path;
       let listed: Set<string>;
       try {
@@ -289,16 +337,20 @@ export class WorktreeManager {
       }
       const there = existsSync(path) && listed.has(realpathSync(path));
       if (!there) {
-        if ((await git(this.project, ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`])).code !== 0) {
+        const branchThere = (await git(this.project, ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`])).code === 0;
+        const head = row?.headSha;
+        const headThere = !branchThere && !!head && (await git(this.project, ["cat-file", "-e", `${head}^{commit}`])).code === 0;
+        if (!branchThere && !headThere) {
           if (opts.emptyBefore) {
             await git(this.project, ["worktree", "prune"]);
             const made = await this.makeFresh(branch, path, { id: fallback.agentId, name: fallback.agent, run: fallback.run ?? this.deps.runId });
-            return { ...made, fresh: true };
+            if (opts.pin) this.pinned.add(branch);
+            return { ...made, fresh: true, restored: true };
           }
           throw new BranchGoneError(`its worktree folder is gone and so is its branch ${branch}, so its work cannot be restored`);
         }
         await git(this.project, ["worktree", "prune"]); // a registration of the missing folder would make `add` refuse
-        const added = await git(this.project, ["worktree", "add", path, branch]);
+        const added = await git(this.project, headThere ? ["worktree", "add", path, "-b", branch, head!] : ["worktree", "add", path, branch]);
         if (added.code !== 0) throw new Error(`its worktree folder is gone and git could not make it again from branch ${branch}: ${(added.stderr || added.stdout).trim() || `exit ${added.code}`}`);
       }
       if (!row) {
@@ -307,9 +359,23 @@ export class WorktreeManager {
         row = { branch, path, base, agent: fallback.agent, runId: fallback.run ?? this.deps.runId, agentId: fallback.agentId, ...(fork.code === 0 && fork.stdout.trim() ? { forkSha: fork.stdout.trim() } : {}) };
         this.rows.set(branch, row);
         this.deps.store?.save(row);
+      } else if (row.removedAt != null || row.headSha) {
+        row.removedAt = null;
+        row.headSha = null;
+        this.deps.store?.save(row);
       }
-      return row;
+      if (opts.pin) this.pinned.add(branch);
+      return { ...row, ...(there ? {} : { restored: true }), ...(wasMarked ? { wasMarked: true } : {}) };
     });
+  }
+
+  /** Records top-level paths the setup command created in a worktree (they never make it dirty). */
+  addSetupPaths(branch: string, paths: string[]) {
+    const row = this.rows.get(branch);
+    if (!row || paths.length === 0) return;
+    row.setupPaths = [...new Set([...(row.setupPaths ?? []), ...paths])];
+    this.deps.store?.save(row);
+    this.invalidate(branch);
   }
 
   async inspect(branch: string): Promise<Inspection> {
@@ -323,11 +389,36 @@ export class WorktreeManager {
     else this.seen.delete(branch);
   }
 
+  /** The size of `branch`'s folder is measured again at the next list, whatever its age (its agent closed). */
+  invalidateSize(branch: string) {
+    const s = this.sizes.get(branch);
+    if (s) s.at = 0;
+  }
+
+  /** The size measured last, and a new measurement in the background when it is older than `sizeMs` (the list is sent again when it ends). */
+  private sizeOf(row: WorktreeRow): number | null {
+    const measure = this.deps.size;
+    if (!measure || row.removedAt != null) return null;
+    const had = this.sizes.get(row.branch);
+    if (!had || (!had.pending && this.now() - had.at >= (this.deps.sizeMs ?? SIZE_MEASURE_MS))) {
+      this.sizes.set(row.branch, { bytes: had?.bytes ?? null, at: this.now(), pending: true });
+      void measure(row.path)
+        .catch(() => null)
+        .then((bytes) => {
+          this.sizes.set(row.branch, { bytes: bytes ?? had?.bytes ?? null, at: this.now(), pending: false });
+          this.deps.onSize?.();
+        });
+    }
+    return had?.bytes ?? null;
+  }
+
   /**
-   * The worktrees as sent to the app. A clean one with no agent in it is left out: it is about to be removed.
+   * The worktrees as sent to the app. A clean one with no agent in it is left out: it is about to be removed. One whose folder was removed
+   * (clean, and its work is merged or pushed) is listed as `removed`, with its last lines figure and no look at git beyond its commit count.
    * A worktree an agent works in is looked at in full every time. One with no open agent is looked at in full at most every
    * `idleInspectMs` (60 s): in between, what the last look found is reused, with its lines figure. The look itself runs in the
    * shared git queue; the lines are measured after it, outside the queue, so a slow measure never holds up a merge or a commit.
+   * That look is also when a worktree that became removable (its branch was pushed or merged) is removed.
    */
   async list(): Promise<Worktree[]> {
     const looked = await this.serial(() => this.lookAtAll());
@@ -342,6 +433,7 @@ export class WorktreeManager {
       }
       const figure = seen.figure;
       const i = seen.inspection;
+      const size = state === "removed" ? null : this.sizeOf(row);
       out.push({
         branch: row.branch,
         path: row.path,
@@ -357,20 +449,24 @@ export class WorktreeManager {
         unmergedCommits: seen.commits,
         ...(row.forkSha ? { forkSha: row.forkSha } : {}),
         ...(figure?.stale ? { stale: true } : {}),
+        ...(size !== null ? { sizeBytes: size } : {}),
+        ...(row.removedAt != null ? { removedAt: localTime(new Date(row.removedAt)) } : {}),
+        ...(row.removedAt != null && row.headSha ? { headSha: row.headSha } : {}),
       });
     }
     return out;
   }
 
   /** Inside the git queue: the look at each listed worktree, fresh or reused. */
-  private async lookAtAll(): Promise<{ row: WorktreeRow; seen: Seen; state: Exclude<RawState, "clean"> }[]> {
-    const found: { row: WorktreeRow; seen: Seen; state: Exclude<RawState, "clean"> }[] = [];
-    const now = (this.deps.clock ?? Date.now)();
+  private async lookAtAll(): Promise<{ row: WorktreeRow; seen: Seen; state: Listed }[]> {
+    const found: { row: WorktreeRow; seen: Seen; state: Listed }[] = [];
+    const now = this.now();
     const reuseFor = this.deps.idleInspectMs ?? IDLE_INSPECT_MS;
-    for (const row of this.rows.values()) {
-      const open = this.deps.inUse(row.branch);
+    for (const row of [...this.rows.values()]) {
+      const open = this.busy(row.branch);
+      const gone = row.removedAt != null;
       let seen = this.seen.get(row.branch);
-      if (open || !seen || seen.open || now - seen.at >= reuseFor) {
+      if (open || !seen || seen.open || (!gone && now - seen.at >= reuseFor)) {
         let i: Inspection;
         try {
           i = await inspect(this.project, row);
@@ -379,9 +475,25 @@ export class WorktreeManager {
           continue; // the folder is gone; reconcile drops the row
         }
         let commits: Worktree["unmergedCommits"] = [];
-        if (i.ahead > 0 && stateOf(open, i) !== "clean") commits = await unmergedCommits(this.project, row);
+        if (i.ahead > 0 && stateOf(open, i) !== "clean" && !gone) commits = await unmergedCommits(this.project, row);
         seen = { at: now, open, inspection: i, commits, figure: undefined };
         this.seen.set(row.branch, seen);
+        // Nobody works in it, nothing is uncommitted, and its commits are merged or pushed elsewhere: the folder is not needed.
+        if (!open && !gone && !i.dirty && i.ahead > 0) {
+          try {
+            if (await this.retire(row, i)) {
+              seen.commits = [];
+              found.push({ row, seen, state: "removed" });
+              continue;
+            }
+          } catch {
+            // kept as it is; the next look tries again
+          }
+        }
+      }
+      if (gone) {
+        found.push({ row, seen, state: "removed" });
+        continue;
       }
       const state = stateOf(open, seen.inspection);
       if (state === "clean") continue;
@@ -391,46 +503,109 @@ export class WorktreeManager {
   }
 
   /**
-   * Removes the worktree and its branch when nobody works in it, it has no uncommitted changes and
-   * no commits that are not in the base. Anything else is kept. Returns true when it was removed.
+   * Inside the git queue, for a worktree nobody works in that has no uncommitted changes: true when its HEAD is safe elsewhere (an
+   * ancestor of the base, or in a remote-tracking branch). Reads only.
    */
-  cleanup(branch: string): Promise<boolean> {
+  private async headSafe(row: WorktreeRow): Promise<string | null> {
+    const headResult = await git(row.path, ["rev-parse", "HEAD"]);
+    if (headResult.code !== 0) return null;
+    const head = headResult.stdout.trim();
+    if ((await git(this.project, ["merge-base", "--is-ancestor", head, row.base])).code === 0) return head;
+    const remote = await git(this.project, ["for-each-ref", "--contains", head, "--format=%(refname)", "refs/remotes"]);
+    return remote.code === 0 && remote.stdout.trim() !== "" ? head : null;
+  }
+
+  /** Inside the git queue: removes the folder of a clean worktree whose HEAD is safe elsewhere; the branch and the row stay (marked removed). */
+  private async retire(row: WorktreeRow, i: Inspection): Promise<boolean> {
+    if (this.busy(row.branch) || row.removedAt != null || i.dirty) return false;
+    const head = await this.headSafe(row);
+    if (head === null) return false;
+    await this.deps.beforeEnd?.(row, i);
+    await this.removeFolder(row, i.junk || (row.setupPaths?.length ?? 0) > 0);
+    row.removedAt = this.now();
+    row.headSha = head;
+    this.deps.store?.save(row);
+    this.sizes.delete(row.branch);
+    this.seen.delete(row.branch);
+    return true;
+  }
+
+  /**
+   * Removes the worktree's folder, and its branch when it has nothing on it: when nobody works in it, it has no uncommitted changes and
+   * no commits that are not in the base ("deleted"). A clean one whose commits are not in the base but are safe elsewhere (merged into a
+   * remote-tracking base, or pushed) loses its folder only; its branch and row are kept, marked removed ("removed"). Anything else is kept (null).
+   */
+  cleanup(branch: string): Promise<CleanupResult> {
     return this.serial(async () => {
       this.invalidate(branch);
       const row = this.rows.get(branch);
-      if (!row || this.deps.inUse(branch)) return false;
+      if (!row || this.busy(branch)) return null;
       let i: Inspection;
       try {
         i = await inspect(this.project, row);
       } catch {
-        return false;
+        return null;
       }
-      if (i.dirty || i.ahead > 0) return false;
-      await this.deps.beforeEnd?.(row, i);
-      await this.removeNow(row, i.junk, false);
-      return true;
+      if (row.removedAt != null) {
+        // The folder is already gone: only a branch that was merged meanwhile is cleared away.
+        if (i.ahead > 0) return null;
+        await git(this.project, ["branch", "-d", row.branch]);
+        this.dropRow(row);
+        return "deleted";
+      }
+      if (i.dirty) return null;
+      if (i.ahead === 0) {
+        await this.deps.beforeEnd?.(row, i);
+        await this.removeNow(row, i.junk || (row.setupPaths?.length ?? 0) > 0, false);
+        return "deleted";
+      }
+      return (await this.retire(row, i)) ? "removed" : null;
     });
   }
 
-  /** At project open: forgets rows whose folder is gone and removes clean, empty leftovers. */
+  /**
+   * Looks at the rows again: one whose folder is gone and that is not marked removed is marked so when its branch exists, and dropped when the
+   * branch is gone too; a removed row whose branch and commit are both gone is dropped; clean worktrees with nothing on them, and clean ones
+   * whose work is safe elsewhere, lose their folder. `git worktree prune` clears stale registrations. Runs at project open and on refresh.
+   */
   async reconcile(): Promise<void> {
     if (this.rows.size === 0) return;
     let listed: Set<string>;
     try {
-      listed = await listedPaths(this.project);
       await this.serial(() => git(this.project, ["worktree", "prune"]));
+      listed = await listedPaths(this.project);
     } catch {
       return; // not a git repository (any more): nothing to reconcile
     }
     for (const row of [...this.rows.values()]) {
+      if (this.busy(row.branch)) continue;
+      if (row.removedAt != null) {
+        const branchThere = (await git(this.project, ["show-ref", "--verify", "--quiet", `refs/heads/${row.branch}`])).code === 0;
+        const headThere = !!row.headSha && (await git(this.project, ["cat-file", "-e", `${row.headSha}^{commit}`])).code === 0;
+        if (!branchThere && !headThere) this.dropRow(row);
+        continue;
+      }
       const there = existsSync(row.path) && listed.has(realpathSync(row.path));
       if (!there) {
-        this.rows.delete(row.branch);
-        this.deps.store?.delete(row.branch);
+        const head = await git(this.project, ["rev-parse", "--verify", "-q", `refs/heads/${row.branch}^{commit}`]);
+        if (head.code === 0) {
+          row.removedAt = this.now();
+          row.headSha = head.stdout.trim();
+          this.deps.store?.save(row);
+          this.invalidate(row.branch);
+        } else this.dropRow(row);
         continue;
       }
       await this.cleanup(row.branch);
     }
+  }
+
+  private dropRow(row: WorktreeRow) {
+    this.rows.delete(row.branch);
+    this.deps.store?.delete(row.branch);
+    this.seen.delete(row.branch);
+    this.sizes.delete(row.branch);
+    this.pinned.delete(row.branch);
   }
 
   /** Merges the branch into the project folder with a merge commit. Throws with a message for the user. */
@@ -438,7 +613,7 @@ export class WorktreeManager {
     return this.serial(async () => {
       this.invalidate(); // whatever happens, the next list looks again
       const row = this.require(branch);
-      if (this.deps.inUse(branch)) throw new Error(`${row.agent} is still working in ${branch}`);
+      if (this.busy(branch)) throw new Error(`${row.agent} is still working in ${branch}`);
       const i = await inspect(this.project, row);
       if (i.dirty) throw new Error(`${branch} has uncommitted changes. They would not be part of the merge.`);
       const tracked = await gitOk(this.project, ["status", "--porcelain", "--untracked-files=no"]);
@@ -459,12 +634,21 @@ export class WorktreeManager {
     });
   }
 
-  /** Removes a worktree and its branch for the user. Without `force`, dirty and unmerged ones are refused. */
+  /**
+   * Removes a worktree and its branch for the user. Without `force`, dirty and unmerged ones are refused. A worktree whose folder was
+   * removed already (kept for its branch) has only its branch to delete; without `force` a branch that is not merged is refused.
+   */
   remove(branch: string, force: boolean): Promise<void> {
     return this.serial(async () => {
       this.invalidate(branch);
       const row = this.require(branch);
-      if (this.deps.inUse(branch)) throw new Error(`${row.agent} is still working in ${branch}`);
+      if (this.busy(branch)) throw new Error(`${row.agent} is still working in ${branch}`);
+      if (row.removedAt != null) {
+        const del = await git(this.project, ["branch", force ? "-D" : "-d", branch]);
+        if (del.code !== 0 && /not fully merged/.test(del.stderr)) throw new Error(`${branch} has commits that are not merged. Remove it with force to discard them.`);
+        this.dropRow(row);
+        return;
+      }
       let junkOnly = false;
       if (!force) {
         const i = await inspect(this.project, row);
@@ -473,7 +657,7 @@ export class WorktreeManager {
         junkOnly = i.junk;
       }
       await this.deps.beforeEnd?.(row, await inspect(this.project, row).catch(() => ({ ahead: 0, dirty: false, junk: false })));
-      await this.removeNow(row, force || junkOnly, force);
+      await this.removeNow(row, force || junkOnly || (row.setupPaths?.length ?? 0) > 0, force);
     });
   }
 
@@ -483,16 +667,20 @@ export class WorktreeManager {
     return row;
   }
 
+  /** `git worktree remove` of the folder only (`--force` when only generated junk or setup output is left); a folder that is gone is pruned. */
+  private async removeFolder(row: WorktreeRow, forceFolder: boolean) {
+    if (existsSync(row.path)) await gitOk(this.project, ["worktree", "remove", ...(forceFolder ? ["--force"] : []), row.path]);
+    else await git(this.project, ["worktree", "prune"]);
+  }
+
   /**
    * `forceFolder` passes --force to git, which is needed when only generated junk is left (git refuses
    * a worktree with untracked files). `discardBranch` deletes the branch even when it is not merged.
    */
   private async removeNow(row: WorktreeRow, forceFolder: boolean, discardBranch: boolean) {
-    if (existsSync(row.path)) await gitOk(this.project, ["worktree", "remove", ...(forceFolder ? ["--force"] : []), row.path]);
-    else await git(this.project, ["worktree", "prune"]);
+    await this.removeFolder(row, forceFolder);
     const del = await git(this.project, ["branch", discardBranch ? "-D" : "-d", row.branch]);
-    this.rows.delete(row.branch);
-    this.deps.store?.delete(row.branch);
+    this.dropRow(row);
     // `branch -d` only refuses a branch that is not merged; the worktree is gone either way.
     if (del.code !== 0 && /not fully merged/.test(del.stderr)) throw new Error(`the worktree was removed but ${row.branch} was kept: ${del.stderr.trim()}`);
   }

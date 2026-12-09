@@ -1,0 +1,17 @@
+{
+  "event": "worktree.setup.updated",
+  "setup": {
+    "command": "bun install --frozen-lockfile",
+    "approved": true,
+    "lastResult": {
+      "branch": "metal/run-9/developer-1",
+      "agent": "Developer #1",
+      "ok": false,
+      "timedOut": false,
+      "exitCode": 1,
+      "output": "error: lockfile had changes, but lockfile is frozen",
+      "seconds": 2.4,
+      "at": "2026-12-09T10:40:12.201+01:00"
+    }
+  }
+}

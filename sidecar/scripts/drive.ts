@@ -23,7 +23,7 @@
 //                                       every --send/--stop/--touch has fired, and that has held for 8 seconds
 //     [--new-session]                   send session.new before the message: a fresh Master and run instead of resuming the interrupted one
 //     [--max-seconds <N>]               exit after N seconds whatever happens
-// Extra output: agent lines carry {task=#N ending=.. reopened=N waiting=..}; "# slots" lines show who holds a slot per account (Master marked) and the count over time;
+// Extra output: agent lines carry {task=#N ending=.. reopened=N ctx=Nk waiting=..}; "# slots" lines show who holds a slot per account (Master marked) and the count over time;
 // "# background", "# lines" (per agent), "# usage" (turns and tokens) lines; a final summary with the highest slot counts seen.
 // At start the driver prints the agents of earlier runs: one line per interrupted agent and a count of the rest, then one line per interrupted workflow run.
 // Also prints note, task, worktree and workflow changes (lines starting with #). A child run (a workflow step that runs
@@ -180,6 +180,7 @@ function tags(a: any): string {
   if (a.taskId != null) t.push(`task=#${a.taskId}`);
   if (a.ending) t.push(`ending=${a.ending}`);
   if (a.reopened) t.push(`reopened=${a.reopened}`);
+  if (a.contextTokens) t.push(`ctx=${Math.round(a.contextTokens / 1000)}k`);
   if (a.waiting) t.push(`waiting=${JSON.stringify(a.waiting.reason)}${a.waiting.until ? ` until ${a.waiting.until}` : ""}`);
   return t.length ? ` {${t.join(" ")}}` : "";
 }

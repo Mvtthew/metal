@@ -21,7 +21,7 @@ import { localTime, type Event, type LinesFigure, type LinesLive, type LinesRepo
 import type { WorktreeRow } from "./store";
 import { bucketStart, localDay } from "./usage";
 import type { Ledger } from "./usage-ledger";
-import { isJunkPath } from "./worktree";
+import { isJunkPath, isSetupPath } from "./worktree";
 
 // ---- counting -----------------------------------------------------------------
 
@@ -364,6 +364,8 @@ interface Plan {
   segments: { base: string; head: string }[];
   /** Commits the agent made itself (reflog), newest first. */
   own: string[];
+  /** The worktree was made again from its branch after its folder was removed: its reflog starts at the branch tip, not at the fork. */
+  restored?: boolean;
 }
 
 export interface LinesDeps {
@@ -425,11 +427,16 @@ export class LinesTracker {
   }
 
   /** Where the count of a worktree starts, from its HEAD reflog (or, with no fork commit on record, the merge base). Null: no merge base either. */
-  private async plan(row: WorktreeRow): Promise<Plan | null> {
+  private async plan(row: WorktreeRow, had: Stat | null = null): Promise<Plan | null> {
     const t = { timeoutMs: READ_TIMEOUT_MS };
     const rl = await git(row.path, ["reflog", "show", "HEAD", "--format=%H%x1f%gs"], t);
     if (rl.code !== 0) throw new Error(`git reflog failed: ${rl.stderr.trim().split("\n")[0] || `exit ${rl.code}`}`);
-    const entries = parseReflog(rl.stdout);
+    let entries = parseReflog(rl.stdout);
+    // A worktree made again from its branch (its folder was removed to save disk) starts its reflog with "reset: moving to HEAD" at the
+    // branch tip. That is not somebody else's work: the count goes on from where it was (the stored base, with its banked moves).
+    const oldest = entries[entries.length - 1];
+    const restored = row.forkSha !== undefined && row.forkSha !== null && oldest !== undefined && oldest.subject === "reset: moving to HEAD" && oldest.hash !== row.forkSha;
+    if (restored) entries = entries.slice(0, -1);
     if (!row.forkSha) {
       const mb = await this.mergeBase(row);
       return mb === null ? null : { base: mb, stale: true, fallback: true, segments: [], own: ownCommits(entries) };
@@ -448,7 +455,12 @@ export class LinesTracker {
     };
     const parentsOf = async (hash: string) => (await git(this.deps.project, ["rev-list", "--parents", "-n", "1", hash], t)).stdout.trim().split(" ").slice(1);
     const cb = await countBase(row.forkSha, entries, isAncestor, parentsOf);
-    return { base: cb.base, stale: cb.stale, fallback: false, segments: cb.segments, own: cb.own.reverse() };
+    if (restored && had?.countFrom) {
+      // The moves before the removal are not in the new reflog: keep the stored base, and as many banked segments as were counted.
+      const kept = Array.from({ length: had.banked.moves }, () => ({ base: had.countFrom!, head: had.countFrom! }));
+      return { base: had.countFrom, stale: cb.stale || had.stale, fallback: false, segments: kept.concat(cb.segments), own: cb.own.reverse(), restored };
+    }
+    return { base: cb.base, stale: cb.stale, fallback: false, segments: cb.segments, own: cb.own.reverse(), ...(restored ? { restored } : {}) };
   }
 
   /** True when `head` is also reachable from a ref other than the branch of `row` (another branch, a remote branch): it was kept somewhere. */
@@ -513,13 +525,13 @@ export class LinesTracker {
         commits = last.commits;
       } else {
         const moved = !last || last.head !== head || force;
-        const found = !moved && last ? last.plan : await this.plan(row);
+        const found = !moved && last ? last.plan : await this.plan(row, had);
         if (found === null) {
           this.markStale(row.branch); // an old worktree whose base is gone: the last stored figure stands
           return stored();
         }
         plan = found;
-        fig = await treeFigure(row.path, plan.base);
+        fig = await treeFigure(row.path, plan.base, (p) => isSetupPath(p, row.setupPaths));
         this.computations += 1;
         commits = moved ? await this.collectCommits(row, plan, i.ahead) : (last?.commits ?? i.ahead);
         this.measured.set(row.branch, { head, dirty: i.dirty, fig, plan, commits });
@@ -531,13 +543,18 @@ export class LinesTracker {
         this.markStale(row.branch);
         return stored();
       }
-      this.saveStat(row, fig, Math.max(commits, banked.moves > 0 ? (had?.commits ?? 0) : 0), { final: force, stale: plan.stale, countFrom: plan.fallback ? null : plan.base, banked });
+      this.saveStat(row, fig, Math.max(commits, banked.moves > 0 || plan.restored ? (had?.commits ?? 0) : 0), { final: force, stale: plan.stale, countFrom: plan.fallback ? null : plan.base, banked });
       return stored() ?? { files: fig.files, added: fig.added, removed: fig.removed, stale: plan.stale };
     } catch (e) {
       this.warnOnce(`measure:${row.branch}`, `lines of ${row.branch} not measured: ${(e as Error).message}`);
       this.markStale(row.branch);
       return stored();
     }
+  }
+
+  /** The agent of a worktree whose folder was removed (its figure was kept as final) is reopened: the figure is measured again from now on. */
+  reopened(branch: string) {
+    this.deps.db.query("UPDATE line_stats SET final = 0 WHERE branch = ? AND final = 1").run(branch);
   }
 
   /** Before a merge or a remove: measures the branch once more and keeps the figure as final, with its commits. Never throws. */

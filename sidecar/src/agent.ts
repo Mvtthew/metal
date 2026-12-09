@@ -172,6 +172,21 @@ export const NUDGE = "Your turn ended without a result. If the task is complete,
 export const MAX_TIMER_WAKES = 20;
 /** How long a finished background command waits for the session to start a turn by itself before Metal wakes the agent with its notice. */
 const SELF_START_GRACE_MS = 3000;
+/** How long Master, idle, waits after a child's result for more results before it starts a turn for all of them. */
+export const RESULT_BATCH_MS = 5000;
+/** Master compacts its conversation when it reaches this many tokens. Not a limit in settings: one value for every project. */
+export const MASTER_COMPACT_TOKENS = 120_000;
+/**
+ * The SDK has no option for the compaction point itself: `settings.autoCompactWindow` is the model's window and the CLI compacts
+ * `COMPACT_RESERVE` tokens below it (seen with `getContextUsage().autoCompactThreshold`: window 100000 gives 67000, 400000 gives 367000).
+ */
+const COMPACT_RESERVE = 33_000;
+/** The first line of what a working agent is given at its next tool call (see `AgentSession.midTurnText`). */
+const MID_TURN_ONE = "This arrived while you were working and takes effect now.";
+const MID_TURN_MANY = "These arrived while you were working and take effect now.";
+/** What the compaction summary of a Master must keep (`PreCompact` hook, answered through `systemMessage`). */
+export const MASTER_COMPACT_HINT =
+  "This is the conversation of Master, the coordinator of a team of agents. Keep: the user's goal and every decision they made; every open agent with its id, name and what it was asked; every task id with its state; branch and pull request names; and anything the user asked to be told later or to be done later. Drop tool output and the full reports of agents that have finished: one line each (name, what it did, how it ended) is enough.";
 
 /** What an agent waits for after it called `wait`. `timed`: it gave minutes; `span` is the minutes waited (cut to the limit); `expiresMs` an epoch time. */
 export interface WaitState {
@@ -284,6 +299,15 @@ export class AgentSession {
    * (`receive`, `flushQueue`): at once for an idle agent, at the end of the turn for a busy one, after the resume for a paused one.
    */
   private inbox: string[] = [];
+  /** Entries of the inbox that a working agent gets at its next tool call (text messages from agents; see `receiveMessage`), as they are in the inbox. */
+  private live: string[] = [];
+  /** How long an idle Master waits for more results before it wakes (see `armBatch`); tests set it. */
+  /** What new sessions use for `resultBatchMs`: the tests of everything else turn the batching off. */
+  static resultBatchDefault = RESULT_BATCH_MS;
+  resultBatchMs = AgentSession.resultBatchDefault;
+  private batchTimer: ReturnType<typeof setTimeout> | null = null;
+  /** The context size of the last model message of the main loop: input + cache read + cache creation tokens. */
+  private lastContext: number | null = null;
   /** Who sent each input of the inbox and of `held` (see `receive`), newest last, at most INPUT_SENDERS_KEPT: `settle` tells the senders what was not read. */
   private senders: { input: string; from: string }[] = [];
   /** The nudge to report was sent and no other message since: a second turn end without a report settles the agent. */
@@ -426,6 +450,7 @@ export class AgentSession {
       waiting: null,
       taskId: spec.taskId ?? null,
       reopened: 0,
+      contextTokens: null,
     };
     this.reportsItems = spec.reportsItems === true;
   }
@@ -776,11 +801,20 @@ export class AgentSession {
    * The one way input from another agent or from Metal reaches this agent: a result, a question, a note. It is recorded now.
    * A dormant agent is woken by it and an agent that is not opened yet holds it for its first message. Otherwise it goes
    * into the inbox: an idle agent gets it at once (this is what wakes it), a busy one at the end of its turn, a paused one
-   * when it is resumed, one parked by a usage limit when the limit has reset. It never goes into the session in the middle of a turn.
-   * The message the agent reads is "[label]" and the text on the next line. Throws when the agent has finished.
+   * when it is resumed, one parked by a usage limit when the limit has reset. It never goes into the session in the middle of a turn
+   * (but see `receiveMessage`). The message the agent reads is "[label]" and the text on the next line. Throws when the agent has finished.
+   * `batch`: a result for a Master that is idle waits up to `resultBatchMs` for more results before the Master is woken (`armBatch`).
    */
-  receive(label: string, text: string, from: string, hold = false) {
-    this.take(`[${label}]\n${text}`, `${label}: ${text}`, from, hold);
+  receive(label: string, text: string, from: string, hold = false, batch = false) {
+    this.take(`[${label}]\n${text}`, `${label}: ${text}`, from, hold, false, batch);
+  }
+
+  /**
+   * A text message from another agent (message_agent), read as "[Message from <from>]" and the text. Like `receive`, except that an agent
+   * whose turn is running gets it at its next tool call instead of at the end of the turn (`midTurnText`).
+   */
+  receiveMessage(from: string, text: string) {
+    this.take(`[Message from ${from}]\n${text}`, `Message from ${from}: ${text}`, from, false, true, false);
   }
 
   /** A note from Metal that is only a label, like "[Not delivered: Worker #1 has ended. message_agent reopens it.]": delivered like any `receive`. */
@@ -793,7 +827,7 @@ export class AgentSession {
     this.record("system", text);
   }
 
-  private take(input: string, recorded: string, from: string, hold: boolean) {
+  private take(input: string, recorded: string, from: string, hold: boolean, live = false, batch = false) {
     if (this.settled) throw new Error(`${this.info.name} has finished`);
     this.timerPending = false; // not a timer wake alone any more
     this.record("user", recorded, { from });
@@ -811,8 +845,31 @@ export class AgentSession {
       return;
     }
     this.inbox.push(input); // saved by inputKept: what survives a restart
+    if (live) this.live.push(input);
     this.host.inputKept?.(this);
-    if (this.canTakeInput && !this.limitParked && !hold) this.tryWake(); // `hold`: kept for the next start, as when the app closes
+    if (this.canTakeInput && !this.limitParked && !hold) {
+      // `hold`: kept for the next start, as when the app closes
+      if (batch && this.persistent && this.resultBatchMs > 0) this.armBatch();
+      else this.tryWake();
+    }
+  }
+
+  /**
+   * Master is idle and a child's result arrived: more results often follow within seconds, and each wake costs a full turn at the
+   * size of Master's context, so the wake waits `resultBatchMs` for them. The first result starts the clock; whatever else
+   * arrives meanwhile is in the inbox when it ends. Anything that wakes Master sooner (the user's message, a question) cancels it (`deliver`).
+   */
+  private armBatch() {
+    if (this.batchTimer) return;
+    this.batchTimer = setTimeout(() => {
+      this.batchTimer = null;
+      this.tryWake();
+    }, this.resultBatchMs);
+  }
+
+  private cancelBatch() {
+    if (this.batchTimer) clearTimeout(this.batchTimer);
+    this.batchTimer = null;
   }
 
   // ---- messages from the user: the queue ---------------------------------------
@@ -857,6 +914,45 @@ export class AgentSession {
     if (this.canTakeInput) this.tryWake(); // an idle agent that must wait for a slot keeps the message in its queue
     else if (now) this.interruptForQueue();
     return item;
+  }
+
+  /**
+   * A tool batch of the running turn is over (hook `PostToolBatch`): the text messages that wait for this agent are handed to it now,
+   * through the hook's `additionalContext`, so a late instruction does not wait for the end of a long turn. They are the messages of
+   * other agents (`receiveMessage`) and the user's queued messages without images, written as they would have been as the input of a
+   * turn, under one line that says they arrived while the agent was working. They leave the inbox and the queue, so the turn's end
+   * does not deliver them again; the user's messages are recorded now, the others were recorded when they arrived. Results, questions,
+   * notes and messages with images wait for the end of the turn. Nothing is handed over to an agent that is ending its turn
+   * (`report_result` or `wait` was called), is interrupted or paused. Returns null when there is nothing to hand over.
+   */
+  private midTurnText(batchTools: string[]): string | null {
+    if (this.settled || !this.turnOpen || this.interrupted || this.pausing || this.reported !== null || this.waitCalls > 0) return null;
+    if (batchTools.some((t) => t === `${METAL_PREFIX}report_result` || t === `${METAL_PREFIX}wait`)) return null;
+    const parts: string[] = [];
+    for (const input of this.live.splice(0)) {
+      const i = this.inbox.indexOf(input);
+      if (i < 0) continue;
+      this.inbox.splice(i, 1);
+      parts.push(input);
+      const s = this.senders.findIndex((x) => x.input === input);
+      if (s >= 0) this.senders.splice(s, 1);
+    }
+    const items = this.queue.filter((q) => q.attachments.length === 0);
+    if (items.length > 0) {
+      this.queue = this.queue.filter((q) => q.attachments.length > 0);
+      for (const it of items) {
+        this.record("user", it.text, { from: "you" });
+        parts.push(it.text);
+      }
+      this.queueChanged();
+    }
+    if (parts.length === 0) return null;
+    // Like any message that reaches the agent: it ends the count of timer turns and of nudges.
+    this.nudged = false;
+    this.timerTurn = false;
+    this.timerStreak = 0;
+    this.host.inputKept?.(this);
+    return [parts.length === 1 ? MID_TURN_ONE : MID_TURN_MANY, ...parts].join("\n\n");
   }
 
   /** An item of the queue goes to the front and its turn is interrupted. Throws when the item is gone. */
@@ -948,6 +1044,8 @@ export class AgentSession {
     this.waitCalls = 0;
     this.clearWait();
     this.cancelGrace();
+    this.cancelBatch();
+    this.live = [];
     this.endedNote = null;
     this.limitParked = false;
     this.interrupted = false;
@@ -1053,7 +1151,8 @@ export class AgentSession {
       settingSources: role.settingSources,
       // Commits and pull requests made by an agent carry no Claude attribution trailer: the roles
       // say "no co-author line" and Metal attributes commits to the agent itself (lines.ts).
-      settings: { attribution: { commit: "", pr: "" } },
+      // Master compacts its conversation at MASTER_COMPACT_TOKENS (its context grew to 320k tokens in a real run); the others keep the SDK's default.
+      settings: { attribution: { commit: "", pr: "" }, ...(this.persistent ? { autoCompactWindow: MASTER_COMPACT_TOKENS + COMPACT_RESERVE } : {}) },
       strictMcpConfig: true,
       tools: role.tools,
       // Only the orchestration tools are allowed by the SDK itself. Every other call passes
@@ -1073,6 +1172,20 @@ export class AgentSession {
       includePartialMessages: true,
       mcpServers: { ...this.mcpConfigs, ...(metalNames.length ? { metal: this.metalServer() } : {}) },
       hooks: {
+        PostToolBatch: [
+          {
+            hooks: [
+              async (hookInput: any) => {
+                const tools = Array.isArray(hookInput.tool_calls) ? hookInput.tool_calls.map((c: any) => String(c?.tool_name ?? "")) : [];
+                const text = this.midTurnText(tools);
+                return text === null ? {} : { hookSpecificOutput: { hookEventName: "PostToolBatch" as const, additionalContext: text } };
+              },
+            ],
+          },
+        ],
+        ...(this.persistent
+          ? { PreCompact: [{ hooks: [async () => ({ systemMessage: MASTER_COMPACT_HINT })] }] }
+          : {}),
         PreToolUse: [
           {
             hooks: [
@@ -1159,6 +1272,7 @@ export class AgentSession {
       this.role.canSpawn.length
         ? `You can start agents with these roles through spawn_agent: ${this.role.canSpawn.join(", ")}. A started agent has no context, so give it a complete task. spawn_agent returns at once. The agent's result reaches you later as a message "[Result from <name> (<how it ended>)]": reported, ended without a report, failed or stopped. The last three mean the agent did not finish its task. An ended agent keeps its context and its folder: message_agent reopens it, and its new result reaches you as usual. For a correction, a follow-up or unfinished work, reopen the agent that did the work instead of starting a new one; start a new one only for a different task. You decide what happens next; Metal reopens nothing itself. After starting agents, end your turn unless you have other work; you are woken when a result arrives. stop_agent stops one of them, message_agent sends one a note, agent_status lists them.`
         : "You cannot start other agents.",
+      "A message sent to an agent that is working reaches it at its next tool call; one sent to an idle agent starts a new turn.",
       this.role.canSpawn.length && has("task_create")
         ? "Every piece of work you hand to an agent goes on the task board first: create it with task_create and pass its id as task_id to spawn_agent, also when there is only one piece and also later in a long conversation. Only a quick question or lookup needs no task. Metal then keeps that task's status: doing when the agent starts, done when it reports, blocked with a note when it fails, is stopped or ends without a report. Use task_update yourself for tasks no agent is linked to and to add notes."
         : "",
@@ -1319,7 +1433,7 @@ export class AgentSession {
       tools.push(
         tool(
           "message_agent",
-          "Send a note to an agent you started. A running one reads it when its current turn ends. An ended one (reported, failed, stopped) is reopened with its context and works on your note; its new result reaches you as usual. No answer comes back otherwise; use ask_agent for a question.",
+          "Send a note to an agent you started. A working one reads it at its next tool call, or when its turn ends if it makes none. An ended one (reported, failed, stopped) is reopened with its context and works on your note; its new result reaches you as usual. No answer comes back otherwise; use ask_agent for a question.",
           { agent: z.string().describe('Display name, for example "Explorer #1"'), message: z.string() },
           async (args) => {
             try {
@@ -1641,6 +1755,7 @@ export class AgentSession {
     if (this.waitTimer) clearTimeout(this.waitTimer);
     this.waitTimer = null;
     this.cancelGrace();
+    this.cancelBatch();
   }
 
   // ---- message loop --------------------------------------------------------
@@ -1690,6 +1805,7 @@ export class AgentSession {
         if (m.parent_tool_use_id) return;
         this.maybeSelfStart(); // a model message with no turn open: the session started one by itself
         this.host.usageSeen?.(this, String(m.message?.id ?? m.uuid ?? ""), m.message?.usage, typeof m.message?.model === "string" ? m.message.model : null);
+        this.noteContext(m.message?.usage);
         this.flushDeltas(); // what was streamed arrives before the finished line that replaces it
         for (const block of m.message?.content ?? []) {
           if (block.type === "text") {
@@ -1738,6 +1854,7 @@ export class AgentSession {
         const pausedTurn = this.pausing;
         this.pausing = false;
         // Every result is recorded, also the one a pause stopped; the activity line carries the turn's number, tokens and time.
+        this.publishContext();
         const turn = this.host.turnResult?.(this, m);
         if (pausedTurn) {
           // The turn the pause stopped: nothing to show, the log already says "paused by you".
@@ -1754,6 +1871,21 @@ export class AgentSession {
         return;
       }
     }
+  }
+
+  /** The context the last model message was given: what it read (input, cache read) plus what it added to the cache; it equals the SDK's own `getContextUsage().totalTokens`. */
+  private noteContext(usage: any) {
+    if (!usage || typeof usage !== "object") return;
+    const n = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
+    const total = n(usage.input_tokens) + n(usage.cache_read_input_tokens) + n(usage.cache_creation_input_tokens);
+    if (total > 0) this.lastContext = Math.round(total);
+  }
+
+  /** At the end of a turn: `info.contextTokens` is the context size of its last model message. */
+  private publishContext() {
+    if (this.lastContext === null || this.info.contextTokens === this.lastContext) return;
+    this.info.contextTokens = this.lastContext;
+    this.host.agentChanged(this.info);
   }
 
   // ---- streaming -------------------------------------------------------------

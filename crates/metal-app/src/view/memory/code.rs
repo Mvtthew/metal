@@ -7,8 +7,12 @@
 use super::code_git::{GitCall, NO_REMOTE, chip_text, is_agent_branch, pull_button, push_button};
 use super::*;
 use crate::ui::data::{Column, DataTable};
+use proto::DiskState;
 
 // ---- pure logic ---------------------------------------------------------------
+
+/// The key of the low disk notice among the dismissed ones.
+pub const LOW_DISK_KEY: &str = "low-disk";
 
 /// The four parts of the Code area, as the tabs of its header.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -97,18 +101,110 @@ pub fn changes_text(worktree: &Worktree) -> String {
     }
 }
 
-/// Merge needs a worktree no agent works in and nothing uncommitted.
-pub fn can_merge(worktree: &Worktree) -> bool {
-    worktree.state != WorktreeState::Active && !worktree.dirty
+/// The folder was removed to save disk; the row and the branch are kept.
+pub fn is_removed(worktree: &Worktree) -> bool {
+    worktree.state == WorktreeState::Removed
 }
 
+/// Merge needs a worktree no agent works in and nothing uncommitted. A removed one has no folder
+/// to merge from.
+pub fn can_merge(worktree: &Worktree) -> bool {
+    !matches!(worktree.state, WorktreeState::Active | WorktreeState::Removed) && !worktree.dirty
+}
+
+/// Remove needs a folder no agent works in. On a removed row it would only delete the branch, which
+/// the sidecar allows but the app does not offer.
 pub fn can_remove(worktree: &Worktree) -> bool {
-    worktree.state != WorktreeState::Active
+    !matches!(worktree.state, WorktreeState::Active | WorktreeState::Removed)
+}
+
+/// A worktree with a folder: the only kind that can be the place whose changes are shown.
+pub fn has_folder(worktree: &Worktree) -> bool {
+    !is_removed(worktree)
+}
+
+/// What a folder takes, as the Worktrees tab writes it: "<1 MB", "740 MB", "1.4 GB" (1024-based).
+pub fn size_text(bytes: u64) -> String {
+    const MB: u64 = 1024 * 1024;
+    const GB: u64 = 1024 * MB;
+    if bytes < MB {
+        "<1 MB".into()
+    } else if bytes < GB {
+        // 1023.6 MB must not read "1024 MB".
+        let mb = (bytes + MB / 2) / MB;
+        if mb >= 1024 { "1.0 GB".into() } else { format!("{mb} MB") }
+    } else {
+        let gb = bytes as f64 / GB as f64;
+        if gb >= 100. { format!("{} GB", gb.round() as u64) } else { format!("{gb:.1} GB") }
+    }
+}
+
+/// The size of one row; nothing while it is not measured (or for a removed folder).
+pub fn size_cell(worktree: &Worktree) -> Option<String> {
+    worktree.size_bytes.filter(|_| has_folder(worktree)).map(size_text)
+}
+
+/// Why a folder is kept, in plain words. A removed row has none.
+pub fn kept_reason(worktree: &Worktree) -> Option<&'static str> {
+    match worktree.state {
+        WorktreeState::Active => Some("In use"),
+        WorktreeState::Dirty => Some("Uncommitted changes"),
+        WorktreeState::Unmerged => Some("Not merged or pushed"),
+        WorktreeState::Removed => None,
+    }
+}
+
+/// The worktrees with a folder, then the removed ones, each in the order given.
+pub fn split_removed(worktrees: &[Worktree]) -> (Vec<&Worktree>, Vec<&Worktree>) {
+    worktrees.iter().partition(|w| has_folder(w))
+}
+
+/// The line at the top of the tab: "4 worktrees on disk, 3.2 GB". Sizes arrive one by one, so
+/// "so far" says that some are missing. While the disk is low it ends with the free space.
+pub fn worktrees_summary(worktrees: &[Worktree], disk: Option<&DiskState>) -> String {
+    let kept: Vec<&Worktree> = worktrees.iter().filter(|w| has_folder(w)).collect();
+    let measured: Vec<u64> = kept.iter().filter_map(|w| w.size_bytes).collect();
+    let mut text = match (kept.len(), measured.len()) {
+        (0, _) => "No worktree folders on disk".to_string(),
+        (n, 0) => format!("{n} {} on disk", if n == 1 { "worktree" } else { "worktrees" }),
+        (n, m) => {
+            let so_far = if m < n { " so far" } else { "" };
+            format!("{n} {} on disk, {}{so_far}", if n == 1 { "worktree" } else { "worktrees" }, size_text(measured.iter().sum()))
+        }
+    };
+    if let Some(disk) = disk.filter(|d| d.low) {
+        text.push_str(&format!(" \u{b7} {} free", size_text(disk.free_bytes)));
+    }
+    text
+}
+
+/// The warning while the disk is low (the sidecar holds back new worktrees).
+pub fn low_disk_text(disk: &DiskState) -> String {
+    format!(
+        "Low disk space: {} free. The worktrees take {}. Agents that need a new worktree wait until there is more space.",
+        size_text(disk.free_bytes),
+        size_text(disk.worktrees_bytes)
+    )
+}
+
+/// The quiet line of a removed row: "Removed 6 Dec 14:03, branch kept".
+pub fn removed_note(worktree: &Worktree, now: i64) -> String {
+    match worktree.removed_at.as_deref().map(|t| time_label(t, now)).filter(|t| !t.is_empty()) {
+        Some(when) => format!("Removed {when}, branch kept"),
+        None => "Removed, branch kept".into(),
+    }
+}
+
+/// The header of the group of removed rows.
+pub fn removed_group_label(count: usize) -> String {
+    format!("Removed ({count})")
 }
 
 /// Why Merge is off, as its tooltip; `None` when it is on.
 pub fn merge_reason(worktree: &Worktree) -> Option<String> {
-    if worktree.state == WorktreeState::Active {
+    if worktree.state == WorktreeState::Removed {
+        Some("The folder is removed; the branch is kept".into())
+    } else if worktree.state == WorktreeState::Active {
         let who = worktree.agent.split(" #").next().unwrap_or(&worktree.agent);
         Some(format!("Unavailable while {who} is using it"))
     } else if worktree.dirty {
@@ -120,7 +216,11 @@ pub fn merge_reason(worktree: &Worktree) -> Option<String> {
 
 /// Why Remove is off, as its tooltip; `None` when it is on.
 pub fn remove_reason(worktree: &Worktree) -> Option<&'static str> {
-    (worktree.state == WorktreeState::Active).then_some("Unavailable while in use")
+    match worktree.state {
+        WorktreeState::Active => Some("Unavailable while in use"),
+        WorktreeState::Removed => Some("The folder is already removed"),
+        _ => None,
+    }
 }
 
 /// What removing would throw away, as the question the row asks. `None` when nothing is lost, so
@@ -151,7 +251,8 @@ pub fn lost_items(worktree: &Worktree) -> Vec<String> {
         items.push("uncommitted changes in the worktree".to_string());
     }
     if worktree.ahead > 0 {
-        let mut line = format!("{} not merged into {}", commits(worktree.ahead), worktree.base);
+        // Work that is pushed is safe too, so "not merged" alone would say less than the sidecar checks.
+        let mut line = format!("{} not merged into {} or pushed", commits(worktree.ahead), worktree.base);
         if !worktree.unmerged_commits.is_empty() {
             let subjects: Vec<String> = worktree.unmerged_commits.iter().map(|c| format!("\u{201c}{}\u{201d}", c.subject)).collect();
             line.push_str(&format!(": {}", subjects.join(", ")));
@@ -179,7 +280,7 @@ pub fn worktree_footer(worktrees: &[Worktree]) -> String {
         Some(first) if worktrees.iter().all(|w| w.base == first.base) => first.base.as_str(),
         _ => "its base",
     };
-    format!("Each Developer works on its own branch. Merge brings the branch into {base}; a clean, merged worktree is removed by itself.")
+    format!("Each Developer works on its own branch. Merge brings the branch into {base}. A clean worktree whose work is merged or pushed is removed by itself, and its branch is kept.")
 }
 
 // ---- state changes ----------------------------------------------------------------
@@ -188,13 +289,22 @@ impl AppView {
     pub(in crate::view) fn set_worktrees(&mut self, worktrees: Vec<Worktree>) {
         self.memory.errors.clear();
         self.memory.confirm = self.memory.confirm.take().filter(|b| worktrees.iter().any(|w| &w.branch == b && can_remove(w)));
-        // A worktree that is gone cannot stay the place whose changes are shown.
-        if self.memory.code.place.as_ref().is_some_and(|b| !worktrees.iter().any(|w| &w.branch == b)) {
+        // A worktree that is gone, or whose folder is removed, cannot stay the place whose changes are shown.
+        if self.memory.code.place.as_ref().is_some_and(|b| !worktrees.iter().any(|w| &w.branch == b && has_folder(w))) {
             self.memory.code.place = None;
             self.memory.code.selected = None;
             self.memory.code.diffs.clear();
         }
         self.memory.worktrees = worktrees;
+    }
+
+    /// The free space, from the snapshot or `disk.updated`. A warning the user dismissed comes back
+    /// the next time the disk gets low, so the dismissal ends when the disk is fine again.
+    pub(in crate::view) fn set_disk(&mut self, disk: Option<DiskState>) {
+        if disk.as_ref().is_none_or(|d| !d.low) {
+            self.shell.dismissed.remove(LOW_DISK_KEY);
+        }
+        self.disk = disk;
     }
 
     pub(in crate::view) fn set_code_tab(&mut self, tab: CodeTab, cx: &mut Context<Self>) {
@@ -370,11 +480,12 @@ impl AppView {
         let mut table = DataTable::new(
             "worktrees",
             vec![
-                Column::new("Branch", 200.).grow(),
-                Column::new("Agent", 170.),
-                Column::new("Base", 70.),
-                Column::new("State", 240.).grow(),
-                Column::new("Changes", 200.),
+                Column::new("Branch", 170.).grow(),
+                Column::new("Agent", 120.),
+                Column::new("Base", 56.),
+                Column::new("State", 150.).grow(),
+                Column::new("Kept", 140.),
+                Column::new("Changes", 160.),
                 Column::new("", 190.).end(),
             ],
         )
@@ -382,7 +493,8 @@ impl AppView {
         if narrow {
             table = table.fixed_first();
         }
-        for (ix, w) in worktrees.iter().enumerate() {
+        let (kept, removed) = split_removed(worktrees);
+        for (ix, w) in worktrees.iter().enumerate().filter(|(_, w)| has_folder(w)) {
             let busy = self.busy(&w.branch);
             let confirming = self.memory.confirm.as_deref() == Some(w.branch.as_str());
             let (merge_branch, remove_branch) = (w.branch.clone(), w.branch.clone());
@@ -422,6 +534,14 @@ impl AppView {
                 agent,
                 div().text_size(px(11.)).text_color(t.tx2).child(w.base.clone()).into_any_element(),
                 tags.into_any_element(),
+                // The size, and under it why the folder is kept.
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(div().font_family(mono.clone()).text_size(px(12.)).text_color(t.tx2).child(size_cell(w).unwrap_or_default()))
+                    .children(kept_reason(w).map(|reason| div().text_size(px(11.)).text_color(t.mu).child(reason)))
+                    .into_any_element(),
                 {
                     // `4 files · +214 −38 · 5 commits` on two lines when it has three parts: the cell is narrow.
                     let text = changes_text(w);
@@ -449,6 +569,8 @@ impl AppView {
             })
             .collect();
         let dialog = self.render_worktree_dialog(cx);
+        let summary = div().text_size(px(12.5)).text_color(t.tx2).child(worktrees_summary(worktrees, self.disk.as_ref()));
+        let removed_group = (!removed.is_empty()).then(|| self.render_removed_group(&removed, cx));
         div()
             .id("worktrees-screen")
             .relative()
@@ -467,12 +589,58 @@ impl AppView {
                     .gap(px(12.))
                     .px(px(18.))
                     .py(px(16.))
+                    .child(summary)
                     .children(errors)
-                    .child(table)
+                    .children((!kept.is_empty()).then_some(table))
+                    .children(removed_group)
                     .child(div().text_size(px(12.)).line_height(relative(1.5)).text_color(t.fa).child(worktree_footer(worktrees))),
             )
             .children(dialog)
             .into_any_element()
+    }
+
+    /// "Removed (2)": the worktrees whose folder is gone, collapsed until the user opens them. Each
+    /// is one quiet line with no actions.
+    fn render_removed_group(&self, removed: &[&Worktree], cx: &mut Context<Self>) -> AnyElement {
+        let t = tokens(cx);
+        let open = self.memory.removed_open;
+        let now = resume_time::now_epoch();
+        let mono = mono_font(cx);
+        let header = div()
+            .id("worktrees-removed-toggle")
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .px(px(4.))
+            .py(px(4.))
+            .rounded(px(8.))
+            .cursor_pointer()
+            .hover(move |s| s.bg(t.s1))
+            .text_size(px(12.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(t.tx2)
+            .child(icon(if open { "chevron-down" } else { "chevron-right" }, 12., t.fa))
+            .child(removed_group_label(removed.len()))
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.memory.removed_open = !this.memory.removed_open;
+                cx.notify();
+            }));
+        let rows = open.then(|| {
+            div().flex().flex_col().pl(px(22.)).children(removed.iter().enumerate().map(|(ix, w)| {
+                div()
+                    .id(("worktree-removed", ix))
+                    .flex()
+                    .items_baseline()
+                    .gap(px(12.))
+                    .py(px(5.))
+                    .text_size(px(12.))
+                    .child(div().min_w_0().truncate().font_family(mono.clone()).text_size(px(11.5)).text_color(t.tx2).child(w.branch.clone()))
+                    .child(div().flex_none().text_color(t.mu).child(w.agent.clone()))
+                    .child(div().flex_none().text_size(px(11.5)).text_color(t.fa).child(removed_note(w, now)))
+                    .child(div().flex_none().text_size(px(11.5)).text_color(t.fa).child(changes_text(w)))
+            }))
+        });
+        div().flex().flex_col().gap(px(2.)).child(header).children(rows).into_any_element()
     }
 
     /// "Remove worktree agent/dev-3-docs?" with the list of what is lost (screens.md 3.19).
@@ -529,11 +697,98 @@ mod tests {
     use super::super::fixtures::worktree;
     use super::super::TagKind;
     use super::{
-        CodeTab, can_merge, can_remove, changes_text, lost_items, merge_reason, remove_label, remove_reason, remove_title, removal_warning, short_path, worktree_footer,
-        worktree_tags,
+        CodeTab, can_merge, can_remove, changes_text, has_folder, kept_reason, lost_items, low_disk_text, merge_reason, remove_label, remove_reason, remove_title, removal_warning,
+        removed_group_label, removed_note, short_path, size_cell, size_text, split_removed, worktree_footer, worktree_tags, worktrees_summary,
     };
     use core::prelude::v1::test;
-    use metal_protocol::WorktreeState;
+    use metal_protocol::{DiskState, WorktreeState};
+
+    const MB: u64 = 1024 * 1024;
+    const GB: u64 = 1024 * MB;
+
+    fn disk(free: u64, low: bool) -> DiskState {
+        DiskState { free_bytes: free, threshold_bytes: GB, low, worktrees_bytes: 4 * GB }
+    }
+
+    fn sized(state: WorktreeState, bytes: Option<u64>) -> metal_protocol::Worktree {
+        let mut w = worktree(state, 0, false);
+        w.size_bytes = bytes;
+        w
+    }
+
+    #[test]
+    fn a_size_is_written_in_megabytes_or_gigabytes() {
+        assert_eq!(size_text(0), "<1 MB");
+        assert_eq!(size_text(MB - 1), "<1 MB");
+        assert_eq!(size_text(MB), "1 MB");
+        assert_eq!(size_text(734_003_200), "700 MB");
+        assert_eq!(size_text(740 * MB), "740 MB");
+        assert_eq!(size_text(1_500_000_000), "1.4 GB");
+        assert_eq!(size_text(4 * GB), "4.0 GB");
+        assert_eq!(size_text(48 * GB), "48.0 GB");
+        assert_eq!(size_text(250 * GB), "250 GB");
+        // Rounding up to 1024 MB reads as a gigabyte.
+        assert_eq!(size_text(GB - 1), "1.0 GB");
+    }
+
+    #[test]
+    fn a_kept_row_says_how_big_it_is_and_why_it_is_kept() {
+        assert_eq!(kept_reason(&worktree(WorktreeState::Active, 0, false)), Some("In use"));
+        assert_eq!(kept_reason(&worktree(WorktreeState::Dirty, 0, true)), Some("Uncommitted changes"));
+        assert_eq!(kept_reason(&worktree(WorktreeState::Unmerged, 1, false)), Some("Not merged or pushed"));
+        assert_eq!(kept_reason(&worktree(WorktreeState::Removed, 1, false)), None);
+        assert_eq!(size_cell(&sized(WorktreeState::Unmerged, Some(740 * MB))).as_deref(), Some("740 MB"));
+        // Nothing while it is not measured, and nothing for a removed folder.
+        assert_eq!(size_cell(&sized(WorktreeState::Unmerged, None)), None);
+        assert_eq!(size_cell(&sized(WorktreeState::Removed, Some(MB))), None);
+    }
+
+    #[test]
+    fn the_total_counts_the_folders_on_disk_and_says_when_some_are_not_measured() {
+        let a = sized(WorktreeState::Active, Some(2 * GB));
+        let b = sized(WorktreeState::Unmerged, Some(1_200 * MB));
+        let gone = sized(WorktreeState::Removed, None);
+        assert_eq!(worktrees_summary(&[], None), "No worktree folders on disk");
+        assert_eq!(worktrees_summary(&[gone.clone()], None), "No worktree folders on disk");
+        assert_eq!(worktrees_summary(&[a.clone(), b.clone(), gone.clone()], None), "2 worktrees on disk, 3.2 GB");
+        assert_eq!(worktrees_summary(&[a.clone()], None), "1 worktree on disk, 2.0 GB");
+        let unknown = sized(WorktreeState::Dirty, None);
+        assert_eq!(worktrees_summary(&[a.clone(), unknown.clone()], None), "2 worktrees on disk, 2.0 GB so far");
+        assert_eq!(worktrees_summary(&[unknown], None), "1 worktree on disk");
+        // The free space is added only while the disk is low.
+        assert_eq!(worktrees_summary(&[a.clone(), b.clone()], Some(&disk(48 * GB, false))), "2 worktrees on disk, 3.2 GB");
+        assert_eq!(worktrees_summary(&[a, b], Some(&disk(612 * MB, true))), "2 worktrees on disk, 3.2 GB \u{b7} 612 MB free");
+    }
+
+    #[test]
+    fn the_low_disk_warning_names_the_free_space_and_what_the_worktrees_take() {
+        assert_eq!(
+            low_disk_text(&disk(600 * MB, true)),
+            "Low disk space: 600 MB free. The worktrees take 4.0 GB. Agents that need a new worktree wait until there is more space."
+        );
+    }
+
+    #[test]
+    fn a_removed_row_has_no_actions_no_folder_and_goes_to_its_own_group() {
+        let removed = worktree(WorktreeState::Removed, 3, false);
+        assert!(!can_merge(&removed) && !can_remove(&removed) && !has_folder(&removed));
+        assert!(merge_reason(&removed).is_some() && remove_reason(&removed).is_some());
+        let kept = worktree(WorktreeState::Unmerged, 1, false);
+        assert!(has_folder(&kept));
+        let all = [kept.clone(), removed.clone(), worktree(WorktreeState::Dirty, 0, true)];
+        let (on_disk, gone) = split_removed(&all);
+        assert_eq!((on_disk.len(), gone.len()), (2, 1));
+        assert_eq!(gone[0].state, WorktreeState::Removed);
+        assert_eq!(removed_group_label(gone.len()), "Removed (1)");
+    }
+
+    #[test]
+    fn a_removed_row_says_when_it_was_removed_and_that_the_branch_is_kept() {
+        let mut w = worktree(WorktreeState::Removed, 3, false);
+        assert_eq!(removed_note(&w, super::super::fixtures::now()), "Removed, branch kept");
+        w.removed_at = Some("2026-12-06T14:03:00.000+01:00".into());
+        assert_eq!(removed_note(&w, super::super::fixtures::now()), "Removed 6 Dec 14:03, branch kept");
+    }
 
     #[test]
     fn a_worktree_row_tags_who_uses_it_what_is_uncommitted_and_what_is_not_merged() {
@@ -579,7 +834,7 @@ mod tests {
         assert_eq!(removal_warning(&worktree(WorktreeState::Dirty, 3, true)).as_deref(), Some("Remove 3 unmerged commits and uncommitted changes?"));
         assert_eq!(remove_label(&worktree(WorktreeState::Unmerged, 0, false)), "Remove");
         assert_eq!(remove_label(&worktree(WorktreeState::Dirty, 0, true)), "Remove\u{2026}");
-        assert_eq!(lost_items(&worktree(WorktreeState::Dirty, 2, true)), ["uncommitted changes in the worktree", "2 commits not merged into main"]);
+        assert_eq!(lost_items(&worktree(WorktreeState::Dirty, 2, true)), ["uncommitted changes in the worktree", "2 commits not merged into main or pushed"]);
         assert!(lost_items(&worktree(WorktreeState::Unmerged, 0, false)).is_empty());
         assert_eq!(remove_title(&worktree(WorktreeState::Dirty, 0, true)), "Remove worktree metal/run-2/developer-1?");
     }
@@ -596,7 +851,7 @@ mod tests {
             lost_items(&w),
             [
                 "uncommitted changes in the worktree",
-                "2 commits not merged into main: \u{201c}Document 429 responses\u{201d}, \u{201c}Add limits table\u{201d}",
+                "2 commits not merged into main or pushed: \u{201c}Document 429 responses\u{201d}, \u{201c}Add limits table\u{201d}",
                 "in all, 1 file changed: +40 \u{2212}0"
             ]
         );
@@ -605,7 +860,7 @@ mod tests {
         w.dirty = false;
         assert!(lost_items(&w)[0].ends_with("and 10 more"));
         // Nothing counted, nothing said about size.
-        assert_eq!(lost_items(&worktree(WorktreeState::Unmerged, 1, false)), ["1 commit not merged into main"]);
+        assert_eq!(lost_items(&worktree(WorktreeState::Unmerged, 1, false)), ["1 commit not merged into main or pushed"]);
     }
 
     #[test]
@@ -618,9 +873,10 @@ mod tests {
     fn the_footer_names_the_base_when_there_is_one() {
         let a = worktree(WorktreeState::Dirty, 0, true);
         let mut b = a.clone();
-        assert!(worktree_footer(&[a.clone(), b.clone()]).contains("brings the branch into main;"));
+        assert!(worktree_footer(&[a.clone(), b.clone()]).contains("brings the branch into main."));
+        assert!(worktree_footer(&[a.clone()]).contains("merged or pushed is removed by itself, and its branch is kept"));
         b.base = "develop".into();
-        assert!(worktree_footer(&[a, b]).contains("into its base;"));
+        assert!(worktree_footer(&[a, b]).contains("into its base."));
     }
 
     #[test]

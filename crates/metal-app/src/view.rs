@@ -164,6 +164,10 @@ pub struct AppView {
     lines: Option<proto::LinesLive>,
     /// The project folder's branch and how far it is from its remote.
     git: Option<proto::GitSummary>,
+    /// Free space where the worktrees are; `None` until the sidecar sends it.
+    disk: Option<proto::DiskState>,
+    /// The project's worktree setup command, whether it is approved and how it last ran.
+    worktree_setup: Option<proto::WorktreeSetup>,
     /// The controls and the answers of the Usage screen and the Code report.
     reports: reports::ReportState,
     /// Which Mac notifications the user wants.
@@ -287,6 +291,8 @@ impl AppView {
             usage: None,
             lines: None,
             git: None,
+            disk: None,
+            worktree_setup: None,
             reports: reports::ReportState::default(),
             notifications: proto::Notifications::default(),
             notifier,
@@ -396,6 +402,8 @@ impl AppView {
         self.usage = snapshot.usage;
         self.lines = snapshot.lines;
         self.git = snapshot.git;
+        self.set_disk(snapshot.disk);
+        self.worktree_setup = snapshot.worktree_setup;
         self.chat.set_queues(snapshot.queues);
         self.background.set_tasks(snapshot.background_tasks);
         self.timeline_to_newest();
@@ -554,6 +562,8 @@ impl AppView {
                 self.usage = Some(figures::merge_usage(self.usage.take(), usage));
             }
             proto::Event::LinesUpdated { lines } => self.lines = Some(lines),
+            proto::Event::DiskUpdated { disk } => self.set_disk(Some(disk)),
+            proto::Event::WorktreeSetupUpdated { setup } => self.worktree_setup = Some(setup),
             proto::Event::GitUpdated { summary, changed } => {
                 self.git = Some(summary);
                 self.git_changed(&changed);

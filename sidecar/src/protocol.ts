@@ -69,6 +69,8 @@ export const AgentInfo = z.object({
   taskId: z.number().int().nullable().optional(),
   /** How many times the agent was reopened after it had ended (message_agent, or the user's message). Always sent; optional when parsing (default 0). */
   reopened: z.number().int().optional(),
+  /** The context size of the agent's last turn in tokens (input + cache read + cache creation of its last model message); null before its first turn. Always sent; optional when parsing. */
+  contextTokens: z.number().int().nullable().optional(),
 });
 export type AgentInfo = z.infer<typeof AgentInfo>;
 
@@ -450,8 +452,11 @@ export const Task = z.object({
 });
 export type Task = z.infer<typeof Task>;
 
-/** active: its agent is open. dirty: closed with uncommitted changes. unmerged: closed, clean, with commits not in the base. */
-export const WorktreeState = z.enum(["active", "dirty", "unmerged"]);
+/**
+ * active: its agent is open. dirty: closed with uncommitted changes. unmerged: closed, clean, with commits that are neither in the base nor pushed.
+ * removed: its folder was removed to save disk (clean, and its work is merged or pushed); the branch and the row are kept, and reopening the agent makes the folder again.
+ */
+export const WorktreeState = z.enum(["active", "dirty", "unmerged", "removed"]);
 export type WorktreeState = z.infer<typeof WorktreeState>;
 
 export const Worktree = z.object({
@@ -476,8 +481,51 @@ export const Worktree = z.object({
   forkSha: z.string().nullable().optional(),
   /** The lines figure may be off (see LinesFigure.stale). Sent only when true. */
   stale: z.boolean().optional(),
+  /** What the folder takes on disk, measured in the background (at most every 5 minutes, and after its agent closed). Left out until the first measure, and for a removed worktree. */
+  sizeBytes: z.number().int().nullable().optional(),
+  /** Local time when the folder was removed. Only for state `removed`. */
+  removedAt: z.string().nullable().optional(),
+  /** The commit the worktree was at when its folder was removed. Only for state `removed`. */
+  headSha: z.string().nullable().optional(),
 });
 export type Worktree = z.infer<typeof Worktree>;
+
+/** Free space on the volume that holds the worktrees. `low` (free space below `thresholdBytes`) holds new worktrees back; the app shows a warning. */
+export const DiskState = z.object({
+  freeBytes: z.number().int(),
+  thresholdBytes: z.number().int(),
+  low: z.boolean(),
+  /** What the listed worktrees take together (the sizes measured so far). */
+  worktreesBytes: z.number().int(),
+});
+export type DiskState = z.infer<typeof DiskState>;
+
+/** How the last run of the project's worktree setup command went. */
+export const WorktreeSetupResult = z.object({
+  branch: z.string(),
+  agent: z.string(),
+  ok: z.boolean(),
+  timedOut: z.boolean(),
+  /** Null when the command was killed (a timeout). */
+  exitCode: z.number().int().nullable(),
+  /** The last ~4 kB of its output. */
+  output: z.string(),
+  seconds: z.number(),
+  /** Local time when it ended. */
+  at: z.string(),
+});
+export type WorktreeSetupResult = z.infer<typeof WorktreeSetupResult>;
+
+/**
+ * The project's worktree setup (`[worktree] setup` in `.metal/project.toml`): the command, whether the user approved exactly this command for
+ * this project, and how its last run went (null: it has not run since the sidecar started). Without a command nothing is shown.
+ */
+export const WorktreeSetup = z.object({
+  command: z.string().nullable(),
+  approved: z.boolean(),
+  lastResult: WorktreeSetupResult.nullable(),
+});
+export type WorktreeSetup = z.infer<typeof WorktreeSetup>;
 
 export const WorkflowSource = z.enum(["project", "global"]);
 export type WorkflowSource = z.infer<typeof WorkflowSource>;
@@ -1019,6 +1067,10 @@ export const Snapshot = z.object({
   notes: z.array(Note),
   tasks: z.array(Task),
   worktrees: z.array(Worktree),
+  /** Free space on the volume of the worktrees. Optional when parsing. */
+  disk: DiskState.nullable().optional(),
+  /** The worktree setup command of the project and its approval. Optional when parsing (absent: no command). */
+  worktreeSetup: WorktreeSetup.optional(),
   artifacts: z.array(Artifact),
   /** The workflow library, sorted by name. */
   workflows: z.array(Workflow),
@@ -1212,6 +1264,8 @@ export const Request = z.discriminatedUnion("method", [
   req("worktree.merge", z.object({ branch: z.string() })),
   /** Removes the worktree and its branch. Without `force` refused when dirty or unmerged. Result: null. */
   req("worktree.remove", z.object({ branch: z.string(), force: z.boolean() })),
+  /** The user approves exactly this setup command for this project. Refused when the command in `.metal/project.toml` is not this one any more. Result: null; `worktree.setup.updated` follows. */
+  req("worktree.setup.approve", z.object({ command: z.string() })),
   /** Starts a run of a workflow under the open Master. Fails without one. Result: `{ runId }`. */
   req("workflow.start", z.object({ name: z.string(), input: z.string() })),
   /** Stops the run: its running agents are stopped, unfinished steps become `stopped`. Result: null. */
@@ -1345,6 +1399,10 @@ export const Event = z.discriminatedUnion("event", [
   z.object({ event: z.literal("router.updated"), waitCyclesRefused: z.number().int() }),
   /** The whole worktree list. */
   z.object({ event: z.literal("worktrees.updated"), worktrees: z.array(Worktree) }),
+  /** Free space of the volume of the worktrees: when it crosses the low-disk threshold, and while it is low, whenever the figures change. */
+  z.object({ event: z.literal("disk.updated"), disk: DiskState }),
+  /** The worktree setup command, its approval or its last result changed. */
+  z.object({ event: z.literal("worktree.setup.updated"), setup: WorktreeSetup }),
   /** The effective roles and the role files that could not be loaded, after every reload. */
   z.object({ event: z.literal("roles.updated"), roles: z.array(RoleSummary), roleErrors: z.array(RoleError) }),
   /** The whole workflow library. */

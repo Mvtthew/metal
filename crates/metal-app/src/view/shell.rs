@@ -1094,6 +1094,7 @@ mod tests {
             ending: None,
             waiting: None,
             reopened: 0,
+            context_tokens: None,
             task_id: None,
         }
     }

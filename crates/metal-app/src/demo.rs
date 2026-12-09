@@ -3,6 +3,14 @@
 //! limiting. [`build`] makes the snapshot the sidecar would send and the per-agent event streams;
 //! every time in it is relative to the `now_epoch` it is given. Pure apart from reading the local
 //! UTC offset in [`local_offset`] (`build_with_offset` takes it as an argument).
+//!
+//! Environment variables that pick a variant of the sample (read once, by [`build`]):
+//! - `METAL_DEMO=1`: demo mode itself.
+//! - `METAL_DEMO_LOW_DISK=1`: the disk is low (612 MB free, the worktrees take about 4 GB), so the
+//!   window shows the low disk space warning.
+//! - `METAL_DEMO_SETUP=1`: the project's worktree setup command is not approved yet, so the window
+//!   asks for the approval (unset: it is approved and has run once).
+//! - `METAL_APPEARANCE=light|dark` (not demo-only): forces the appearance.
 
 use std::collections::HashMap;
 
@@ -34,9 +42,25 @@ pub struct Demo {
     pub role_prompts: HashMap<String, String>,
 }
 
+/// Which variant of the sample to build (the `METAL_DEMO_*` variables of the module docs).
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Variants {
+    /// `METAL_DEMO_LOW_DISK=1`
+    pub low_disk: bool,
+    /// `METAL_DEMO_SETUP=1`: the setup command waits for the user's approval.
+    pub setup_unapproved: bool,
+}
+
+impl Variants {
+    pub fn from_env() -> Self {
+        let on = |name: &str| std::env::var(name).is_ok_and(|v| v == "1");
+        Self { low_disk: on("METAL_DEMO_LOW_DISK"), setup_unapproved: on("METAL_DEMO_SETUP") }
+    }
+}
+
 /// The sample, with times relative to `now_epoch` (Unix seconds) written in the local UTC offset.
 pub fn build(now_epoch: i64) -> Demo {
-    build_with_offset(now_epoch, local_offset())
+    build_with(now_epoch, local_offset(), Variants::from_env())
 }
 
 /// The local UTC offset in seconds, from `date +%z`; 0 when that cannot be read.
@@ -512,6 +536,7 @@ impl Crew {
             ending: None,
             waiting: None,
             reopened: 0,
+            context_tokens: None,
             task_id: None,
         }
     }
@@ -605,6 +630,14 @@ fn agents(c: &Clock, crew: &Crew) -> Vec<AgentInfo> {
             Stopped => Some(s("stopped")),
             _ => None,
         };
+    }
+    // The context size of each agent's last turn: Master's has grown past 150k (amber in the Agent panel), the others are smaller; agents that have not started have none.
+    for agent in list.iter_mut() {
+        if matches!(agent.status, Starting | Queued | Held) {
+            continue;
+        }
+        let n: u64 = agent.id.trim_start_matches('a').parse().unwrap_or(1);
+        agent.context_tokens = Some(if agent.id == A_MASTER { 158_400 } else { 14_000 + 9_300 * (n % 9) });
     }
     // Developer #3 called `wait` for a CI run and is idle until it ends or the timer fires.
     if let Some(dev3) = list.iter_mut().find(|a| a.id == A_DEV3) {
@@ -1398,15 +1431,30 @@ fn artifacts(c: &Clock) -> (Vec<Artifact>, HashMap<String, String>) {
     (list, bodies)
 }
 
-fn worktrees() -> Vec<Worktree> {
+const MB: u64 = 1024 * 1024;
+
+fn worktrees(c: &Clock) -> Vec<Worktree> {
+    let wt = |branch: &str, leaf: &str, agent_id: Option<&str>, agent: &str, state: WorktreeState| Worktree {
+        branch: s(branch),
+        path: format!("{PROJECT}/.metal/worktrees/{leaf}"),
+        base: s("main"),
+        agent_id: agent_id.map(s),
+        agent: s(agent),
+        state,
+        ahead: 0,
+        dirty: false,
+        files: 0,
+        added: 0,
+        removed: 0,
+        unmerged_commits: vec![],
+        fork_sha: None,
+        stale: false,
+        size_bytes: None,
+        removed_at: None,
+        head_sha: None,
+    };
     vec![
         Worktree {
-            branch: s("metal/run-7/developer-2"),
-            path: format!("{PROJECT}/.metal/worktrees/run-7-developer-2"),
-            base: s("main"),
-            agent_id: Some(s(A_DEV2)),
-            agent: s("Developer #2"),
-            state: WorktreeState::Active,
             ahead: 2,
             dirty: true,
             files: 4,
@@ -1415,24 +1463,60 @@ fn worktrees() -> Vec<Worktree> {
             unmerged_commits: demo_usage::unmerged("metal/run-7/developer-2"),
             fork_sha: Some(s("3b1f6c0a9d41e87f25c0b1d3a4e6f7081b2c3d4e")),
             stale: true,
+            size_bytes: Some(2_100 * MB),
+            ..wt("metal/run-7/developer-2", "run-7-developer-2", Some(A_DEV2), "Developer #2", WorktreeState::Active)
         },
         Worktree {
-            branch: s("metal/run-6/developer-3"),
-            path: format!("{PROJECT}/.metal/worktrees/run-6-developer-3"),
-            base: s("main"),
-            agent_id: Some(s("a13")),
-            agent: s("Developer #3"),
-            state: WorktreeState::Unmerged,
             ahead: 1,
-            dirty: false,
             files: 1,
             added: 40,
-            removed: 0,
             unmerged_commits: demo_usage::unmerged("metal/run-6/developer-3"),
-            fork_sha: None,
-            stale: false,
+            size_bytes: Some(740 * MB),
+            ..wt("metal/run-6/developer-3", "run-6-developer-3", Some("a13"), "Developer #3", WorktreeState::Unmerged)
+        },
+        Worktree {
+            dirty: true,
+            files: 1,
+            added: 2,
+            removed: 1,
+            size_bytes: Some(1_434 * MB),
+            ..wt("metal/run-6/developer-4", "run-6-developer-4", None, "Developer #4", WorktreeState::Dirty)
+        },
+        Worktree {
+            ahead: 3,
+            files: 5,
+            added: 126,
+            removed: 19,
+            removed_at: Some(c.ago(mins(30 * 60))),
+            head_sha: Some(s("5d2a7e91c4b03f68a1e9d07c3b5f2468ace13579")),
+            ..wt("metal/run-5/developer-1", "run-5-developer-1", None, "Developer #1", WorktreeState::Removed)
         },
     ]
+}
+
+/// The disk: 48 GB free, or (`METAL_DEMO_LOW_DISK=1`) 612 MB, with the worktrees taking about 4 GB.
+fn disk(low: bool) -> DiskState {
+    let worktrees_bytes = (2_100 + 740 + 1_434) * MB;
+    let free_bytes = if low { 612 * MB } else { 48 * 1024 * MB };
+    DiskState { free_bytes, threshold_bytes: 1024 * MB, low, worktrees_bytes }
+}
+
+/// The project's setup command: approved, and run once for Developer #3, or (`METAL_DEMO_SETUP=1`) not approved yet.
+fn worktree_setup(c: &Clock, unapproved: bool) -> WorktreeSetup {
+    WorktreeSetup {
+        command: Some(s("bun install --frozen-lockfile")),
+        approved: !unapproved,
+        last_result: (!unapproved).then(|| WorktreeSetupResult {
+            branch: s("metal/run-6/developer-4"),
+            agent: s("Developer #4"),
+            ok: true,
+            timed_out: false,
+            exit_code: Some(0),
+            output: s("bun install v1.1.38\n\n+ typescript@5.6.3\n+ vitest@2.1.4\n\n312 packages installed [4.20s]\n"),
+            seconds: 42.0,
+            at: c.ago(mins(26 * 60)),
+        }),
+    }
 }
 
 // ---- workflows -------------------------------------------------------------------------------
@@ -1641,7 +1725,13 @@ fn background_tasks(c: &Clock) -> Vec<BackgroundTask> {
 // ---- the whole sample ------------------------------------------------------------------------
 
 /// [`build`] with the UTC offset given, for tests.
+#[cfg(test)]
 pub fn build_with_offset(now_epoch: i64, offset: i32) -> Demo {
+    build_with(now_epoch, offset, Variants::default())
+}
+
+/// [`build_with_offset`] with a variant of the sample.
+pub fn build_with(now_epoch: i64, offset: i32, variants: Variants) -> Demo {
     let c = Clock { now: now_epoch, offset };
     let roles = role_defs();
     let (limits, limit_layers) = limits();
@@ -1665,7 +1755,7 @@ pub fn build_with_offset(now_epoch: i64, offset: i32) -> Demo {
         holds: holds(&c),
         notes,
         tasks: tasks(&c),
-        worktrees: worktrees(),
+        worktrees: worktrees(&c),
         artifacts,
         workflows: workflow_defs(&c),
         workflow_runs: workflow_runs(&c),
@@ -1677,6 +1767,8 @@ pub fn build_with_offset(now_epoch: i64, offset: i32) -> Demo {
         git: None,
         queues: queues(&c),
         background_tasks: background_tasks(&c),
+        disk: Some(disk(variants.low_disk)),
+        worktree_setup: Some(worktree_setup(&c, variants.setup_unapproved)),
     };
     let mut snapshot = snapshot;
     // Developer #2's role was edited after it started.
@@ -1869,14 +1961,37 @@ mod tests {
         for artifact in &s.artifacts {
             assert_eq!(demo.artifact_bodies[&artifact.name].len() as u64, artifact.size);
         }
-        assert_eq!(s.worktrees.len(), 2);
+        assert_eq!(s.worktrees.len(), 4);
         assert!(s.worktrees.iter().any(|w| !w.dirty && w.ahead > 0) && s.worktrees.iter().any(|w| w.dirty && w.ahead > 0));
+        // One removed folder (with its time and commit), and sizes on the others.
+        let removed: Vec<_> = s.worktrees.iter().filter(|w| w.state == metal_protocol::WorktreeState::Removed).collect();
+        assert_eq!(removed.len(), 1);
+        assert!(removed[0].removed_at.is_some() && removed[0].head_sha.is_some() && removed[0].size_bytes.is_none() && !removed[0].dirty && removed[0].added > 0);
+        assert!(s.worktrees.iter().filter(|w| w.state != metal_protocol::WorktreeState::Removed).all(|w| w.size_bytes.is_some()));
+        for state in [metal_protocol::WorktreeState::Active, metal_protocol::WorktreeState::Dirty, metal_protocol::WorktreeState::Unmerged] {
+            assert!(s.worktrees.iter().any(|w| w.state == state), "{state:?}");
+        }
         assert_eq!(demo.note_versions.len(), s.notes.len());
         assert!(demo.note_versions.iter().any(|(_, v)| v.iter().any(|x| x.name == "You")));
         assert_eq!(demo.artifact_bodies.len(), s.artifacts.len());
         assert_eq!(demo.artifact_bodies["dev-2.diff"].matches("\n@@ ").count(), 2);
         assert_eq!(demo.role_prompts.len(), 10);
         assert!(demo.role_prompts.values().all(|p| !p.starts_with("---") && !p.is_empty()));
+    }
+
+    #[test]
+    fn the_disk_and_the_setup_command_follow_the_variants() {
+        let normal = demo();
+        let (disk, setup) = (normal.snapshot.disk.as_ref().unwrap(), normal.snapshot.worktree_setup.as_ref().unwrap());
+        assert!(!disk.low && disk.free_bytes > disk.threshold_bytes);
+        assert!(setup.approved && setup.command.is_some() && setup.last_result.as_ref().is_some_and(|r| r.ok));
+        let sizes: u64 = normal.snapshot.worktrees.iter().filter_map(|w| w.size_bytes).sum();
+        assert_eq!(disk.worktrees_bytes, sizes);
+        let variants = super::Variants { low_disk: true, setup_unapproved: true };
+        let asked = super::build_with(NOW, 3600, variants);
+        let (disk, setup) = (asked.snapshot.disk.as_ref().unwrap(), asked.snapshot.worktree_setup.as_ref().unwrap());
+        assert!(disk.low && disk.free_bytes < disk.threshold_bytes);
+        assert!(!setup.approved && setup.last_result.is_none());
     }
 
     #[test]

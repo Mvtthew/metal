@@ -507,6 +507,8 @@
         ]
       }
     ],
+    "disk": { "freeBytes": 48318382080, "thresholdBytes": 1073741824, "low": false, "worktreesBytes": 1288490188 },
+    "worktreeSetup": { "command": "bun install --frozen-lockfile", "approved": true, "lastResult": null },
     "artifacts": [
       {
         "name": "plan-v2.md",

@@ -4,7 +4,7 @@ import { afterEach, beforeEach, expect, spyOn } from "bun:test";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { AgentSession } from "../src/agent";
+import { AgentSession, RESULT_BATCH_MS } from "../src/agent";
 import { Orchestrator } from "../src/orchestrator";
 import { Event as EventSchema, Snapshot, type Event } from "../src/protocol";
 
@@ -44,6 +44,7 @@ export function useChat(): Chat {
   const chat = { events: [], queries: [], orchestrators: [] } as unknown as Chat;
 
   beforeEach(() => {
+    AgentSession.resultBatchDefault = 0; // a result wakes an idle Master at once, unless a test sets `resultBatchMs` (batching.test.ts)
     chat.base = mkdtempSync(join(tmpdir(), "metal-chat-"));
     chat.project = join(chat.base, "project");
     mkdirSync(join(chat.project, ".metal", "roles"), { recursive: true });
@@ -114,6 +115,7 @@ export function useChat(): Chat {
       o.shutdown();
     }
     for (const s of spies.splice(0)) s.mockRestore();
+    AgentSession.resultBatchDefault = RESULT_BATCH_MS;
     if (saved === undefined) delete process.env.METAL_CONFIG_DIR;
     else process.env.METAL_CONFIG_DIR = saved;
     delete process.env.METAL_REGISTRY_FILE;

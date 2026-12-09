@@ -7,7 +7,7 @@ use serde_json::Number;
 
 use super::*;
 use super::shell::{Guard, guard, names_list, window_label};
-use crate::ui::components::{Btn, Notice, NoticeKind, TagKind, bar, card, mono_font, tag};
+use crate::ui::components::{Btn, BtnSize, Notice, NoticeKind, TagKind, bar, card, mono_font, tag};
 use crate::ui::glyph::{Status, glyph};
 use crate::ui::icons::icon;
 use crate::ui::layout::{HeaderSpec, HeaderTab, declare_header, is_narrow};
@@ -294,6 +294,55 @@ pub fn paused_band_text(account: &AccountState, paused: usize) -> String {
     )
 }
 
+// ---- worktree setup ---------------------------------------------------------------
+
+/// The question of the notice that asks for the approval; the command follows it, in full.
+pub const SETUP_ASK: &str = "This project wants to run a setup command in each new worktree:";
+/// The sentence under the command, in the notice and in the Settings card.
+pub const SETUP_APPROVE_NOTE: &str = "Metal runs it only after you approve exactly this command.";
+/// The Settings card says it where the project file is named.
+pub const SETUP_NONE: &str = "None. Add `[worktree] setup = \"...\"` to .metal/project.toml to run a command in each new worktree.";
+pub const SETUP_CHANGED_NOTE: &str = "If the command in the file changes, Metal asks again.";
+/// How many lines of the last output the card shows.
+pub const SETUP_OUTPUT_LINES: usize = 12;
+
+/// The command that waits for the user's approval, if there is one.
+pub fn setup_to_approve(setup: &proto::WorktreeSetup) -> Option<&str> {
+    setup.command.as_deref().filter(|c| !setup.approved && !c.trim().is_empty())
+}
+
+/// The key under which "Not now" is remembered. It holds the command, so a changed command asks again.
+pub fn setup_dismiss_key(command: &str) -> String {
+    format!("worktree-setup:{command}")
+}
+
+/// The tag of the card: whether the command may run.
+pub fn setup_status(setup: &proto::WorktreeSetup) -> (&'static str, TagKind) {
+    if setup.approved { ("Approved", TagKind::Success) } else { ("Needs approval", TagKind::Amber) }
+}
+
+/// How the last run went: "Last run: ok, 42 s", "Last run failed (exit 1)", "Last run timed out after 120 s".
+pub fn setup_result_text(result: &proto::WorktreeSetupResult) -> String {
+    let seconds = result.seconds.round().max(0.) as u64;
+    let what = if result.ok {
+        format!("Last run: ok, {seconds} s")
+    } else if result.timed_out {
+        format!("Last run timed out after {seconds} s")
+    } else {
+        match result.exit_code {
+            Some(code) => format!("Last run failed (exit {code})"),
+            None => "Last run failed".to_string(),
+        }
+    };
+    format!("{what} \u{b7} {}", result.agent)
+}
+
+/// The last `max` lines of the output, without the empty lines at the end.
+pub fn setup_output_tail(output: &str, max: usize) -> Vec<String> {
+    let lines: Vec<&str> = output.trim_end().lines().collect();
+    lines[lines.len().saturating_sub(max)..].iter().map(|l| l.trim_end().to_string()).collect()
+}
+
 /// The banner of the billing guard on the Accounts tab: the kind and the text.
 pub fn guard_notice(state: &Guard) -> (NoticeKind, String) {
     match state {
@@ -358,6 +407,13 @@ impl AppView {
         if self.default_account.as_deref() != Some(account.as_str()) {
             self.account_pending = self.request(Command::ProjectAccountSet { account });
         }
+        cx.notify();
+    }
+
+    /// Approves the setup command the app shows. The sidecar refuses when the file changed since; the
+    /// error then shows as the notice of any failed request.
+    pub(super) fn approve_worktree_setup(&mut self, command: String, cx: &mut Context<Self>) {
+        self.request(Command::WorktreeSetupApprove { command });
         cx.notify();
     }
 
@@ -677,6 +733,55 @@ impl AppView {
             .into_any_element()
     }
 
+    /// "Worktree setup": the command of `.metal/project.toml`, whether it is approved and how it last ran.
+    fn render_worktree_setup_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = tokens(cx);
+        let mono = mono_font(cx);
+        let setup = self.worktree_setup.as_ref();
+        let command = setup.and_then(|s| s.command.as_deref().map(|c| (s, c)));
+        let mut body = card(cx).px(px(18.)).py(px(14.)).flex().flex_col().gap(px(8.)).flex_1().min_w(px(340.)).max_w(px(760.));
+        let mut head = div().flex().items_center().gap(px(10.)).child(div().text_size(px(13.5)).font_weight(FontWeight::BOLD).text_color(t.tx).child("Worktree setup"));
+        if let Some((setup, _)) = command {
+            let (label, kind) = setup_status(setup);
+            head = head.child(tag(label, kind, None, cx));
+        }
+        body = body.child(head);
+        let Some((setup, command)) = command else {
+            return body.child(div().text_size(px(12.)).text_color(t.mu).child(SETUP_NONE)).into_any_element();
+        };
+        body = body
+            .child(div().rounded(px(6.)).bg(t.s2).px(px(8.)).py(px(5.)).font_family(mono.clone()).text_size(px(12.)).text_color(t.tx).child(command.to_string()))
+            .child(div().text_size(px(12.)).text_color(t.mu).child(format!("Runs in each new worktree. {SETUP_APPROVE_NOTE} {SETUP_CHANGED_NOTE}")));
+        if !setup.approved {
+            let approve = command.to_string();
+            body = body.child(div().flex().child(
+                Btn::new("settings-setup-approve", "Approve").size(BtnSize::Small).icon("check").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.approve_worktree_setup(approve.clone(), cx))),
+            ));
+        }
+        if let Some(result) = &setup.last_result {
+            let tail = setup_output_tail(&result.output, SETUP_OUTPUT_LINES);
+            let tone = if result.ok { t.tx2 } else { t.red };
+            body = body.child(div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(tone).child(setup_result_text(result)));
+            if !tail.is_empty() {
+                body = body.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(t.line)
+                        .px(px(8.))
+                        .py(px(5.))
+                        .font_family(mono)
+                        .text_size(px(11.5))
+                        .text_color(t.tx2)
+                        .children(tail.into_iter().map(|line| div().min_h(px(15.)).child(if line.is_empty() { " ".to_string() } else { line }))),
+                );
+            }
+        }
+        body.into_any_element()
+    }
+
     fn render_guard_states_card(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = tokens(cx);
         let state = |status: Status, word: &'static str, cx: &App| {
@@ -726,6 +831,7 @@ impl AppView {
         }
         if self.has_project {
             out.push(div().flex().flex_wrap().gap(px(14.)).child(self.render_default_account_card(cx)).child(self.render_guard_states_card(cx)).into_any_element());
+            out.push(div().flex().child(self.render_worktree_setup_card(cx)).into_any_element());
         } else {
             out.push(div().flex().flex_wrap().gap(px(14.)).child(self.render_guard_states_card(cx)).into_any_element());
         }
@@ -779,14 +885,67 @@ impl AppView {
 mod tests {
     // Not `super::*`: that would bring GPUI's `test` macro in and shadow the built-in attribute.
     use super::{
-        DEFAULT_ACCOUNT_NOTE, NOTIFICATION_SWITCHES, Row, Scope, SettingsTab, account_status, agents_line, default_account_choices, guard_notice,
-        next_value, paused_agents, paused_band_text, plan_text, project_override, reset_full, rows, shorten_home, value_for,
+        DEFAULT_ACCOUNT_NOTE, NOTIFICATION_SWITCHES, Row, SETUP_ASK, SETUP_NONE, Scope, SettingsTab, account_status, agents_line, default_account_choices, guard_notice,
+        next_value, paused_agents, paused_band_text, plan_text, project_override, reset_full, rows, setup_dismiss_key, setup_output_tail, setup_result_text, setup_status,
+        setup_to_approve, shorten_home, value_for,
     };
     use crate::ui::components::NoticeKind;
     use crate::ui::glyph::Status;
     use super::super::shell::Guard;
     use metal_protocol::{AccountState, LimitKey, LimitLayers, Limits, PartialLimits};
     use std::collections::BTreeMap;
+
+    fn setup(approved: bool) -> metal_protocol::WorktreeSetup {
+        metal_protocol::WorktreeSetup { command: Some("bun install --frozen-lockfile".into()), approved, last_result: None }
+    }
+
+    fn result(ok: bool, timed_out: bool, exit_code: Option<i32>) -> metal_protocol::WorktreeSetupResult {
+        metal_protocol::WorktreeSetupResult {
+            branch: "metal/run-6/developer-4".into(),
+            agent: "Developer #4".into(),
+            ok,
+            timed_out,
+            exit_code,
+            output: "a\nb\n".into(),
+            seconds: 41.6,
+            at: "2026-12-07T14:00:00.000+01:00".into(),
+        }
+    }
+
+    #[test]
+    fn only_a_command_that_is_not_approved_asks_for_approval() {
+        assert_eq!(setup_to_approve(&setup(false)), Some("bun install --frozen-lockfile"));
+        assert_eq!(setup_to_approve(&setup(true)), None);
+        let mut none = setup(false);
+        none.command = None;
+        assert_eq!(setup_to_approve(&none), None);
+        assert!(SETUP_ASK.ends_with(':') && SETUP_NONE.contains(".metal/project.toml"));
+        assert_eq!(setup_status(&setup(true)), ("Approved", crate::ui::components::TagKind::Success));
+        assert_eq!(setup_status(&setup(false)).0, "Needs approval");
+    }
+
+    #[test]
+    fn not_now_is_remembered_per_command() {
+        assert_ne!(setup_dismiss_key("bun install"), setup_dismiss_key("bun install --frozen-lockfile"));
+        assert!(setup_dismiss_key("bun install").contains("bun install"));
+    }
+
+    #[test]
+    fn the_last_run_says_how_it_went() {
+        assert_eq!(setup_result_text(&result(true, false, Some(0))), "Last run: ok, 42 s \u{b7} Developer #4");
+        assert_eq!(setup_result_text(&result(false, false, Some(1))), "Last run failed (exit 1) \u{b7} Developer #4");
+        assert_eq!(setup_result_text(&result(false, true, None)), "Last run timed out after 42 s \u{b7} Developer #4");
+        assert_eq!(setup_result_text(&result(false, false, None)), "Last run failed \u{b7} Developer #4");
+    }
+
+    #[test]
+    fn the_output_shows_its_last_lines_only() {
+        let output = (1..=20).map(|n| n.to_string()).collect::<Vec<_>>().join("\n") + "\n\n";
+        let tail = setup_output_tail(&output, 12);
+        assert_eq!((tail.len(), tail[0].as_str(), tail[11].as_str()), (12, "9", "20"));
+        assert_eq!(setup_output_tail("one\ntwo", 12), ["one", "two"]);
+        assert!(setup_output_tail("", 12).is_empty());
+    }
 
     fn limits() -> Limits {
         Limits {

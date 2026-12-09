@@ -1,0 +1,4 @@
+{
+  "event": "worktree.setup.updated",
+  "setup": { "command": "bun install --frozen-lockfile", "approved": false, "lastResult": null }
+}

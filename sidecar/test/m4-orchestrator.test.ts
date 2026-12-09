@@ -51,6 +51,7 @@ function makeOrchestrator() {
   events = [];
   return new Orchestrator((e) => events.push(e), {
     watch: { worktreePollMs: 50, notesDebounceMs: 30 },
+    disk: { size: async () => null }, // folder sizes come in later and send the list again: tested in worktree-cleanup.test.ts
     worktrees: { idleInspectMs: 0 }, // the 60 s reuse of a look at an idle worktree is tested in worktree.test.ts and waiting.test.ts
     probe: async (_a, state) => {
       state.ok = true;
@@ -761,10 +762,10 @@ test("the poll and the refresh show work done outside the app, and never remove 
   expect(o.snapshot().worktrees[0]).toMatchObject({ state: "dirty", ahead: 1, dirty: true });
   expect(last("worktrees.updated").worktrees[0]!.dirty).toBe(true);
 
-  // A folder deleted outside the app drops out of the list; its branch stays.
+  // A folder deleted outside the app is marked removed and listed so; its branch stays.
   rmSync(wt, { recursive: true, force: true });
   await o.worktreesRefresh();
-  expect(o.snapshot().worktrees).toEqual([]);
+  expect(o.snapshot().worktrees.map((w) => [w.branch, w.state])).toEqual([[dev.info.branch!, "removed"]]);
   expect(await g(project, "branch", "--list", dev.info.branch!)).toContain(dev.info.branch!);
 });
 
