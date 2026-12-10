@@ -705,7 +705,7 @@ pub fn project_line_parts(folder: &str, git: Option<&proto::GitSummary>) -> (Str
 }
 
 /// Puts a text on one line.
-fn one_line(text: &str) -> String {
+pub(super) fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 

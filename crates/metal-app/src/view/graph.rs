@@ -18,8 +18,21 @@ const NODE_W: f32 = 168.;
 const NODE_H: f32 = 64.;
 const GAP_X: f32 = 34.;
 const GAP_Y: f32 = 48.;
-/// Space around the diagram inside the scrolling pane.
+/// Space around the diagram inside the pane.
 const PAD: f32 = 24.;
+/// The card size, the indent per depth and the gap between rows of the indented tree in the run panel (340 pt wide).
+const C_NODE_W: f32 = 200.;
+const C_NODE_H: f32 = 52.;
+const C_INDENT: f32 = 22.;
+const C_GAP_Y: f32 = 10.;
+/// The gutter right of the cards of the indented tree where the message-only edges run.
+const C_GUTTER: f32 = 12.;
+/// The air "fit" leaves around the padded diagram.
+const FIT_MARGIN: f32 = PAD / 2.;
+/// How much of the diagram stays in the viewport when it is panned: it cannot be lost off the edge.
+const KEEP: f32 = 96.;
+/// How much of the bottom of the viewport the legend and the zoom box cover, in pt.
+const OVERLAYS: f32 = 48.;
 const PILL_W: f32 = 26.;
 const PILL_H: f32 = 18.;
 
@@ -65,10 +78,9 @@ pub struct Layout<K> {
     pub height: f32,
 }
 
-/// A tidy tree. Leaves take consecutive x slots in depth-first order (children in the order of `nodes`),
-/// a parent is centred over its children, `y` is the depth times the node height plus the gap.
-/// A node whose parent is not in `nodes` is a root; several roots sit side by side.
-pub fn layout<K: Clone + Eq + Hash>(nodes: &[(K, Option<K>)], node_w: f32, node_h: f32, gap_x: f32, gap_y: f32) -> Layout<K> {
+/// The children of each node (indices into `nodes`, in the order of `nodes`) and the roots. A node whose parent is not in
+/// `nodes`, or that names itself as its parent, is a root.
+fn tree_links<K: Eq + Hash>(nodes: &[(K, Option<K>)]) -> (Vec<Vec<usize>>, Vec<usize>) {
     let index: HashMap<&K, usize> = nodes.iter().enumerate().map(|(i, (id, _))| (id, i)).collect();
     let mut children: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
     let mut roots = Vec::new();
@@ -78,6 +90,14 @@ pub fn layout<K: Clone + Eq + Hash>(nodes: &[(K, Option<K>)], node_w: f32, node_
             _ => roots.push(i),
         }
     }
+    (children, roots)
+}
+
+/// A tidy tree. Leaves take consecutive x slots in depth-first order (children in the order of `nodes`),
+/// a parent is centred over its children, `y` is the depth times the node height plus the gap.
+/// A node whose parent is not in `nodes` is a root; several roots sit side by side.
+pub fn layout<K: Clone + Eq + Hash>(nodes: &[(K, Option<K>)], node_w: f32, node_h: f32, gap_x: f32, gap_y: f32) -> Layout<K> {
+    let (children, roots) = tree_links(nodes);
     // Slot position (in slots, may be fractional) and depth of each node reached from a root.
     fn place(i: usize, depth: usize, children: &[Vec<usize>], next: &mut usize, out: &mut HashMap<usize, (f32, usize)>) -> f32 {
         let slot = if children[i].is_empty() {
@@ -112,6 +132,28 @@ pub fn layout<K: Clone + Eq + Hash>(nodes: &[(K, Option<K>)], node_w: f32, node_
             width: next as f32 * node_w + (next - 1) as f32 * gap_x,
             height: (d + 1) as f32 * node_h + d as f32 * gap_y,
         },
+    }
+}
+
+/// The indented tree of the run panel: depth-first order (the children in the order of `nodes`, as `layout` has them), one
+/// node per row, `x` is the depth times `indent`, `y` is the row times the node height plus the gap. The width is the
+/// deepest indent plus one node; the height is the rows. A node whose parent is not in `nodes` is a root.
+pub fn layout_indented<K: Clone + Eq + Hash>(nodes: &[(K, Option<K>)], node_w: f32, node_h: f32, indent: f32, gap_y: f32) -> Layout<K> {
+    let (children, roots) = tree_links(nodes);
+    fn place(i: usize, depth: usize, children: &[Vec<usize>], out: &mut Vec<(usize, usize)>) {
+        out.push((i, depth));
+        for &c in &children[i] {
+            place(c, depth + 1, children, out);
+        }
+    }
+    let mut rows: Vec<(usize, usize)> = Vec::new();
+    for r in roots {
+        place(r, 0, &children, &mut rows);
+    }
+    let positions = rows.iter().enumerate().map(|(row, &(i, depth))| (nodes[i].0.clone(), (depth as f32 * indent, row as f32 * (node_h + gap_y)))).collect();
+    match rows.iter().map(|&(_, d)| d).max() {
+        None => Layout { positions, width: 0., height: 0. },
+        Some(d) => Layout { positions, width: d as f32 * indent + node_w, height: rows.len() as f32 * node_h + (rows.len() - 1) as f32 * gap_y },
     }
 }
 
@@ -184,6 +226,14 @@ pub fn spawn_elbow(parent: Rect, child: Rect) -> Vec<(f32, f32)> {
     let (cx, cy) = (child.0 + child.2 / 2., child.1);
     let mid = (py + cy) / 2.;
     vec![(px, py), (px, mid), (cx, mid), (cx, cy)]
+}
+
+/// The elbow of a spawn edge in the indented tree: down from the parent's bottom edge, `C_INDENT / 2` in from its left, to the
+/// child's vertical centre, then right to the child's left edge. Three points.
+pub fn spawn_elbow_indented(parent: Rect, child: Rect) -> Vec<(f32, f32)> {
+    let (px, py) = (parent.0 + C_INDENT / 2., parent.1 + parent.3);
+    let cy = child.1 + child.3 / 2.;
+    vec![(px, py), (px, cy), (child.0, cy)]
 }
 
 /// The ends of a message edge: the middle of the sides of the two nodes that face each other.
@@ -272,14 +322,55 @@ pub fn zoom_out(zoom: f32) -> f32 {
     ZOOM_STEPS.iter().rev().copied().find(|s| *s < zoom - 0.005).unwrap_or(ZOOM_STEPS[0])
 }
 
-/// The zoom that shows the whole diagram (`content`, without the padding) in the viewport, with
+/// The zoom that shows the whole diagram (`content`, without the padding, which is added here) in the viewport, with
 /// `margin` of air around it. A small diagram is not enlarged past 100%, and none is shrunk below 25%.
 pub fn fit_zoom(content: (f32, f32), viewport: (f32, f32), margin: f32) -> f32 {
     if content.0 <= 0. || content.1 <= 0. || viewport.0 <= 0. || viewport.1 <= 0. {
         return 1.;
     }
-    let fit = ((viewport.0 - 2. * margin) / content.0).min((viewport.1 - 2. * margin) / content.1);
+    let fit = ((viewport.0 - 2. * margin) / (content.0 + 2. * PAD)).min((viewport.1 - 2. * margin) / (content.1 + 2. * PAD));
     fit.clamp(0.25, 1.)
+}
+
+/// The zoom and the offset (the top-left of the padded diagram in the viewport, in pt) that show the whole diagram. It is
+/// centred across when it fits, else it starts `margin` from the left. Down the viewport it is centred when it fits and
+/// `compact` is off (the run panel keeps a list at the top, so it does not move as agents arrive), else it starts `margin` from the top.
+pub fn fit(content: (f32, f32), viewport: (f32, f32), margin: f32, compact: bool) -> (f32, (f32, f32)) {
+    let zoom = fit_zoom(content, viewport, margin);
+    let (w, h) = ((content.0 + 2. * PAD) * zoom, (content.1 + 2. * PAD) * zoom);
+    let across = |size: f32, room: f32| if size <= room - 2. * margin { (room - size) / 2. } else { margin };
+    let x = across(w, viewport.0);
+    let y = if compact { margin } else { across(h, viewport.1) };
+    (zoom, (x, y))
+}
+
+/// Keeps a card in view while panning: when no card of `cards` (rectangles at 100%, in the diagram's coordinates) shows at
+/// least `keep` pt on each axis (or all of itself, when it is smaller) at `offset` and `zoom`, the offset moves the least
+/// distance that brings one in. An unmeasured viewport or no cards leave the offset alone.
+pub fn keep_card_in_view(offset: (f32, f32), zoom: f32, cards: &[Rect], viewport: (f32, f32), keep: f32) -> (f32, f32) {
+    if viewport.0 <= 0. || viewport.1 <= 0. {
+        return offset;
+    }
+    // How far `off` must move on one axis for the card (`at`, `size`, in pt at this zoom) to show `keep` of itself.
+    let axis = |off: f32, at: f32, size: f32, v: f32| {
+        let k = keep.min(size).min(v).max(0.);
+        off.clamp(k - at - size, (v - k - at).max(k - at - size)) - off
+    };
+    cards
+        .iter()
+        .map(|c| (axis(offset.0, c.0 * zoom, c.2 * zoom, viewport.0), axis(offset.1, c.1 * zoom, c.3 * zoom, viewport.1)))
+        .min_by(|a, b| (a.0 * a.0 + a.1 * a.1).total_cmp(&(b.0 * b.0 + b.1 * b.1)))
+        .map_or(offset, |(dx, dy)| (offset.0 + dx, offset.1 + dy))
+}
+
+/// The offset that keeps the point of the diagram under `anchor` (in viewport pt) where it is when the zoom goes from
+/// `old_zoom` to `new_zoom`.
+pub fn zoom_about(offset: (f32, f32), old_zoom: f32, new_zoom: f32, anchor: (f32, f32)) -> (f32, f32) {
+    if old_zoom <= 0. {
+        return offset;
+    }
+    let k = new_zoom / old_zoom;
+    (anchor.0 - (anchor.0 - offset.0) * k, anchor.1 - (anchor.1 - offset.1) * k)
 }
 
 /// "100%".
@@ -287,27 +378,78 @@ pub fn zoom_label(zoom: f32) -> String {
     format!("{:.0}%", zoom * 100.)
 }
 
-/// How the screen is panned: where the mouse went down and where the scroll offset was.
+/// How the screen is panned: where the mouse went down and where the offset was.
 #[derive(Clone, Copy, Debug)]
 pub struct PanStart {
     pub mouse: Point<Pixels>,
-    pub offset: Point<Pixels>,
+    pub offset: (f32, f32),
 }
 
-/// Zoom, selection and panning of the graph of one window.
-pub struct GraphView {
-    pub zoom: f32,
-    /// The size of the diagram without its padding, in pt at 100%, written while painting (for "fit").
+/// What an auto-fit was computed for: when none of it changed, the view stays where it is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FitKey {
+    /// The size of the diagram without its padding, in pt at 100%.
     pub content: (f32, f32),
+    pub viewport: (f32, f32),
+    pub compact: bool,
+}
+
+/// Zoom, offset, selection and panning of the graph of one window.
+pub struct GraphView {
+    /// The zoom the view is heading for; the one drawn eases towards it.
+    pub zoom: f32,
+    /// The top-left of the padded diagram in the viewport, in pt.
+    pub offset: (f32, f32),
+    /// The view fits itself to the diagram, until the user pans or zooms by hand (Fit turns it back on).
+    pub auto: bool,
+    /// What the last auto-fit was computed for.
+    pub fitted: Option<FitKey>,
+    /// The placement last drawn: the run panel and the full width have different layouts.
+    pub compact: bool,
+    /// The size of the diagram without its padding, in pt at 100%, written while drawing (for "fit").
+    pub content: (f32, f32),
+    /// The cards of the diagram, in pt at 100% from the corner `offset` places, written while drawing (panning keeps one in view).
+    pub cards: Vec<Rect>,
     /// The agent whose popover is open.
     pub selected: Option<String>,
-    pub scroll: ScrollHandle,
     pub pan: Option<PanStart>,
 }
 
 impl Default for GraphView {
     fn default() -> Self {
-        Self { zoom: 1., content: (0., 0.), selected: None, scroll: ScrollHandle::new(), pan: None }
+        Self { zoom: 1., offset: (0., 0.), auto: true, fitted: None, compact: false, content: (0., 0.), cards: Vec::new(), selected: None, pan: None }
+    }
+}
+
+impl GraphView {
+    /// Moves the diagram to `offset` by hand: it stays within reach, and the view stops fitting itself.
+    pub fn pan_to(&mut self, offset: (f32, f32), viewport: (f32, f32)) {
+        self.offset = self.clamped(offset, self.zoom, viewport);
+        self.auto = false;
+    }
+
+    /// Zooms by hand to `zoom`, keeping the centre of the viewport fixed; the view stops fitting itself. A zoom that does not change leaves the view alone.
+    pub fn zoom_to(&mut self, zoom: f32, viewport: (f32, f32)) {
+        if (zoom - self.zoom).abs() < 1e-4 {
+            return;
+        }
+        let moved = zoom_about(self.offset, self.zoom, zoom, (viewport.0 / 2., viewport.1 / 2.));
+        self.zoom = zoom;
+        self.offset = self.clamped(moved, zoom, viewport);
+        self.auto = false;
+    }
+
+    /// Turns auto-fit back on: the next frame fits the diagram again.
+    pub fn refit(&mut self) {
+        self.auto = true;
+        self.fitted = None;
+    }
+
+    /// `offset` with a card kept in view at `zoom`.
+    fn clamped(&self, offset: (f32, f32), zoom: f32, viewport: (f32, f32)) -> (f32, f32) {
+        // The legend and the zoom box lie over the bottom of the viewport: a card under them is not in view.
+        let overlays = if viewport.1 > 2. * (KEEP + OVERLAYS) { OVERLAYS } else { 0. };
+        keep_card_in_view(offset, zoom, &self.cards, (viewport.0, viewport.1 - overlays), KEEP)
     }
 }
 
@@ -402,17 +544,17 @@ impl AppView {
         seg_group(items, cx)
     }
 
-    /// ⌘−, ⌘= and ⇧⌘0: zooms the graph one step, or fits the whole diagram into the viewport.
+    /// ⌘−, ⌘= and ⇧⌘0: zooms the graph one step about the centre of the viewport, or turns auto-fit back on.
     pub(super) fn graph_zoom(&mut self, cmd: super::shell::ShellCmd, cx: &mut Context<Self>) {
         use super::shell::ShellCmd;
-        super::screen_state::with(cx, |s| match cmd {
-            ShellCmd::GraphZoomOut => s.graph.zoom = zoom_out(s.graph.zoom),
-            ShellCmd::GraphZoomIn => s.graph.zoom = zoom_in(s.graph.zoom),
-            ShellCmd::GraphFit => {
-                s.graph.zoom = fit_zoom(s.graph.content, s.graph_viewport.get(), PAD / 2.);
-                s.graph.scroll.set_offset(point(px(0.), px(0.)));
+        super::screen_state::with(cx, |s| {
+            let viewport = s.graph_viewport.get();
+            match cmd {
+                ShellCmd::GraphZoomOut => s.graph.zoom_to(zoom_out(s.graph.zoom), viewport),
+                ShellCmd::GraphZoomIn => s.graph.zoom_to(zoom_in(s.graph.zoom), viewport),
+                ShellCmd::GraphFit => s.graph.refit(),
+                _ => {}
             }
-            _ => {}
         });
         cx.notify();
     }
@@ -453,14 +595,14 @@ impl AppView {
                 .into_any_element();
         }
 
-        let (zoom, selected, scroll) = super::screen_state::with(cx, |s| (s.graph.zoom, s.graph.selected.clone(), s.graph.scroll.clone()));
         let viewport = super::screen_state::with(cx, |s| s.graph_viewport.clone());
-        let _ = zoom;
         let z = self.shell.graph_z;
 
+        // The run panel draws an indented tree, one agent per row; the full width draws the top-down tree.
+        let (node_w, node_h) = if compact { (C_NODE_W, C_NODE_H) } else { (NODE_W, NODE_H) };
         let nodes: Vec<(String, Option<String>)> = shown.iter().map(|a| (a.id.clone(), a.parent_id.clone())).collect();
-        let laid = layout(&nodes, NODE_W, NODE_H, GAP_X, GAP_Y);
-        let rect_of = |id: &str| laid.positions.get(id).map(|&(x, y)| (PAD + x, PAD + y, NODE_W, NODE_H));
+        let laid = if compact { layout_indented(&nodes, node_w, node_h, C_INDENT, C_GAP_Y) } else { layout(&nodes, node_w, node_h, GAP_X, GAP_Y) };
+        let rect_of = |id: &str| laid.positions.get(id).map(|&(x, y)| (PAD + x, PAD + y, node_w, node_h));
 
         let shown_ids: HashSet<String> = shown.iter().map(|a| a.id.clone()).collect();
         let parent_of: HashMap<String, String> = shown.iter().filter_map(|a| Some((a.id.clone(), a.parent_id.clone()?))).collect();
@@ -472,14 +614,24 @@ impl AppView {
         let mut pills: Vec<((f32, f32), String, usize, bool)> = Vec::new();
         for agent in &shown {
             let (Some(parent), Some(child)) = (agent.parent_id.as_deref().and_then(rect_of), rect_of(&agent.id)) else { continue };
-            let points = spawn_elbow(parent, child);
+            let points = if compact { spawn_elbow_indented(parent, child) } else { spawn_elbow(parent, child) };
             if let Some(&n) = split.on_spawn.get(&agent.id) {
-                pills.push((pill_spot(&points), format!("spawn-{}", agent.id), n, false));
+                // The indent gutter is too narrow for the count: in the run panel it sits on the card's top edge, near its right end.
+                let spot = if compact { (child.0 + child.2 - PILL_W / 2. - 6., child.1) } else { pill_spot(&points) };
+                pills.push((spot, format!("spawn-{}", agent.id), n, false));
             }
             lines.push(Line { grow: self.shell.node_phases.get(&agent.id).map_or(1., |p| p.p), points, dashed: false, color: t.line2 });
         }
         for (a, b, n) in &split.messages {
             let (Some(ra), Some(rb)) = (rect_of(a), rect_of(b)) else { continue };
+            if compact {
+                // Out of the right edge of each card into the free gutter, along it, and back in.
+                let (ya, yb) = (ra.1 + ra.3 / 2., rb.1 + rb.3 / 2.);
+                let gx = PAD + laid.width + C_GUTTER;
+                pills.push(((gx, (ya + yb) / 2.), format!("msg-{a}-{b}"), *n, true));
+                lines.push(Line { grow: 1., points: vec![(ra.0 + ra.2, ya), (gx, ya), (gx, yb), (rb.0 + rb.2, yb)], dashed: true, color: t.ac_line });
+                continue;
+            }
             let (from, to) = nearest_sides(ra, rb);
             // Two cards of one row with another card between them: go round under the row, not through it.
             let same_row = (ra.1 - rb.1).abs() < 1.;
@@ -495,6 +647,31 @@ impl AppView {
             pills.push((pill_spot(&points), format!("msg-{a}-{b}"), *n, true));
             lines.push(Line { grow: 1., points, dashed: true, color: t.ac_line });
         }
+
+        // The gutter of the message-only edges widens the run panel's diagram.
+        let gutter = if compact && split.messages.iter().any(|(a, b, _)| rect_of(a).is_some() && rect_of(b).is_some()) { C_GUTTER } else { 0. };
+        let (content_w, content_h) = (laid.width + gutter, laid.height);
+        // Auto-fit: while the user has not panned or zoomed, a change of the diagram, the viewport or the placement fits again.
+        let measured = viewport.get();
+        let card_rects: Vec<Rect> = shown.iter().filter_map(|a| rect_of(&a.id)).collect();
+        let (zoom, selected, offset, auto, refit) = super::screen_state::with(cx, |s| {
+            let g = &mut s.graph;
+            if g.compact != compact {
+                // The two placements lay the agents out differently: a view of one means nothing in the other.
+                g.compact = compact;
+                g.auto = true;
+            }
+            g.content = (content_w, content_h);
+            g.cards = card_rects;
+            let key = FitKey { content: (content_w, content_h), viewport: measured, compact };
+            let mut refit = false;
+            if g.auto && measured.0 > 0. && measured.1 > 0. && g.fitted != Some(key) {
+                let (zoom, offset) = fit(key.content, measured, FIT_MARGIN, compact);
+                refit = (zoom - g.zoom).abs() > 1e-4;
+                (g.zoom, g.offset, g.fitted) = (zoom, offset, Some(key));
+            }
+            (g.zoom, g.selected.clone(), g.offset, g.auto, refit)
+        });
 
         let asking: HashSet<&str> = self.pending_questions().map(|q| q.agent_id.as_str()).collect();
         let name_of: HashMap<String, String> = self.agents.iter().map(|a| (a.id.clone(), a.name.clone())).collect();
@@ -532,14 +709,14 @@ impl AppView {
                         .absolute()
                         .left(px(x * z))
                         .top(px(y * z))
-                        .w(px(NODE_W * z))
-                        .h(px(NODE_H * z))
+                        .w(px(node_w * z))
+                        .h(px(node_h * z))
                         .px(px(9. * z))
-                        .py(px(6. * z))
+                        .py(px(if compact { 4. } else { 6. } * z))
                         .flex()
                         .flex_col()
                         .justify_center()
-                        .gap(px(1. * z))
+                        .gap(px(if compact { 0. } else { 1. } * z))
                         .overflow_hidden()
                         .rounded(px(10. * z))
                         .border_1()
@@ -554,6 +731,8 @@ impl AppView {
                                 .flex()
                                 .items_center()
                                 .gap(px(6. * z))
+                                // The card is 52 pt high: three lines fit only with tight line heights.
+                                .when(compact, |d| d.line_height(px(15. * z)))
                                 .child(glyph(status, (12. * z).max(6.), cx))
                                 .child(
                                     div()
@@ -583,13 +762,14 @@ impl AppView {
                                     )
                                 }),
                         )
-                        .when(!closed, |d| d.child(div().truncate().text_size(px(11. * z)).text_color(t.tx2).child(second)))
+                        .when(!closed, |d| d.child(div().truncate().text_size(px(11. * z)).when(compact, |d| d.line_height(px(13. * z))).text_color(t.tx2).child(second)))
                         .when(!closed || tokens_text.is_some(), |d| {
                             d.child(
                                 div()
                                     .flex()
                                     .gap(px(8. * z))
                                     .overflow_hidden()
+                                    .when(compact, |d| d.line_height(px(13. * z)))
                                     .font_family(mono_font(cx))
                                     .text_size(px(10.5 * z))
                                     .text_color(t.fa)
@@ -650,8 +830,22 @@ impl AppView {
                 div()
                     .id("graph-popover")
                     .absolute()
-                    .left(px((x + NODE_W) * z + 10.))
-                    .top(px(y * z))
+                    // A child of the viewport, drawn over the zoom box, so its place is the card's plus the pan offset.
+                    // Beside the card at full width. The run panel has no room beside it: under the card, from the
+                    // left edge of the diagram; over the card when the card sits in the lower half of the panel.
+                    .map(|d| {
+                        let (card_top, card_bottom) = (offset.1 + y * z, offset.1 + (y + node_h) * z);
+                        if !compact {
+                            // To the right of the card; to its left when the right has no room for it.
+                            let right = offset.0 + (x + node_w) * z + 10.;
+                            let left = offset.0 + x * z - 10. - 250.;
+                            d.left(px(if measured.0 > 0. && right + 250. > measured.0 && left >= 0. { left } else { right })).top(px(card_top))
+                        } else if measured.1 > 0. && (card_top + card_bottom) / 2. > measured.1 / 2. {
+                            d.left(px(offset.0 + PAD * z)).bottom(px(measured.1 - card_top + 6.))
+                        } else {
+                            d.left(px(offset.0 + PAD * z)).top(px(card_bottom + 6.))
+                        }
+                    })
                     .w(px(250.))
                     .flex()
                     .flex_col()
@@ -698,8 +892,6 @@ impl AppView {
             )
         });
 
-        let (content_w, content_h) = (laid.width, laid.height);
-        super::screen_state::with(cx, |s| s.graph.content = (content_w, content_h));
         let (width, height) = ((content_w + 2. * PAD) * z, (content_h + 2. * PAD) * z);
         let line_width = (2. * z).max(1.);
         let paint = canvas(
@@ -725,13 +917,61 @@ impl AppView {
         .left_0()
         .size_full();
 
+        // While a drag pans, the move and release are caught at the window, so the drag goes on outside the canvas. These are
+        // registered in the paint of the grid below, once per frame, for as long as `pan` is set.
+        let pan_active = super::screen_state::with(cx, |s| s.graph.pan.is_some());
+        let pan_move = cx.listener(|_, event: &MouseMoveEvent, _, cx| {
+            let moved = super::screen_state::with(cx, |s| {
+                let start = s.graph.pan?;
+                if event.pressed_button != Some(MouseButton::Left) {
+                    // The release happened where the window did not see it.
+                    s.graph.pan = None;
+                    return Some(());
+                }
+                let (dx, dy) = (f32::from(event.position.x - start.mouse.x), f32::from(event.position.y - start.mouse.y));
+                // A click that wobbles a little is not a pan, and keeps auto-fit.
+                if dx.abs() < 3. && dy.abs() < 3. {
+                    return None;
+                }
+                let viewport = s.graph_viewport.get();
+                s.graph.pan_to((start.offset.0 + dx, start.offset.1 + dy), viewport);
+                Some(())
+            });
+            if moved.is_some() {
+                cx.notify();
+            }
+        });
+        let pan_up = cx.listener(|_, _: &MouseUpEvent, _, cx| {
+            if super::screen_state::with(cx, |s| s.graph.pan.take().is_some()) {
+                cx.notify();
+            }
+        });
+
         // The dot grid of the canvas, painted over the viewport, and the measure of the viewport for "fit".
         let dot = t.line2;
         let measure = viewport.clone();
         let grid = canvas(
             |_, _, _| (),
             move |bounds, _, window, _| {
-                measure.set((f32::from(bounds.size.width), f32::from(bounds.size.height)));
+                // The measure is read a frame late by the fit: when it changed (or a fit changed the zoom, which the eased zoom
+                // reads at the start of the frame), ask for one more frame. Only a change asks, so this does not loop.
+                let size = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+                if measure.get() != size || refit {
+                    measure.set(size);
+                    window.request_animation_frame();
+                }
+                if pan_active {
+                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                        if phase == DispatchPhase::Capture {
+                            pan_move(event, window, cx);
+                        }
+                    });
+                    window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                        if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
+                            pan_up(event, window, cx);
+                        }
+                    });
+                }
                 // One dashed hairline per row (dots 1.5 pt wide, 20 pt apart) instead of a quad per dot: a
                 // quad per dot was about two thousand primitives, redrawn on every keystroke anywhere.
                 let step = 20.;
@@ -753,58 +993,43 @@ impl AppView {
         .size_full();
 
         let content = div()
-            .relative()
-            .flex_none()
-            .mx_auto()
+            .absolute()
+            .left(px(offset.0))
+            .top(px(offset.1))
             .w(px(width))
             .h(px(height))
             .child(paint)
             .children(cards)
-            .children(pill_elements)
-            .children(popover);
+            .children(pill_elements);
 
-        let pan_scroll = scroll.clone();
         let canvas_area = div()
             .id("graph-scroll")
             .absolute()
             .top_0()
             .left_0()
             .size_full()
-            .overflow_scroll()
-            .track_scroll(&scroll)
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |_, event: &MouseDownEvent, _, cx| {
-                    let offset = pan_scroll.offset();
+                cx.listener(|_, event: &MouseDownEvent, _, cx| {
                     super::screen_state::with(cx, |s| {
-                        s.graph.pan = Some(PanStart { mouse: event.position, offset });
+                        s.graph.pan = Some(PanStart { mouse: event.position, offset: s.graph.offset });
                         // Clicking the background closes the popover.
                         s.graph.selected = None;
                     });
                     cx.notify();
                 }),
             )
-            .on_mouse_move(cx.listener(|_, event: &MouseMoveEvent, _, cx| {
-                if event.pressed_button != Some(MouseButton::Left) {
-                    return;
-                }
-                let moved = super::screen_state::with(cx, |s| {
-                    let start = s.graph.pan?;
-                    let max = s.graph.scroll.max_offset();
-                    let target = point(
-                        (start.offset.x + event.position.x - start.mouse.x).clamp(-max.x, px(0.)),
-                        (start.offset.y + event.position.y - start.mouse.y).clamp(-max.y, px(0.)),
-                    );
-                    s.graph.scroll.set_offset(target);
-                    Some(())
+            // The trackpad and the wheel pan the diagram.
+            .on_scroll(cx.listener(|_, event: &ScrollEvent, window, cx| {
+                let delta = event.delta.pixel_delta(window.line_height());
+                super::screen_state::with(cx, |s| {
+                    let viewport = s.graph_viewport.get();
+                    let (x, y) = (s.graph.offset.0 + f32::from(delta.x), s.graph.offset.1 + f32::from(delta.y));
+                    s.graph.pan_to((x, y), viewport);
                 });
-                if moved.is_some() {
-                    cx.notify();
-                }
+                cx.notify();
             }))
-            .on_mouse_up(MouseButton::Left, cx.listener(|_, _: &MouseUpEvent, _, cx| super::screen_state::with(cx, |s| s.graph.pan = None)))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(|_, _: &MouseUpEvent, _, cx| super::screen_state::with(cx, |s| s.graph.pan = None)))
-            .child(div().flex().min_w_full().child(content));
+            .child(content);
 
         let widened_note = widened.then(|| {
             div()
@@ -861,26 +1086,29 @@ impl AppView {
             .border_color(t.line)
             .bg(t.s1)
             .child(IconBtn::new("graph-zoom-out", "minus", "Zoom out").small().on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
-                super::screen_state::with(cx, |s| s.graph.zoom = zoom_out(s.graph.zoom));
+                super::screen_state::with(cx, |s| {
+                    let viewport = s.graph_viewport.get();
+                    s.graph.zoom_to(zoom_out(s.graph.zoom), viewport);
+                });
                 cx.notify();
             })))
             .child(div().w(px(44.)).text_center().font_family(mono_font(cx)).text_size(px(11.5)).text_color(t.tx).child(zoom_label(zoom)))
             .child(IconBtn::new("graph-zoom-in", "plus", "Zoom in").small().on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
-                super::screen_state::with(cx, |s| s.graph.zoom = zoom_in(s.graph.zoom));
+                super::screen_state::with(cx, |s| {
+                    let viewport = s.graph_viewport.get();
+                    s.graph.zoom_to(zoom_in(s.graph.zoom), viewport);
+                });
                 cx.notify();
             })))
             .child(div().w(px(1.)).h(px(16.)).mx(px(2.)).bg(t.line))
             .child(
                 Btn::new("graph-fit", "Fit")
-                    .kind(BtnKind::Ghost)
+                    // Lit while the view fits itself.
+                    .kind(if auto { BtnKind::Default } else { BtnKind::Ghost })
                     .size(BtnSize::Small)
                     .icon("scan")
-                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                        let measured = viewport.get();
-                        super::screen_state::with(cx, |s| {
-                            s.graph.zoom = fit_zoom((content_w, content_h), measured, PAD / 2.);
-                            s.graph.scroll.set_offset(point(px(0.), px(0.)));
-                        });
+                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                        super::screen_state::with(cx, |s| s.graph.refit());
                         cx.notify();
                     })),
             );
@@ -898,6 +1126,7 @@ impl AppView {
             .children(legend)
             .children(widened_note)
             .child(zoom_box)
+            .children(popover)
             .into_any_element()
     }
 }
@@ -910,7 +1139,7 @@ fn short_model(model: &str) -> String {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: that would bring GPUI's `test` macro in and shadow the built-in attribute.
-    use super::{LinkInfo, Scope, ZOOM_STEPS, current_run, effective_scope, fit_zoom, kept, layout, links_of, links_text, nearest_sides, node_border, node_look, spawn_elbow, split_pairs, zoom_in, zoom_label, zoom_out};
+    use super::{LinkInfo, Scope, ZOOM_STEPS, current_run, effective_scope, fit, fit_zoom, keep_card_in_view, kept, layout, layout_indented, links_of, links_text, nearest_sides, node_border, node_look, spawn_elbow, spawn_elbow_indented, split_pairs, zoom_about, zoom_in, zoom_label, zoom_out};
     use super::super::timeline::PairCount;
     use super::super::workflows::Tone;
     use metal_protocol::AgentStatus;
@@ -1005,6 +1234,113 @@ mod tests {
         assert_eq!(l.positions["x"], (2. * step, 0.));
         assert_eq!(l.width, 3. * W + 2. * GX);
         assert_eq!(l.height, 2. * H + GY);
+    }
+
+    const IND: f32 = 20.;
+    const IGY: f32 = 10.;
+
+    fn indented(list: &[(&'static str, Option<&'static str>)]) -> super::Layout<&'static str> {
+        layout_indented(&nodes(list), W, H, IND, IGY)
+    }
+
+    #[test]
+    fn an_indented_single_node_sits_at_the_origin() {
+        let l = indented(&[("m", None)]);
+        assert_eq!(l.positions["m"], (0., 0.));
+        assert_eq!((l.width, l.height), (W, H));
+        let none = indented(&[]);
+        assert!(none.positions.is_empty());
+        assert_eq!((none.width, none.height), (0., 0.));
+    }
+
+    #[test]
+    fn an_indented_chain_steps_in_and_down() {
+        let l = indented(&[("m", None), ("a", Some("m")), ("b", Some("a"))]);
+        assert_eq!(l.positions["m"], (0., 0.));
+        assert_eq!(l.positions["a"], (IND, H + IGY));
+        assert_eq!(l.positions["b"], (2. * IND, 2. * (H + IGY)));
+        assert_eq!(l.width, 2. * IND + W);
+        assert_eq!(l.height, 3. * H + 2. * IGY);
+    }
+
+    #[test]
+    fn indented_siblings_follow_their_subtrees_depth_first() {
+        // m has children a and b; a has a child a1. Rows: m, a, a1, b.
+        let l = indented(&[("m", None), ("a", Some("m")), ("b", Some("m")), ("a1", Some("a"))]);
+        let row = H + IGY;
+        assert_eq!(l.positions["m"], (0., 0.));
+        assert_eq!(l.positions["a"], (IND, row));
+        assert_eq!(l.positions["a1"], (2. * IND, 2. * row));
+        assert_eq!(l.positions["b"], (IND, 3. * row));
+        assert_eq!(l.width, 2. * IND + W);
+        assert_eq!(l.height, 4. * H + 3. * IGY);
+    }
+
+    #[test]
+    fn indented_roots_stack_and_a_missing_parent_makes_a_root() {
+        let l = indented(&[("m1", None), ("c1", Some("m1")), ("m2", None), ("x", Some("gone"))]);
+        let row = H + IGY;
+        assert_eq!(l.positions["m1"], (0., 0.));
+        assert_eq!(l.positions["c1"], (IND, row));
+        assert_eq!(l.positions["m2"], (0., 2. * row));
+        assert_eq!(l.positions["x"], (0., 3. * row));
+        assert_eq!(l.width, IND + W);
+        assert_eq!(l.height, 4. * H + 3. * IGY);
+    }
+
+    #[test]
+    fn an_indented_spawn_edge_drops_from_the_parent_and_turns_right_into_the_child() {
+        let parent = (24. + 22., 24., 200., 52.);
+        let child = (24. + 44., 24. + 124., 200., 52.);
+        // Down from the parent's bottom edge, 11 in from its left, to the child's middle, then to the child's left edge.
+        assert_eq!(spawn_elbow_indented(parent, child), vec![(57., 76.), (57., 174.), (68., 174.)]);
+    }
+
+    #[test]
+    fn panning_keeps_a_card_in_view() {
+        // Two cards 100 by 50: one at the origin, one far to the right and down.
+        let cards = [(0., 0., 100., 50.), (400., 300., 100., 50.)];
+        let v = (500., 400.);
+        // A card shows enough: unchanged.
+        assert_eq!(keep_card_in_view((10., 20.), 1., &cards, v, 48.), (10., 20.));
+        // Pushed far down and right: the first card comes back to the corner, 48 pt of it showing on each axis.
+        assert_eq!(keep_card_in_view((1000., 1000.), 1., &cards, v, 48.), (452., 352.));
+        // Pushed far up and left: the nearest card is the second one.
+        assert_eq!(keep_card_in_view((-1000., -1000.), 1., &cards, v, 48.), (-452., -302.));
+        // The empty middle of the bounding box in view is not enough: the nearer card is brought in.
+        assert_eq!(keep_card_in_view((300., 300.), 1., &cards[..1], (200., 200.), 48.), (152., 152.));
+        // The zoom scales the cards.
+        assert_eq!(keep_card_in_view((1000., 0.), 0.5, &cards[..1], v, 48.), (452., 0.));
+        // A card smaller than `keep` stays whole.
+        assert_eq!(keep_card_in_view((-50., 900.), 1., &[(0., 0., 30., 30.)], v, 48.), (0., 370.));
+        // An unmeasured viewport or no cards change nothing.
+        assert_eq!(keep_card_in_view((-1000., 1000.), 1., &cards, (0., 0.), 48.), (-1000., 1000.));
+        assert_eq!(keep_card_in_view((-1000., 1000.), 1., &[], v, 48.), (-1000., 1000.));
+    }
+
+
+    #[test]
+    fn zoom_about_keeps_the_anchor_in_place() {
+        let (offset, anchor) = ((10., 20.), (100., 100.));
+        let moved = zoom_about(offset, 1., 2., anchor);
+        assert_eq!(moved, (-80., -60.));
+        // The point of the diagram that was under the anchor still is.
+        assert_eq!((moved.0 + 90. * 2., moved.1 + 80. * 2.), anchor);
+        assert_eq!(zoom_about(offset, 1., 1., anchor), offset);
+        assert_eq!(zoom_about(moved, 2., 1., anchor), offset);
+        assert_eq!(zoom_about(offset, 0., 1., anchor), offset);
+    }
+
+    #[test]
+    fn fit_centres_a_diagram_that_fits_and_starts_at_the_margin_otherwise() {
+        // 152 x 52 plus 24 pt of padding on each side is 200 x 100: it fits at 100%, centred.
+        assert_eq!(fit((152., 52.), (500., 400.), 12., false), (1., (150., 150.)));
+        // In the run panel it stays at the top.
+        assert_eq!(fit((152., 52.), (500., 400.), 12., true), (1., (150., 12.)));
+        // Shrunk to exactly the room: 250 of 274, centred across.
+        assert_eq!(fit((452., 52.), (274., 400.), 12., false), (0.5, (12., 175.)));
+        // Too wide even at 25%: starts at the margin; the height is centred.
+        assert_eq!(fit((1952., 52.), (500., 400.), 12., false), (0.25, (12., 187.5)));
     }
 
     fn agent(id: &str, parent: Option<&str>, open: bool) -> (String, Option<String>, bool) {
@@ -1120,10 +1456,12 @@ mod tests {
 
     #[test]
     fn fit_shows_the_whole_diagram_without_enlarging_it() {
-        // 900 x 600 diagram in a 450 x 600 viewport with 0 margin: half the width.
-        assert_eq!(fit_zoom((900., 600.), (450., 600.), 0.), 0.5);
+        // The padding (24 pt each side) counts: 852 x 552 is 900 x 600 padded, in a 450 x 600 viewport with 0 margin: half the width.
+        assert_eq!(fit_zoom((852., 552.), (450., 600.), 0.), 0.5);
         // Taller than wide: the height decides.
-        assert_eq!(fit_zoom((400., 800.), (800., 400.), 0.), 0.5);
+        assert_eq!(fit_zoom((352., 752.), (800., 400.), 0.), 0.5);
+        // The margin counts on both sides: 200 padded in 124 minus 24.
+        assert_eq!(fit_zoom((152., 52.), (124., 600.), 12.), 0.5);
         // A small diagram stays at 100%.
         assert_eq!(fit_zoom((100., 100.), (800., 600.), 12.), 1.);
         // Never below 25%, and an empty measure means 100%.

@@ -632,9 +632,17 @@ pub fn empty_state(icon_name: &'static str, title: impl Into<SharedString>, text
 // Figures and bars ------------------------------------------------------------------------
 
 /// A live figure card: faint label, a 19 pt mono value, optional muted sub-line. Money starts with
-/// "≈" and says "est." or sits under "Cost estimate".
+/// "≈" and says "est." or sits under "Cost estimate". The sub-line is one truncated line of fixed height.
 pub fn live_figure(label: impl Into<SharedString>, value: impl IntoElement, sub: Option<SharedString>, cx: &App) -> Div {
+    live_figure_lines(label, value, sub, 1, cx)
+}
+
+/// `live_figure` with a sub-line of `sub_lines` lines (1 or 2): a box of that many lines whatever the
+/// text, so a short or long text never changes the height of the tile. One line truncates with an
+/// ellipsis; two wrap inside the box and are clipped. Within one row of tiles use the same count.
+pub fn live_figure_lines(label: impl Into<SharedString>, value: impl IntoElement, sub: Option<SharedString>, sub_lines: u8, cx: &App) -> Div {
     let t = tokens(cx);
+    let lines = sub_lines.clamp(1, 2);
     div()
         .flex()
         .flex_col()
@@ -645,7 +653,7 @@ pub fn live_figure(label: impl Into<SharedString>, value: impl IntoElement, sub:
         .border_1()
         .border_color(t.line)
         .bg(t.s1)
-        .child(div().text_size(px(11.)).text_color(t.fa).child(label.into()))
+        .child(div().truncate().text_size(px(11.)).text_color(t.fa).child(label.into()))
         .child(
             div()
                 .mt(px(2.))
@@ -654,9 +662,13 @@ pub fn live_figure(label: impl Into<SharedString>, value: impl IntoElement, sub:
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(t.tx)
                 .whitespace_nowrap()
+                .overflow_hidden()
                 .child(value),
         )
-        .when_some(sub, |d, sub| d.child(div().mt(px(1.)).text_size(px(11.)).text_color(t.mu).child(sub)))
+        .when_some(sub, |d, sub| {
+            let line = div().mt(px(1.)).flex_none().text_size(px(11.)).line_height(px(14.)).h(px(14. * f32::from(lines))).text_color(t.mu);
+            d.child(if lines == 1 { line.truncate().child(sub) } else { line.overflow_hidden().child(sub) })
+        })
 }
 
 /// A figure that counts from its old value to a new one (400 ms, at most four changes a second,

@@ -15,10 +15,16 @@ use super::figures;
 use super::{AppView, markdown, resume_time, settings, workflows};
 use crate::ui::layout::{AreaScreen, HeaderSpec, HeaderTab, declare_header, is_narrow};
 use crate::ui::{HBarRow, HBars, KvList};
-use crate::ui::components::{Btn, BtnKind, BtnSize, IconBtn, Notice, NoticeKind, bar_id, card, empty_state, live_figure, mono_font, progress_id, seg_group, seg_item, section_label, tab, tab_row};
+use crate::ui::components::{Btn, BtnKind, BtnSize, IconBtn, Notice, NoticeKind, bar_id, card, empty_state, live_figure_lines, mono_font, progress_id, seg_group, seg_item, section_label, tab, tab_row};
 use crate::ui::glyph::{Status, agent_word, agent_word_color, ended_unreported, glyph, glyph_for};
 use crate::ui::icons::icon;
 use crate::ui::theme::tokens;
+
+/// A stat tile of the run panel: its sub-line gets two lines, because the tiles are narrow and the
+/// texts ("3 running \u{b7} 2 queued \u{b7} 1 held") must stay readable. All tiles of a row use this.
+fn run_figure(label: impl Into<SharedString>, value: impl IntoElement, sub: Option<SharedString>, cx: &App) -> Div {
+    live_figure_lines(label, value, sub, 2, cx)
+}
 
 /// "62% · 01:10": the percent used and when it resets.
 pub fn usage_value(percent: f64, resets_at: Option<&str>, now: i64) -> String {
@@ -182,22 +188,22 @@ impl AppView {
         let dash = || "\u{2014}".to_string();
         let run_totals = self.usage.as_ref().map(|u| u.run.totals);
         let tokens_figure = match &run_totals {
-            Some(t) => live_figure("Tokens in", count_tokens("run-fig-tokens-in", figures::tokens_in(t)), Some(figures::out_and_cached(t).into()), cx),
-            None => live_figure("Tokens in", dash(), None, cx),
+            Some(t) => run_figure("Tokens in", count_tokens("run-fig-tokens-in", figures::tokens_in(t)), Some(figures::out_and_cached(t).into()), cx),
+            None => run_figure("Tokens in", dash(), None, cx),
         };
         let cost_figure = match &run_totals {
-            Some(t) => live_figure("Cost estimate", count_cost("run-fig-cost", *t), Some("API prices \u{b7} you pay flat".into()), cx).id("run-cost").tooltip({
+            Some(t) => run_figure("Cost estimate", count_cost("run-fig-cost", *t), Some("API prices \u{b7} you pay flat".into()), cx).id("run-cost").tooltip({
                 let tip: SharedString = figures::cost_tip(t).into();
                 move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
             }),
-            None => live_figure("Cost estimate", dash(), None, cx).id("run-cost"),
+            None => run_figure("Cost estimate", dash(), None, cx).id("run-cost"),
         };
         let lines_figure = match self.lines.as_ref().map(|l| &l.run) {
-            Some(run) => live_figure("Lines changed", lines_span_counting("run-fig-lines", run.added, run.removed, cx), Some(figures::stale_sub(figures::run_lines_sub(run.added, run.removed, run.files, run.branches), run.stale).into()), cx),
-            None => live_figure("Lines changed", dash(), None, cx),
+            Some(run) => run_figure("Lines changed", lines_span_counting("run-fig-lines", run.added, run.removed, cx), Some(figures::stale_sub(figures::run_lines_sub(run.added, run.removed, run.files, run.branches), run.stale).into()), cx),
+            None => run_figure("Lines changed", dash(), None, cx),
         };
         // The user's own commits are a figure of their own: never part of the run's lines, the agents' or the badge.
-        let you_figure = self.lines.as_ref().map(|l| &l.user).filter(|u| u.added + u.removed > 0).map(|u| live_figure("You", lines_span_counting("run-fig-lines-you", u.added, u.removed, cx), Some(figures::user_lines_sub(u).into()), cx));
+        let you_figure = self.lines.as_ref().map(|l| &l.user).filter(|u| u.added + u.removed > 0).map(|u| run_figure("You", lines_span_counting("run-fig-lines-you", u.added, u.removed, cx), Some(figures::user_lines_sub(u).into()), cx));
         let grid = div()
             .flex()
             .flex_col()
@@ -208,7 +214,7 @@ impl AppView {
                     .flex()
                     .gap(px(8.))
                     .child(div().flex_1().min_w_0().child(lines_figure))
-                    .child(div().flex_1().min_w_0().child(live_figure("Agents", count_number("run-fig-agents", members.len() as u64), Some(agents_breakdown(&live_agents).into()), cx))),
+                    .child(div().flex_1().min_w_0().child(run_figure("Agents", count_number("run-fig-agents", members.len() as u64), Some(agents_breakdown(&live_agents).into()), cx))),
             )
             .children(you_figure.map(|f| div().flex().gap(px(8.)).child(div().flex_1().min_w_0().child(f)).child(div().flex_1().min_w_0())));
         let per_minute = self.usage.as_ref().map(|u| self.render_tokens_per_minute(&u.per_minute, now, cx));
@@ -341,6 +347,13 @@ impl AppView {
             .collect();
         let name = account.name.clone();
         let countdown = account.resumes_at.as_deref().and_then(|r| resume_time::describe(r, now));
+        let paused_tip: SharedString = match (&account.pause_reason, &countdown) {
+            (Some(reason), Some((left, _))) => format!("Paused: {reason} \u{b7} {left}"),
+            (Some(reason), None) => format!("Paused: {reason}"),
+            (None, Some((left, _))) => format!("Paused \u{b7} {left}"),
+            (None, None) => "Paused".to_string(),
+        }
+        .into();
         card(cx)
             .px(px(11.))
             .py(px(9.))
@@ -372,16 +385,17 @@ impl AppView {
                         .child(glyph(Status::Paused, 12., cx))
                         .child(
                             div()
+                                .id(SharedString::from(format!("paused-text-{}", account.name)))
                                 .flex_1()
                                 .min_w_0()
+                                .truncate()
                                 .text_size(px(11.5))
                                 .text_color(t.vio)
-                                .child(match (&account.pause_reason, &countdown) {
-                                    (Some(reason), Some((left, _))) => format!("Paused: {reason} \u{b7} {left}"),
-                                    (Some(reason), None) => format!("Paused: {reason}"),
-                                    (None, Some((left, _))) => format!("Paused \u{b7} {left}"),
-                                    (None, None) => "Paused".to_string(),
-                                }),
+                                .tooltip({
+                                    let tip = paused_tip.clone();
+                                    move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                                })
+                                .child(paused_tip),
                         )
                         .child(
                             Btn::new(SharedString::from(format!("resume-{}", account.name)), "Resume now")
@@ -455,31 +469,31 @@ impl AppView {
             (None, None) => None,
         };
         let tokens_card = match &totals {
-            Some(t) => live_figure("Tokens", count_tokens(SharedString::from(format!("agent-fig-tokens-{}", agent.id)), figures::tokens_all(t)), Some(figures::in_and_out(t).into()), cx),
-            None => live_figure("Tokens", dash(), None, cx),
+            Some(t) => run_figure("Tokens", count_tokens(SharedString::from(format!("agent-fig-tokens-{}", agent.id)), figures::tokens_all(t)), Some(figures::in_and_out(t).into()), cx),
+            None => run_figure("Tokens", dash(), None, cx),
         };
         let cost_card = match &totals {
             Some(t) => {
                 let tip: SharedString = figures::cost_tip(t).into();
-                live_figure("Cost est.", count_cost(SharedString::from(format!("agent-fig-cost-{}", agent.id)), *t), Some("API prices".into()), cx).id("agent-cost").tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
+                run_figure("Cost est.", count_cost(SharedString::from(format!("agent-fig-cost-{}", agent.id)), *t), Some("API prices".into()), cx).id("agent-cost").tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
             }
-            None => live_figure("Cost est.", dash(), None, cx).id("agent-cost"),
+            None => run_figure("Cost est.", dash(), None, cx).id("agent-cost"),
         };
         // The lines of an agent in someone else's worktree belong to that agent.
         let owner = agent.branch.as_deref().and_then(|b| self.lines.as_ref()?.branches.iter().find(|w| w.branch == b)).filter(|w| w.agent_id.as_deref() != Some(agent.id.as_str()));
         let own = figures::agent_lines(self.lines.as_ref(), &agent.id);
         let lines_card = match (owner, own, &self.lines) {
-            (Some(w), _, _) => live_figure("Lines", dash(), Some(format!("in {}'s worktree", w.agent_name).into()), cx),
-            (None, Some(f), _) => live_figure("Lines", lines_span_counting(&format!("agent-fig-lines-{}", agent.id), f.added, f.removed, cx).text_size(px(15.)), Some(figures::stale_sub(figures::files_label(f.files), f.stale).into()), cx),
-            (None, None, Some(_)) if agent.status != AgentStatus::Running => live_figure("Lines", lines_span(0, 0, cx).text_size(px(15.)), Some("no changes".into()), cx),
-            (None, None, _) => live_figure("Lines", dash(), None, cx),
+            (Some(w), _, _) => run_figure("Lines", dash(), Some(format!("in {}'s worktree", w.agent_name).into()), cx),
+            (None, Some(f), _) => run_figure("Lines", lines_span_counting(&format!("agent-fig-lines-{}", agent.id), f.added, f.removed, cx).text_size(px(15.)), Some(figures::stale_sub(figures::files_label(f.files), f.stale).into()), cx),
+            (None, None, Some(_)) if agent.status != AgentStatus::Running => run_figure("Lines", lines_span(0, 0, cx).text_size(px(15.)), Some("no changes".into()), cx),
+            (None, None, _) => run_figure("Lines", dash(), None, cx),
         };
         let (share, share_sub) = figures::limit_share_text(usage);
         let share_tip: SharedString = match &share_sub {
             Some(sub) => format!("Estimated share of {sub} limit, in proportion to token cost").into(),
             None => "The sidecar has no estimate for this agent yet".into(),
         };
-        let share_card = live_figure("Limit share", share, share_sub.map(SharedString::from), cx).id("agent-share").tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(share_tip.clone()).build(window, cx));
+        let share_card = run_figure("Limit share", share, share_sub.map(SharedString::from), cx).id("agent-share").tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(share_tip.clone()).build(window, cx));
         div()
             .flex()
             .gap(px(6.))
@@ -539,6 +553,8 @@ impl AppView {
             link("agent-parent-link".into(), p.name.clone(), cx, Box::new(move |this, cx| this.show_agent(id.clone(), cx)))
         });
 
+        let restart = self.restart_button("restart", agent, "Restart with current role settings".into(), true, cx);
+        let has_buttons = interrupted || open || restart.is_some();
         let buttons = div()
             .flex()
             .items_center()
@@ -569,7 +585,7 @@ impl AppView {
                     cx.notify();
                 })))
             })
-            .children(self.restart_button("restart", agent, "Restart with current role settings".into(), true, cx))
+            .children(restart)
             .when(open, |row| {
                 row.child(
                     Btn::new("stop", "Stop\u{2026}").kind(BtnKind::Destructive).size(BtnSize::Small).icon("circle-stop").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -579,43 +595,80 @@ impl AppView {
                 )
             });
 
-        // The buttons wrap under the name when the panel is too narrow for both (a stale role adds a tag).
-        let title = div()
+        // The name on a row of a fixed height: the name is what shrinks (and truncates); the glyph, status word and tags
+        // never do. The buttons have a row of their own under it: beside the name they left it no room.
+        let title_row = div()
             .flex()
-            .flex_wrap()
             .items_center()
-            .gap_x(px(8.))
-            .gap_y(px(6.))
+            .h(px(22.))
+            .gap(px(8.))
             .child(div().flex_none().child(glyph_for(SharedString::from(format!("head-g-{}", agent.id)), status, 14.)))
-            .child(div().min_w_0().truncate().text_size(px(14.)).font_weight(FontWeight::BOLD).text_color(t.tx).child(agent.name.clone()))
+            .child(div().flex_shrink(1.).min_w_0().truncate().text_size(px(14.)).font_weight(FontWeight::BOLD).text_color(t.tx).child(agent.name.clone()))
             .child(div().flex_none().child(status_label_word(agent, cx)))
             .when(agent.reopened > 0, |row| row.child(div().flex_none().text_size(px(11.5)).text_color(t.mu).child(reopened_text(agent.reopened))))
-            .when(agent.role_stale && open, |row| row.child(super::background::role_changed_tag(SharedString::from(format!("agent-role-changed-{}", agent.id)), cx)))
-            .child(buttons.ml_auto());
+            .when(agent.role_stale && open, |row| row.child(div().flex_none().child(super::background::role_changed_tag(SharedString::from(format!("agent-role-changed-{}", agent.id)), cx))));
 
+        let title = div().flex().flex_col().gap(px(8.)).child(title_row).when(has_buttons, |col| col.child(buttons.h(px(26.)).overflow_hidden()));
+
+        // Exactly two lines, none of them wraps: the links never shrink, the plain text truncates.
+        let sep = || div().flex_none().child("\u{b7}");
+        let part = |text: String| div().min_w_0().truncate().child(text);
+        let who_line = || div().flex().items_center().gap(px(4.)).min_w_0().overflow_hidden();
         let who = div()
             .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_x(px(4.))
+            .flex_col()
             .text_size(px(12.))
             .text_color(t.mu)
-            .child(role_link)
-            .child("role")
-            .child(format!("\u{b7} {model} \u{b7} {}", agent.account))
-            .children(parent_link.map(|l| div().flex().gap(px(4.)).child("\u{b7} started by").child(l)))
-            .children(started.map(|s| format!("at {s}")))
-            .child(format!("\u{b7} depth {}", agent.depth));
+            .child(
+                who_line()
+                    .child(div().flex_none().child(role_link))
+                    .child(div().flex_none().child("role"))
+                    .child(part(format!("\u{b7} {model} \u{b7} {}", agent.account))),
+            )
+            .child({
+                let mut line = who_line();
+                let mut first = true;
+                if let Some(link) = parent_link {
+                    line = line.child(div().flex_none().child("started by")).child(div().flex_none().child(link));
+                    first = false;
+                }
+                if let Some(s) = started {
+                    if !first {
+                        line = line.child(sep());
+                    }
+                    line = line.child(part(format!("at {s}")));
+                    first = false;
+                }
+                if !first {
+                    line = line.child(sep());
+                }
+                line.child(part(format!("depth {}", agent.depth)))
+            });
 
         // An agent that called `wait` says what it waits for (from `waiting`, not from the free text of `now`).
+        // One line of fixed height, so the tiles below do not move when the text arrives, changes or wraps.
+        let now_row = |icon_name: &'static str, text: Option<String>| {
+            let row = div().flex().items_center().gap(px(6.)).h(px(18.)).text_size(px(12.5)).child(div().flex_none().child(icon(icon_name, 13., t.mu)));
+            match text {
+                Some(full) => {
+                    let tip: SharedString = full.clone().into();
+                    row.text_color(t.tx2).child(
+                        div()
+                            .id(SharedString::from(format!("agent-now-{}", agent.id)))
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
+                            .child(super::sidebar::one_line(&full)),
+                    )
+                }
+                None => row.text_color(t.mu).child(div().flex_1().min_w_0().truncate().child("No action yet")),
+            }
+        };
         let now_line = match (&agent.waiting, agent.now.trim().is_empty()) {
-            (Some(waiting), _) => Some(
-                div().flex().items_start().gap(px(6.)).text_size(px(12.5)).text_color(t.tx2).child(div().pt(px(2.)).child(icon("clock", 13., t.mu))).child(div().flex_1().min_w_0().child(waiting_text(waiting))),
-            ),
-            (None, false) => Some(
-                div().flex().items_start().gap(px(6.)).text_size(px(12.5)).text_color(t.tx2).child(div().pt(px(2.)).child(icon("square-pen", 13., t.mu))).child(div().flex_1().min_w_0().child(agent.now.clone())),
-            ),
-            (None, true) => None,
+            (Some(waiting), _) => now_row("clock", Some(waiting_text(waiting))),
+            (None, false) => now_row("square-pen", Some(agent.now.clone())),
+            (None, true) => now_row("square-pen", None),
         };
 
         let figures = self.render_agent_figures(agent, cx);
@@ -624,17 +677,39 @@ impl AppView {
         let row = |label: &'static str, value: AnyElement| {
             div().flex().items_start().gap(px(8.)).text_size(px(12.)).child(div().flex_none().w(px(70.)).text_color(t.fa).child(label)).child(div().flex_1().min_w_0().text_color(t.tx2).child(value))
         };
-        let mono_text = |text: String| div().font_family(mono.clone()).text_size(px(11.5)).truncate().child(text).into_any_element();
+        let mono_text = |what: &'static str, text: String| {
+            let tip: SharedString = text.clone().into();
+            div()
+                .id(SharedString::from(format!("agent-{what}-{}", agent.id)))
+                .font_family(mono.clone())
+                .text_size(px(11.5))
+                .truncate()
+                .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
+                .child(text)
+                .into_any_element()
+        };
+        // A single line with the full text in a tooltip.
+        let tip_text = |what: &'static str, text: String, high: bool| {
+            let tip: SharedString = text.clone().into();
+            div()
+                .id(SharedString::from(format!("agent-{what}-{}", agent.id)))
+                .min_w_0()
+                .truncate()
+                .when(high, |d| d.text_color(t.amb_tx))
+                .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
+                .child(super::sidebar::one_line(&text))
+                .into_any_element()
+        };
         let details = div()
             .flex()
             .flex_col()
             .gap(px(5.))
-            .children(agent.branch.clone().map(|b| row("Branch", mono_text(b))))
-            .child(row("Folder", mono_text(settings::shorten_home(&agent.cwd, home.as_deref()))))
-            .children(agent.task_id.map(|id| row("Task", div().child(task_text(id, self.board_tasks())).into_any_element())))
-            .children(workflows::agent_workflow_line(agent, self.workflows.runs()).map(|line| row("Workflow", div().child(line).into_any_element())))
-            .children(agent.context_tokens.map(|n| row("Context", div().when(context_is_high(n), |d| d.text_color(t.amb_tx)).child(context_text(n)).into_any_element())))
-            .child(row("Tools", div().child(tools_line(&agent.tools, TOOLS_SHOWN)).into_any_element()));
+            .children(agent.branch.clone().map(|b| row("Branch", mono_text("branch", b))))
+            .child(row("Folder", mono_text("folder", settings::shorten_home(&agent.cwd, home.as_deref()))))
+            .children(agent.task_id.map(|id| row("Task", tip_text("task", task_text(id, self.board_tasks()), false))))
+            .children(workflows::agent_workflow_line(agent, self.workflows.runs()).map(|line| row("Workflow", tip_text("workflow", line, false))))
+            .children(agent.context_tokens.map(|n| row("Context", tip_text("context", context_text(n), context_is_high(n)))))
+            .child(row("Tools", tip_text("tools", tools_line(&agent.tools, TOOLS_SHOWN), false)));
 
         let waiting = self.render_agent_waiting(agent, needs, cx);
         let top = div()
@@ -654,7 +729,7 @@ impl AppView {
                 ))
             })
             .child(who)
-            .children(now_line)
+            .child(now_line)
             .children(waiting)
             .child(figures)
             .child(details);

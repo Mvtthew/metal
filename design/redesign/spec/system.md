@@ -651,7 +651,7 @@ Rules (verbatim): "Nothing else loops. No spinners: running is a steady dot with
 | Dialog / palette open | Overlay fades 0 to 60%; dialog scales 0.97 to 1 and fades in | Opening a dialog or ⌘K | 160 ms | ease-out | Fade only |
 | Menu | Fades in, 4 pt slide from its anchor | Opening a menu | 120 ms | ease-out | Fade only |
 | Drag a task | Lifted card tilts −1.5 degrees with a large shadow; drop slot opens 92 pt | Picking up a task card | 120 ms lift, 180 ms slot | ease-out | No tilt |
-| Graph node arrives | Node fades and scales 0.9 to 1; its link draws from parent | A new agent node appears | 240 ms | ease-out | Fade only |
+| Graph node arrives | Node fades and scales 0.9 to 1; its link draws from parent. Full width draws a top-down tree; the run panel (340) draws an indented tree, one agent per row, and the view refits to show it | A new agent node appears | 240 ms | ease-out | Fade only |
 | Message on a link | Count badge on the link ticks up with the figure rule | A message passes between agents | 400 ms | ease-out | Jump |
 | Chat streaming | Text appends; view follows only if already at the bottom | Streaming chunks | per chunk | none ("—") | Same |
 
@@ -692,7 +692,7 @@ Title on the sheet: "Standard Mac shortcuts kept; everything else reachable from
 | Search and panels | ⌘L | Focus Master’s message box |
 | Graph | ⌘= / ⌘− | Zoom in / out |
 | Graph | ⇧⌘0 | Zoom to fit |
-| Graph | Space-drag | Pan |
+| Graph | Drag the background | Pan (two-finger scroll pans too). The view fits itself when agents arrive or the panel resizes until you pan or zoom; Zoom to fit turns that on again |
 | Graph | ↵ | Open selected node |
 | Talking and answering | ⌘↵ | Send / answer / Allow once |
 | Talking and answering | ↵ | New line in a message |
@@ -753,7 +753,7 @@ Items without a shown shortcut (About Metal, Hide, Undo, Redo, Cut, Copy, Paste,
 13. Glyph details not specified: the dash pattern of Queued; the shapes for "skipped = chevron" and "not started = faint ring"; the exact size of those. The Done tick and Interrupted half disc are CSS-box approximations; the geometry in 4.2 is derived from the CSS, not from vector data.
 14. Motion: the "Needs you" breathing storyboard goes 0 pt (alpha 0.6) at 0 ms, 2 pt (0.4) at 600 ms, 4 pt (0.15) at 1200 ms, 0 pt (0) at 2400 ms, which would shrink the ring between 1200 and 2400 ms, while the table says "grows 0 to 4 pt and fades 0.6 to 0". Treat as: ring grows 0 to 4 pt while fading 0.6 to 0 across the full 2400 ms cycle, ease-in-out. "Static 4 pt ring" under reduce motion has no alpha given. Counts pop 1 to 1.12 to 1 has no stated split.
 15. Hover and pressed values are only given as words ("1 step darker fill, no movement"); no hex values for hover or pressed of any control. Disabled opacity 0.45 comes from the sheet buttons only.
-16. Shortcut conflicts and gaps: ⌘[ and ⌘] mean Back / forward but also "Next / previous waiting item" inside a Needs-you card (context dependent); ⌘F is listed as "Find in this view" and in the Edit menu; ⌘↵ means Send, answer and Allow once; Space is "Quick look at agent" in Crew and "Pan" with drag in the graph; ⌘/ (Keyboard Shortcuts) appears only in the menu bar, not in the shortcut list; ⌘L is "Focus Master’s message box" in the list and "Message… ⌘L" in the Agent menu. The list does not state the Edit menu ⌘X / ⌘C / ⌘V / ⌘A; those are standard.
+16. Shortcut conflicts and gaps: ⌘[ and ⌘] mean Back / forward but also "Next / previous waiting item" inside a Needs-you card (context dependent); ⌘F is listed as "Find in this view" and in the Edit menu; ⌘↵ means Send, answer and Allow once; Space is "Quick look at agent" in Crew (the graph pans by dragging the background, without a key); ⌘/ (Keyboard Shortcuts) appears only in the menu bar, not in the shortcut list; ⌘L is "Focus Master’s message box" in the list and "Message… ⌘L" in the Agent menu. The list does not state the Edit menu ⌘X / ⌘C / ⌘V / ⌘A; those are standard.
 17. Dialog wording: the changed-on-disk dialog button reads "Load the file’s" (looks truncated; the inline notice says "Load file").
 18. "Horizontal bars to compare" is named in the chart title but only the run panel version (tokens by agent) is drawn, not on the component sheet; "unified or split" diff toggle is not drawn; radio buttons are described but not drawn.
 19. Run strip (32): the only place to see it is in other screens (DGraph, DChanges), not in DMaster.
