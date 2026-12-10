@@ -213,7 +213,8 @@ export function reflogKind(subject: string): ReflogKind {
   const s = subject.trim();
   if (/^commit \(merge\)/.test(s)) return "merge";
   if (/^(commit|cherry-pick|revert|am)\b/.test(s)) return "own";
-  const rebase = /^(?:rebase|pull --rebase)(?: -i)?(?:=\w+)? \((\w+)\)/.exec(s);
+  // `pull --rebase` carries the arguments of the pull: "pull --rebase origin main (start): checkout <sha>".
+  const rebase = /^(?:rebase(?: -i)?(?:=\w+)?|pull --rebase(?:=\w+)?(?: [^(]*)?) \((\w+)\)/.exec(s);
   if (rebase) {
     const phase = rebase[1];
     if (phase === "start") return "move";
@@ -481,15 +482,27 @@ export class LinesTracker {
 
   /**
    * The count base by the reflog of the branch itself (in the project repository), which is kept when the worktree folder is removed.
-   * It has the resets, pulls and commits made on the branch, but not what a rebase did step by step. Null: the branch has no reflog.
+   * It has the resets, pulls and commits made on the branch, but not what a rebase did step by step: that is one entry, `rebase
+   * (finish): refs/heads/<branch> onto <sha>` (also `pull --rebase <args> (finish)`), which counts as a move to <sha>, as the start
+   * of a rebase does in a HEAD reflog. If <sha> cannot be read from it the figure is stale. Null: the branch has no reflog.
    */
   private async branchBase(branch: string, forkSha: string, isAncestor: (a: string, b: string) => Promise<boolean>, parentsOf: (hash: string) => Promise<string[]>): Promise<CountBase | null> {
     const r = await git(this.deps.project, ["reflog", "show", `refs/heads/${branch}`, "--format=%H%x1f%gs"], { timeoutMs: READ_TIMEOUT_MS });
     if (r.code !== 0) return null;
-    const entries = parseReflog(r.stdout);
+    const read = parseReflog(r.stdout);
     // A branch that was made again from the commit its worktree was removed at starts there: its reflog says nothing about before.
-    if (entries.length === 0 || entries[entries.length - 1]!.hash !== forkSha) return null;
-    return countBase(forkSha, entries, isAncestor, parentsOf);
+    if (read.length === 0 || read[read.length - 1]!.hash !== forkSha) return null;
+    let unread = false;
+    const entries: ReflogEntry[] = [];
+    for (const e of read) {
+      entries.push(e);
+      if (!/^(?:rebase|pull --rebase)\b.*\(finish\): refs\/heads\//.test(e.subject.trim())) continue;
+      const onto = /\sonto ([0-9a-f]{40}|[0-9a-f]{64})$/.exec(e.subject.trim())?.[1];
+      if (onto) entries.push({ hash: onto, subject: `reset: moving to ${onto}` }); // just before the finish, as entries are newest first
+      else unread = true;
+    }
+    const cb = await countBase(forkSha, entries, isAncestor, parentsOf);
+    return unread ? { ...cb, stale: true } : cb;
   }
 
   /** True when `head` is also reachable from a ref other than the branch of `row` (another branch, a remote branch): it was kept somewhere. */
@@ -627,8 +640,8 @@ export class LinesTracker {
         const removed = banked.removed + stats.reduce((n, s) => n + s.removed, 0);
         const files = Math.min(banked.files + stats.length, MAX_FILES);
         this.deps.db
-          .query("UPDATE line_stats SET added = ?, removed = ?, files = ?, count_from = ?, banked_added = ?, banked_removed = ?, banked_files = ?, bank_moves = ?, updated_at = ? WHERE branch = ?")
-          .run(added, removed, files, cb.base, banked.added, banked.removed, banked.files, banked.moves, this.now(), row.branch);
+          .query("UPDATE line_stats SET added = ?, removed = ?, files = ?, stale = ?, count_from = ?, banked_added = ?, banked_removed = ?, banked_files = ?, bank_moves = ?, updated_at = ? WHERE branch = ?")
+          .run(added, removed, files, cb.stale ? 1 : 0, cb.base, banked.added, banked.removed, banked.files, banked.moves, this.now(), row.branch);
         this.measured.delete(row.branch);
         this.deps.log("info", `lines of ${row.branch} counted again from ${cb.base.slice(0, 9)}: +${added} -${removed} (was +${had.added} -${had.removed})`);
         fixed += 1;
@@ -1031,10 +1044,20 @@ export class LinesTracker {
       for (const path of ledger.projects()) projects.set(path, basename(path) || path);
     }
 
-    // `merged`: how many of a run's commits the project's current branch contains. Only for the project, at most 200 commits looked at.
+    // `merged`: how many of a run's commits the current branch of the run's own project contains, at most 200 commits looked at. A
+    // project whose folder is gone or that has no commit yet is null. `stale`: the open project's figure of the run could not be kept
+    // up to date (only its state.db has line_stats, so runs of other projects are never marked).
     let budget = 200;
-    let repo = false;
-    if (p.scope === "project") repo = (await git(this.deps.project, ["rev-parse", "--verify", "-q", "HEAD"], { timeoutMs: READ_TIMEOUT_MS }).catch(() => ({ code: 1 }))).code === 0;
+    const repos = new Map<string, boolean>();
+    const hasHead = async (path: string) => {
+      let ok = repos.get(path);
+      if (ok === undefined) {
+        ok = existsSync(path) && (await git(path, ["rev-parse", "--verify", "-q", "HEAD"], { timeoutMs: READ_TIMEOUT_MS }).catch(() => ({ code: 1 }))).code === 0;
+        repos.set(path, ok);
+      }
+      return ok;
+    };
+    const staleRuns = new Set((this.deps.db.query("SELECT DISTINCT run_id FROM line_stats WHERE stale = 1").all() as { run_id: string | null }[]).map((x) => x.run_id));
     const runList = [...runs.values()]
       .map((r) => ({ ...r, number: Number(r.runId.slice(4)) || 0 }))
       .sort((a, b) => b.number - a.number || a.project.localeCompare(b.project))
@@ -1042,12 +1065,12 @@ export class LinesTracker {
     const outRuns: LinesReport["runs"] = [];
     for (const r of runList) {
       let merged: number | null = null;
-      if (p.scope === "project" && repo) {
+      if (await hasHead(r.project)) {
         merged = 0;
         for (const h of r.hashes) {
           if (budget <= 0) break;
           budget -= 1;
-          const res = await git(this.deps.project, ["merge-base", "--is-ancestor", h, "HEAD"], { timeoutMs: READ_TIMEOUT_MS }).catch(() => ({ code: 1 }));
+          const res = await git(r.project, ["merge-base", "--is-ancestor", h, "HEAD"], { timeoutMs: READ_TIMEOUT_MS }).catch(() => ({ code: 1 }));
           if (res.code === 0) merged += 1;
         }
       }
@@ -1063,6 +1086,7 @@ export class LinesTracker {
         added: r.added,
         removed: r.removed,
         merged,
+        ...(r.project === this.deps.project && staleRuns.has(r.runId) ? { stale: true } : {}),
       });
     }
     return {

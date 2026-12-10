@@ -332,7 +332,17 @@ impl AppView {
             })
             .child(div().min_w_0().truncate().text_color(if closed { t.fa } else if selected { t.tx } else { t.tx2 }).child(agent.name.clone()))
             .when(agent_waits(needs, &agent.id), |row| row.child(div().flex_none().size(px(6.)).rounded_full().bg(t.amb)))
-            .when(agent.role_stale && !closed, |row| row.child(super::background::role_changed_tag(SharedString::from(format!("crew-stale-{}", agent.id)), cx)))
+            // The full "role changed" tag leaves the name too little room in this row: an amber icon with the tooltip instead.
+            .when(agent.role_stale && !closed, |row| {
+                row.child(
+                    div()
+                        .id(SharedString::from(format!("crew-stale-{}", agent.id)))
+                        .flex_none()
+                        .size(px(14.))
+                        .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Role changed").build(window, cx))
+                        .child(icon("refresh-cw", 14., t.amb_tx)),
+                )
+            })
             .child(div().flex_1())
             .children(started.map(|text| div().flex_none().text_size(px(10.5)).text_color(t.fa).child(text)))
             .children((live && self.usage.is_some()).then(|| div().flex_none().text_size(px(10.5)).text_color(t.fa).child(self.agent_tokens_text(&agent.id))))

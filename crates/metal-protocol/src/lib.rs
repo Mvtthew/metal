@@ -2127,8 +2127,11 @@ pub struct LinesRun {
     pub commits: u64,
     pub added: u64,
     pub removed: u64,
-    /// Commits reachable from the project's current branch; None for scope `all` or no repository.
+    /// Commits reachable from the current branch of the run's project; None when that folder is gone or is no repository.
     pub merged: Option<u64>,
+    /// True when a figure that went into the run is stale. Known for the open project only.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub stale: bool,
 }
 
 /// The answer to `lines.report`.
@@ -3992,6 +3995,8 @@ mod tests {
         assert_eq!(report.groups[2].key, "you");
         assert_eq!(report.runs[0].merged, Some(0));
         assert_eq!(report.runs[1].merged, Some(6));
+        assert!(report.runs[0].stale);
+        assert!(!report.runs[1].stale);
     }
 
     fn command_of(name: &str) -> Command {

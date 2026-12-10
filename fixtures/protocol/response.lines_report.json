@@ -96,7 +96,8 @@
         "commits": 4,
         "added": 351,
         "removed": 50,
-        "merged": 0
+        "merged": 0,
+        "stale": true
       },
       {
         "project": "/Users/me/harbor",

@@ -553,6 +553,7 @@ pub fn lines_report(now: i64, offset: i32, from: &str, to: &str, bucket: ReportB
         added,
         removed,
         merged,
+        stale: id == RUN,
     };
     let all = scope == ReportScope::All;
     let mut runs = vec![

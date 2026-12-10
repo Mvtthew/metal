@@ -20,9 +20,14 @@ const GAP_X: f32 = 34.;
 const GAP_Y: f32 = 48.;
 /// Space around the diagram inside the pane.
 const PAD: f32 = 24.;
+/// The card's three text lines (name, state, model and figures): a fixed height each, about 1.35 times the font size
+/// (12, 11 and 10.5 pt), so a descender is never cut. Together 45 pt, which both cards hold at every zoom step.
+const LINE_1_H: f32 = 16.;
+const LINE_2_H: f32 = 15.;
+const LINE_3_H: f32 = 14.;
 /// The card size, the indent per depth and the gap between rows of the indented tree in the run panel (340 pt wide).
 const C_NODE_W: f32 = 200.;
-const C_NODE_H: f32 = 52.;
+const C_NODE_H: f32 = 58.;
 const C_INDENT: f32 = 22.;
 const C_GAP_Y: f32 = 10.;
 /// The gutter right of the cards of the indented tree where the message-only edges run.
@@ -712,7 +717,7 @@ impl AppView {
                         .w(px(node_w * z))
                         .h(px(node_h * z))
                         .px(px(9. * z))
-                        .py(px(if compact { 4. } else { 6. } * z))
+                        .py(px(if compact { 3. } else { 5. } * z))
                         .flex()
                         .flex_col()
                         .justify_center()
@@ -729,10 +734,13 @@ impl AppView {
                         .child(
                             div()
                                 .flex()
+                                .flex_none()
                                 .items_center()
                                 .gap(px(6. * z))
-                                // The card is 52 pt high: three lines fit only with tight line heights.
-                                .when(compact, |d| d.line_height(px(15. * z)))
+                                // A fixed line box on every line (a line taller than the card's inner height would shrink
+                                // and cut the descenders of the one below).
+                                .line_height(px(LINE_1_H * z))
+                                .h(px(LINE_1_H * z))
                                 .child(glyph(status, (12. * z).max(6.), cx))
                                 .child(
                                     div()
@@ -762,14 +770,16 @@ impl AppView {
                                     )
                                 }),
                         )
-                        .when(!closed, |d| d.child(div().truncate().text_size(px(11. * z)).when(compact, |d| d.line_height(px(13. * z))).text_color(t.tx2).child(second)))
+                        .when(!closed, |d| d.child(div().flex_none().h(px(LINE_2_H * z)).line_height(px(LINE_2_H * z)).truncate().text_size(px(11. * z)).text_color(t.tx2).child(second)))
                         .when(!closed || tokens_text.is_some(), |d| {
                             d.child(
                                 div()
                                     .flex()
                                     .gap(px(8. * z))
+                                    .flex_none()
+                                    .h(px(LINE_3_H * z))
                                     .overflow_hidden()
-                                    .when(compact, |d| d.line_height(px(13. * z)))
+                                    .line_height(px(LINE_3_H * z))
                                     .font_family(mono_font(cx))
                                     .text_size(px(10.5 * z))
                                     .text_color(t.fa)

@@ -163,6 +163,31 @@ pub fn decide(known: &Known, event: &Event, switches: &Notifications, active: bo
     plan
 }
 
+/// For a question event: a line saying whether `plan` (what `decide` returned for it) raises a notification, and
+/// if it does not, why. `None` for any other event. The app writes it to stderr, so a notification that never
+/// arrived can be traced: the reason is one of "window active", "switch off", "already pending", "not pending".
+pub fn question_outcome(known: &Known, event: &Event, switches: &Notifications, active: bool, plan: &Plan) -> Option<String> {
+    let (Event::QuestionAsked { question } | Event::QuestionAnswered { question }) = event else {
+        return None;
+    };
+    let tag = format!("question:{}", question.id);
+    let what = format!("question {} of {} ({:?})", question.id, question.agent_name, question.status);
+    let outcome = if question.status != QuestionStatus::Pending {
+        format!("not raised, not pending (retracts {tag})")
+    } else if known.questions.iter().any(|q| q.id == question.id && q.status == QuestionStatus::Pending) {
+        "not raised, already pending".to_string()
+    } else if plan.post.iter().any(|n| n.tag == tag) {
+        "raised".to_string()
+    } else if active {
+        "not raised, window active".to_string()
+    } else if !switches.get(NotificationKey::Question) {
+        "not raised, switch off".to_string()
+    } else {
+        "not raised, for no reason the decision knows".to_string()
+    };
+    Some(format!("{what}: {outcome}"))
+}
+
 fn account_body(account: &proto::AccountState) -> String {
     let mut parts = Vec::new();
     if let Some(reason) = account.pause_reason.as_deref().map(|r| r.trim().trim_end_matches('.')).filter(|r| !r.is_empty()) {
@@ -255,8 +280,16 @@ pub fn titled(project: &str, title: &str, several_windows: bool) -> String {
     if several_windows { clip(&format!("{project}: {title}"), OTHER_MAX) } else { title.to_string() }
 }
 
+/// One call to the platform.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Op {
+    Show(SystemNotification),
+    Dismiss(String),
+}
+
 /// Posts and retracts the notifications of one window and remembers which are showing. Does nothing
-/// outside an app bundle.
+/// outside an app bundle. The bookkeeping ([`Notifier::plan_ops`], [`Notifier::activity_ops`]) is separate from the
+/// platform calls, so it is tested without posting.
 pub struct Notifier {
     /// True while the window is in front.
     pub active: bool,
@@ -276,43 +309,62 @@ impl Notifier {
     /// Posts and retracts what `plan` says.
     pub fn apply(&mut self, plan: Plan, cx: &App) {
         if !self.enabled {
+            if !plan.post.is_empty() {
+                eprintln!("metal: notification: not posted, the app does not run from a bundle: {}", plan.post.iter().map(|n| n.tag.as_str()).collect::<Vec<_>>().join(", "));
+            }
             return;
         }
         let several = cx.try_global::<crate::windows::OpenProjects>().is_some_and(|open| open.project_count() > 1);
+        for op in self.plan_ops(plan, several) {
+            match op {
+                Op::Dismiss(tag) => cx.dismiss_system_notification(&tag).detach(),
+                Op::Show(notification) => cx.show_system_notification(notification),
+            }
+        }
+    }
+
+    /// The platform calls for `plan`, and the tags remembered as showing. A tag is dismissed only if it was posted.
+    fn plan_ops(&mut self, plan: Plan, several_windows: bool) -> Vec<Op> {
+        let mut ops = Vec::new();
         for tag in plan.dismiss {
-            if self.posted.remove(&prefixed_tag(&self.key, &tag)) {
-                cx.dismiss_system_notification(&prefixed_tag(&self.key, &tag)).detach();
+            let tag = prefixed_tag(&self.key, &tag);
+            if self.posted.remove(&tag) {
+                ops.push(Op::Dismiss(tag));
             }
         }
         for note in plan.post {
             let tag = prefixed_tag(&self.key, &note.tag);
             self.posted.insert(tag.clone());
-            cx.show_system_notification(SystemNotification {
+            ops.push(Op::Show(SystemNotification {
                 tag: tag.into(),
-                title: titled(&self.project, &note.title, several).into(),
+                title: titled(&self.project, &note.title, several_windows).into(),
                 body: note.body.into(),
                 actions: Vec::new(),
-            });
+            }));
         }
+        ops
     }
 
     /// The window came to the front or went behind. In front, everything showing is retracted.
     pub fn window_activity(&mut self, active: bool, cx: &App) {
-        self.active = active;
-        if active {
-            for tag in std::mem::take(&mut self.posted) {
-                if self.enabled {
-                    cx.dismiss_system_notification(&tag).detach();
-                }
+        for tag in self.activity_ops(active) {
+            if self.enabled {
+                cx.dismiss_system_notification(&tag).detach();
             }
         }
+    }
+
+    /// The tags to retract when the window becomes `active` (all that showed); none when it goes behind.
+    fn activity_ops(&mut self, active: bool) -> Vec<String> {
+        self.active = active;
+        if active { std::mem::take(&mut self.posted).into_iter().collect() } else { Vec::new() }
     }
 }
 
 #[cfg(test)]
 mod tests {
     // Not `super::*`: that would bring GPUI's `test` macro in and shadow the built-in attribute.
-    use super::{Known, Note, Plan, Target, clip, decide, path_in_bundle, prefixed_tag, project_key, split_tag, target_of, titled};
+    use super::{BTreeSet, Known, Note, Notifier, Op, Plan, Target, clip, decide, path_in_bundle, question_outcome, prefixed_tag, project_key, split_tag, target_of, titled};
     use metal_protocol::{
         AccountState, AgentInfo, AgentStatus, Approval, ApprovalStatus, Event, Notifications, Question, QuestionStatus, RunStatus, StartedBy, StepKind,
         StepRun, StepStatus, WorkflowRun,
@@ -483,6 +535,78 @@ mod tests {
         long.text = "w ".repeat(200);
         let plan = decide(&NONE, &Event::QuestionAsked { question: long }, &on(), false);
         assert_eq!(plan.post[0].body.chars().count(), 160);
+    }
+
+    fn notifier() -> Notifier {
+        Notifier { active: false, enabled: true, key: "k1".into(), project: "harbor".into(), posted: BTreeSet::new() }
+    }
+
+    fn shown(ops: &[Op]) -> Vec<&str> {
+        ops.iter().filter_map(|op| if let Op::Show(n) = op { Some(n.tag.as_ref()) } else { None }).collect()
+    }
+
+    /// What the app does on a question event: decide on what was known, then apply the plan.
+    fn ask(notifier: &mut Notifier, known: &[Question], id: &str) -> Vec<Op> {
+        let event = Event::QuestionAsked { question: question(id, QuestionStatus::Pending) };
+        let plan = decide(&Known { questions: known, ..NONE }, &event, &on(), notifier.active);
+        notifier.plan_ops(plan, false)
+    }
+
+    #[test]
+    fn two_questions_in_a_row_are_two_posts_with_two_tags() {
+        let mut n = notifier();
+        let first = ask(&mut n, &[], "q1");
+        let second = ask(&mut n, &[question("q1", QuestionStatus::Pending)], "q2");
+        assert_eq!(shown(&first), vec!["k1:question:q1"]);
+        assert_eq!(shown(&second), vec!["k1:question:q2"]);
+        assert_eq!(n.posted.len(), 2);
+    }
+
+    #[test]
+    fn activating_the_window_retracts_every_tag_and_a_later_question_posts_again() {
+        let mut n = notifier();
+        ask(&mut n, &[], "q1");
+        ask(&mut n, &[question("q1", QuestionStatus::Pending)], "q2");
+        let mut tags = n.activity_ops(true);
+        tags.sort();
+        assert_eq!(tags, vec!["k1:question:q1".to_string(), "k1:question:q2".to_string()]);
+        assert!(n.active && n.posted.is_empty());
+        // In front a question raises nothing, and nothing is left to retract.
+        assert!(ask(&mut n, &[], "q3").is_empty());
+        assert!(n.activity_ops(true).is_empty());
+        // Behind again: the next question is posted.
+        assert!(n.activity_ops(false).is_empty());
+        assert!(!n.active);
+        assert_eq!(shown(&ask(&mut n, &[], "q4")), vec!["k1:question:q4"]);
+    }
+
+    #[test]
+    fn answering_retracts_only_what_was_posted() {
+        let mut n = notifier();
+        ask(&mut n, &[], "q1");
+        let answered = |id: &str| Plan { post: Vec::new(), dismiss: vec![format!("question:{id}")] };
+        assert!(n.plan_ops(answered("q9"), false).is_empty());
+        assert_eq!(n.plan_ops(answered("q1"), false), vec![Op::Dismiss("k1:question:q1".into())]);
+        assert!(n.posted.is_empty());
+    }
+
+    #[test]
+    fn a_question_event_says_why_it_raised_nothing() {
+        let asked = Event::QuestionAsked { question: question("q1", QuestionStatus::Pending) };
+        let outcome = |known: &Known, event: &Event, switches: &Notifications, active: bool| {
+            let plan = decide(known, event, switches, active);
+            question_outcome(known, event, switches, active, &plan).unwrap()
+        };
+        assert!(outcome(&NONE, &asked, &on(), false).ends_with("raised"));
+        assert!(outcome(&NONE, &asked, &on(), true).ends_with("window active"));
+        assert!(outcome(&NONE, &asked, &off(), false).ends_with("switch off"));
+        let known = [question("q1", QuestionStatus::Pending)];
+        assert!(outcome(&Known { questions: &known, ..NONE }, &asked, &on(), false).ends_with("already pending"));
+        let answered = Event::QuestionAnswered { question: question("q1", QuestionStatus::Answered) };
+        assert!(outcome(&NONE, &answered, &on(), false).contains("not pending"));
+        // Other events are not logged.
+        let other = Event::AccountUpdated { account: account("work", true) };
+        assert!(question_outcome(&NONE, &other, &on(), false, &Plan::default()).is_none());
     }
 
     #[test]

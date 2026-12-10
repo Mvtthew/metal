@@ -20,6 +20,10 @@ use crate::ui::glyph::{Status, agent_word, agent_word_color, ended_unreported, g
 use crate::ui::icons::icon;
 use crate::ui::theme::tokens;
 
+/// The narrowest a figure tile of the Agent tab gets: 11 pt of padding and border each side and five mono digits of 19 pt.
+/// Four of them and the gaps need 378 pt of content, which the default 430 pt panel (402 inside) has.
+const FIGURE_TILE_MIN_W: f32 = 90.;
+
 /// A stat tile of the run panel: its sub-line gets two lines, because the tiles are narrow and the
 /// texts ("3 running \u{b7} 2 queued \u{b7} 1 held") must stay readable. All tiles of a row use this.
 fn run_figure(label: impl Into<SharedString>, value: impl IntoElement, sub: Option<SharedString>, cx: &App) -> Div {
@@ -494,13 +498,10 @@ impl AppView {
             None => "The sidecar has no estimate for this agent yet".into(),
         };
         let share_card = run_figure("Limit share", share, share_sub.map(SharedString::from), cx).id("agent-share").tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(share_tip.clone()).build(window, cx));
-        div()
-            .flex()
-            .gap(px(6.))
-            .child(div().flex_1().min_w_0().child(tokens_card))
-            .child(div().flex_1().min_w_0().child(cost_card))
-            .child(div().flex_1().min_w_0().child(lines_card))
-            .child(div().flex_1().min_w_0().child(share_card))
+        // A tile is at least FIGURE_TILE_MIN_W wide (room for a 19 pt value such as "1.71M"): when four no longer fit
+        // in a row, they wrap into two rows of two. At the default panel width (430) the four stay in one row.
+        let tile = |card: AnyElement| div().flex_1().min_w(px(FIGURE_TILE_MIN_W)).child(card);
+        div().flex().flex_wrap().gap(px(6.)).child(tile(tokens_card.into_any_element())).child(tile(cost_card.into_any_element())).child(tile(lines_card.into_any_element())).child(tile(share_card.into_any_element()))
     }
 
     fn render_agent_tab(&self, needs: &[NeedItem], cx: &mut Context<Self>) -> AnyElement {
@@ -555,8 +556,10 @@ impl AppView {
 
         let restart = self.restart_button("restart", agent, "Restart with current role settings".into(), true, cx);
         let has_buttons = interrupted || open || restart.is_some();
+        // Wraps to a second row when the panel is narrow (a fixed height with a crop cut "Stop…" off).
         let buttons = div()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap(px(6.))
             .when(interrupted, |row| {
@@ -608,7 +611,7 @@ impl AppView {
             .when(agent.reopened > 0, |row| row.child(div().flex_none().text_size(px(11.5)).text_color(t.mu).child(reopened_text(agent.reopened))))
             .when(agent.role_stale && open, |row| row.child(div().flex_none().child(super::background::role_changed_tag(SharedString::from(format!("agent-role-changed-{}", agent.id)), cx))));
 
-        let title = div().flex().flex_col().gap(px(8.)).child(title_row).when(has_buttons, |col| col.child(buttons.h(px(26.)).overflow_hidden()));
+        let title = div().flex().flex_col().gap(px(8.)).child(title_row).when(has_buttons, |col| col.child(buttons));
 
         // Exactly two lines, none of them wraps: the links never shrink, the plain text truncates.
         let sep = || div().flex_none().child("\u{b7}");
@@ -1016,6 +1019,10 @@ impl AppView {
         declare_header(cx, spec);
         let shown = aside_agent(&crew.past, self.selected.as_deref());
         let narrow = is_narrow(self.shell.window_width);
+        // With the 400 pt detail pane open the rows leave the note only a few characters: the role, tokens and lines columns
+        // are left out, since the pane shows them for the selected agent.
+        let pane_open = shown.is_some();
+        let (show_role, show_tokens, show_lines) = (!pane_open, !pane_open, !pane_open);
 
         let groups: Vec<AnyElement> = crew
             .past
@@ -1050,7 +1057,7 @@ impl AppView {
                                     .child(glyph_for(SharedString::from(format!("row-g-{}", agent.id)), Status::from(agent.status), 14.))
                                     .child(div().truncate().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(t.tx).child(agent.name.clone())),
                             )
-                            .child(div().flex_none().w(px(90.)).truncate().text_size(px(12.)).text_color(t.mu).child(agent.role.clone()))
+                            .when(show_role, |row| row.child(div().flex_none().w(px(90.)).truncate().text_size(px(12.)).text_color(t.mu).child(agent.role.clone())))
                             // The last note takes all the width the other columns leave; it is cut only at the row's edge.
                             .child(
                                 div()
@@ -1072,11 +1079,13 @@ impl AppView {
                                     .text_color(t.mu)
                                     .child(agent.created_at.as_deref().and_then(|c| time_label(c, now)).unwrap_or_else(|| "\u{2014}".into())),
                             )
-                            .child(div().flex_none().w(px(60.)).text_right().font_family(mono_font(cx)).text_size(px(11.5)).text_color(t.mu).child(self.agent_tokens_text(&agent.id)))
-                            .child(div().flex_none().w(px(76.)).text_right().font_family(mono_font(cx)).text_size(px(11.5)).child(match figures::agent_lines(self.lines.as_ref(), &agent.id) {
-                                Some(f) => lines_span(f.added, f.removed, cx).justify_end().into_any_element(),
-                                None => div().text_color(t.fa).child(if self.lines.is_some() { "" } else { "\u{2014}" }).into_any_element(),
-                            }))
+                            .when(show_tokens, |row| row.child(div().flex_none().w(px(60.)).text_right().font_family(mono_font(cx)).text_size(px(11.5)).text_color(t.mu).child(self.agent_tokens_text(&agent.id))))
+                            .when(show_lines, |row| {
+                                row.child(div().flex_none().w(px(76.)).text_right().font_family(mono_font(cx)).text_size(px(11.5)).child(match figures::agent_lines(self.lines.as_ref(), &agent.id) {
+                                    Some(f) => lines_span(f.added, f.removed, cx).justify_end().into_any_element(),
+                                    None => div().text_color(t.fa).child(if self.lines.is_some() { "" } else { "\u{2014}" }).into_any_element(),
+                                }))
+                            })
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 this.selected = Some(id.clone());
                                 cx.notify();
@@ -1182,6 +1191,7 @@ impl AppView {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .gap(px(8.))
                     .when(interrupted, |d| {
                         d.child(Btn::new("past-resume", "Resume").kind(BtnKind::Primary).icon("play").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {

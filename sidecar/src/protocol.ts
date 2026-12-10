@@ -833,6 +833,7 @@ export const LinesReport = z.object({
       added: z.number().int(),
       removed: z.number().int(),
       merged: z.number().int().nullable(),
+      stale: z.boolean().optional(),
     }),
   ),
   projects: z.array(z.object({ path: z.string(), name: z.string() })),

@@ -333,7 +333,7 @@ impl AppView {
                                     .child(if report.scope == ReportScope::All { format!("{} \u{b7} {second}", r.project_name) } else { second }),
                             ),
                     )
-                    .child(div().flex_none().flex().justify_end().font_family(mono_font(cx)).text_size(px(11.)).child(lines_span(r.added, r.removed, cx)))
+                    .child(div().flex_none().flex().justify_end().font_family(mono_font(cx)).text_size(px(11.)).child(lines_span_stale(r.added, r.removed, r.stale, cx)))
                     .into_any_element()
             })
             .collect();

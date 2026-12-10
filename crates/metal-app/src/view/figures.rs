@@ -815,7 +815,7 @@ mod tests {
     }
 
     fn run(commits: u64, merged: Option<u64>) -> LinesRun {
-        LinesRun { project: "p".into(), project_name: "p".into(), run_id: "run-1".into(), number: 1, title: None, started_at: None, commits, added: 0, removed: 0, merged }
+        LinesRun { project: "p".into(), project_name: "p".into(), run_id: "run-1".into(), number: 1, title: None, started_at: None, commits, added: 0, removed: 0, merged, stale: false }
     }
 
     #[test]

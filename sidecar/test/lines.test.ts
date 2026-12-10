@@ -8,6 +8,7 @@ import { DIFF_LINE_CAP, LinesTracker, countBase, diffCounts, editCounts, lineCou
 import { Orchestrator } from "../src/orchestrator";
 import { Event as EventSchema, LinesLive, LinesReport, LinesReportParams, Snapshot, type Event } from "../src/protocol";
 import { Store } from "../src/store";
+import { Ledger } from "../src/usage-ledger";
 import { WorktreeManager, git } from "../src/worktree";
 
 // Lines changed: counting, the worktree figure on scratch repositories, edits of shared-checkout agents, commit history, the report.
@@ -308,8 +309,62 @@ test("report: buckets of every kind with zeros, groups with 'you', runs with mer
   expect(day.runs).toEqual([{ project, projectName: "project", runId: "run-1", number: 1, title: "Rate limiting", startedAt: expect.stringMatching(/^\d{4}-/), commits: 2, added: 11, removed: 2, merged: 0 }]);
   await mgr.merge(row.branch);
   expect((await tracker.report(p({}))).runs[0]).toMatchObject({ commits: 2, merged: 2 });
-  expect((await tracker.report(p({ scope: "all" }))).runs[0]!.merged).toBeNull(); // no ledger here: the project's own rows, but merged is only for one project
+  expect((await tracker.report(p({ scope: "all" }))).runs[0]!.merged).toBe(2); // no ledger here: the project's own rows, checked in the project
   await expect(tracker.report(p({ from: "2025-01-01", to: "2026-12-13" }))).rejects.toThrow("366 days");
+  store.close();
+});
+
+test("report: merged for scope all is checked in the folder of each run's project; a missing folder is null; stale marks only the open project's runs", async () => {
+  await repo();
+  const { store, mgr } = setup();
+  const row = await mgr.create("developer", dev(1));
+  writeFileSync(join(row.path, "b.txt"), lines(2, "b"));
+  await commitAll(row.path, "one");
+  const hash = await sha(row.path);
+  await mgr.merge(row.branch);
+  const ledger = new Ledger(join(base, "ledger.db"));
+  const gone = join(base, "gone");
+  const insert = (project: string, runId: string, h: string) =>
+    ledger.db.query("INSERT INTO line_commits (project, hash, kind, run_id, agent_id, agent_name, role, branch, at, day, added, removed, files, subject) VALUES (?, ?, 'agent', ?, 'a1.2', 'Developer #1', 'developer', NULL, 1, '2026-12-02', 2, 0, 1, 'one')").run(project, h, runId);
+  insert(project, store.runId, hash);
+  insert(gone, store.runId, "f".repeat(40)); // the same run id in a project whose folder was removed
+  const tracker = new LinesTracker({ db: store.database, project, runId: store.runId, emit: () => {}, log: () => {}, ledger: () => ledger, syncNow: () => {}, roleOf: () => "", roleTitle: () => null, throttleMs: 0 });
+  const p = (over: object) => LinesReportParams.parse({ from: "2026-12-01", to: "2026-12-13", bucket: "day", scope: "all", groupBy: "role", ...over });
+  const stale = () => store.database.query("UPDATE line_stats SET stale = 1").run();
+  store.database.query("INSERT INTO line_stats (branch, run_id, agent_id, agent_name, role, base, added, removed, files, commits, updated_at, final, stale) VALUES ('b', ?, 'a1.2', 'Developer #1', 'developer', 'main', 2, 0, 1, 1, 1, 0, 0)").run(store.runId);
+  let all = await tracker.report(p({}));
+  LinesReport.parse(all);
+  const mine = all.runs.find((r) => r.project === project)!;
+  const theirs = all.runs.find((r) => r.project === gone)!;
+  expect(mine.merged).toBe(1);
+  expect(theirs.merged).toBeNull();
+  expect(mine).not.toHaveProperty("stale"); // the figure is up to date
+  stale();
+  all = await tracker.report(p({}));
+  expect(all.runs.find((r) => r.project === project)).toMatchObject({ stale: true });
+  expect(all.runs.find((r) => r.project === gone)).not.toHaveProperty("stale"); // only the open project has line_stats
+  ledger.close();
+  store.close();
+});
+
+test("report: a run with a stale figure carries stale: true, the others leave the key out", async () => {
+  await repo();
+  const { store, tracker, mgr } = setup();
+  const row = await mgr.create("developer", dev(1));
+  writeFileSync(join(row.path, "b.txt"), lines(2, "b"));
+  await commitAll(row.path, "one");
+  await tracker.measure(row, await inspectOf(mgr, row));
+  store.database.query("UPDATE line_commits SET day = '2026-12-02'").run();
+  store.database.query("INSERT INTO line_edits (run_id, agent_id, agent_name, role, path, added, removed, at, day) VALUES ('run-9', 'a1.3', 'Tester #1', 'tester', 'x.txt', 7, 2, 1, '2026-12-09')").run();
+  const q = LinesReportParams.parse({ from: "2026-12-01", to: "2026-12-13", bucket: "day", scope: "project", groupBy: "role" });
+  const before = await tracker.report(q);
+  expect(before.runs.map((r) => r.runId).sort()).toEqual(["run-1", "run-9"]);
+  for (const r of before.runs) expect(r).not.toHaveProperty("stale");
+  store.database.query("UPDATE line_stats SET stale = 1").run();
+  const after = await tracker.report(q);
+  LinesReport.parse(JSON.parse(JSON.stringify(after)));
+  expect(after.runs.find((r) => r.runId === row.runId)).toMatchObject({ stale: true });
+  expect(after.runs.find((r) => r.runId === "run-9")).not.toHaveProperty("stale");
   store.close();
 });
 
@@ -469,8 +524,12 @@ test("countBase: commits leave the base alone; a reset, checkout, pull, rebase o
 
 test("reflogKind and parseReflog read git's messages", () => {
   const kinds = (subjects: string[]) => subjects.map(reflogKind);
-  expect(kinds(["commit: x", "commit (initial): x", "commit (amend): x", "cherry-pick: x", "revert: x", "rebase (pick): x", "rebase (squash): x", "rebase -i (fixup): x", "am: x", "pull --rebase (pick): x"])).toEqual(Array(10).fill("own"));
-  expect(kinds(["reset: moving to x", "checkout: moving from a to b", "rebase (start): checkout x", "pull: Fast-forward", "merge x: Fast-forward", "pull --rebase (start): checkout x"])).toEqual(Array(6).fill("move"));
+  expect(kinds(["commit: x", "commit (initial): x", "commit (amend): x", "cherry-pick: x", "revert: x", "rebase (pick): x", "rebase (squash): x", "rebase -i (fixup): x", "am: x", "pull --rebase (pick): x", "pull --rebase ../main main (pick): own3", "pull --rebase origin main (reword): x"])).toEqual(Array(12).fill("own"));
+  expect(kinds(["reset: moving to x", "checkout: moving from a to b", "rebase (start): checkout x", "pull: Fast-forward", "merge x: Fast-forward", "pull --rebase (start): checkout x", "pull --rebase ../main main (start): checkout 13d152a5d0c61a79dc2d59c04445f63d0fd15028", "pull --rebase=merges origin main (start): checkout x"])).toEqual(Array(8).fill("move"));
+  // What git 2.54 writes for a rebase and for `git pull --rebase <args>`, in a HEAD reflog and in a branch reflog.
+  expect(kinds(["pull --rebase ../main main (abort): returning to refs/heads/x"])).toEqual(["abort"]);
+  expect(kinds(["pull --rebase ../main main (finish): returning to refs/heads/x", "pull --rebase ../main main (finish): refs/heads/x onto 13d152a5d0c61a79dc2d59c04445f63d0fd15028", "rebase (finish): refs/heads/x onto 13d152a5d0c61a79dc2d59c04445f63d0fd15028"])).toEqual(["other", "other", "other"]);
+  expect(kinds(["pull origin main: Fast-forward", "pull: Already up to date.", "pull origin main: Merge made by the 'ort' strategy."])).toEqual(["move", "other", "merge"]);
   expect(kinds(["commit (merge): x", "merge x: Merge made by the 'ort' strategy.", "pull: Merge made by the 'ort' strategy."])).toEqual(Array(3).fill("merge"));
   expect(kinds(["rebase (abort): returning to refs/heads/x", "rebase (finish): returning to refs/heads/x", "", "branch: Created from HEAD"])).toEqual(["abort", "other", "other", "other"]);
   expect(parseReflog("abc1234\x1fcommit: x\n0000000\x1f\n\nnot a hash\x1fx\n")).toEqual([{ hash: "abc1234", subject: "commit: x" }, { hash: "0000000", subject: "" }]);
@@ -615,6 +674,66 @@ test("repair puts right a stored figure that counted the pull request the agent 
   expect(logs.some((l) => l.includes("counted again"))).toBe(true);
   expect(tracker.live().run).toMatchObject({ added: 209 });
   expect(await tracker.repair([wrong, right, gone])).toBe(0); // nothing left to put right
+  store.close();
+});
+
+test("a restored worktree with no stored base, whose branch was rebased onto foreign commits, counts only the agent's own lines", async () => {
+  await repo();
+  const { store, tracker, mgr } = setup();
+  await foreignRef("refs/remotes/origin/main", { "other.txt": lines(50, "x") });
+  const row = await mgr.create("developer", dev(1));
+  writeFileSync(join(row.path, "mine.txt"), lines(3, "m"));
+  await commitAll(row.path, "mine");
+  await g(row.path, "rebase", "origin/main"); // the branch reflog gets one entry for it: `rebase (finish): refs/heads/<branch> onto <sha>`
+  const onto = await sha(project, "origin/main");
+  expect((await g(project, "reflog", "show", `refs/heads/${row.branch}`, "--format=%gs")).split("\n")[0]).toBe(`rebase (finish): refs/heads/${row.branch} onto ${onto}`);
+  await g(project, "worktree", "remove", "--force", row.path); // nothing was measured: no stored figure, no stored base
+  const back = await mgr.restore(row.branch, { path: row.path, agentId: row.agentId, agent: row.agent, run: row.runId });
+  expect(back.restored).toBe(true);
+  expect(store.database.query("SELECT count(*) AS n FROM line_stats").get()).toEqual({ n: 0 });
+  expect(await tracker.measure(back, await inspectOf(mgr, back))).toEqual({ files: 1, added: 3, removed: 0, stale: false });
+  expect(store.database.query("SELECT count_from FROM line_stats").get()).toEqual({ count_from: onto });
+  // The same when it was a `git pull --rebase` (the message carries the arguments), and when the onto commit cannot be read: stale.
+  const log = join(project, ".git", "logs", "refs", "heads", row.branch);
+  const text = readFileSync(log, "utf8");
+  writeFileSync(log, text.replace("rebase (finish)", "pull --rebase origin main (finish)"));
+  store.database.query("DELETE FROM line_stats").run();
+  expect(await tracker.measure(back, await inspectOf(mgr, back), true)).toMatchObject({ added: 3, stale: false });
+  writeFileSync(log, text.replace(` onto ${onto}`, " onto"));
+  store.database.query("DELETE FROM line_stats").run();
+  expect(await tracker.measure(back, await inspectOf(mgr, back), true)).toMatchObject({ stale: true });
+  store.close();
+});
+
+test("a live worktree that ran git pull --rebase onto foreign commits counts only the agent's own lines and is not stale", async () => {
+  await repo();
+  const { store, tracker, mgr } = setup();
+  const row = await mgr.create("developer", dev(1));
+  writeFileSync(join(row.path, "mine.txt"), lines(3, "m"));
+  await commitAll(row.path, "mine");
+  await foreignRef("refs/heads/upstream", { "other.txt": lines(50, "x") });
+  await g(row.path, "pull", "--rebase", project, "upstream"); // HEAD reflog: "pull --rebase <path> upstream (start): checkout <sha>", (pick), (finish)
+  const upstream = await sha(project, "upstream");
+  expect((await g(row.path, "reflog", "show", "HEAD", "--format=%gs")).split("\n").some((s) => s.startsWith("pull --rebase ") && s.includes("(start)"))).toBe(true);
+  expect(await tracker.measure(row, await inspectOf(mgr, row))).toEqual({ files: 1, added: 3, removed: 0, stale: false });
+  expect(store.database.query("SELECT count_from, stale FROM line_stats").get()).toEqual({ count_from: upstream, stale: 0 });
+  expect(store.database.query("SELECT subject, kind FROM line_commits").all()).toEqual([{ subject: "mine", kind: "agent" }]);
+  store.close();
+});
+
+test("repair writes the stale flag of the figure it puts right", async () => {
+  await repo();
+  const { store, tracker, mgr } = setup();
+  await foreignRef("refs/remotes/origin/pr-7", { "pr.txt": lines(200, "p") });
+  const row = await mgr.create("developer", dev(1));
+  writeFileSync(join(row.path, "mine.txt"), lines(3, "m"));
+  await commitAll(row.path, "mine");
+  await g(row.path, "merge", "--no-edit", "origin/pr-7"); // a true merge: the figure is stale, from the merged-in parent
+  await tracker.finalize(row, await inspectOf(mgr, row));
+  await g(project, "worktree", "remove", "--force", row.path);
+  store.database.query("UPDATE line_stats SET added = 203, files = 2, count_from = ?, stale = 0").run(row.forkSha!);
+  expect(await tracker.repair([row])).toBe(1);
+  expect(store.database.query("SELECT added, count_from, stale FROM line_stats").get()).toEqual({ added: 3, count_from: await sha(project, "origin/pr-7"), stale: 1 });
   store.close();
 });
 

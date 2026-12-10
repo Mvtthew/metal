@@ -11,7 +11,9 @@
 //!   continues to its new end, and a state that is not drawn for a frame simply restarts at rest.
 //! - Nothing runs at rest. A helper asks for the next frame only while a value is still moving
 //!   ([`Frames`]), so an idle window draws nothing. The one loop, [`breathing`], is throttled to
-//!   [`LOOP_FPS`] frames a second and exists only while something waits.
+//!   [`LOOP_FPS`] frames a second. It is drawn wherever the ring is: on a "needs you" chip, and on the working row of
+//!   a chat while an agent works. It stands still (a static ring) with Reduce motion and while the app's window is not
+//!   active (no window of the app is the active one), so a window in the background costs nothing.
 //! - [`init`] reads the macOS "Reduce motion" setting (through GPUI Base, which also fills
 //!   `App::reduce_motion` for the library's own animations) and `METAL_REDUCE_MOTION=1`; call
 //!   [`refresh`] when the app becomes active again to pick up a change made in System Settings.
@@ -218,6 +220,11 @@ pub fn refresh(cx: &mut App) {
 /// Whether Reduce motion is on.
 pub fn reduced(cx: &App) -> bool {
     cx.reduce_motion()
+}
+
+/// Whether the ring stands still: with Reduce motion, or while the window is in the background.
+pub fn ring_is_static(reduced: bool, window_active: bool) -> bool {
+    reduced || !window_active
 }
 
 // Time ----------------------------------------------------------------------------------------
@@ -640,14 +647,14 @@ pub fn ring_shadow(color: Hsla, phase: f32) -> BoxShadow {
 /// A thin ring, drawn as an SVG so the window can animate it without drawing the view again.
 const RING_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><circle cx="50" cy="50" r="46" fill="none" stroke="#000" stroke-width="6"/></svg>"##;
 
-/// The ring that breathes around `el`, a round chip of `diameter` pt: the only loop of the app. It
+/// The ring that breathes around `el`, a round chip of `diameter` pt: the only loop of the app (on the chips that need you and on the working row of a chat). It
 /// grows 0 to 4 pt while it fades 0.6 to 0 over 2400 ms, ease-in-out. The ring is an SVG with a
 /// timed transformation, which the window moves in the scene it already has and presents again
 /// ([`LOOP_FPS`] times a second), so the loop does not redraw the view that holds it: the cost is a
-/// GPU present, not a layout. It stops when the chip is no longer drawn. With Reduce motion the ring
-/// is static at 4 pt.
+/// GPU present, not a layout. It stops when the chip is no longer drawn. With Reduce motion, or while the
+/// app's window is not active, the ring is static at 4 pt.
 pub fn breathing<E: Styled + ParentElement + IntoElement + 'static>(el: E, diameter: f32, color: Hsla, cx: &App) -> AnyElement {
-    if reduced(cx) {
+    if ring_is_static(reduced(cx), cx.active_window().is_some()) {
         let still = BoxShadow { spread_radius: px(RING_SPREAD), color: color.opacity(RING_ALPHA_STATIC), ..ring_shadow(color, 0.0) };
         return el.shadow(vec![still]).into_any_element();
     }
@@ -674,7 +681,7 @@ pub fn breathing<E: Styled + ParentElement + IntoElement + 'static>(el: E, diame
 #[cfg(test)]
 mod tests {
     // Not `super::*`: that would bring GPUI's `test` macro in and shadow the built-in attribute.
-    use super::{CARD_SLIDE, Counter, Morph, Curve, LOOP_FPS, POP_PEAK, Phase, RING_ALPHA, RING_SPREAD, Reduced, Tween, content_fade, lerp, panel_fade, parse_reduce, ring_at, spec, text_prefix, typewriter_step};
+    use super::{CARD_SLIDE, Counter, Morph, Curve, LOOP_FPS, POP_PEAK, Phase, RING_ALPHA, RING_SPREAD, Reduced, Tween, content_fade, lerp, panel_fade, parse_reduce, ring_at, spec, text_prefix, typewriter_step, ring_is_static};
 
     #[test]
     fn the_typewriter_chases_the_received_text_evenly_and_never_passes_it() {
@@ -812,6 +819,14 @@ mod tests {
         c.step(20.0, 1250.0, false);
         assert_eq!(c.to, 20.0);
         assert_eq!(c.step(20.0, 3000.0, false), (20.0, false));
+    }
+
+    #[test]
+    fn the_ring_stands_still_with_reduced_motion_or_in_the_background() {
+        assert!(!ring_is_static(false, true));
+        assert!(ring_is_static(true, true));
+        assert!(ring_is_static(false, false));
+        assert!(ring_is_static(true, false));
     }
 
     #[test]

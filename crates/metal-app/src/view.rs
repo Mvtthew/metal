@@ -193,6 +193,8 @@ impl AppView {
         subs.push(cx.observe_window_activation(window, |this, window, cx| {
             // A change of "Reduce motion" in System Settings is picked up when the app comes back.
             crate::ui::motion::refresh(cx);
+            // The breathing rings stand still while no window of the app is active; the chips are drawn again to switch.
+            cx.notify();
             this.notifier.window_activity(window.is_window_active(), cx)
         }));
 
@@ -466,18 +468,18 @@ impl AppView {
 
     fn on_event(&mut self, event: proto::Event, cx: &mut Context<Self>) {
         // Decided on what was known before the event; retracting does not wait for the window.
-        let plan = notify::decide(
-            &notify::Known {
-                agents: &self.agents,
-                approvals: &self.approvals,
-                questions: &self.questions,
-                accounts: &self.accounts,
-                runs: self.workflows.runs(),
-            },
-            &event,
-            &self.notifications,
-            self.notifier.active,
-        );
+        let known = notify::Known {
+            agents: &self.agents,
+            approvals: &self.approvals,
+            questions: &self.questions,
+            accounts: &self.accounts,
+            runs: self.workflows.runs(),
+        };
+        let plan = notify::decide(&known, &event, &self.notifications, self.notifier.active);
+        // A question that raised nothing leaves a line saying why (stderr), so a missing notification can be traced.
+        if let Some(line) = notify::question_outcome(&known, &event, &self.notifications, self.notifier.active, &plan) {
+            eprintln!("metal: notification: {line}");
+        }
         self.notifier.apply(plan, cx);
         match event {
             proto::Event::AgentCreated { agent } => {
