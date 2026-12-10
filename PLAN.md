@@ -32,7 +32,7 @@ The repository holds:
 
 ## Next session: start here
 
-Nineteenth session, 2026-12-10: version 1.5.2, the known defects. The four checks are clean (616 + 63 Rust tests, 909 sidecar tests). Seen on demo data (debug build, dark, 1440 wide); not bundled.
+Nineteenth session, 2026-12-10: version 1.5.2, the known defects. The four checks are clean (616 + 63 Rust tests, 909 sidecar tests). Seen on demo data (debug build, dark, 1440 wide). Committed, pushed, bundled with `--release` and copied to `/Applications/Metal.app`; the release build itself was not opened.
 - **Lines report.** `LinesRun.stale` (new protocol field) marks a run of the open project with a stale `line_stats` row; the run row in Code draws "~". Runs of other projects are never marked (`line_stats` is not in the ledger). `merged` is now worked out in each run's own project folder, so the all-projects report has it; null when the folder is gone or has no commit.
 - **Rebase.** In a branch reflog a rebase is one entry, `rebase (finish): refs/heads/X onto <sha>` (checked on git 2.54; `pull --rebase <args> (finish)` likewise); `branchBase` reads it as a move to `<sha>`, stale if the sha cannot be read. `reflogKind` now accepts the arguments git writes after `pull --rebase` (it read those entries as a true merge before). `repair()` writes `stale`.
 - **Layout.** Graph card: three fixed line boxes (16, 15, 14 pt times zoom), `C_NODE_H` 52 → 58. Agent tab: tiles at least 90 pt wide, in two pairs that wrap together (2 × 2 below about 406 pt of panel, never 3 and 1), the button rows wrap. Past list: role, tokens and lines columns are left out while the detail pane is open. Sidebar crew row: an amber `refresh-cw` icon with the tooltip "Role changed" instead of the tag.
