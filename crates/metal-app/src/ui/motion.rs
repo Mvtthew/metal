@@ -176,6 +176,8 @@ pub const RING_SPREAD: f32 = 4.0;
 pub const RING_ALPHA: f32 = 0.6;
 /// The ring's opacity when Reduce motion shows it static (the design gives none).
 pub const RING_ALPHA_STATIC: f32 = 0.3;
+/// How far out the still ring stands, in points: inside a 24 pt row around an 18 pt chip.
+pub const RING_SPREAD_STATIC: f32 = 2.0;
 /// The sidebar count's peak scale.
 pub const POP_PEAK: f32 = 1.12;
 /// The smallest time between two accepted changes of a counting figure: at most 4 updates a second.
@@ -633,15 +635,10 @@ pub fn panel_fade(f: f32) -> f32 {
 
 /// The ring of the breathing cue at `phase` (0..1 across the 2400 ms cycle): how far it has grown
 /// in pt and how opaque it is. It grows 0 to 4 pt while it fades 0.6 to 0 (system.md section 9, note 14).
+#[cfg(test)]
 pub fn ring_at(phase: f32) -> (f32, f32) {
     let e = spec::BREATH.curve.sample(phase);
     (RING_SPREAD * e, RING_ALPHA * (1.0 - e))
-}
-
-/// The box shadow of the ring in `color` at `phase`.
-pub fn ring_shadow(color: Hsla, phase: f32) -> BoxShadow {
-    let (spread, alpha) = ring_at(phase);
-    BoxShadow { color: color.opacity(alpha), offset: point(px(0.), px(0.)), blur_radius: px(0.), spread_radius: px(spread), inset: false }
 }
 
 /// A thin ring, drawn as an SVG so the window can animate it without drawing the view again.
@@ -652,11 +649,15 @@ const RING_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 
 /// timed transformation, which the window moves in the scene it already has and presents again
 /// ([`LOOP_FPS`] times a second), so the loop does not redraw the view that holds it: the cost is a
 /// GPU present, not a layout. It stops when the chip is no longer drawn. With Reduce motion, or while the
-/// app's window is not active, the ring is static at 4 pt.
+/// app's window is not active, the ring is static at 2 pt.
 pub fn breathing<E: Styled + ParentElement + IntoElement + 'static>(el: E, diameter: f32, color: Hsla, cx: &App) -> AnyElement {
     if ring_is_static(reduced(cx), cx.active_window().is_some()) {
-        let still = BoxShadow { spread_radius: px(RING_SPREAD), color: color.opacity(RING_ALPHA_STATIC), ..ring_shadow(color, 0.0) };
-        return el.shadow(vec![still]).into_any_element();
+        // The same outline, standing still half way out. (A box shadow filled the chip, which has no background, and
+        // was cut by a row that hides its overflow.)
+        let outer = diameter + 2.0 * RING_SPREAD_STATIC;
+        return el
+            .child(svg().data(RING_SVG).absolute().top(px(-RING_SPREAD_STATIC)).left(px(-RING_SPREAD_STATIC)).size(px(outer)).text_color(color.opacity(RING_ALPHA_STATIC)))
+            .into_any_element();
     }
     let outer = diameter + 2.0 * RING_SPREAD;
     let start = diameter / outer;

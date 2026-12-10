@@ -498,10 +498,12 @@ impl AppView {
             None => "The sidecar has no estimate for this agent yet".into(),
         };
         let share_card = run_figure("Limit share", share, share_sub.map(SharedString::from), cx).id("agent-share").tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(share_tip.clone()).build(window, cx));
-        // A tile is at least FIGURE_TILE_MIN_W wide (room for a 19 pt value such as "1.71M"): when four no longer fit
-        // in a row, they wrap into two rows of two. At the default panel width (430) the four stay in one row.
+        // A tile is at least FIGURE_TILE_MIN_W wide (room for a 19 pt value such as "1.71M"). The tiles go in two pairs, and
+        // the pairs wrap: when four no longer fit in a row they make two rows of two, never three and one. At the default
+        // panel width (430) the four stay in one row.
         let tile = |card: AnyElement| div().flex_1().min_w(px(FIGURE_TILE_MIN_W)).child(card);
-        div().flex().flex_wrap().gap(px(6.)).child(tile(tokens_card.into_any_element())).child(tile(cost_card.into_any_element())).child(tile(lines_card.into_any_element())).child(tile(share_card.into_any_element()))
+        let pair = |a: AnyElement, b: AnyElement| div().flex().flex_1().gap(px(6.)).min_w(px(2. * FIGURE_TILE_MIN_W + 6.)).child(tile(a)).child(tile(b));
+        div().flex().flex_wrap().gap(px(6.)).child(pair(tokens_card.into_any_element(), cost_card.into_any_element())).child(pair(lines_card.into_any_element(), share_card.into_any_element()))
     }
 
     fn render_agent_tab(&self, needs: &[NeedItem], cx: &mut Context<Self>) -> AnyElement {
