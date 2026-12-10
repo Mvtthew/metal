@@ -537,6 +537,87 @@ test("two worktrees reset to the same pull request branch: the PR counts for nei
   store.close();
 });
 
+test("a worktree that reset onto a pull request branch, lost its folder and got it back still counts only its own lines", async () => {
+  await repo();
+  const { store, tracker, mgr } = setup();
+  await foreignRef("refs/remotes/origin/pr-7", { "pr.txt": lines(200, "p") });
+  const row = await mgr.create("developer", dev(1));
+  await g(row.path, "reset", "--hard", "origin/pr-7");
+  writeFileSync(join(row.path, "mine.txt"), lines(3, "m"));
+  await commitAll(row.path, "mine");
+  expect(await tracker.measure(row, await inspectOf(mgr, row))).toMatchObject({ added: 3, removed: 0 });
+  await tracker.finalize(row, await inspectOf(mgr, row));
+  await g(project, "worktree", "remove", "--force", row.path);
+  const back = await mgr.restore(row.branch, { path: row.path, agentId: row.agentId, agent: row.agent, run: row.runId });
+  expect(back.restored).toBe(true);
+  tracker.reopened(row.branch);
+  // A commit after the restore: the count base is worked out again, from a reflog that no longer has the reset onto the PR.
+  writeFileSync(join(back.path, "more.txt"), lines(2, "n"));
+  await commitAll(back.path, "more");
+  expect(await tracker.measure(back, await inspectOf(mgr, back))).toMatchObject({ added: 5, removed: 0 });
+  expect(store.database.query("SELECT count_from FROM line_stats").get()).toEqual({ count_from: await sha(project, "origin/pr-7") });
+  store.close();
+});
+
+test("a restored worktree is told by where its reflog starts, whatever git wrote there; a reset after the restore still moves the base", async () => {
+  await repo();
+  const { store, tracker, mgr } = setup();
+  await foreignRef("refs/remotes/origin/pr-7", { "pr.txt": lines(200, "p") });
+  await foreignRef("refs/remotes/origin/pr-8", { "pr8.txt": lines(70, "q") });
+  const row = await mgr.create("developer", dev(1));
+  await g(row.path, "reset", "--hard", "origin/pr-7");
+  writeFileSync(join(row.path, "mine.txt"), lines(3, "m"));
+  await commitAll(row.path, "mine");
+  await tracker.measure(row, await inspectOf(mgr, row));
+  await g(project, "update-ref", "refs/remotes/origin/mine", await sha(row.path)); // pushed
+  const tip = await sha(row.path);
+  const headLog = join((await g(row.path, "rev-parse", "--git-dir")).trim(), "logs", "HEAD");
+  const zero = "0".repeat(40);
+  const who = "Test <test@example.com> 1700000000 +0000";
+  // The two shapes git has written for `git worktree add <path> <branch>`: one entry with no message, or that and a reset to HEAD.
+  for (const shape of [[""], ["", "reset: moving to HEAD"], ["reset: moving to HEAD"]]) {
+    writeFileSync(headLog, shape.map((s, n) => `${n === 0 ? zero : tip} ${tip} ${who}\t${s}\n`).join(""));
+    expect(await tracker.measure(row, await inspectOf(mgr, row), true)).toMatchObject({ added: 3, removed: 0 });
+    store.database.query("UPDATE line_stats SET final = 0").run();
+  }
+  // Onto another pull request after the restore: the pushed work is banked, the new one is not the agent's.
+  await g(row.path, "reset", "--hard", "origin/pr-8");
+  writeFileSync(join(row.path, "again.txt"), "one\n");
+  await commitAll(row.path, "again");
+  expect(await tracker.measure(row, await inspectOf(mgr, row))).toMatchObject({ added: 4, removed: 0 });
+  expect(store.database.query("SELECT count_from, bank_moves FROM line_stats").get()).toEqual({ count_from: await sha(project, "origin/pr-8"), bank_moves: 1 });
+  store.close();
+});
+
+test("repair puts right a stored figure that counted the pull request the agent reset onto, and leaves the others alone", async () => {
+  await repo();
+  const { store, tracker, mgr, logs } = setup();
+  await foreignRef("refs/remotes/origin/pr-7", { "pr.txt": lines(200, "p") });
+  const wrong = await mgr.create("developer", dev(1));
+  const right = await mgr.create("developer", dev(2));
+  const gone = await mgr.create("developer", dev(3));
+  for (const r of [wrong, gone]) await g(r.path, "reset", "--hard", "origin/pr-7");
+  for (const r of [wrong, right, gone]) {
+    writeFileSync(join(r.path, "mine.txt"), lines(3, "m"));
+    await commitAll(r.path, "mine");
+    await tracker.finalize(r, await inspectOf(mgr, r));
+    await g(project, "worktree", "remove", "--force", r.path);
+  }
+  await g(project, "branch", "-D", gone.branch);
+  // What the defect left behind: the figure of the whole pull request, counted from the fork commit.
+  store.database.query("UPDATE line_stats SET added = 203, files = 2, count_from = ? WHERE branch IN (?, ?)").run(wrong.forkSha!, wrong.branch, gone.branch);
+  expect(await tracker.repair([wrong, right, gone])).toBe(1);
+  expect(store.database.query("SELECT branch, added, removed, files, count_from, final FROM line_stats ORDER BY branch").all()).toEqual([
+    { branch: wrong.branch, added: 3, removed: 0, files: 1, count_from: await sha(project, "origin/pr-7"), final: 1 },
+    { branch: right.branch, added: 3, removed: 0, files: 1, count_from: right.forkSha!, final: 1 },
+    { branch: gone.branch, added: 203, removed: 0, files: 2, count_from: gone.forkSha!, final: 1 },
+  ]);
+  expect(logs.some((l) => l.includes("counted again"))).toBe(true);
+  expect(tracker.live().run).toMatchObject({ added: 209 });
+  expect(await tracker.repair([wrong, right, gone])).toBe(0); // nothing left to put right
+  store.close();
+});
+
 test("work that was pushed before the agent reset onto a newer base is banked; work that was thrown away is not", async () => {
   await repo();
   const { store, tracker, mgr } = setup();

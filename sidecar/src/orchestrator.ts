@@ -3140,6 +3140,8 @@ export class Orchestrator implements AgentHost {
       roleTitle: (role) => this.roles.get(role)?.title ?? null,
       throttleMs: this.opts.throttle?.linesMs,
     });
+    // Stored figures that counted a pull request the agent had reset onto (see `repair`): put right in the background.
+    void this.lines.repair(store.loadWorktrees());
     this.usage = new UsageTracker({
       db: store.database,
       project: dir,

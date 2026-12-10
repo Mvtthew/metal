@@ -258,9 +258,11 @@ export async function countBase(
   entries: ReflogEntry[],
   isAncestor: (ancestor: string, descendant: string) => boolean | Promise<boolean>,
   parentsOf?: (hash: string) => string[] | Promise<string[]>,
+  startHead?: string,
 ): Promise<CountBase> {
   let base = forkSha;
-  let head = forkSha;
+  // `startHead`: the reflog does not start at the base but at this commit (a worktree made again from its branch tip).
+  let head = startHead ?? forkSha;
   let stale = false;
   let chain = new Set<string>(); // the agent's own commits since the base
   const segments: { base: string; head: string }[] = [];
@@ -432,11 +434,15 @@ export class LinesTracker {
     const rl = await git(row.path, ["reflog", "show", "HEAD", "--format=%H%x1f%gs"], t);
     if (rl.code !== 0) throw new Error(`git reflog failed: ${rl.stderr.trim().split("\n")[0] || `exit ${rl.code}`}`);
     let entries = parseReflog(rl.stdout);
-    // A worktree made again from its branch (its folder was removed to save disk) starts its reflog with "reset: moving to HEAD" at the
-    // branch tip. That is not somebody else's work: the count goes on from where it was (the stored base, with its banked moves).
-    const oldest = entries[entries.length - 1];
-    const restored = row.forkSha !== undefined && row.forkSha !== null && oldest !== undefined && oldest.subject === "reset: moving to HEAD" && oldest.hash !== row.forkSha;
-    if (restored) entries = entries.slice(0, -1);
+    // A worktree made again from its branch (its folder was removed to save disk) starts its reflog at the branch tip, not at the
+    // fork commit. What git writes there depends on its version (an entry with no message, "reset: moving to HEAD", or both), so it is
+    // told by the commit, not by the wording. That tip is not somebody else's work: the count goes on from where it was.
+    const tip = entries[entries.length - 1]?.hash;
+    const restored = !!row.forkSha && tip !== undefined && tip !== row.forkSha;
+    if (restored) {
+      const made = (e: ReflogEntry | undefined) => e !== undefined && e.hash === tip && (e.subject.trim() === "" || e.subject.trim() === "reset: moving to HEAD");
+      while (made(entries[entries.length - 1])) entries = entries.slice(0, -1);
+    }
     if (!row.forkSha) {
       const mb = await this.mergeBase(row);
       return mb === null ? null : { base: mb, stale: true, fallback: true, segments: [], own: ownCommits(entries) };
@@ -454,13 +460,36 @@ export class LinesTracker {
       return v;
     };
     const parentsOf = async (hash: string) => (await git(this.deps.project, ["rev-list", "--parents", "-n", "1", hash], t)).stdout.trim().split(" ").slice(1);
-    const cb = await countBase(row.forkSha, entries, isAncestor, parentsOf);
-    if (restored && had?.countFrom) {
-      // The moves before the removal are not in the new reflog: keep the stored base, and as many banked segments as were counted.
-      const kept = Array.from({ length: had.banked.moves }, () => ({ base: had.countFrom!, head: had.countFrom! }));
-      return { base: had.countFrom, stale: cb.stale || had.stale, fallback: false, segments: kept.concat(cb.segments), own: cb.own.reverse(), restored };
+    if (restored) {
+      // The moves before the removal are not in the new reflog. The stored base says where the count was, with as many banked segments
+      // as were counted; what happened since the folder is back is read from the new reflog, starting at the branch tip.
+      if (had?.countFrom && had.countFrom !== row.forkSha) {
+        const cb = await countBase(had.countFrom, entries, isAncestor, parentsOf, tip);
+        const kept = Array.from({ length: had.banked.moves }, () => ({ base: had.countFrom!, head: had.countFrom! }));
+        return { base: cb.base, stale: cb.stale || had.stale, fallback: false, segments: kept.concat(cb.segments), own: cb.own.reverse(), restored };
+      }
+      // Nothing stored, or the fork commit (which is also what a count that lost its moves reads): the branch's own reflog, which
+      // outlives the folder, says whether the agent moved onto somebody else's work.
+      const byBranch = await this.branchBase(row.branch, row.forkSha, isAncestor, parentsOf);
+      if (byBranch) return { base: byBranch.base, stale: byBranch.stale || (had?.stale ?? false), fallback: false, segments: byBranch.segments, own: byBranch.own.reverse(), restored };
+      const cb = await countBase(row.forkSha, entries, isAncestor, parentsOf, tip);
+      return { base: cb.base, stale: cb.stale || (had?.stale ?? false), fallback: false, segments: cb.segments, own: cb.own.reverse(), restored };
     }
-    return { base: cb.base, stale: cb.stale, fallback: false, segments: cb.segments, own: cb.own.reverse(), ...(restored ? { restored } : {}) };
+    const cb = await countBase(row.forkSha, entries, isAncestor, parentsOf);
+    return { base: cb.base, stale: cb.stale, fallback: false, segments: cb.segments, own: cb.own.reverse() };
+  }
+
+  /**
+   * The count base by the reflog of the branch itself (in the project repository), which is kept when the worktree folder is removed.
+   * It has the resets, pulls and commits made on the branch, but not what a rebase did step by step. Null: the branch has no reflog.
+   */
+  private async branchBase(branch: string, forkSha: string, isAncestor: (a: string, b: string) => Promise<boolean>, parentsOf: (hash: string) => Promise<string[]>): Promise<CountBase | null> {
+    const r = await git(this.deps.project, ["reflog", "show", `refs/heads/${branch}`, "--format=%H%x1f%gs"], { timeoutMs: READ_TIMEOUT_MS });
+    if (r.code !== 0) return null;
+    const entries = parseReflog(r.stdout);
+    // A branch that was made again from the commit its worktree was removed at starts there: its reflog says nothing about before.
+    if (entries.length === 0 || entries[entries.length - 1]!.hash !== forkSha) return null;
+    return countBase(forkSha, entries, isAncestor, parentsOf);
   }
 
   /** True when `head` is also reachable from a ref other than the branch of `row` (another branch, a remote branch): it was kept somewhere. */
@@ -566,6 +595,49 @@ export class LinesTracker {
       // measure reports its own problems
     }
     this.markFinal(row.branch); // whatever the last measurement left stands, measured or not
+  }
+
+  /**
+   * Puts right the figures that were stored from the fork commit although the agent had moved onto somebody else's work (a worktree
+   * that was made again after its folder was removed lost that move, and the whole of the foreign work was counted as the agent's).
+   * Only figures that are not measured any more are touched: final ones, and those whose folder is gone. The base is read from the
+   * branch's reflog and the figure is the committed change from there to the branch tip. Returns how many were changed. Never throws.
+   */
+  async repair(rows: WorktreeRow[]): Promise<number> {
+    const t = { timeoutMs: READ_TIMEOUT_MS };
+    let fixed = 0;
+    for (const row of rows) {
+      if (this.closed) return fixed;
+      try {
+        const had = this.stat(row.branch);
+        if (!had || !row.forkSha || had.countFrom !== row.forkSha) continue;
+        if (!had.final && existsSync(row.path)) continue; // still measured: `plan` reads the same reflog
+        const isAncestor = async (a: string, b: string) => (await git(this.deps.project, ["merge-base", "--is-ancestor", a, b], t)).code === 0;
+        const parentsOf = async (hash: string) => (await git(this.deps.project, ["rev-list", "--parents", "-n", "1", hash], t)).stdout.trim().split(" ").slice(1);
+        const cb = await this.branchBase(row.branch, row.forkSha, isAncestor, parentsOf);
+        if (!cb || cb.base === row.forkSha) continue;
+        const tip = await git(this.deps.project, ["rev-parse", "--verify", "--quiet", `refs/heads/${row.branch}^{commit}`], t);
+        if (tip.code !== 0) continue;
+        const d = await git(this.deps.project, ["-c", "core.quotepath=off", "diff", "--numstat", "-z", "--no-renames", "--no-ext-diff", cb.base, tip.stdout.trim()], t);
+        if (d.code !== 0) continue;
+        const stats = parseNumstat(d.stdout);
+        const plan: Plan = { base: cb.base, stale: cb.stale, fallback: false, segments: cb.segments, own: cb.own };
+        const banked = await this.bank(row, had, plan);
+        const added = banked.added + stats.reduce((n, s) => n + s.added, 0);
+        const removed = banked.removed + stats.reduce((n, s) => n + s.removed, 0);
+        const files = Math.min(banked.files + stats.length, MAX_FILES);
+        this.deps.db
+          .query("UPDATE line_stats SET added = ?, removed = ?, files = ?, count_from = ?, banked_added = ?, banked_removed = ?, banked_files = ?, bank_moves = ?, updated_at = ? WHERE branch = ?")
+          .run(added, removed, files, cb.base, banked.added, banked.removed, banked.files, banked.moves, this.now(), row.branch);
+        this.measured.delete(row.branch);
+        this.deps.log("info", `lines of ${row.branch} counted again from ${cb.base.slice(0, 9)}: +${added} -${removed} (was +${had.added} -${had.removed})`);
+        fixed += 1;
+      } catch (e) {
+        this.warnOnce(`repair:${row.branch}`, `lines of ${row.branch} not put right: ${(e as Error).message}`);
+      }
+    }
+    if (fixed > 0) this.changed();
+    return fixed;
   }
 
   private markFinal(branch: string) {
