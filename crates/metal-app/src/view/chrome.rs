@@ -12,7 +12,7 @@ use super::needs::{NeedItem, needs_subtitle};
 use crate::ui::components::{TagKind, tag};
 use crate::ui::feedback::close_top;
 use super::shell::{
-    Drag, HEADER_HEIGHT, Route, SHEET_WIDTH, STRIP_HEIGHT, SidebarMode, clamp_panel, run_panel_docked, run_panel_width, sidebar_width,
+    Drag, HEADER_HEIGHT, Route, SHEET_WIDTH, SidebarMode, clamp_panel, run_panel_docked, run_panel_width, sidebar_width,
 };
 use super::background::role_changed_tag;
 use super::{AppView, memory, resume_time};
@@ -446,7 +446,7 @@ impl AppView {
         }
     }
 
-    /// The whole window: sidebar, centre (header, notices, screen, strip) and run panel.
+    /// The whole window: sidebar, centre (header, notices, screen) and run panel, with the strip under both.
     pub(super) fn render_window(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = tokens(cx);
         self.shell.window_width = f32::from(window.viewport_size().width);
@@ -534,7 +534,7 @@ impl AppView {
                 .absolute()
                 .top(px(HEADER_HEIGHT))
                 .right_0()
-                .bottom(px(STRIP_HEIGHT))
+                .bottom_0()
                 .w(px(sheet_anim))
                 .overflow_hidden()
                 .shadow(vec![gpui::BoxShadow { color: hsla(0., 0., 0., if cx.theme().is_dark() { 0.55 } else { 0.18 }), offset: point(px(0.), px(24.)), blur_radius: px(60.), spread_radius: px(0.), inset: false }])
@@ -554,7 +554,6 @@ impl AppView {
             .child(self.render_header(&needs, cx).into_any_element())
             .children(self.render_notices(cx))
             .child(body)
-            .when(!panel_visible, |col| col.child(self.render_run_strip(cx)))
             .children(sheet)
             .children(stop)
             .children(new_session)
@@ -599,8 +598,15 @@ impl AppView {
             .when(mode == SidebarMode::Full, |row| {
                 row.child(resize_gutter("sidebar-gutter", cx).on_mouse_down(MouseButton::Left, cx.listener(|this, event: &MouseDownEvent, _, cx| this.gutter_down(true, event, cx))))
             })
-            .child(centre)
-            .when(panel_visible, |row| {
+            .child(
+                // The strip is always there, under the centre and the run panel together.
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .child(div().flex().flex_1().min_w_0().min_h_0().child(centre).when(panel_visible, |row| {
                 row.child(resize_gutter("run-gutter", cx).on_mouse_down(MouseButton::Left, cx.listener(|this, event: &MouseDownEvent, _, cx| this.gutter_down(false, event, cx))))
                     .child(
                         // The panel's width eases; its content keeps its own width, is clipped, and fades with it.
@@ -612,7 +618,9 @@ impl AppView {
                             .overflow_hidden()
                             .child(div().w(px(panel_w)).h_full().flex_none().when(panel_shown_w < panel_w, |d| d.opacity(motion::panel_fade(panel_shown_w / panel_w))).child(self.render_run_panel(panel_w, false, &needs, cx))),
                     )
-            })
+                    }))
+                    .child(self.render_run_strip(panel_visible, cx)),
+            )
             .children(shortcuts)
             .children(palette)
             .into_any_element()

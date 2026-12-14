@@ -2,7 +2,7 @@
 
 A Mac app (Rust, GPUI) that shows and drives a tree of Claude Code agents. A master session is always visible, agents have role-based tool lists, and their messages, shared memory and workflows are visible. Single-developer use only, never shared. All usage runs on flat-fee subscriptions, never on per-token API billing.
 
-Last updated: 2026-12-10 (nineteenth session). M2 to M6 are done. The whole UI was redesigned (direction "Desk") and new functions were added: usage and cost, lines changed, git tools, the ⌘K palette, motion and "New session". Version 1.0.0 was released on 2026-12-08; the current version is 1.5.4 (see "Next session: start here").
+Last updated: 2026-12-10 (nineteenth session). M2 to M6 are done. The whole UI was redesigned (direction "Desk") and new functions were added: usage and cost, lines changed, git tools, the ⌘K palette, motion and "New session". Version 1.0.0 was released on 2026-12-08; the current version is 1.5.5 (see "Next session: start here").
 
 ## Status
 
@@ -31,6 +31,8 @@ The repository holds:
 - `assets/icons/`, the 89 Lucide icons; `registry/prices.toml`, optional price rows for the cost estimate.
 
 ## Next session: start here
+
+Twenty-second session, 2026-12-14: version 1.5.5. The run strip is always shown: it moved out of the centre column and sits under the centre and the run panel together (`render_window` in `crates/metal-app/src/view/chrome.rs`); its "Show run panel" button shows only while the panel is closed (`render_run_strip(panel_shown, …)`); the narrow-window sheet now reaches the window bottom. Seen on demo data on the Master screen, dark, panel open and closed; not seen: the other screens, the sheet, light appearance. Not bundled.
 
 Twenty-first session, 2026-12-14: version 1.5.4 (sidecar only, 911 sidecar tests pass). The narrow "Always" rules of 1.5.3 failed in run 31 of `~/Praca/MonoAlpha` (58 requests in 20 minutes): agents write commands the matcher cannot read (`B=…; git grep $B`, loops, heredocs, subshells, `curl`, `kill`), so a stored prefix rule did not apply to the next command. The user chose: "Always" stores the whole tool for the role (`Bash(**)`; the whole server for an MCP tool), per project, across restarts (`ruleForAlways` in `sidecar/src/permissions.ts`). Storing and the release of waiting requests stay as in 1.5.3. Leftover prefix rules from 1.5.3 in `always_rules` are harmless. Still open: a screen to list and delete stored rules.
 

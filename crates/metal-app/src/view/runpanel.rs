@@ -828,8 +828,9 @@ impl AppView {
 
     // ---- the run strip ----------------------------------------------------------------------
 
-    /// The 32 pt strip under the area screens (and under the Master screen while its panel is hidden).
-    pub(super) fn render_run_strip(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// The 32 pt strip at the bottom of every screen, under the centre and the run panel. `panel_shown`: the docked
+    /// run panel is open, which has its own button to hide it.
+    pub(super) fn render_run_strip(&self, panel_shown: bool, cx: &mut Context<Self>) -> AnyElement {
         let t = tokens(cx);
         let mono = mono_font(cx);
         let narrow = !super::shell::run_panel_docked(self.shell.window_width);
@@ -915,11 +916,13 @@ impl AppView {
             .child(div().font_family(mono.clone()).child(strip_cost))
             .child(div().font_family(mono.clone()).child(strip_lines))
             .children(accounts)
-            .child(IconBtn::new("show-run-panel", "panel-right", "Show run panel (\u{2325}\u{2318}0)").small().on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                if this.open_screen(Route::Master, cx) {
-                    this.show_run_panel(cx);
-                }
-            })))
+            .when(!panel_shown, |d| {
+                d.child(IconBtn::new("show-run-panel", "panel-right", "Show run panel (\u{2325}\u{2318}0)").small().on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    if this.open_screen(Route::Master, cx) {
+                        this.show_run_panel(cx);
+                    }
+                })))
+            })
             .into_any_element()
     }
 }
