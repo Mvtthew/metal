@@ -616,7 +616,8 @@ impl AppView {
                     .text_color(t.tx)
                     .line_height(relative(1.5))
                     .when(!thumbs.is_empty(), |d| d.child(div().flex().flex_wrap().gap(px(6.)).children(thumbs)))
-                    .when(!shown.trim().is_empty(), |d| d.child(markdown(SharedString::from(format!("{id}-md")), shown)))
+                    // The text gets the bubble's width, not its own: a list row sized by its content never wraps.
+                    .when(!shown.trim().is_empty(), |d| d.child(div().w_full().min_w_0().child(markdown(SharedString::from(format!("{id}-md")), shown))))
                     .when(cut, |d| {
                         let toggle = key.clone();
                         d.child(
