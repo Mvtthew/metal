@@ -579,13 +579,13 @@ impl AppView {
             .id(id.clone())
             .flex()
             .flex_col()
-            .items_end()
             .gap(px(3.))
             .py(px(4.))
             .child(
                 div()
                     .flex()
                     .items_center()
+                    .justify_end()
                     .gap(px(5.))
                     .text_size(px(11.))
                     .text_color(t.fa)
@@ -599,12 +599,15 @@ impl AppView {
                             .child(icon("check-check", 12., t.ac)),
                     ),
             )
-            .child(
+            // The bubble is an item of a row: the row settles its width (as wide as the text, at most 520) before
+            // the height is measured, so text that wraps makes the bubble taller. In a column the height came
+            // from the unwrapped text.
+            .child(div().w_full().flex().justify_end().child(
                 div()
+                    .min_w_0()
                     .max_w(px(520.))
                     .flex()
                     .flex_col()
-                    .items_start()
                     .gap(px(8.))
                     .px(px(13.))
                     .py(px(9.))
@@ -616,11 +619,10 @@ impl AppView {
                     .text_color(t.tx)
                     .line_height(relative(1.5))
                     .when(!thumbs.is_empty(), |d| d.child(div().flex().flex_wrap().gap(px(6.)).children(thumbs)))
-                    // The text gets the bubble's width, not its own: a list row sized by its content never wraps.
                     .when(!shown.trim().is_empty(), |d| d.child(div().w_full().min_w_0().child(markdown(SharedString::from(format!("{id}-md")), shown))))
                     .when(cut, |d| {
                         let toggle = key.clone();
-                        d.child(
+                        d.child(div().flex().child(
                             div()
                                 .id(SharedString::from(format!("{id}-more")))
                                 .text_size(px(11.5))
@@ -629,9 +631,9 @@ impl AppView {
                                 .cursor_pointer()
                                 .child(if expanded { "Show less" } else { "Show more" })
                                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_row(toggle.clone(), None, cx))),
-                        )
+                        ))
                     }),
-            )
+            ))
             .into_any_element()
     }
 

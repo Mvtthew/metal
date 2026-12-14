@@ -794,7 +794,7 @@ fn events(c: &Clock) -> HashMap<String, Vec<AgentEvent>> {
         .answer(mins(33) - 6, "toolu_m11", "ask_agent", "Tester #1: paused, the `work` account reached its limit; the integration run has not started.")
         .error(mins(30), "WebChrome #1 failed: localhost:8080/docs refused the connection.")
         .system(mins(20), "Explorer #2 is held: tool server `linear` needs sign-in on `work`. It's in Needs you.")
-        .user(mins(12), "Which crate did you pick for the limiter?", None)
+        .user(mins(12), "Which crate did you pick for the limiter?\n1. say why it beats the other one\n2. if it needs a Redis client that is not a dependency yet, name the crate and the version you would add to the workspace\n3. keep `/admin` out of it", None)
         .call(mins(12) - 15, "toolu_m12", "agent_status", "agent_status WebSearch #1")
         .answer(mins(12) - 18, "toolu_m12", "agent_status", "WebSearch #1 \u{b7} running \u{b7} comparing governor and tower-governor")
         .said(
