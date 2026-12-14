@@ -1031,7 +1031,7 @@ export class Orchestrator implements AgentHost {
     } else if (decision === "allow_always" && p.workflow === undefined) {
       const role = p.agent.role;
       const list = this.runtimeRules.get(role.name) ?? [];
-      const added = ruleForAlways(p.tool, p.input, this.rulesFor(role), p.agent.info.cwd).filter((r) => !list.includes(r));
+      const added = ruleForAlways(p.tool).filter((r) => !list.includes(r));
       if (added.length > 0) {
         list.push(...added);
         this.runtimeRules.set(role.name, list);

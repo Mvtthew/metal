@@ -3,7 +3,6 @@
 // Rules look like Claude Code's: "Read", "Bash(cargo test *)", "mcp__github__*".
 // The matcher is deliberately conservative: when in doubt it says "not pre-approved".
 import { existsSync, realpathSync, statSync } from "node:fs";
-import { homedir } from "node:os";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 
 const FILE_TOOLS: Record<string, string[]> = {
@@ -529,57 +528,16 @@ export function isPreApproved(rules: readonly string[], tool: string, input: Rec
   return rules.some((rule) => matchesRule(rule, tool, input, cwd));
 }
 
-const MULTI_COMMAND_TOOLS = new Set(["git", "cargo", "npm", "npx", "bun", "bunx", "dotnet", "az", "docker", "kubectl", "gh", "yarn", "pnpm", "pip", "pip3", "go", "make", "brew"]);
-
-/** Prefixes that never get a rule, however often the user allowed them. */
-const NEVER_PREFIXES = ["rm", "sudo", "git push", "git reset", "git clean", "chmod", "chown", "kill", "dd", "curl", "wget", "sh", "bash", "zsh", "eval", "exec", "env", "xargs", "find", "timeout", "nohup", "time", "command"];
-
-/** A folder rule must not take in the home folder or anything above it. */
-function folderRules(tool: string, dir: string, withSelf: boolean): string[] {
-  const home = resolve(homedir());
-  if (dir === sep || dir === home || home.startsWith(dir + sep)) return [];
-  return withSelf ? [`${tool}(${dir})`, `${tool}(${dir}/**)`] : [`${tool}(${dir}/**)`];
-}
-
-/** The rules added when the user answers "always for this role": as narrow as the call allows. May be empty (the call is then allowed once). */
-export function ruleForAlways(tool: string, input: Record<string, unknown>, existing: readonly string[], cwd: string): string[] {
-  if (tool === "Bash") {
-    if (typeof input.command !== "string") return [];
-    const parts = splitPipelines(input.command.trim());
-    if (!parts) return [];
-    const out: string[] = [];
-    for (const stages of parts) {
-      if (stages.length === 1 && shellWords(stages[0]!)?.[0] === "cd") continue;
-      for (const stage of stages) {
-        if (existing.some((rule) => matchesRule(rule, "Bash", { command: stage }, cwd, cwd))) continue;
-        const words = shellWords(stage);
-        const first = words?.[0];
-        if (!words || first === undefined || STATE_CHANGERS.has(first) || /^[A-Za-z_][A-Za-z0-9_]*[=+]/.test(first)) continue;
-        const second = words[1];
-        const multi = MULTI_COMMAND_TOOLS.has(first);
-        // `git -C x push` or `npm --prefix y run z`: the subcommand is not the second word, and a rule for the bare tool would cover every subcommand.
-        if (multi && second !== undefined && second.startsWith("-")) continue;
-        const prefix = multi && second !== undefined ? `${first} ${second}` : first;
-        if (/[*\s]/.test(first) || /[*]/.test(prefix)) continue;
-        if (NEVER_PREFIXES.some((n) => prefix === n || prefix.startsWith(n + " ") || first === n)) continue;
-        // A multi-command tool on its own (`make`) gets the exact rule only, never `make *`.
-        const rules = multi && second === undefined ? [`Bash(${prefix})`] : [`Bash(${prefix})`, `Bash(${prefix} *)`];
-        for (const rule of rules) if (!out.includes(rule)) out.push(rule);
-      }
-    }
-    return out;
-  }
+/**
+ * The rules added when the user answers "always for this role": the whole tool, whatever the input
+ * (for Bash every command), or the whole server for an MCP tool. Stored per project and role, so
+ * it holds across restarts until the rule is deleted. Decided by the user on 2026-12-14: narrower
+ * rules (a command prefix) left most real commands asking again.
+ */
+export function ruleForAlways(tool: string): string[] {
   if (tool.startsWith("mcp__")) {
     const server = tool.split("__")[1];
-    return server ? [`mcp__${server}__*`] : [wholeToolRule(tool)];
-  }
-  const target = fileTarget(tool, input);
-  if (target !== undefined) {
-    // A file tool: the folder of the file, or the folder searched. Never the whole tool, the rule is kept across restarts.
-    if (target === null) return [];
-    const full = isAbsolute(target) ? resolve(target) : resolve(cwd, target);
-    const searches = tool === "Grep" || tool === "Glob";
-    return folderRules(tool, searches ? full : dirname(full), searches);
+    if (server) return [`mcp__${server}__*`];
   }
   return [wholeToolRule(tool)];
 }

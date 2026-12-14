@@ -104,7 +104,7 @@ test("one Always releases the other waiting calls the new rule allows, and the r
   const mk = (id: string) => Object.assign(Object.create(AgentSession.prototype), { info: { id, name: id, cwd: project }, role: { title: "Explorer", name: "explorer", allowedTools: [] } });
   const first = o.requestApproval(mk("a1"), "Bash", { command: "git fetch origin" });
   const sibling = o.requestApproval(mk("a2"), "Bash", { command: "git fetch --all" });
-  const other = o.requestApproval(mk("a3"), "Bash", { command: "git log" });
+  const other = o.requestApproval(mk("a3"), "Read", { file_path: "/etc/hosts" });
   const pending = () => events.filter((e) => e.event === "approval.requested").map((e) => (e as any).approval.id as string);
   const [id1] = pending();
   o.resolveApproval(id1!, "allow_always");
@@ -113,11 +113,11 @@ test("one Always releases the other waiting calls the new rule allows, and the r
   expect(events.filter((e) => e.event === "approval.resolved")).toHaveLength(2);
   o.resolveApproval(pending()[2]!, "deny");
   expect(await other).toBe("deny");
-  expect((o as any).runtimeRules.get("explorer")).toEqual(["Bash(git fetch)", "Bash(git fetch *)"]);
+  expect((o as any).runtimeRules.get("explorer")).toEqual(["Bash(**)"]);
   o.shutdown();
 
   const again = new Orchestrator(() => {}, { probe: async (_a, state) => void Object.assign(state, { ok: true, checked: true }) });
   again.openProject(project);
-  expect((again as any).runtimeRules.get("explorer")).toEqual(["Bash(git fetch)", "Bash(git fetch *)"]);
+  expect((again as any).runtimeRules.get("explorer")).toEqual(["Bash(**)"]);
   again.shutdown();
 });
