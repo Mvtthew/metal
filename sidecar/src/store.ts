@@ -132,6 +132,7 @@ export class Store {
       CREATE INDEX IF NOT EXISTS note_access_note ON note_access (scope, role, path);
       CREATE TABLE IF NOT EXISTS note_versions (scope TEXT NOT NULL, role TEXT NOT NULL, path TEXT NOT NULL, at INTEGER NOT NULL, run_id TEXT NOT NULL, agent_id TEXT, agent TEXT NOT NULL, body TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS note_versions_note ON note_versions (scope, role, path);
+      CREATE TABLE IF NOT EXISTS always_rules (role TEXT NOT NULL, rule TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (role, rule));
       CREATE TABLE IF NOT EXISTS artifacts (name TEXT PRIMARY KEY, kind TEXT NOT NULL, created_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS artifact_access (name TEXT NOT NULL, kind TEXT NOT NULL, run_id TEXT NOT NULL, agent_id TEXT, agent TEXT NOT NULL, at INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS artifact_access_name ON artifact_access (name);
@@ -501,6 +502,22 @@ export class Store {
 
   saveApproval(approval: Approval) {
     this.db.query("INSERT OR REPLACE INTO approvals (run_id, id, data) VALUES (?, ?, ?)").run(this.runId, approval.id, JSON.stringify(approval));
+  }
+
+  saveAlwaysRule(role: string, rule: string) {
+    this.db.query("INSERT OR IGNORE INTO always_rules (role, rule, created_at) VALUES (?, ?, ?)").run(role, rule, Date.now());
+  }
+
+  deleteAlwaysRule(role: string, rule: string) {
+    this.db.query("DELETE FROM always_rules WHERE role = ? AND rule = ?").run(role, rule);
+  }
+
+  /** The rules the user allowed "always" per role, oldest first. */
+  alwaysRules(): Map<string, string[]> {
+    const out = new Map<string, string[]>();
+    const rows = this.db.query("SELECT role, rule FROM always_rules ORDER BY created_at, rowid").all() as { role: string; rule: string }[];
+    for (const r of rows) out.set(r.role, [...(out.get(r.role) ?? []), r.rule]);
+    return out;
   }
 
   saveQuestion(question: Question) {

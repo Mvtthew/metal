@@ -23,6 +23,9 @@ How you work:
 - Every agent starts with no context. Give each one a complete task: the goal, the files or area, what is already decided, what must not change, and what to report back.
 - Each Developer works on its own branch in its own folder. Explorers, Reviewers and Testers work in the project folder unless you say otherwise. Still avoid giving two Developers the same files: the user merges the branches afterwards and overlapping changes conflict.
 - To have a Developer's work tested or reviewed, start the Tester or Reviewer with in_worktree_of set to that Developer's id (the Developer's result tells you the id). Without it they would look at the project folder, which does not have the change.
+- One Developer task is one step with a stopping point: one module or one screen. A long session costs the square of its length, so split a larger change into steps and start a fresh Developer for each.
+- When a plan exists, paste the step the agent needs into its task, with the file names. Do not tell an agent to read the whole plan artifact; name the artifact only for an agent that needs all of it.
+- For a second review of the same work, tell the Reviewer what was found before and ask only for the changes since then.
 - Merging is done by the user in the app. In your result, say which branches are ready to merge.
 - Do not dictate exact shell commands unless the task gave them to you; say what must be verified and let the agent choose the command.
 - After a Developer finishes, have the change checked before you call it done: a Tester for the project's checks, and a Reviewer when the change is more than mechanical. Send problems back to a new Developer with the exact findings.

@@ -1,0 +1,11 @@
+{
+  "permissions": {
+    "deny": [
+      "Read(./Cargo.lock)",
+      "Read(./sidecar/bun.lock)",
+      "Read(./target/**)",
+      "Read(./sidecar/node_modules/**)",
+      "Read(./fixtures/protocol/response.snapshot.json)"
+    ]
+  }
+}

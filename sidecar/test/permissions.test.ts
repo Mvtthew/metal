@@ -66,15 +66,104 @@ test("isPreApproved checks every rule", () => {
   expect(isPreApproved([], "Read", { file_path: "a" }, cwd)).toBe(false);
 });
 
-test("ruleForAlways allows the whole tool for the role", () => {
-  expect(ruleForAlways("Bash", { command: "cargo add oauth2" })).toBe("Bash(**)");
-  expect(ruleForAlways("Edit", { file_path: "a" })).toBe("Edit(**)");
-  const bash = [ruleForAlways("Bash", { command: "a | b" })];
-  expect(isPreApproved(bash, "Bash", { command: "for f in *; do rm $f; done > /tmp/x" }, cwd)).toBe(true);
-  expect(isPreApproved(bash, "Edit", { file_path: "src/a.rs" }, cwd)).toBe(false);
-  expect(isPreApproved(["Read(**)"], "Read", { file_path: "/etc/hosts" }, cwd)).toBe(true);
-  expect(isPreApproved(["mcp__x__y(**)"], "mcp__x__y", { a: 1 }, cwd)).toBe(true);
-  expect(isPreApproved(["Bash"], "Bash", { command: "ls" }, cwd)).toBe(false); // a bare rule in a role file still pre-approves nothing
+describe("ruleForAlways", () => {
+  const rule = (tool: string, input: Record<string, unknown>, existing: string[] = []) => ruleForAlways(tool, input, existing, cwd);
+  const covers = (rules: string[], tool: string, input: Record<string, unknown>) => isPreApproved(rules, tool, input, cwd);
+
+  test("a simple command gets a prefix rule that covers the bare and the longer form", () => {
+    const r = rule("Bash", { command: "ls -la" });
+    expect(r).toEqual(["Bash(ls)", "Bash(ls *)"]);
+    expect(covers(r, "Bash", { command: "ls -la" })).toBe(true);
+    expect(covers(r, "Bash", { command: "ls" })).toBe(true);
+    expect(covers(r, "Bash", { command: "ls src" })).toBe(true);
+    expect(covers(r, "Bash", { command: "lsof" })).toBe(false);
+  });
+
+  test("git and cargo take two words", () => {
+    const g = rule("Bash", { command: "git fetch origin" });
+    expect(g).toEqual(["Bash(git fetch)", "Bash(git fetch *)"]);
+    expect(covers(g, "Bash", { command: "git fetch origin" })).toBe(true);
+    expect(covers(g, "Bash", { command: "git fetch --all" })).toBe(true);
+    expect(covers(g, "Bash", { command: "git log" })).toBe(false);
+    const c = rule("Bash", { command: "cargo test -p metal-app" });
+    expect(c).toEqual(["Bash(cargo test)", "Bash(cargo test *)"]);
+    expect(covers(c, "Bash", { command: "cargo test -p other" })).toBe(true);
+    expect(covers(c, "Bash", { command: "cargo add x" })).toBe(false);
+    // No rule for the bare tool: it would cover every subcommand, `git -C x push` included.
+    expect(rule("Bash", { command: "cargo -V" })).toEqual([]);
+    expect(rule("Bash", { command: "git -C /x push" })).toEqual([]);
+    const m = rule("Bash", { command: "make" });
+    expect(m).toEqual(["Bash(make)"]);
+    expect(covers(m, "Bash", { command: "make install" })).toBe(false);
+  });
+
+  test("a compound command gets one rule per stage not yet allowed", () => {
+    expect(rule("Bash", { command: "cd sub && npm ci" })).toEqual(["Bash(npm ci)", "Bash(npm ci *)"]);
+    const r = rule("Bash", { command: "git fetch origin && ls -la; cat a | wc -l" }, ["Bash(ls *)", "Bash(wc *)"]);
+    expect(r).toEqual(["Bash(git fetch)", "Bash(git fetch *)", "Bash(cat)", "Bash(cat *)"]);
+    expect(covers([...r, "Bash(ls *)", "Bash(wc *)"], "Bash", { command: "git fetch x && ls -l; cat b | wc -l" })).toBe(true);
+    expect(rule("Bash", { command: "git fetch && git fetch origin" })).toEqual(["Bash(git fetch)", "Bash(git fetch *)"]);
+  });
+
+  test("dangerous prefixes and state changers get no rule", () => {
+    for (const command of ["rm -rf x", "sudo ls", "git push origin main", "git reset --hard", "git clean -fd", "chmod 777 a", "curl http://x", "bash -c ls", "eval ls", "FOO=1 ls", "kill 1", "dd if=a", "xargs rm", "env rm a", "timeout 5 git push", "find . -delete", "nohup ls", "time ls"]) {
+      expect(rule("Bash", { command })).toEqual([]);
+    }
+    expect(rule("Bash", { command: "rm a && cargo build" })).toEqual(["Bash(cargo build)", "Bash(cargo build *)"]);
+  });
+
+  test("an unsplittable command gets no rule", () => {
+    expect(rule("Bash", { command: "echo $(date)" })).toEqual([]);
+    expect(rule("Bash", { command: "cat <<EOF\nx\nEOF" })).toEqual([]);
+    expect(rule("Bash", { command: "sleep 1 &" })).toEqual([]);
+    expect(rule("Bash", {})).toEqual([]);
+  });
+
+  test("an MCP tool gets its whole server", () => {
+    const r = rule("mcp__shortcut__stories-get-by-id", { id: 1 });
+    expect(r).toEqual(["mcp__shortcut__*"]);
+    expect(covers(r, "mcp__shortcut__stories-create", { x: 1 })).toBe(true);
+    expect(covers(r, "mcp__other__x", {})).toBe(false);
+  });
+
+  test("Edit and Write get the folder of the file", () => {
+    const r = rule("Edit", { file_path: "/tmp/x/a.txt" });
+    expect(r).toEqual(["Edit(/tmp/x/**)"]);
+    expect(covers(r, "Edit", { file_path: "/tmp/x/a.txt" })).toBe(true);
+    expect(covers(r, "Edit", { file_path: "/tmp/x/sub/b.txt" })).toBe(true);
+    expect(covers(r, "Edit", { file_path: "/tmp/y/b.txt" })).toBe(false);
+    expect(covers(r, "Write", { file_path: "/tmp/x/a.txt" })).toBe(false);
+    expect(rule("Write", { file_path: "src/a.rs" })).toEqual(["Write(/work/project/src/**)"]);
+    expect(rule("Edit", {})).toEqual([]);
+  });
+
+  test("Read gets the folder of the file, Grep and Glob the folder searched", () => {
+    const r = rule("Read", { file_path: "/tmp/out/a.txt" });
+    expect(r).toEqual(["Read(/tmp/out/**)"]);
+    expect(covers(r, "Read", { file_path: "/tmp/out/b.txt" })).toBe(true);
+    expect(covers(r, "Read", { file_path: "/etc/hosts" })).toBe(false);
+    const g = rule("Grep", { pattern: "x", path: "/tmp/out" });
+    expect(g).toEqual(["Grep(/tmp/out)", "Grep(/tmp/out/**)"]);
+    expect(covers(g, "Grep", { pattern: "y", path: "/tmp/out" })).toBe(true);
+    expect(covers(g, "Grep", { pattern: "y", path: "/tmp/out/sub" })).toBe(true);
+    expect(covers(g, "Grep", { pattern: "y", path: "/tmp/other" })).toBe(false);
+    expect(rule("Grep", { pattern: "x" })).toEqual([]);
+  });
+
+  test("a folder rule never takes in the home folder or anything above it", () => {
+    const home = require("node:os").homedir();
+    expect(rule("Edit", { file_path: `${home}/.zshrc` })).toEqual([]);
+    expect(rule("Read", { file_path: "/a.txt" })).toEqual([]);
+    expect(rule("Grep", { pattern: "x", path: home })).toEqual([]);
+    expect(rule("Read", { file_path: `${home}/proj/a.txt` })).toEqual([`Read(${home}/proj/**)`]);
+  });
+
+  test("other tools keep the whole-tool rule", () => {
+    expect(rule("WebFetch", { url: "http://x" })).toEqual(["WebFetch(**)"]);
+    expect(isPreApproved(["Read(**)"], "Read", { file_path: "/etc/hosts" }, cwd)).toBe(true);
+    expect(isPreApproved(["mcp__x__y(**)"], "mcp__x__y", { a: 1 }, cwd)).toBe(true);
+    expect(isPreApproved(["Bash"], "Bash", { command: "ls" }, cwd)).toBe(false); // a bare rule in a role file still pre-approves nothing
+  });
 });
 
 test("summarizeCall gives one readable line", () => {

@@ -18,6 +18,7 @@ How you work:
 
 - Start from the diff (git diff, or the files your task names), then read enough of the surrounding code to judge it: callers, types, tests.
 - To search, use the Grep and Glob tools. `grep`, `rg` and `find` in the shell need an approval each time.
+- Review the change you were given, not the whole branch history. When your task says what an earlier review found, check those points and the lines changed since; do not read the rest again.
 - Look for defects first: wrong behaviour, missed cases, broken callers, lost data, security problems, and anything the task asked for that the change does not do.
 - Report only what you checked. For each finding give the file and line, what goes wrong and with which input or state, and how sure you are. Leave out style remarks unless they break a rule written in the project.
 - Order findings by severity. Separate what must be fixed from what is optional.

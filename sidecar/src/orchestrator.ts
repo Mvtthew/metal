@@ -31,7 +31,7 @@ import { DEFAULT_NOTIFICATIONS, applyNotification, globalNotificationsFile, read
 import { McpManager, SdkMcpSessions, type McpSessions, type McpTiming } from "./mcp-manager";
 import { builtinRegistryFile, checkServerName, globalRegistryFile, inputProblem, inputToServer, loadRegistry, missingRequired, parseRegistry, profileFile, profileImport, projectRegistryFile, readProfileServers, readRegistryFile, registryToml, serverToInput, type Missing, type RegistrySource } from "./mcp";
 import { KeychainSecretStore, MemorySecretStore, type SecretStore } from "./secrets";
-import { clip, ruleForAlways, summarizeCall } from "./permissions";
+import { clip, isPreApproved, ruleForAlways, summarizeCall } from "./permissions";
 import type { AccountState, AgentEnding, AgentEvent, AgentInfo, AgentStatus, Approval, ApprovalDecision, Attachment, BackgroundTask, Event, QueuedMessage, Question, RoleSummary, SessionReset, Snapshot, ToolDetail, UsageWindow } from "./protocol";
 import { Router, RouterError, USER, type Outcome, type Party, type Resolution, type RoutedQuestion } from "./router";
 import { METAL_TOOLS, displayPath, guardRoleFile, loadRoleSet, parseRole, roleFileIn, roleFileText, roleVersion, checkRoleName, withoutFile, writeRoleFile, builtinRolesDir, type Role, type RoleSet } from "./roles";
@@ -372,6 +372,7 @@ export class Orchestrator implements AgentHost {
       this.runs.recoverInterrupted();
       this.restoreEarlierRuns();
     }
+    this.runtimeRules = this.store.alwaysRules();
     this.startUsage(dir);
     this.board ??= new TaskBoard(this.store.runId, this.store.loadTasks(), (id) => {
       const a = this.agents.get(id);
@@ -1028,11 +1029,20 @@ export class Orchestrator implements AgentHost {
     if (decision === "allow_always" && p.kind === "fan_out") {
       this.fanOutAlways.add(p.agent.role.name);
     } else if (decision === "allow_always" && p.workflow === undefined) {
-      const rule = ruleForAlways(p.tool, p.input);
-      if (rule) {
-        const list = this.runtimeRules.get(p.agent.role.name) ?? [];
-        if (!list.includes(rule)) list.push(rule);
-        this.runtimeRules.set(p.agent.role.name, list);
+      const role = p.agent.role;
+      const list = this.runtimeRules.get(role.name) ?? [];
+      const added = ruleForAlways(p.tool, p.input, this.rulesFor(role), p.agent.info.cwd).filter((r) => !list.includes(r));
+      if (added.length > 0) {
+        list.push(...added);
+        this.runtimeRules.set(role.name, list);
+        for (const rule of added) this.store?.saveAlwaysRule(role.name, rule);
+        this.finishApproval(p, "allow", true);
+        // Other waiting calls of the same role that the new rules allow need no answer.
+        for (const other of [...this.approvals.values()]) {
+          if (other === p || other.kind !== "tool" || other.workflow !== undefined || other.agent.role.name !== role.name) continue;
+          if (isPreApproved(this.rulesFor(role), other.tool, other.input, other.agent.info.cwd)) this.finishApproval(other, "allow", true);
+        }
+        return;
       }
     }
     this.finishApproval(p, decision === "deny" ? "deny" : "allow", decision === "allow_always");
