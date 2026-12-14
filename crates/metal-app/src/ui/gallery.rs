@@ -439,7 +439,7 @@ impl Render for Gallery {
             .child(div().flex().gap(px(7.)).items_center().child(glyph(Status::Running, 14.0, cx)).child(div().w(px(92.)).text_size(px(12.)).child("Developer #2")).child(bar(0.4, t.chart[0], 6.0, cx)));
 
         let plain_card = card(cx).w(px(260.)).child(div().text_size(px(13.)).font_weight(FontWeight::BOLD).child("Tokens per day by account")).child(div().mt(px(4.)).text_size(px(12.)).text_color(t.mu).child("A card: s1 fill, line border, radius 12."));
-        let gutter = div().flex().h(px(60.)).w(px(180.)).child(div().flex_1().bg(t.side)).child(resize_gutter("gutter", cx)).child(div().flex_1().bg(t.side));
+        let gutter = div().relative().flex().h(px(60.)).w(px(180.)).child(div().flex_1().bg(t.side).border_r_1().border_color(t.line)).child(div().flex_1().bg(t.side)).child(resize_gutter("gutter", cx).left(px(86.)));
 
         let icons = wrap().gap(px(6.)).children(icon_names().map(|name| {
             div()

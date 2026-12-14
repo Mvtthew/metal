@@ -94,7 +94,7 @@ impl AppView {
             let now = master.map(|m| m.now.clone()).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| "Ready for your first message".into());
             // The centre between the sidebar and the run panel: the model chip gives way before the title is squeezed.
             let side = sidebar_width(self.shell.sidebar_mode(), self.shell.prefs.sidebar.width);
-            let panel = if self.shell.run_panel_visible(Route::Master) { run_panel_width(self.shell.prefs.run_panel.width, self.shell.run_tab) + 6. } else { 0. };
+            let panel = if self.shell.run_panel_visible(Route::Master) { run_panel_width(self.shell.prefs.run_panel.width, self.shell.run_tab) } else { 0. };
             let centre = self.shell.window_width - side - panel;
             let chip = master.filter(|_| centre >= 700.).map(|m| {
                 let mut parts = vec![m.model.clone()];
@@ -500,7 +500,7 @@ impl AppView {
         let panel_visible = route == Route::Master && panel_anim > 0.5;
         let panel_shown_w = if panel_visible { panel_anim } else { 0. };
         let sheet_shown = route == Route::Master && !docked && sheet_anim > 0.5;
-        let centre_w = self.shell.window_width - sidebar_w - if mode == SidebarMode::Full { 6. } else { 0. } - if panel_visible { panel_shown_w + 6. } else { 0. };
+        let centre_w = self.shell.window_width - sidebar_w - panel_shown_w;
         // The screens of the old window work out their layout from the window width, less the 520 pt of
         // its sidebar and chat. Hand them the width the centre has.
         let width_for_screens = centre_w + memory::SIDE_PANES;
@@ -595,9 +595,6 @@ impl AppView {
                 }
             })
             .child(sidebar)
-            .when(mode == SidebarMode::Full, |row| {
-                row.child(resize_gutter("sidebar-gutter", cx).on_mouse_down(MouseButton::Left, cx.listener(|this, event: &MouseDownEvent, _, cx| this.gutter_down(true, event, cx))))
-            })
             .child(
                 // The strip is always there, under the centre and the run panel together.
                 div()
@@ -606,9 +603,8 @@ impl AppView {
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    .child(div().flex().flex_1().min_w_0().min_h_0().child(centre).when(panel_visible, |row| {
-                row.child(resize_gutter("run-gutter", cx).on_mouse_down(MouseButton::Left, cx.listener(|this, event: &MouseDownEvent, _, cx| this.gutter_down(false, event, cx))))
-                    .child(
+                    .child(div().relative().flex().flex_1().min_w_0().min_h_0().child(centre).when(panel_visible, |row| {
+                row.child(
                         // The panel's width eases; its content keeps its own width, is clipped, and fades with it.
                         div()
                             .id("run-panel-clip")
@@ -618,9 +614,15 @@ impl AppView {
                             .overflow_hidden()
                             .child(div().w(px(panel_w)).h_full().flex_none().when(panel_shown_w < panel_w, |d| d.opacity(motion::panel_fade(panel_shown_w / panel_w))).child(self.render_run_panel(panel_w, false, &needs, cx))),
                     )
+                    // Over the panel's left border, which the centre now touches.
+                    .child(resize_gutter("run-gutter", cx).right(px(panel_shown_w - 3.)).on_mouse_down(MouseButton::Left, cx.listener(|this, event: &MouseDownEvent, _, cx| this.gutter_down(false, event, cx))))
                     }))
                     .child(self.render_run_strip(panel_visible, cx)),
             )
+            // Over the sidebar's right border, which the centre and the run strip now touch.
+            .when(mode == SidebarMode::Full, |row| {
+                row.child(resize_gutter("sidebar-gutter", cx).left(px(sidebar_w - 3.)).on_mouse_down(MouseButton::Left, cx.listener(|this, event: &MouseDownEvent, _, cx| this.gutter_down(true, event, cx))))
+            })
             .children(shortcuts)
             .children(palette)
             .into_any_element()

@@ -551,6 +551,9 @@ impl AppView {
             .flex()
             .items_center()
             .gap(px(4.))
+            // The line runs the full width of the sidebar, through the 10 pt side padding of the column.
+            .mx(px(-10.))
+            .px(px(10.))
             .pt(px(8.))
             .border_t_1()
             .border_color(t.line)

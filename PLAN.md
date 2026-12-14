@@ -2,7 +2,7 @@
 
 A Mac app (Rust, GPUI) that shows and drives a tree of Claude Code agents. A master session is always visible, agents have role-based tool lists, and their messages, shared memory and workflows are visible. Single-developer use only, never shared. All usage runs on flat-fee subscriptions, never on per-token API billing.
 
-Last updated: 2026-12-10 (nineteenth session). M2 to M6 are done. The whole UI was redesigned (direction "Desk") and new functions were added: usage and cost, lines changed, git tools, the ⌘K palette, motion and "New session". Version 1.0.0 was released on 2026-12-08; the current version is 1.5.5 (see "Next session: start here").
+Last updated: 2026-12-10 (nineteenth session). M2 to M6 are done. The whole UI was redesigned (direction "Desk") and new functions were added: usage and cost, lines changed, git tools, the ⌘K palette, motion and "New session". Version 1.0.0 was released on 2026-12-08; the current version is 1.5.6 (see "Next session: start here").
 
 ## Status
 
@@ -31,6 +31,8 @@ The repository holds:
 - `assets/icons/`, the 89 Lucide icons; `registry/prices.toml`, optional price rows for the cost estimate.
 
 ## Next session: start here
+
+Twenty-third session, 2026-12-14: version 1.5.6, three layout fixes. (1) The meter rows of the run panel's account card (`progress_row` in `crates/metal-app/src/ui/components.rs`) give the value a fixed 108 pt column, so the bars of all rows are the same width. (2) `resize_gutter` no longer takes 6 pt of layout: it is an absolute strip laid over the panel edge (`left`/`right` set in `render_window`, `view/chrome.rs`), so the centre header line, the run strip and the run panel meet the sidebar and panel borders with no gap; `centre_w` lost its two 6 pt allowances. (3) The sidebar footer line runs the full sidebar width (`render_sidebar_footer`, negative side margin). Built, the Rust tests pass. Seen on demo data on the Master screen, dark, panel open; not seen: dragging the two gutters, the strip sidebar, a third meter row, light appearance. Not bundled.
 
 Twenty-second session, 2026-12-14: version 1.5.5. The run strip is always shown: it moved out of the centre column and sits under the centre and the run panel together (`render_window` in `crates/metal-app/src/view/chrome.rs`); its "Show run panel" button shows only while the panel is closed (`render_run_strip(panel_shown, …)`); the narrow-window sheet now reaches the window bottom. Seen on demo data on the Master screen, dark, panel open and closed; not seen: the other screens, the sheet, light appearance. Not bundled.
 

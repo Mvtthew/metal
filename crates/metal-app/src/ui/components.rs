@@ -732,6 +732,9 @@ impl RenderOnce for BarFill {
     }
 }
 
+/// The width of a meter row's value column: 16 mono characters at 11 pt.
+const PROGRESS_VALUE_W: f32 = 108.;
+
 /// A meter row: muted label, 5 pt bar, mono value ("62% · 01:10"). A paused account uses `vio`.
 pub fn progress(label: impl Into<SharedString>, fraction: f32, value: impl Into<SharedString>, color: Hsla, cx: &App) -> Div {
     progress_row(None, label, fraction, value, color, cx)
@@ -753,22 +756,25 @@ fn progress_row(id: Option<ElementId>, label: impl Into<SharedString>, fraction:
             Some(id) => bar_id(id, fraction, color, 5.0, cx),
             None => bar(fraction, color, 5.0, cx),
         })
-        .child(div().flex_none().font_family(mono_font(cx)).text_size(px(11.)).text_color(t.mu).child(value.into()))
+        // A fixed column, wide enough for "100% \u{b7} Fri 06:00", so the bars of every row are the same width.
+        .child(div().flex().flex_none().justify_end().w(px(PROGRESS_VALUE_W)).whitespace_nowrap().font_family(mono_font(cx)).text_size(px(11.)).text_color(t.mu).child(value.into()))
 }
 
-/// The 6 pt drag strip on a panel edge, full height. On hover it shows a 2 pt accent line and the
-/// resize cursor. The caller adds the drag handling and double-click reset. `id` is also the hover group.
+/// The 6 pt drag strip over a panel edge, full height. It takes no room in the layout, so the panes
+/// on both sides meet at the edge: the caller makes the parent `relative`, adds the strip after the
+/// panes and sets `left` or `right` so that its middle is on the edge. On hover it shows a 2 pt accent
+/// line and the resize cursor. The caller adds the drag handling and double-click reset. `id` is also
+/// the hover group.
 pub fn resize_gutter(id: &'static str, cx: &App) -> Stateful<Div> {
     let t = tokens(cx);
     let ac = t.ac;
     div()
         .id(id)
         .group(id)
-        .relative()
-        .flex_none()
+        .absolute()
+        .top_0()
+        .bottom_0()
         .w(px(6.))
-        .h_full()
-        .bg(t.bg)
         .cursor_col_resize()
         .child(div().absolute().left(px(2.)).top_0().bottom_0().w(px(2.)).group_hover(id, move |s| s.bg(ac)))
 }
