@@ -1035,6 +1035,10 @@ fn limits() -> (Limits, LimitLayers) {
         asks_per_pair: 5,
         ask_timeout_minutes: 10,
         max_wait_minutes: 120,
+        note_budget_chars: 6000,
+        note_unread_runs: 20,
+        cleanup_unread_days: 14,
+        trash_days: 30,
     };
     let layers = LimitLayers {
         global: PartialLimits {
@@ -1046,6 +1050,10 @@ fn limits() -> (Limits, LimitLayers) {
             asks_per_pair: Some(5),
             ask_timeout_minutes: Some(10),
             max_wait_minutes: Some(120),
+            note_budget_chars: Some(6000),
+            note_unread_runs: Some(20),
+            cleanup_unread_days: Some(14),
+            trash_days: Some(30),
         },
         project: PartialLimits { max_concurrent_by_account: Some(BTreeMap::from([(s("personal"), 8)])), pause_at_percent: Some(80.), ..Default::default() },
     };
@@ -1333,6 +1341,8 @@ fn notes(c: &Clock, specs: &[NoteSpec]) -> (Vec<Note>, NoteVersions) {
             updated_at: versions[0].time.clone(),
             writers,
             readers: spec.readers.iter().map(|(id, name, ago)| c.access(*id, name, *ago)).collect(),
+            pinned: false,
+            stale: false,
         });
         histories.push(((spec.scope, spec.role.map(String::from), s(spec.path)), versions));
     }
@@ -1425,6 +1435,7 @@ fn artifacts(c: &Clock) -> (Vec<Artifact>, HashMap<String, String>) {
                 None => vec![c.access(None, "You", updated)],
             },
             readers: readers.into_iter().map(|(id, name, ago)| c.access(id, name, ago)).collect(),
+            pinned: false,
         });
         bodies.insert(s(name), s(body));
     }
@@ -1736,10 +1747,25 @@ pub fn build_with(now_epoch: i64, offset: i32, variants: Variants) -> Demo {
     let roles = role_defs();
     let (limits, limit_layers) = limits();
     let specs = note_specs();
-    let (notes, note_versions) = notes(&c, &specs);
-    let (artifacts, artifact_bodies) = artifacts(&c);
+    let (mut notes, note_versions) = notes(&c, &specs);
+    let (mut artifacts, artifact_bodies) = artifacts(&c);
+    // One pinned and one stale note, one pinned artifact and a trash with a note and an artifact.
+    if let Some(n) = notes.get_mut(0) {
+        n.pinned = true;
+    }
+    if let Some(n) = notes.get_mut(1) {
+        n.stale = true;
+    }
+    if let Some(a) = artifacts.get_mut(0) {
+        a.pinned = true;
+    }
+    let trash = vec![
+        TrashItem { id: s("trash-1"), kind: TrashKind::Note, scope: Some(NoteScope::Shared), role: None, path: s("old-rate-limit-ideas.md"), size: 1800, deleted_at: c.ago(mins(60 * 5)), by: s("You"), reason: s("Replaced by the plan"), cleanup_id: None },
+        TrashItem { id: s("trash-2"), kind: TrashKind::Artifact, scope: None, role: None, path: s("scratch/bench-output.txt"), size: 5400, deleted_at: c.ago(mins(60 * 26)), by: s("Cleanup"), reason: s("Not read for 14 days"), cleanup_id: Some(s("cleanup-1")) },
+    ];
     let crew = Crew { roles };
     let snapshot = Snapshot {
+        trash,
         project: Some(s(PROJECT)),
         default_account: Some(s("personal")),
         agents: agents(&c, &crew),
@@ -1750,6 +1776,7 @@ pub fn build_with(now_epoch: i64, offset: i32, variants: Variants) -> Demo {
         limits,
         limit_layers,
         notifications: Notifications::default(),
+        cleanup_settings: CleanupSettings::default(),
         messages: messages(&c),
         mcp: mcp_servers(&c),
         holds: holds(&c),

@@ -108,6 +108,50 @@ const PAGE_ROWS = 500;
 /** The counter that keeps the highest task id ever stored, so a deleted task's id is not issued again. */
 export const TASK_COUNTER = "task_id";
 
+export interface CleanupRow {
+  id: string;
+  at: number;
+  runId: string | null;
+  trigger: string;
+  mode: string;
+  trashed: number;
+  changed: number;
+  savedChars: number;
+  undoneAt: number | null;
+}
+
+/** One note a cleanup wrote; `before` is null when the cleanup created it. */
+export interface CleanupChangeRow {
+  cleanupId: string;
+  scope: "shared" | "role";
+  role: string | null;
+  path: string;
+  before: string | null;
+  after: string;
+}
+
+export interface TrashRow {
+  id: string;
+  kind: "note" | "artifact";
+  scope: "shared" | "role" | null;
+  role: string | null;
+  path: string;
+  body: string | null;
+  size: number;
+  deletedAt: number;
+  by: string;
+  reason: string;
+  cleanupId: string | null;
+  meta: string | null;
+}
+
+export interface PinRow {
+  kind: "note" | "artifact";
+  scope: "shared" | "role" | null;
+  role: string | null;
+  path: string;
+}
+
 export class Store {
   private db: Database;
   private run: { id: string; number: number };
@@ -196,6 +240,20 @@ export class Store {
       CREATE TABLE IF NOT EXISTS line_stats (
         branch TEXT PRIMARY KEY, run_id TEXT NOT NULL, agent_id TEXT NOT NULL, agent_name TEXT NOT NULL, role TEXT NOT NULL, base TEXT NOT NULL,
         added INTEGER NOT NULL, removed INTEGER NOT NULL, files INTEGER NOT NULL, commits INTEGER NOT NULL, updated_at INTEGER NOT NULL, final INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE TABLE IF NOT EXISTS trash (
+        id TEXT PRIMARY KEY, kind TEXT NOT NULL, scope TEXT, role TEXT NOT NULL DEFAULT '', path TEXT NOT NULL, body TEXT, size INTEGER NOT NULL,
+        deleted_at INTEGER NOT NULL, by TEXT NOT NULL, reason TEXT NOT NULL, cleanup_id TEXT, meta TEXT
+      );
+      CREATE TABLE IF NOT EXISTS pins (
+        kind TEXT NOT NULL, scope TEXT NOT NULL DEFAULT '', role TEXT NOT NULL DEFAULT '', path TEXT NOT NULL, PRIMARY KEY (kind, scope, role, path)
+      );
+      CREATE TABLE IF NOT EXISTS cleanups (
+        id TEXT PRIMARY KEY, at INTEGER NOT NULL, run_id TEXT, trigger TEXT NOT NULL, mode TEXT NOT NULL, trashed INTEGER NOT NULL,
+        changed INTEGER NOT NULL, saved_chars INTEGER NOT NULL, undone_at INTEGER
+      );
+      CREATE TABLE IF NOT EXISTS cleanup_changes (
+        cleanup_id TEXT NOT NULL, scope TEXT NOT NULL, role TEXT NOT NULL DEFAULT '', path TEXT NOT NULL, before TEXT, after TEXT NOT NULL
       );
     `);
     const runColumns = this.db.query("PRAGMA table_info(runs)").all() as { name: string }[];
@@ -595,6 +653,86 @@ export class Store {
   deleteArtifact(name: string) {
     this.db.query("DELETE FROM artifacts WHERE name = ?").run(name);
     this.db.query("DELETE FROM artifact_access WHERE name = ?").run(name);
+  }
+
+  addTrash(row: TrashRow): void {
+    this.db
+      .query("INSERT INTO trash (id, kind, scope, role, path, body, size, deleted_at, by, reason, cleanup_id, meta) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(row.id, row.kind, row.scope, row.role ?? "", row.path, row.body, row.size, row.deletedAt, row.by, row.reason, row.cleanupId, row.meta);
+  }
+
+  private trashRows(where: string, ...args: (string | number)[]): TrashRow[] {
+    const rows = this.db.query(`SELECT * FROM trash ${where} ORDER BY deleted_at DESC, rowid DESC`).all(...args) as any[];
+    return rows.map((r) => ({
+      id: r.id, kind: r.kind, scope: r.scope, role: r.role === "" ? null : r.role, path: r.path, body: r.body, size: r.size,
+      deletedAt: r.deleted_at, by: r.by, reason: r.reason, cleanupId: r.cleanup_id, meta: r.meta,
+    }));
+  }
+
+  /** Everything in the trash, newest first. */
+  allTrash(): TrashRow[] {
+    return this.trashRows("");
+  }
+
+  getTrash(id: string): TrashRow | null {
+    return this.trashRows("WHERE id = ?", id)[0] ?? null;
+  }
+
+  removeTrash(id: string): void {
+    this.db.query("DELETE FROM trash WHERE id = ?").run(id);
+  }
+
+  /** Rows deleted strictly before `at` (milliseconds). */
+  trashBefore(at: number): TrashRow[] {
+    return this.trashRows("WHERE deleted_at < ?", at);
+  }
+
+  trashByCleanup(cleanupId: string): TrashRow[] {
+    return this.trashRows("WHERE cleanup_id = ?", cleanupId);
+  }
+
+  addCleanup(row: CleanupRow): void {
+    this.db
+      .query("INSERT INTO cleanups (id, at, run_id, trigger, mode, trashed, changed, saved_chars, undone_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(row.id, row.at, row.runId, row.trigger, row.mode, row.trashed, row.changed, row.savedChars, row.undoneAt);
+  }
+
+  getCleanup(id: string): CleanupRow | null {
+    const r = this.db.query("SELECT * FROM cleanups WHERE id = ?").get(id) as any;
+    if (!r) return null;
+    return { id: r.id, at: r.at, runId: r.run_id, trigger: r.trigger, mode: r.mode, trashed: r.trashed, changed: r.changed, savedChars: r.saved_chars, undoneAt: r.undone_at };
+  }
+
+  markCleanupUndone(id: string, at: number): void {
+    this.db.query("UPDATE cleanups SET undone_at = ? WHERE id = ?").run(at, id);
+  }
+
+  addCleanupChange(row: CleanupChangeRow): void {
+    this.db
+      .query("INSERT INTO cleanup_changes (cleanup_id, scope, role, path, before, after) VALUES (?, ?, ?, ?, ?, ?)")
+      .run(row.cleanupId, row.scope, row.role ?? "", row.path, row.before, row.after);
+  }
+
+  cleanupChanges(id: string): CleanupChangeRow[] {
+    const rows = this.db.query("SELECT * FROM cleanup_changes WHERE cleanup_id = ? ORDER BY rowid").all(id) as any[];
+    return rows.map((r) => ({ cleanupId: r.cleanup_id, scope: r.scope, role: r.role === "" ? null : r.role, path: r.path, before: r.before, after: r.after }));
+  }
+
+  /** Deletes cleanups older than `before` (milliseconds) with their changes; returns how many. */
+  pruneCleanups(before: number): number {
+    this.db.query("DELETE FROM cleanup_changes WHERE cleanup_id IN (SELECT id FROM cleanups WHERE at < ?)").run(before);
+    return this.db.query("DELETE FROM cleanups WHERE at < ?").run(before).changes;
+  }
+
+  setPin(pin: PinRow, pinned: boolean): void {
+    const args = [pin.kind, pin.scope ?? "", pin.role ?? "", pin.path];
+    if (pinned) this.db.query("INSERT OR IGNORE INTO pins (kind, scope, role, path) VALUES (?, ?, ?, ?)").run(...args);
+    else this.db.query("DELETE FROM pins WHERE kind = ? AND scope = ? AND role = ? AND path = ?").run(...args);
+  }
+
+  allPins(): PinRow[] {
+    const rows = this.db.query("SELECT kind, scope, role, path FROM pins").all() as any[];
+    return rows.map((r) => ({ kind: r.kind, scope: r.scope === "" ? null : r.scope, role: r.role === "" ? null : r.role, path: r.path }));
   }
 
   recordArtifactAccess(row: ArtifactAccessRow) {

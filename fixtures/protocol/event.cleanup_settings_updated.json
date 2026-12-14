@@ -1,0 +1,8 @@
+{
+  "event": "cleanup.settings_updated",
+  "settings": {
+    "auto": true,
+    "optimize": false,
+    "notify": true
+  }
+}

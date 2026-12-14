@@ -28,6 +28,8 @@ export interface RunsHost {
   roles(): ReadonlySet<string>;
   /** The workflow library as it is on disk now. */
   library(): readonly Workflow[];
+  /** A top-level run (one with no parent run) has ended: done, failed or stopped. */
+  onRunEnded?(run: WorkflowRun): void;
 }
 
 interface Live {
@@ -590,6 +592,7 @@ export class WorkflowRuns {
 
   /** A run has ended: the step (or item) of its parent run that started it ends with it. */
   private runEnded(child: Live) {
+    if (!child.run.parentRunId && !this.closed) this.host.onRunEnded?.(child.run);
     this.childEnded(child.run, child.results);
   }
 

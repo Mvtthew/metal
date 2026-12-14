@@ -16,6 +16,10 @@ export const DEFAULT_LIMITS: Limits = {
   asksPerPair: 5,
   askTimeoutMinutes: 10,
   maxWaitMinutes: 120,
+  noteBudgetChars: 6000,
+  noteUnreadRuns: 20,
+  cleanupUnreadDays: 14,
+  trashDays: 30,
 };
 
 // ---- loading limits ---------------------------------------------------------
@@ -27,6 +31,10 @@ const INT_KEYS = {
   asks_per_pair: "asksPerPair",
   ask_timeout_minutes: "askTimeoutMinutes",
   max_wait_minutes: "maxWaitMinutes",
+  note_budget_chars: "noteBudgetChars",
+  note_unread_runs: "noteUnreadRuns",
+  cleanup_unread_days: "cleanupUnreadDays",
+  trash_days: "trashDays",
 } as const;
 
 /** Reads one `[limits]` table. Throws an error naming the file and the key for a bad value. */
@@ -113,7 +121,14 @@ const SCALAR_KEYS: [toml: string, key: Exclude<LimitKey, "maxConcurrentByAccount
   ["asks_per_pair", "asksPerPair"],
   ["ask_timeout_minutes", "askTimeoutMinutes"],
   ["max_wait_minutes", "maxWaitMinutes"],
+  ["note_budget_chars", "noteBudgetChars"],
+  ["note_unread_runs", "noteUnreadRuns"],
+  ["cleanup_unread_days", "cleanupUnreadDays"],
+  ["trash_days", "trashDays"],
 ];
+
+/** Smallest value a key accepts, when it is more than 1. */
+const LIMIT_MIN: Partial<Record<LimitKey, number>> = { noteBudgetChars: 1000 };
 
 /**
  * Sets (value) or removes (null) one key in a layer and returns the new layer. Throws an error
@@ -130,6 +145,8 @@ export function applyLimit(layer: PartialLimits, key: LimitKey, account: string 
       if (!Number.isFinite(value) || value <= 0 || value > 100) throw new Error("pauseAtPercent must be a number greater than 0 and at most 100");
     } else if (!Number.isSafeInteger(value) || value <= 0) {
       throw new Error(`${key} must be a whole number greater than 0`);
+    } else if (value < (LIMIT_MIN[key] ?? 1)) {
+      throw new Error(`${key} must be at least ${LIMIT_MIN[key]}`);
     }
   }
   const out: PartialLimits = { ...layer };

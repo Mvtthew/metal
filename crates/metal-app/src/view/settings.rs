@@ -13,7 +13,7 @@ use crate::ui::icons::icon;
 use crate::ui::layout::{HeaderSpec, HeaderTab, declare_header, is_narrow};
 use crate::ui::theme::tokens;
 use crate::ui::{MenuEntry, MenuOption, Select, Stepper, Switch};
-use proto::{AccountState, LimitKey, LimitLayers, LimitScope, Limits, NotificationKey, PartialLimits};
+use proto::{AccountState, CleanupSettingKey, LimitKey, LimitLayers, LimitScope, Limits, NotificationKey, PartialLimits};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Scope {
@@ -121,6 +121,10 @@ pub fn rows(accounts: &[AccountState]) -> Vec<Row> {
         None,
         "",
     ));
+    out.push(fixed(LimitKey::NoteBudgetChars, "Note budget per role", "Notes above this are listed, not injected, and Optimize aims below it.", 500, 1000, None, "chars"));
+    out.push(fixed(LimitKey::NoteUnreadRuns, "Runs before an unread note is stale", "A note not read for this many runs, and for the days below, is stale.", 5, 5, None, "runs"));
+    out.push(fixed(LimitKey::CleanupUnreadDays, "Days before unused notes and artifacts are cleaned up", "Clean up proposes the ones not used for this long.", 1, 1, None, "days"));
+    out.push(fixed(LimitKey::TrashDays, "Days to keep the trash", "Then a trashed item is deleted for good.", 5, 5, None, "days"));
     out
 }
 
@@ -134,6 +138,10 @@ fn default_value(key: LimitKey) -> f64 {
         LimitKey::AsksPerPair => 5.,
         LimitKey::AskTimeoutMinutes => 10.,
         LimitKey::MaxWaitMinutes => 120.,
+        LimitKey::NoteBudgetChars => 6000.,
+        LimitKey::NoteUnreadRuns => 20.,
+        LimitKey::CleanupUnreadDays => 14.,
+        LimitKey::TrashDays => 30.,
     }
 }
 
@@ -150,6 +158,10 @@ fn layer_value(layer: &PartialLimits, key: LimitKey, account: Option<&str>) -> O
         LimitKey::AsksPerPair => layer.asks_per_pair.map(f64::from),
         LimitKey::AskTimeoutMinutes => layer.ask_timeout_minutes.map(f64::from),
         LimitKey::MaxWaitMinutes => layer.max_wait_minutes.map(f64::from),
+        LimitKey::NoteBudgetChars => layer.note_budget_chars.map(f64::from),
+        LimitKey::NoteUnreadRuns => layer.note_unread_runs.map(f64::from),
+        LimitKey::CleanupUnreadDays => layer.cleanup_unread_days.map(f64::from),
+        LimitKey::TrashDays => layer.trash_days.map(f64::from),
     }
 }
 
@@ -166,6 +178,10 @@ fn effective_value(limits: &Limits, key: LimitKey, account: Option<&str>) -> f64
         LimitKey::AsksPerPair => limits.asks_per_pair.into(),
         LimitKey::AskTimeoutMinutes => limits.ask_timeout_minutes.into(),
         LimitKey::MaxWaitMinutes => limits.max_wait_minutes.into(),
+        LimitKey::NoteBudgetChars => limits.note_budget_chars.into(),
+        LimitKey::NoteUnreadRuns => limits.note_unread_runs.into(),
+        LimitKey::CleanupUnreadDays => limits.cleanup_unread_days.into(),
+        LimitKey::TrashDays => limits.trash_days.into(),
     }
 }
 
@@ -229,6 +245,13 @@ pub fn default_account_choices(accounts: &[AccountState], current: Option<&str>)
 }
 
 pub const DEFAULT_ACCOUNT_NOTE: &str = "Used for agents started from now on. Agents already open keep their account.";
+
+/// The switches of the Cleanup card, with their labels.
+pub const CLEANUP_SWITCHES: [(CleanupSettingKey, &str); 3] = [
+    (CleanupSettingKey::Auto, "Clean up when a run ends"),
+    (CleanupSettingKey::Optimize, "Also optimize notes that are over budget (uses a small model)"),
+    (CleanupSettingKey::Notify, "Notify me after an automatic cleanup"),
+];
 
 /// The switches of the Mac notifications card, with the design's labels.
 pub const NOTIFICATION_SWITCHES: [(NotificationKey, &str); 5] = [
@@ -509,6 +532,43 @@ impl AppView {
             .children(band)
             .child(facts)
             .children(bars)
+            .into_any_element()
+    }
+
+    /// The three cleanup switches. Optimize and Notify are disabled while Auto is off.
+    fn render_cleanup_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = tokens(cx);
+        let view = cx.entity();
+        let auto = self.cleanup_settings.auto;
+        let switches: Vec<AnyElement> = CLEANUP_SWITCHES
+            .iter()
+            .map(|(key, label)| {
+                let key = *key;
+                let view = view.clone();
+                div()
+                    .py(px(7.))
+                    .child(
+                        Switch::new(("cleanup-switch", key as usize), self.cleanup_settings.get(key))
+                            .label(*label)
+                            .disabled(!auto && key != CleanupSettingKey::Auto)
+                            .on_change(move |value, _, cx| {
+                                view.update(cx, |this, cx| {
+                                    this.request(Command::CleanupSettingsSet { key, value });
+                                    cx.notify();
+                                });
+                            }),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+        card(cx)
+            .px(px(18.))
+            .py(px(16.))
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(div().text_size(px(13.5)).font_weight(FontWeight::BOLD).text_color(t.tx).child("Cleanup"))
+            .child(div().flex().flex_col().children(switches))
             .into_any_element()
     }
 
@@ -863,7 +923,7 @@ impl AppView {
                     .gap(px(14.))
                     .items_start()
                     .when(!wide, |d| d.flex_col().items_stretch())
-                    .child(div().flex().flex_col().flex_1().min_w_0().child(self.render_limits_card(cx)))
+                    .child(div().flex().flex_col().flex_1().min_w_0().gap(px(14.)).child(self.render_limits_card(cx)).child(self.render_cleanup_card(cx)))
                     .child(div().flex().flex_col().when(wide, |d| d.w(px(340.))).child(self.render_notifications_card(cx)))
                     .into_any_element(),
             ],
@@ -885,7 +945,7 @@ impl AppView {
 mod tests {
     // Not `super::*`: that would bring GPUI's `test` macro in and shadow the built-in attribute.
     use super::{
-        DEFAULT_ACCOUNT_NOTE, NOTIFICATION_SWITCHES, Row, SETUP_ASK, SETUP_NONE, Scope, SettingsTab, account_status, agents_line, default_account_choices, guard_notice,
+        CLEANUP_SWITCHES, DEFAULT_ACCOUNT_NOTE, NOTIFICATION_SWITCHES, Row, SETUP_ASK, SETUP_NONE, Scope, SettingsTab, account_status, agents_line, default_account_choices, guard_notice,
         next_value, paused_agents, paused_band_text, plan_text, project_override, reset_full, rows, setup_dismiss_key, setup_output_tail, setup_result_text, setup_status,
         setup_to_approve, shorten_home, value_for,
     };
@@ -957,6 +1017,10 @@ mod tests {
             asks_per_pair: 5,
             ask_timeout_minutes: 15,
             max_wait_minutes: 120,
+            note_budget_chars: 6000,
+            note_unread_runs: 20,
+            cleanup_unread_days: 14,
+            trash_days: 30,
         }
     }
 
@@ -994,7 +1058,7 @@ mod tests {
     #[test]
     fn rows_list_accounts_first_with_their_help() {
         let all = rows(&[account("work"), account("personal")]);
-        assert_eq!(all.len(), 8);
+        assert_eq!(all.len(), 12);
         assert_eq!(all[0].label, "Agents running at once, work");
         assert_eq!(all[0].help, "More wait in the queue. Now: 3 running, 1 queued.");
         assert_eq!(all[1].account.as_deref(), Some("personal"));
@@ -1004,7 +1068,7 @@ mod tests {
         assert_eq!((timeout.step, timeout.min, timeout.max), (5, 5, None));
         let wait = find(&all, LimitKey::MaxWaitMinutes, None);
         assert_eq!((wait.step, wait.min, wait.max), (10, 1, None));
-        assert_eq!(rows(&[]).len(), 6);
+        assert_eq!(rows(&[]).len(), 10);
     }
 
     #[test]
@@ -1142,6 +1206,14 @@ mod tests {
         let (kind, text) = guard_notice(&Guard::Failed(vec![("work".into(), "ANTHROPIC_API_KEY is set".into())]));
         assert_eq!(kind, NoticeKind::Error);
         assert!(text.contains("work: ANTHROPIC_API_KEY is set"), "{text}");
+    }
+
+    #[test]
+    fn cleanup_switches_cover_every_key_once() {
+        use metal_protocol::CleanupSettingKey::*;
+        let keys: Vec<_> = CLEANUP_SWITCHES.iter().map(|(k, _)| *k).collect();
+        assert_eq!(keys, vec![Auto, Optimize, Notify]);
+        assert_eq!(CLEANUP_SWITCHES[0].1, "Clean up when a run ends");
     }
 
     #[test]

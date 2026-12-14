@@ -107,6 +107,7 @@ export interface AgentHost {
   /** The memory and task tools. They throw an Error whose message is the tool's error text. */
   memoryRead(agent: AgentSession, scope: NoteScope, path: string): string;
   memoryWrite(agent: AgentSession, scope: NoteScope, path: string, content: string): string;
+  memoryDelete(agent: AgentSession, scope: NoteScope, path: string): string;
   memorySearch(agent: AgentSession, query: string, scope: NoteScope | undefined): string;
   artifactPut(agent: AgentSession, name: string, content: string, kind: ArtifactKind | undefined): string;
   artifactGet(agent: AgentSession, name: string, offset: number | undefined, limit: number | undefined): string;
@@ -1510,6 +1511,16 @@ export class AgentSession {
           "Write a whole note (it replaces the file; read it first to change it). Paths are relative, end in .md and may have folders. Shared notes are for facts other agents will need later; role memory is for what the next agent of your role should know about this project.",
           { scope, path: z.string(), content: z.string().describe("The whole note, markdown, starting with a # title") },
           (args) => guarded("memory_write", () => this.host.memoryWrite(this, args.scope ?? "shared", args.path, args.content)),
+        ),
+      );
+    }
+    if (has("memory_delete")) {
+      tools.push(
+        tool(
+          "memory_delete",
+          "Delete one note that is wrong, out of date or duplicated by another note. It moves to the trash and the user can restore it. Read it first.",
+          { scope, path: z.string() },
+          (args) => guarded("memory_delete", () => this.host.memoryDelete(this, args.scope ?? "shared", args.path)),
         ),
       );
     }

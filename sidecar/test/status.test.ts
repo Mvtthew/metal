@@ -238,22 +238,22 @@ test(".gitignore: created with the line, appended to an old file once, left alon
   const dir = join(base, "fresh");
   mkdirSync(dir);
   ensureMetalGitignore(dir);
-  expect(readFileSync(join(dir, ".gitignore"), "utf8")).toBe("state.db*\nworktrees/\nstatus.json*\n");
+  expect(readFileSync(join(dir, ".gitignore"), "utf8")).toBe("state.db*\nworktrees/\ntrash/\nstatus.json*\n");
   ensureMetalGitignore(dir);
-  expect(readFileSync(join(dir, ".gitignore"), "utf8")).toBe("state.db*\nworktrees/\nstatus.json*\n");
+  expect(readFileSync(join(dir, ".gitignore"), "utf8")).toBe("state.db*\nworktrees/\ntrash/\nstatus.json*\n");
   // An existing file from an older version, without a final newline.
   const old = join(base, "old");
   mkdirSync(old);
   writeFileSync(join(old, ".gitignore"), "state.db*\nworktrees/");
   ensureMetalGitignore(old);
   ensureMetalGitignore(old);
-  expect(readFileSync(join(old, ".gitignore"), "utf8")).toBe("state.db*\nworktrees/\nstatus.json*\n");
+  expect(readFileSync(join(old, ".gitignore"), "utf8")).toBe("state.db*\nworktrees/\ntrash/\nstatus.json*\n");
   // The user's own lines stay.
   const own = join(base, "own");
   mkdirSync(own);
   writeFileSync(join(own, ".gitignore"), "mine/\n");
   ensureMetalGitignore(own);
-  expect(readFileSync(join(own, ".gitignore"), "utf8")).toBe("mine/\nstate.db*\nworktrees/\nstatus.json*\n");
+  expect(readFileSync(join(own, ".gitignore"), "utf8")).toBe("mine/\nstate.db*\nworktrees/\ntrash/\nstatus.json*\n");
   // The store does it when it opens the project.
   const stored = join(base, "stored");
   mkdirSync(join(stored, ".metal"), { recursive: true });

@@ -1,0 +1,1 @@
+{ "id": 80, "method": "trash.put", "params": { "items": [ { "kind": "note", "scope": "shared", "role": null, "path": "plans/old.md" }, { "kind": "artifact", "scope": null, "role": null, "path": "reports/auth-map.md" } ] } }

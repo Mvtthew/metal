@@ -448,6 +448,42 @@ impl Notifications {
     }
 }
 
+/// Automatic cleanup switches. Global; every switch is on by default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CleanupSettings {
+    /// Clean up automatically when a run ends.
+    pub auto: bool,
+    /// Let the automatic cleanup also run the model rewrite on notes over budget.
+    pub optimize: bool,
+    /// Post a system notification after an automatic cleanup.
+    pub notify: bool,
+}
+
+impl Default for CleanupSettings {
+    fn default() -> Self {
+        Self { auto: true, optimize: true, notify: true }
+    }
+}
+
+impl CleanupSettings {
+    pub fn get(&self, key: CleanupSettingKey) -> bool {
+        match key {
+            CleanupSettingKey::Auto => self.auto,
+            CleanupSettingKey::Optimize => self.optimize,
+            CleanupSettingKey::Notify => self.notify,
+        }
+    }
+}
+
+/// One switch of [`CleanupSettings`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CleanupSettingKey {
+    Auto,
+    Optimize,
+    Notify,
+}
+
 /// One switch of [`Notifications`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -476,10 +512,38 @@ pub struct Limits {
     /// Longest a `wait` call lasts, in minutes; a longer one is cut, one without a time ends after it. Absent from older sidecars.
     #[serde(default = "default_max_wait_minutes")]
     pub max_wait_minutes: u32,
+    /// Characters of notes per role (and shared) before they count as over budget. Absent from older sidecars.
+    #[serde(default = "default_note_budget_chars")]
+    pub note_budget_chars: u32,
+    /// A note not read for this many runs (and `cleanup_unread_days` days) is stale. Absent from older sidecars.
+    #[serde(default = "default_note_unread_runs")]
+    pub note_unread_runs: u32,
+    /// Notes and artifacts not used for this many days are cleaned up. Absent from older sidecars.
+    #[serde(default = "default_cleanup_unread_days")]
+    pub cleanup_unread_days: u32,
+    /// Days a trashed item is kept. Absent from older sidecars.
+    #[serde(default = "default_trash_days")]
+    pub trash_days: u32,
 }
 
 fn default_max_wait_minutes() -> u32 {
     120
+}
+
+fn default_note_budget_chars() -> u32 {
+    6000
+}
+
+fn default_note_unread_runs() -> u32 {
+    20
+}
+
+fn default_cleanup_unread_days() -> u32 {
+    14
+}
+
+fn default_trash_days() -> u32 {
+    30
 }
 
 /// What one settings file sets: every key that is not set is absent.
@@ -502,6 +566,14 @@ pub struct PartialLimits {
     pub ask_timeout_minutes: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_wait_minutes: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note_budget_chars: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note_unread_runs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanup_unread_days: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trash_days: Option<u32>,
 }
 
 /// The limits each settings file sets, nothing merged. `Limits` is the merged result.
@@ -562,6 +634,10 @@ pub enum LimitKey {
     AsksPerPair,
     AskTimeoutMinutes,
     MaxWaitMinutes,
+    NoteBudgetChars,
+    NoteUnreadRuns,
+    CleanupUnreadDays,
+    TrashDays,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -824,6 +900,12 @@ pub struct Note {
     pub updated_at: String,
     pub writers: Vec<Access>,
     pub readers: Vec<Access>,
+    /// Pinned notes are skipped by cleanup.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pinned: bool,
+    /// Cleanup suspects the note is out of date.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub stale: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -848,6 +930,92 @@ pub struct Artifact {
     pub updated_at: String,
     pub writers: Vec<Access>,
     pub readers: Vec<Access>,
+    /// Pinned artifacts are skipped by cleanup.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pinned: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrashKind {
+    Note,
+    Artifact,
+}
+
+/// Points at a note or an artifact. For an artifact `scope` and `role` are `None` and `path` is the name.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ItemRef {
+    pub kind: TrashKind,
+    pub scope: Option<NoteScope>,
+    pub role: Option<String>,
+    pub path: String,
+}
+
+/// A note or artifact in the trash.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrashItem {
+    pub id: String,
+    pub kind: TrashKind,
+    pub scope: Option<NoteScope>,
+    pub role: Option<String>,
+    pub path: String,
+    pub size: u64,
+    pub deleted_at: String,
+    /// An agent name, "You" or "Cleanup".
+    pub by: String,
+    pub reason: String,
+    /// The cleanup that trashed it.
+    pub cleanup_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CleanupTarget {
+    Shared,
+    Role,
+    Artifacts,
+    All,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CleanupMode {
+    Clean,
+    Optimize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CleanupTrigger {
+    Manual,
+    Auto,
+}
+
+/// The answer to `cleanup.run`. `id` is `None` when nothing was done.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CleanupResult {
+    pub id: Option<String>,
+    pub trashed: u64,
+    pub changed: u64,
+    pub saved_chars: u64,
+}
+
+/// The answer to `trash.restore`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrashRestored {
+    pub restored: u64,
+    pub failed: Vec<TrashRestoreFailure>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrashRestoreFailure {
+    pub id: String,
+    pub error: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1358,11 +1526,17 @@ pub struct Snapshot {
     /// Always sent; a sidecar that predates notifications leaves it out, which counts as all on.
     #[serde(default)]
     pub notifications: Notifications,
+    /// A sidecar that predates the cleanup switches leaves it out, which counts as all on.
+    #[serde(default)]
+    pub cleanup_settings: CleanupSettings,
     pub messages: Vec<Message>,
     pub mcp: Vec<McpServer>,
     /// Open holds first, then the newest resolved ones.
     pub holds: Vec<Hold>,
     pub notes: Vec<Note>,
+    /// Absent from a sidecar that predates the trash.
+    #[serde(default)]
+    pub trash: Vec<TrashItem>,
     pub tasks: Vec<Task>,
     pub worktrees: Vec<Worktree>,
     /// Free space on the volume of the worktrees. Absent from an older sidecar.
@@ -2289,6 +2463,10 @@ pub enum Command {
     /// `notifications.updated`.
     #[serde(rename = "notifications.set")]
     NotificationsSet { key: NotificationKey, value: bool },
+    /// Switches one automatic-cleanup setting. The answer is `{}`; the new state arrives as
+    /// `cleanup.settings_updated`.
+    #[serde(rename = "cleanup.settings_set")]
+    CleanupSettingsSet { key: CleanupSettingKey, value: bool },
     /// Re-reads the registry files and checks servers; `None` means all servers or all accounts.
     /// Results arrive as `mcp.updated`.
     #[serde(rename = "mcp.check")]
@@ -2342,6 +2520,24 @@ pub enum Command {
     /// `artifacts.updated`.
     #[serde(rename = "artifact.delete")]
     ArtifactDelete { name: String },
+    /// Moves notes or artifacts to the trash. The answer is `{ trashed }`.
+    #[serde(rename = "trash.put")]
+    TrashPut { items: Vec<ItemRef> },
+    /// Brings trash items back. The answer is a [`TrashRestored`].
+    #[serde(rename = "trash.restore")]
+    TrashRestore { ids: Vec<String> },
+    /// Deletes the trash for good. The answer is `{}`.
+    #[serde(rename = "trash.empty")]
+    TrashEmpty {},
+    /// Pins or unpins one item. The answer is `{}`.
+    #[serde(rename = "pin.set")]
+    PinSet { item: ItemRef, pinned: bool },
+    /// Cleans or optimizes memory or artifacts. `items` limits the action. The answer is a [`CleanupResult`].
+    #[serde(rename = "cleanup.run")]
+    CleanupRun { target: CleanupTarget, role: Option<String>, mode: CleanupMode, items: Option<Vec<ItemRef>> },
+    /// Undoes a cleanup. The answer is `{}`.
+    #[serde(rename = "cleanup.undo")]
+    CleanupUndo { id: String },
     /// Adds a task as "You". The answer is a [`TaskCreated`]; the card arrives as `task.updated`.
     #[serde(rename = "task.create")]
     TaskCreate { title: String, detail: String },
@@ -2564,6 +2760,8 @@ pub enum Event {
     LimitsUpdated { limits: Limits, limit_layers: LimitLayers },
     #[serde(rename = "notifications.updated")]
     NotificationsUpdated { notifications: Notifications },
+    #[serde(rename = "cleanup.settings_updated")]
+    CleanupSettingsUpdated { settings: CleanupSettings },
     /// The whole registry with its current states.
     #[serde(rename = "mcp.updated")]
     McpUpdated { servers: Vec<McpServer> },
@@ -2576,6 +2774,20 @@ pub enum Event {
     /// The whole list of artifacts.
     #[serde(rename = "artifacts.updated")]
     ArtifactsUpdated { artifacts: Vec<Artifact> },
+    /// The whole trash.
+    #[serde(rename = "trash.updated")]
+    TrashUpdated { trash: Vec<TrashItem> },
+    /// A cleanup ended.
+    #[serde(rename = "cleanup.finished", rename_all = "camelCase")]
+    CleanupFinished {
+        id: String,
+        trigger: CleanupTrigger,
+        mode: CleanupMode,
+        run_id: Option<String>,
+        trashed: u64,
+        changed: u64,
+        saved_chars: u64,
+    },
     /// Inserts the task, or replaces the one with the same id.
     #[serde(rename = "task.updated")]
     TaskUpdated { task: Task },
@@ -2995,6 +3207,55 @@ mod tests {
         assert_eq!(serde_json::from_value::<Snapshot>(result.clone()).unwrap().wait_cycles_refused, 0);
         assert!(result.as_object_mut().unwrap().remove("waitCyclesRefused").is_some());
         assert_eq!(serde_json::from_value::<Snapshot>(result).unwrap().wait_cycles_refused, 0);
+    }
+
+    #[test]
+    fn trash_pin_and_cleanup_messages_decode() {
+        let cmd = |n: &str| serde_json::from_str::<Request>(&by_name(n)).unwrap().command;
+        let note = ItemRef { kind: TrashKind::Note, scope: Some(NoteScope::Shared), role: None, path: "plans/old.md".into() };
+        let Command::TrashPut { items } = cmd("request.trash_put.json") else { panic!() };
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0], note);
+        assert_eq!((items[1].kind, items[1].scope), (TrashKind::Artifact, None));
+        assert_eq!(cmd("request.trash_restore.json"), Command::TrashRestore { ids: vec!["t1".into(), "t2".into()] });
+        assert_eq!(cmd("request.trash_empty.json"), Command::TrashEmpty {});
+        assert_eq!(cmd("request.pin_set.json"), Command::PinSet { item: note.clone(), pinned: true });
+        assert_eq!(
+            cmd("request.cleanup_run.json"),
+            Command::CleanupRun {
+                target: CleanupTarget::Role,
+                role: Some("developer".into()),
+                mode: CleanupMode::Clean,
+                items: Some(vec![note])
+            }
+        );
+        assert_eq!(cmd("request.cleanup_undo.json"), Command::CleanupUndo { id: "c1".into() });
+        assert_eq!(cmd("request.cleanup_settings_set.json"), Command::CleanupSettingsSet { key: CleanupSettingKey::Optimize, value: false });
+        let Ok(Incoming::Event(Event::CleanupSettingsUpdated { settings })) = parse_line(&by_name("event.cleanup_settings_updated.json")) else { panic!() };
+        assert_eq!(settings, CleanupSettings { auto: true, optimize: false, notify: true });
+        assert!(!settings.get(CleanupSettingKey::Optimize) && settings.get(CleanupSettingKey::Auto));
+        assert_eq!(CleanupSettings::default(), CleanupSettings { auto: true, optimize: true, notify: true });
+        let Ok(Incoming::Response(r)) = parse_line(&by_name("response.cleanup_run.json")) else { panic!() };
+        assert_eq!(
+            serde_json::from_value::<CleanupResult>(r.result).unwrap(),
+            CleanupResult { id: Some("c1".into()), trashed: 3, changed: 2, saved_chars: 1450 }
+        );
+        let Ok(Incoming::Response(r)) = parse_line(&by_name("response.trash_restore.json")) else { panic!() };
+        let restored = serde_json::from_value::<TrashRestored>(r.result).unwrap();
+        assert_eq!((restored.restored, restored.failed[0].id.as_str()), (1, "t2"));
+        for name in ["event.trash_updated.json", "event.cleanup_finished.json"] {
+            let expected: serde_json::Value = serde_json::from_str(&by_name(name)).unwrap();
+            let event: Event = serde_json::from_value(expected.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&event).unwrap(), expected, "{name}");
+        }
+        let Ok(Incoming::Event(Event::TrashUpdated { trash })) = parse_line(&by_name("event.trash_updated.json")) else { panic!() };
+        assert_eq!((trash[0].cleanup_id.as_deref(), trash[1].kind), (Some("c1"), TrashKind::Artifact));
+        let Ok(Incoming::Event(Event::CleanupFinished { trigger, saved_chars, run_id, .. })) =
+            parse_line(&by_name("event.cleanup_finished.json"))
+        else {
+            panic!()
+        };
+        assert_eq!((trigger, saved_chars, run_id), (CleanupTrigger::Auto, 1450, None));
     }
 
     #[test]

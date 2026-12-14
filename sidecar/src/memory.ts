@@ -5,6 +5,7 @@
 // a note is kept in the store and joined in by `buildNotes`.
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import type { PinRow } from "./store";
 import { localTime, type Access, type Note, type NoteScope, type NoteVersion } from "./protocol";
 
 export const MAX_PATH_CHARS = 200;
@@ -288,7 +289,8 @@ export function latestPerName<R extends Pick<AccessRow, "runId" | "agentId" | "a
 const noteKey = (scope: NoteScope, role: string | null, path: string) => `${scope}\0${role ?? ""}\0${path}`;
 
 /** The wire list. Access rows of files that are gone are ignored. */
-export function buildNotes(files: NoteFile[], rows: AccessRow[], currentRun: string): Note[] {
+export function buildNotes(files: NoteFile[], rows: AccessRow[], currentRun: string, pins: PinRow[] = []): Note[] {
+  const pinned = new Set(pins.filter((p) => p.kind === "note").map((p) => noteKey(p.scope as NoteScope, p.role, p.path)));
   const byNote = new Map<string, AccessRow[]>();
   for (const r of rows) {
     const k = noteKey(r.scope, r.role, r.path);
@@ -307,6 +309,7 @@ export function buildNotes(files: NoteFile[], rows: AccessRow[], currentRun: str
       updatedAt: noteUpdatedAt(f.mtimeMs),
       writers: latestPerName(mine.filter((r) => r.kind === "write"), currentRun),
       readers: latestPerName(mine.filter((r) => r.kind === "read"), currentRun),
+      pinned: pinned.has(noteKey(f.scope, f.role, f.path)),
     };
   });
 }
@@ -373,12 +376,12 @@ export interface StartMemory {
  * list; plus one line about the shared notes. `hasRead` and `hasSearch` say whether the role has
  * the tools the hints name.
  */
-export function startMemory(roleTitle: string, entries: RoleMemoryEntry[], sharedCount: number, hasRead: boolean, hasSearch: boolean): StartMemory {
+export function startMemory(roleTitle: string, entries: RoleMemoryEntry[], sharedCount: number, hasRead: boolean, hasSearch: boolean, limitChars: number = INJECT_LIMIT_CHARS): StartMemory {
   const parts: string[] = [];
   let injected: string[] = [];
   if (entries.length) {
     const total = entries.reduce((n, e) => n + e.body.length, 0);
-    if (total <= INJECT_LIMIT_CHARS) {
+    if (total <= limitChars) {
       injected = entries.map((e) => e.path);
       parts.push(
         `## ${roleTitle} memory\nNotes earlier ${roleTitle} agents left for this project:\n\n` + entries.map((e) => `### ${e.path}\n${e.body.trim()}`).join("\n\n"),

@@ -5,6 +5,9 @@
 use super::*;
 use crate::ui::components::card;
 use crate::ui::data::parse_unified;
+use crate::ui::forms::{CheckState, Checkbox};
+use super::cleanup::{EMPTY_TRASH_BODY, EMPTY_TRASH_TITLE};
+use proto::{CleanupMode, CleanupTarget, ItemRef, TrashItem, TrashKind};
 
 /// The most lines of the diff view before it folds the unchanged ones.
 const DIFF_FOLD: usize = 6;
@@ -95,6 +98,46 @@ pub fn lines_text(text: &str, truncated: bool) -> Option<String> {
     })
 }
 
+/// The size of all artifacts together, as in a list row.
+pub fn artifacts_total(artifacts: &[Artifact]) -> String {
+    let n = artifacts.len();
+    format!("{n} {} \u{b7} {}", if n == 1 { "artifact" } else { "artifacts" }, artifact_size(artifacts.iter().map(|a| a.size).sum()))
+}
+
+/// The trash toggle of the header: "Trash (3)"; hidden when it is empty and not shown.
+pub fn trash_toggle_label(count: usize, shown: bool) -> Option<String> {
+    (count > 0 || shown).then(|| format!("Trash ({count})"))
+}
+
+/// "3 selected" over the list.
+pub fn selected_label(count: usize) -> String {
+    format!("{count} selected")
+}
+
+/// The trashed artifacts, newest first as the sidecar lists them.
+pub fn trashed_artifacts(trash: &[TrashItem]) -> Vec<&TrashItem> {
+    trash.iter().filter(|t| t.kind == TrashKind::Artifact).collect()
+}
+
+/// The second line of a trash row: "3.1 KB \u{b7} 4 Dec 17:12 \u{b7} Cleanup \u{b7} <reason>".
+pub fn trash_meta(item: &TrashItem, now: i64) -> String {
+    let mut parts = vec![artifact_size(item.size), time_label(&item.deleted_at, now), format!("by {}", item.by)];
+    if !item.reason.trim().is_empty() {
+        parts.push(item.reason.trim().to_string());
+    }
+    parts.join(" \u{b7} ")
+}
+
+/// The requests that move the ticked artifacts to the trash.
+pub fn selected_refs(names: &[String]) -> Vec<ItemRef> {
+    names.iter().map(|n| cleanup::artifact_ref(n)).collect()
+}
+
+/// The label of the pin button of the detail.
+pub fn pin_label(pinned: bool) -> &'static str {
+    if pinned { "Unpin" } else { "Pin" }
+}
+
 pub fn remove_artifact_title(name: &str) -> String {
     format!("Remove {name}?")
 }
@@ -112,7 +155,7 @@ pub fn remove_artifact_body(readers: &[Access]) -> String {
         [one] => format!(" {one} has read it; what it already read stays in its context."),
         [rest @ .., last] => format!(" {} and {last} have read it; what they already read stays in their context.", rest.join(", ")),
     };
-    format!("Agents that ask for it by name will get \u{201c}not found\u{201d}.{read} The file is deleted from .metal/artifacts.")
+    format!("Agents that ask for it by name will get \u{201c}not found\u{201d}.{read} The artifact moves to the trash and can be restored for 30 days.")
 }
 
 // ---- state changes ----------------------------------------------------------------
@@ -120,6 +163,8 @@ pub fn remove_artifact_body(readers: &[Access]) -> String {
 impl AppView {
     pub(in crate::view) fn set_artifacts(&mut self, artifacts: Vec<Artifact>) {
         self.memory.artifacts = artifacts;
+        let artifacts = &self.memory.artifacts;
+        cleanup::prune(&mut self.memory.selected_artifacts, |n| artifacts.iter().any(|a| a.name == *n));
         self.memory.artifact_selected = kept_selection(self.memory.artifact_selected.as_deref(), &self.memory.artifacts);
         if self.memory.artifact_selected.is_none() {
             self.memory.artifact_body = None;
@@ -187,12 +232,7 @@ impl AppView {
     pub(in crate::view) fn remove_artifact(&mut self, name: String, cx: &mut Context<Self>) {
         self.memory.artifact_error = None;
         self.memory.artifact_confirm = None;
-        if let Some(id) = self.request(Command::ArtifactDelete { name: name.clone() }) {
-            self.memory.pending.insert(id, Call::ArtifactDelete { name });
-        } else {
-            self.memory.artifact_error = Some("The sidecar is not running.".into());
-        }
-        cx.notify();
+        self.trash_items(vec![cleanup::artifact_ref(&name)], cx);
     }
 }
 
@@ -202,7 +242,7 @@ impl AppView {
     pub(in crate::view) fn render_artifacts(&self, cx: &mut Context<Self>) -> AnyElement {
         self.declare_notes_header(cx);
         let now = resume_time::now_epoch();
-        if self.memory.artifacts.is_empty() {
+        if self.memory.artifacts.is_empty() && !self.memory.show_trash && trashed_artifacts(&self.memory.trash).is_empty() {
             return centred(empty_state(
                 "package",
                 "No artifacts yet",
@@ -217,7 +257,11 @@ impl AppView {
             Some(artifact) => self.render_artifact_detail(artifact, now, cx).into_any_element(),
             None => centred(empty_state("package", "Pick an artifact", "Select one in the list to read it here. Reading an artifact is recorded, like an agent reading it.", None, cx)),
         };
-        let dialog = selected.and_then(|a| self.render_artifact_dialog(a, cx));
+        let dialog = if self.memory.empty_trash_confirm {
+            Some(self.render_empty_trash_dialog(cx))
+        } else {
+            selected.and_then(|a| self.render_artifact_dialog(a, cx))
+        };
         div()
             .id("artifacts")
             .relative()
@@ -234,6 +278,10 @@ impl AppView {
         let mono = mono_font(cx);
         let filter = self.filter_text(cx);
         let shown: Vec<&Artifact> = list.iter().copied().filter(|a| artifact_matches(a, &filter)).collect();
+        if self.memory.show_trash {
+            return self.render_artifact_trash(now, cx);
+        }
+        let selection = &self.memory.selected_artifacts;
         let rows: Vec<AnyElement> = shown
             .iter()
             .enumerate()
@@ -241,6 +289,15 @@ impl AppView {
                 let name = artifact.name.clone();
                 let is_selected = selected.is_some_and(|s| s.name == artifact.name);
                 let (word, kind) = artifact_tag(artifact.kind);
+                let ticked = selection.contains(&artifact.name);
+                let tick_name = artifact.name.clone();
+                let check = div().on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(Checkbox::new(("artifact-tick", ix), if ticked { CheckState::On } else { CheckState::Off }).on_click({
+                    let view = cx.entity();
+                    move |_, _, cx| {
+                        let name = tick_name.clone();
+                        view.update(cx, |this, cx| this.toggle_artifact_selected(name, cx));
+                    }
+                }));
                 div()
                     .id(("artifact-row", ix))
                     .flex()
@@ -260,7 +317,9 @@ impl AppView {
                             .flex()
                             .items_center()
                             .gap(px(6.))
+                            .child(check)
                             .child(div().flex_1().min_w_0().truncate().font_family(mono.clone()).text_size(px(11.5)).text_color(t.tx).child(artifact.name.clone()))
+                            .when(artifact.pinned, |d| d.child(small_tag("pinned", TagKind::Info, cx)))
                             .child(small_tag(word, kind, cx)),
                     )
                     .child(div().truncate().text_size(px(11.5)).text_color(t.tx2).child(artifact_meta(artifact, now)))
@@ -272,6 +331,7 @@ impl AppView {
             .flex_col()
             .gap(px(2.))
             .p(px(10.))
+            .child(self.render_artifact_toolbar(cx))
             .children(rows)
             .when(shown.is_empty(), |d| d.child(div().px(px(6.)).py(px(8.)).text_size(px(11.5)).text_color(t.mu).child(format!("No artifact matches \u{201c}{}\u{201d}.", filter.trim()))))
             .child(div().px(px(6.)).py(px(8.)).text_size(px(11.5)).line_height(relative(1.5)).text_color(t.fa).child(ARTIFACTS_HINT))
@@ -300,6 +360,11 @@ impl AppView {
                 if let Some(text) = copy_text.clone() {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                 }
+            }))
+            .child(Btn::new("artifact-pin", pin_label(artifact.pinned)).on_click({
+                let item = cleanup::artifact_ref(&artifact.name);
+                let pinned = artifact.pinned;
+                cx.listener(move |this, _: &ClickEvent, _, cx| this.set_pin(item.clone(), !pinned, cx))
             }))
             .child(
                 Btn::new("artifact-remove", "Remove\u{2026}")
@@ -384,6 +449,126 @@ impl AppView {
             })
     }
 
+    /// The size of all artifacts, "Clean up", the trash toggle, the last notice and the selection bar.
+    fn render_artifact_toolbar(&self, cx: &mut Context<Self>) -> Div {
+        let t = tokens(cx);
+        let busy = self.memory.cleanup_busy;
+        let trash_count = trashed_artifacts(&self.memory.trash).len();
+        let selected = self.memory.selected_artifacts.clone();
+        let bar = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.))
+            .px(px(6.))
+            .child(div().flex_1().text_size(px(11.5)).text_color(t.tx2).child(artifacts_total(&self.memory.artifacts)))
+            .child(
+                Btn::new("artifact-cleanup", "Clean up")
+                    .kind(BtnKind::Ghost)
+                    .size(BtnSize::Small)
+                    .disabled(busy)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.run_cleanup(CleanupTarget::Artifacts, None, CleanupMode::Clean, None, cx))),
+            )
+            .children(trash_toggle_label(trash_count, self.memory.show_trash).map(|label| {
+                Btn::new("artifact-trash-toggle", label).kind(BtnKind::Ghost).size(BtnSize::Small).icon("trash-2").on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_show_trash(cx)))
+            }));
+        let selection = (!selected.is_empty()).then(|| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .px(px(10.))
+                .py(px(6.))
+                .rounded(px(8.))
+                .bg(t.sel)
+                .child(div().flex_1().text_size(px(11.5)).text_color(t.tx).child(selected_label(selected.len())))
+                .child(Btn::new("artifact-sel-delete", "Delete").kind(BtnKind::Destructive).size(BtnSize::Small).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    let refs = selected_refs(&this.memory.selected_artifacts);
+                    this.trash_items(refs, cx);
+                })))
+                .child(Btn::new("artifact-sel-clear", "Clear").kind(BtnKind::Ghost).size(BtnSize::Small).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.clear_selection(cx))))
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .pb(px(6.))
+            .child(bar)
+            .children(self.render_cleanup_notice(cx).map(|line| line.px(px(6.))))
+            .children(selection)
+    }
+
+    /// The list pane while the trash is shown: the trashed artifacts with a Restore each.
+    fn render_artifact_trash(&self, now: i64, cx: &mut Context<Self>) -> Div {
+        let t = tokens(cx);
+        let mono = mono_font(cx);
+        let items = trashed_artifacts(&self.memory.trash);
+        let rows: Vec<AnyElement> = items
+            .iter()
+            .enumerate()
+            .map(|(ix, item)| {
+                let id = item.id.clone();
+                div()
+                    .id(("artifact-trash-row", ix))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .px(px(10.))
+                    .py(px(9.))
+                    .rounded(px(8.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(div().flex_1().min_w_0().truncate().font_family(mono.clone()).text_size(px(11.5)).text_color(t.tx).child(item.path.clone()))
+                            .child(Btn::new(("artifact-restore", ix), "Restore").size(BtnSize::Small).icon("undo-2").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.restore_trash(vec![id.clone()], cx)))),
+                    )
+                    .child(div().text_size(px(11.5)).text_color(t.tx2).child(trash_meta(item, now)))
+                    .into_any_element()
+            })
+            .collect();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .p(px(10.))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.))
+                    .pb(px(6.))
+                    .child(Btn::new("artifact-trash-back", "Back to artifacts").kind(BtnKind::Ghost).size(BtnSize::Small).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_show_trash(cx))))
+                    .child(div().flex_1())
+                    .child(Btn::new("artifact-trash-empty", "Empty trash\u{2026}").kind(BtnKind::Destructive).size(BtnSize::Small).disabled(self.memory.trash.is_empty()).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.ask_empty_trash(cx)))),
+            )
+            .children(self.render_cleanup_notice(cx).map(|line| line.px(px(6.)).pb(px(6.))))
+            .children(rows)
+            .when(items.is_empty(), |d| d.child(div().px(px(6.)).py(px(8.)).text_size(px(11.5)).text_color(t.mu).child("The trash has no artifacts.")))
+    }
+
+    fn render_empty_trash_dialog(&self, cx: &mut Context<Self>) -> AnyElement {
+        let dialog = confirmation(
+            ConfirmTone::Destructive,
+            EMPTY_TRASH_TITLE,
+            EMPTY_TRASH_BODY,
+            vec![
+                Btn::new("artifact-trash-no", "Cancel").on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel_empty_trash(cx))).into_any_element(),
+                Btn::new("artifact-trash-yes", "Empty trash")
+                    .kind(BtnKind::ConfirmDestructive)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.memory.empty_trash_confirm = false;
+                        this.empty_trash(cx);
+                    }))
+                    .into_any_element(),
+            ],
+            cx,
+        );
+        modal("artifact-trash-dialog", dialog, cx.listener(|this, _: &ClickEvent, _, cx| this.cancel_empty_trash(cx)), cx).into_any_element()
+    }
+
     /// "Remove dev-2-store.diff?" with what it does to the readers (screens.md 3.16).
     pub(in crate::view) fn render_artifact_dialog(&self, artifact: &Artifact, cx: &mut Context<Self>) -> Option<AnyElement> {
         if self.memory.artifact_confirm.as_deref() != Some(artifact.name.as_str()) {
@@ -412,7 +597,7 @@ mod tests {
     use super::super::fixtures::{access, artifact, now};
     use super::super::{TagKind, time_label};
     use super::{
-        ARTIFACTS_HINT, artifact_matches, artifact_meta, artifact_tag, artifacts_sorted, is_diff, is_markdown, kept_selection, lines_text, needs_read, remove_artifact_body,
+        ARTIFACTS_HINT, EMPTY_TRASH_BODY, artifacts_total, pin_label, selected_label, selected_refs, trash_meta, trash_toggle_label, trashed_artifacts, artifact_matches, artifact_meta, artifact_tag, artifacts_sorted, is_diff, is_markdown, kept_selection, lines_text, needs_read, remove_artifact_body,
         remove_artifact_title, thousands,
     };
     use core::prelude::v1::test;
@@ -504,7 +689,7 @@ mod tests {
         assert_eq!(remove_artifact_title("dev-2-store.diff"), "Remove dev-2-store.diff?");
         assert_eq!(
             remove_artifact_body(&[]),
-            "Agents that ask for it by name will get \u{201c}not found\u{201d}. The file is deleted from .metal/artifacts."
+            "Agents that ask for it by name will get \u{201c}not found\u{201d}. The artifact moves to the trash and can be restored for 30 days."
         );
         let one = [access("Leader #1", ""), access("Leader #1", "")];
         assert!(remove_artifact_body(&one).contains(" Leader #1 has read it; what it already read stays in its context."));
@@ -512,6 +697,38 @@ mod tests {
         assert!(remove_artifact_body(&two).contains(" Leader #1 and Reviewer #1 have read it; what they already read stays in their context."));
         let three = [access("A", ""), access("B", ""), access("C", "")];
         assert!(remove_artifact_body(&three).contains(" A, B and C have read it;"));
+    }
+
+    #[test]
+    fn trash_and_selection_text() {
+        let mut a = artifact("a", ArtifactKind::Other, "");
+        a.size = 1024;
+        assert_eq!(artifacts_total(&[a.clone()]), "1 artifact \u{b7} 1.0 KB");
+        assert_eq!(artifacts_total(&[a.clone(), a]), "2 artifacts \u{b7} 2.0 KB");
+        assert_eq!(trash_toggle_label(0, false), None);
+        assert_eq!(trash_toggle_label(0, true).as_deref(), Some("Trash (0)"));
+        assert_eq!(trash_toggle_label(3, false).as_deref(), Some("Trash (3)"));
+        assert_eq!(selected_label(2), "2 selected");
+        assert_eq!(pin_label(true), "Unpin");
+        assert_eq!(pin_label(false), "Pin");
+        let refs = selected_refs(&["a.md".to_string()]);
+        assert_eq!(refs[0].path, "a.md");
+        assert!(trashed_artifacts(&[]).is_empty());
+        assert!(EMPTY_TRASH_BODY.contains("permanently deletes everything in the trash, notes and artifacts"));
+        let item = metal_protocol::TrashItem {
+            id: "t1".into(),
+            kind: metal_protocol::TrashKind::Artifact,
+            scope: None,
+            role: None,
+            path: "a.md".into(),
+            size: 3174,
+            deleted_at: "2026-12-07T14:11:00.000+01:00".into(),
+            by: "Cleanup".into(),
+            reason: "stale".into(),
+            cleanup_id: None,
+        };
+        assert_eq!(trash_meta(&item, now()), "3.1 KB \u{b7} 14:11 \u{b7} by Cleanup \u{b7} stale");
+        assert_eq!(trashed_artifacts(&[item]).len(), 1);
     }
 
     #[test]

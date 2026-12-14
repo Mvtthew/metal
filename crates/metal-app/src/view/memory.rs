@@ -17,9 +17,10 @@ use crate::ui::glyph::{Status, glyph};
 use crate::ui::icons::icon;
 use crate::ui::layout::{AreaScreen, HeaderSpec, HeaderTab, declare_header, is_narrow};
 use crate::ui::theme::tokens;
-use proto::{Access, Artifact, ArtifactKind, Note, NoteScope, NoteVersion, Task, TaskStatus, Worktree, WorktreeState};
+use proto::{Access, Artifact, ArtifactKind, CleanupMode, Note, NoteScope, NoteVersion, Task, TaskStatus, Worktree, WorktreeState};
 
 mod artifacts;
+pub(crate) mod cleanup;
 pub(in crate::view) mod code;
 mod code_changes;
 mod code_dialogs;
@@ -145,7 +146,12 @@ pub enum Call {
     TaskUpdate { id: u64, form: bool },
     TaskDelete,
     TasksClearDone,
-    ArtifactDelete { name: String },
+    TrashPut,
+    TrashRestore,
+    TrashEmpty,
+    PinSet,
+    CleanupRun { mode: CleanupMode },
+    CleanupUndo,
 }
 
 /// The text of the selected note, as far as it is known.
@@ -328,6 +334,23 @@ pub struct State {
     /// The artifact whose removal waits for a yes.
     artifact_confirm: Option<String>,
     artifact_error: Option<String>,
+    /// The items of the trash.
+    trash: Vec<proto::TrashItem>,
+    show_trash: bool,
+    /// The ticked notes and artifacts (by name) of the two lists.
+    selected_notes: Vec<NoteKey>,
+    selected_artifacts: Vec<String>,
+    /// A cleanup is running.
+    cleanup_busy: bool,
+    /// The mode of the cleanup that is running.
+    cleanup_mode: Option<CleanupMode>,
+    /// The id of the last cleanup that can still be undone.
+    last_cleanup: Option<String>,
+    /// The last result or error of a trash, pin or cleanup action.
+    cleanup_notice: Option<String>,
+    /// The note whose deletion waits for a yes, and whether emptying the trash does.
+    note_delete_confirm: Option<NoteKey>,
+    empty_trash_confirm: bool,
     /// The last error of an action, by branch; cleared by the next list of worktrees.
     errors: HashMap<String, String>,
     /// The filter of the Notes & artifacts header.
@@ -362,6 +385,16 @@ impl Default for State {
             task_error: None,
             artifact_confirm: None,
             artifact_error: None,
+            trash: Vec::new(),
+            show_trash: false,
+            selected_notes: Vec::new(),
+            selected_artifacts: Vec::new(),
+            cleanup_busy: false,
+            cleanup_mode: None,
+            last_cleanup: None,
+            cleanup_notice: None,
+            note_delete_confirm: None,
+            empty_trash_confirm: false,
             errors: HashMap::new(),
             filter: None,
         }
@@ -533,11 +566,7 @@ impl AppView {
                     self.memory.task_error = Some(error);
                 }
             }
-            Call::ArtifactDelete { name } => {
-                if let Some(error) = error {
-                    self.memory.artifact_error = Some(format!("Could not remove {name}: {error}"));
-                }
-            }
+            call @ (Call::TrashPut | Call::TrashRestore | Call::TrashEmpty | Call::PinSet | Call::CleanupRun { .. } | Call::CleanupUndo) => self.finish_cleanup_call(call, response, error),
         }
     }
 
@@ -714,6 +743,8 @@ pub(super) mod fixtures {
             updated_at: updated.into(),
             writers: vec![],
             readers: vec![],
+            pinned: false,
+            stale: false,
         }
     }
 
@@ -755,7 +786,7 @@ pub(super) mod fixtures {
     }
 
     pub fn artifact(name: &str, kind: ArtifactKind, updated: &str) -> Artifact {
-        Artifact { name: name.into(), kind, size: 100, created_at: updated.into(), updated_at: updated.into(), writers: vec![], readers: vec![] }
+        Artifact { name: name.into(), kind, size: 100, created_at: updated.into(), updated_at: updated.into(), writers: vec![], readers: vec![], pinned: false }
     }
 
     pub fn version(time: &str, name: &str, size: u64, body: &str) -> NoteVersion {

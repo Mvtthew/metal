@@ -1,4 +1,4 @@
-import { localTime, type RoleError, type RoleInput, type RoleOptions, type RoleScope, type NoteVersion, type Artifact, type ArtifactKind, type Hold, type McpImportServer, type McpScope, type McpServerInput, type LimitKey, type LimitLayers, type Limits, type Message, type MessageKind, type NotificationKey, type Notifications, type Note, type NoteScope, type Task, type TaskStatus, type Workflow, type WorkflowEdit, type WorkflowInput, type WorkflowSource, type Worktree, type DiskState, type WorktreeSetup } from "./protocol";
+import { localTime, type RoleError, type RoleInput, type RoleOptions, type RoleScope, type NoteVersion, type Artifact, type ArtifactKind, type Hold, type McpImportServer, type McpScope, type McpServerInput, type LimitKey, type LimitLayers, type Limits, type Message, type MessageKind, type NotificationKey, type Notifications, type CleanupSettingKey, type CleanupSettings, type Note, type NoteScope, type Task, type TaskStatus, type Workflow, type WorkflowEdit, type WorkflowInput, type WorkflowSource, type Worktree, type DiskState, type WorktreeSetup, type ItemRef, type TrashItem, type CleanupResult, type CleanupTarget, type CleanupMode } from "./protocol";
 // Owns one project's run: accounts, roles, the agent tree and the approvals inbox.
 import { query } from "@anthropic-ai/claude-agent-sdk";
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, watch, writeFileSync, type FSWatcher } from "node:fs";
@@ -27,6 +27,7 @@ import {
   writeProjectAccount,
   type PauseChange,
 } from "./guard";
+import { DEFAULT_CLEANUP_SETTINGS, applyCleanupSetting, readCleanupSettingsFile, writeCleanupSettingsFile } from "./cleanup-settings";
 import { DEFAULT_NOTIFICATIONS, applyNotification, globalNotificationsFile, readNotificationsFile, writeNotificationsFile } from "./notifications";
 import { McpManager, SdkMcpSessions, type McpSessions, type McpTiming } from "./mcp-manager";
 import { builtinRegistryFile, checkServerName, globalRegistryFile, inputProblem, inputToServer, loadRegistry, missingRequired, parseRegistry, profileFile, profileImport, projectRegistryFile, readProfileServers, readRegistryFile, registryToml, serverToInput, type Missing, type RegistrySource } from "./mcp";
@@ -35,7 +36,9 @@ import { clip, isPreApproved, ruleForAlways, summarizeCall } from "./permissions
 import type { AccountState, AgentEnding, AgentEvent, AgentInfo, AgentStatus, Approval, ApprovalDecision, Attachment, BackgroundTask, Event, QueuedMessage, Question, RoleSummary, SessionReset, Snapshot, ToolDetail, UsageWindow } from "./protocol";
 import { Router, RouterError, USER, type Outcome, type Party, type Resolution, type RoutedQuestion } from "./router";
 import { METAL_TOOLS, displayPath, guardRoleFile, loadRoleSet, parseRole, roleFileIn, roleFileText, roleVersion, checkRoleName, withoutFile, writeRoleFile, builtinRolesDir, type Role, type RoleSet } from "./roles";
-import { Store, TASK_COUNTER, type ResumeData, type StoredAgent } from "./store";
+import { DEFAULT_ARTIFACT_RULES, DEFAULT_NOTE_RULES, isUnreadStale, missingPaths, noteKey as cleanupNoteKey, planArtifactCleanup, planNoteCleanup, type ArtifactRules, type CleanupArtifact, type CleanupNote, type NoteRules } from "./cleanup";
+import { emptyTrash, purgeTrash, restoreTrash, trashArtifact, trashNote } from "./trash";
+import { Store, TASK_COUNTER, type CleanupChangeRow, type TrashRow, type ResumeData, type StoredAgent } from "./store";
 import {
   artifactsRoot,
   buildArtifacts,
@@ -48,7 +51,7 @@ import {
   scanArtifacts,
   writeArtifact,
 } from "./artifacts";
-import { MAX_NOTE_VERSIONS, buildNotes, formatSearch, memoryRoot, recordOutsideVersions, toVersion, noteConflict, readNote, resolveNote, scanNotes, scanScope, searchNotes, startMemory, validateRoleName, writeNote, type AccessRow, type NoteConflict, type NoteVersionRow } from "./memory";
+import { MAX_NOTE_VERSIONS, noteUpdatedAt, buildNotes, formatSearch, memoryRoot, recordOutsideVersions, toVersion, noteConflict, readNote, resolveNote, scanNotes, scanScope, searchNotes, startMemory, validateRoleName, writeNote, type AccessRow, type NoteConflict, type NoteVersionRow } from "./memory";
 import { TaskBoard, formatTasks, type Person } from "./tasks";
 import { BranchGoneError, WorktreeManager, hasCommit } from "./worktree";
 import { LOW_DISK_BYTES, folderBytes, freeBytes, lowDiskNote, sizeText, worktreeVolume } from "./disk";
@@ -59,6 +62,7 @@ import { StatusWriter, type StatusData } from "./status";
 import { GitTools } from "./git-tools";
 import { LinesTracker } from "./lines";
 import { PriceBook } from "./prices";
+import { buildOptimizePrompt, diffPlan, inputChars, OPTIMIZE_MAX_INPUT_CHARS, parseOptimizeOutput, type OptimizeInput } from "./optimize";
 import { UsageTracker, type AgentRef } from "./usage";
 import { Ledger, ledgerPath } from "./usage-ledger";
 import { UsageReports } from "./usage-report";
@@ -122,6 +126,8 @@ const MAX_TIMER_MS = 2 ** 31 - 1;
 
 const PROBE_MODEL = "claude-haiku-5-5";
 const PROBE_MAX_AGE_MS = 10 * 60_000;
+const OPTIMIZE_MODEL = "claude-haiku-5-5";
+const OPTIMIZE_TIMEOUT_MS = 120_000;
 /** How long the result of an agent that owns a worktree waits for the note about the worktree. */
 const CLOSE_NOTE_MS = 5000;
 /** Milliseconds between the checks of the free disk space and of the setup command in `.metal/project.toml` (and the idle inspect of the worktrees). */
@@ -144,6 +150,7 @@ interface PendingApproval {
 export class Orchestrator implements AgentHost {
   private accounts = new Map<string, Account>();
   private accountState = new Map<string, AccountState>();
+  private optimizing = false;
   private probed = new Map<string, { at: number; pending: Promise<void> }>();
   private roles = new Map<string, Role>();
   private roleSet: RoleSet | null = null;
@@ -170,6 +177,8 @@ export class Orchestrator implements AgentHost {
   private limitLayers: LimitLayers = { global: {}, project: {} };
   /** Mac notification switches, from the global settings file. */
   private notifications: Notifications = { ...DEFAULT_NOTIFICATIONS };
+  /** Automatic cleanup switches, from the global settings file. */
+  private cleanupSettings: CleanupSettings = { ...DEFAULT_CLEANUP_SETTINGS };
   private messages: Message[] = [];
   private pauses = new PauseTracker();
   private pauseTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -271,6 +280,8 @@ export class Orchestrator implements AgentHost {
       questionTimeoutMs?: number;
       /** Replaces the billing probe of an account (tests). It must set `state.ok`. */
       probe?: (account: Account, state: AccountState) => Promise<void>;
+      /** Replaces the model call of Optimize (tests): the prompt in, the answer text and the final result message out. */
+      rewrite?: (account: Account, prompt: string) => Promise<{ text: string; result: unknown }>;
       mcp?: { secrets?: SecretStore; sessions?: McpSessions; timing?: Partial<McpTiming> };
       /** Milliseconds between worktree polls (default 5000), the quiet time before a note change is read (default 300), and the time over which changes of MCP server states go out as one `mcp.updated` (default 200; 0 sends each at once). Tests only. */
       watch?: { worktreePollMs?: number; notesDebounceMs?: number; mcpDebounceMs?: number };
@@ -320,6 +331,9 @@ export class Orchestrator implements AgentHost {
       agent: (id) => this.agents.get(id),
       roles: () => new Set(this.roles.keys()),
       library: () => this.reloadWorkflows(),
+      onRunEnded: () => {
+        if (this.store) this.autoCleanup(this.store.runId);
+      },
     });
     this.mcp = new McpManager({
       accounts: () => [...this.accounts.values()],
@@ -364,6 +378,7 @@ export class Orchestrator implements AgentHost {
     this.limits = loadLimits(dir);
     this.limitLayers = loadLimitLayers(dir);
     this.notifications = readNotificationsFile(globalNotificationsFile());
+    this.cleanupSettings = readCleanupSettingsFile(globalNotificationsFile());
     this.project = dir;
     this.defaultAccount = this.readDefaultAccount(dir);
     if (!this.store) {
@@ -446,6 +461,8 @@ export class Orchestrator implements AgentHost {
     } catch (e) {
       this.emit({ event: "log", level: "error", message: `MCP registry not loaded: ${(e as Error).message}` });
     }
+    this.purgeOldTrash();
+    this.store.pruneCleanups(Date.now() - this.limits.trashDays * 86_400_000);
     this.recordOutsideChanges();
     this.reloadWorkflows(true);
     const snapshot = this.snapshot();
@@ -455,6 +472,7 @@ export class Orchestrator implements AgentHost {
     this.artifactsJson = JSON.stringify(snapshot.artifacts);
     this.emit({ event: "artifacts.updated", artifacts: snapshot.artifacts });
     this.watchArtifacts();
+    this.emit({ event: "trash.updated", trash: snapshot.trash ?? [] });
     this.watchWorkflows();
     this.checkDisk();
     void hasCommit(dir).then((yes) => (this.canMakeWorktrees = yes));
@@ -589,11 +607,13 @@ export class Orchestrator implements AgentHost {
       limits: { ...this.limits, maxConcurrentByAccount: { ...this.limits.maxConcurrentByAccount } },
       limitLayers: structuredClone(this.limitLayers),
       notifications: { ...this.notifications },
+      cleanupSettings: { ...this.cleanupSettings },
       messages: this.messages.map((m) => ({ ...m })),
       mcp: this.mcp.list(),
       holds: this.allHolds(),
       notes: this.project ? this.notes() : [],
       artifacts: this.project ? this.artifacts() : [],
+      trash: this.project ? this.trash() : [],
       tasks: this.board?.list() ?? [],
       worktrees: this.worktreeList.map((w) => ({ ...w })),
       ...(this.disk ? { disk: { ...this.disk } } : {}),
@@ -821,7 +841,10 @@ export class Orchestrator implements AgentHost {
       stopped.push(a.info.id);
     }
     const stoppedRuns = this.runs.recent(200).filter((r) => runsBefore.has(r.id) && r.status === "stopped").map((r) => r.id);
-    if (this.runHasAgents()) this.rotateRun();
+    if (this.runHasAgents()) {
+      this.autoCleanup(store.runId);
+      this.rotateRun();
+    }
     return { run: store.runId, agents: stopped, workflowRuns: stoppedRuns };
   }
 
@@ -860,7 +883,10 @@ export class Orchestrator implements AgentHost {
    */
   private runForNewMaster() {
     const live = this.master !== null && (this.master.isOpen || this.master.isInterrupted);
-    if (!live && this.runHasAgents()) this.rotateRun();
+    if (!live && this.runHasAgents()) {
+      if (this.store) this.autoCleanup(this.store.runId);
+      this.rotateRun();
+    }
   }
 
   /** The user pauses an agent. Resolves when its turn has been interrupted. */
@@ -1092,6 +1118,15 @@ export class Orchestrator implements AgentHost {
     this.defaultAccount = account;
     this.emit({ event: "project.updated", defaultAccount: account });
     this.checkProjectAccount();
+    return {};
+  }
+
+  /** The user switches one automatic-cleanup setting. Writes the global settings file and tells the app. */
+  setCleanupSetting(key: CleanupSettingKey, value: boolean) {
+    const file = globalNotificationsFile();
+    writeCleanupSettingsFile(file, applyCleanupSetting(readCleanupSettingsFile(file), key, value));
+    this.cleanupSettings = readCleanupSettingsFile(file);
+    this.emit({ event: "cleanup.settings_updated", settings: { ...this.cleanupSettings } });
     return {};
   }
 
@@ -2126,7 +2161,63 @@ export class Orchestrator implements AgentHost {
   }
 
   private notes(): Note[] {
-    return buildNotes(scanNotes(this.project!), this.store?.allAccess() ?? [], this.store?.runId ?? "");
+    const files = scanNotes(this.project!);
+    const access = this.store?.allAccess() ?? [];
+    const notes = buildNotes(files, access, this.store?.runId ?? "", this.store?.allPins() ?? []);
+    const rules = this.noteRules();
+    const lastAt = this.lastNoteAccess(access);
+    const runStarts = this.runStarts();
+    const project = this.project!;
+    const seen = new Set<string>();
+    notes.forEach((n, i) => {
+      if (n.pinned) return;
+      const key = cleanupNoteKey(n);
+      seen.add(key);
+      const file = files[i]!;
+      let cached = this.missingCache.get(key);
+      if (!cached || cached.mtimeMs !== file.mtimeMs) {
+        let missing = false;
+        try {
+          missing = missingPaths(readNote(project, n.scope, n.role, n.path), (p) => existsSync(join(project, p))).length > 0;
+        } catch {
+          // unreadable: not stale
+        }
+        cached = { mtimeMs: file.mtimeMs, missing };
+        this.missingCache.set(key, cached);
+      }
+      const at = lastAt.get(key) ?? null;
+      const unread = at !== null && isUnreadStale({ scope: n.scope, role: n.role, path: n.path, body: "", pinned: false, lastAccessAt: at, runsSinceAccess: runStarts.filter((t) => t > at).length }, rules);
+      if (cached.missing || unread) n.stale = true;
+    });
+    for (const k of this.missingCache.keys()) if (!seen.has(k)) this.missingCache.delete(k);
+    return notes;
+  }
+
+  private missingCache = new Map<string, { mtimeMs: number; missing: boolean }>();
+
+  /** The rules of the Clean up action: the defaults, with the unread limits from the settings. */
+  private cleanupRules(): { notes: NoteRules; artifacts: Omit<ArtifactRules, "activeRunIds"> } {
+    const now = Date.now();
+    const { noteUnreadRuns, cleanupUnreadDays } = this.limits;
+    return { notes: { now, ...DEFAULT_NOTE_RULES, unreadRuns: noteUnreadRuns, unreadDays: cleanupUnreadDays }, artifacts: { now, ...DEFAULT_ARTIFACT_RULES, unreadDays: cleanupUnreadDays } };
+  }
+
+  private noteRules(): NoteRules {
+    return this.cleanupRules().notes;
+  }
+
+  /** Start times of all runs, in ms. */
+  private runStarts(): number[] {
+    return (this.store?.allRuns() ?? []).map((r) => Date.parse(r.startedAt)).filter((t) => !Number.isNaN(t));
+  }
+
+  private lastNoteAccess(access: AccessRow[]): Map<string, number> {
+    const m = new Map<string, number>();
+    for (const r of access) {
+      const k = cleanupNoteKey(r);
+      if (r.at > (m.get(k) ?? -1)) m.set(k, r.at);
+    }
+    return m;
   }
 
   private emitNotes() {
@@ -2230,7 +2321,39 @@ export class Orchestrator implements AgentHost {
     this.recordVersion(scope, role, path, who, content, Math.floor(mtime));
     this.logMessage(agent, { id: null, name: this.scopeLabel(scope, role) }, "memory", path);
     this.emitNotes();
-    return `Saved ${path} (${content.length} characters).`;
+    const saved = `Saved ${path} (${content.length} characters).`;
+    const total = this.scopeChars(scope, role);
+    if (total <= this.limits.noteBudgetChars) return saved;
+    const remove = agent.role?.metalTools?.includes("memory_delete") ? " or remove outdated ones (memory_delete)" : "";
+    return `${saved}\nNote: these notes now total ${total} characters, over the ${this.limits.noteBudgetChars} limit. Merge or shorten notes (memory_write)${remove} before adding more.`;
+  }
+
+  /** The characters of every note in one scope: what is injected into a prompt. */
+  private scopeChars(scope: NoteScope, role: string | null): number {
+    const project = this.requireProject();
+    let total = 0;
+    for (const n of scanScope(project, scope, role)) {
+      try {
+        total += readNote(project, scope, role, n.path).length;
+      } catch {
+        // vanished while counting
+      }
+    }
+    return total;
+  }
+
+  memoryDelete(agent: AgentSession, scope: NoteScope, path: string): string {
+    const role = scope === "role" ? agent.role.name : null;
+    const project = this.requireProject();
+    const store = this.store;
+    if (!store) throw new Error("no project is open");
+    readNote(project, scope, role, path); // throws when there is no such note
+    if (store.allPins().some((p) => p.kind === "note" && p.scope === scope && p.role === role && p.path === path)) throw new Error(`${path} is pinned by the user and cannot be deleted`);
+    trashNote(project, store, scope, role, path, { by: agent.info.name, reason: "deleted by agent" });
+    this.logMessage(agent, { id: null, name: this.scopeLabel(scope, role) }, "memory", path);
+    this.emitNotes();
+    this.emitTrash();
+    return `Deleted ${path}. The user can restore it from the trash.`;
   }
 
   memorySearch(agent: AgentSession, query: string, scope: NoteScope | undefined): string {
@@ -2300,7 +2423,7 @@ export class Orchestrator implements AgentHost {
       const entries = scanScope(this.project, "role", role.name).map((n) => ({ path: n.path, title: n.title, body: readNote(this.project!, "role", role.name, n.path) }));
       const shared = scanScope(this.project, "shared", null).length;
       const has = (t: string) => (role.metalTools as string[]).includes(t);
-      const start = startMemory(role.title, entries, shared, has("memory_read"), has("memory_search"));
+      const start = startMemory(role.title, entries, shared, has("memory_read"), has("memory_search"), this.limits.noteBudgetChars);
       if (!start.text) return;
       agent.addStartNote(start.text);
       for (const path of start.injected) this.recordAccess("role", role.name, path, "read", { id: agent.info.id, name: agent.info.name });
@@ -2318,7 +2441,7 @@ export class Orchestrator implements AgentHost {
     const rows = this.store?.allArtifacts() ?? [];
     const present = new Set(files.map((f) => f.name));
     for (const row of rows) if (!present.has(row.name)) this.store?.deleteArtifact(row.name);
-    return buildArtifacts(files, rows, this.store?.allArtifactAccess() ?? [], this.store?.runId ?? "");
+    return buildArtifacts(files, rows, this.store?.allArtifactAccess() ?? [], this.store?.runId ?? "", this.store?.allPins() ?? []);
   }
 
   private emitArtifacts() {
@@ -2410,12 +2533,498 @@ export class Orchestrator implements AgentHost {
     return result;
   }
 
-  /** The user deletes an artifact: the file (and folders it leaves empty), its index rows, then the list goes out. */
+  /** The user deletes an artifact: it goes to the trash (file, index rows), then the lists go out. */
   artifactDeleteRequest(name: string): Record<string, never> {
-    deleteArtifactFile(this.requireProject(), name);
-    this.store?.deleteArtifact(name);
-    this.logMessage(null, { id: null, name: "Artifacts" }, "artifact", `You removed artifact ${name}`);
+    const project = this.requireProject();
+    const row = trashArtifact(project, this.store!, name, { by: YOU.name, reason: "deleted" });
+    this.logMessage(null, { id: null, name: "Artifacts" }, "artifact", `You removed artifact ${row.path}`);
     this.emitArtifacts();
+    this.emitTrash();
+    return {};
+  }
+
+  // ---- trash and pins ------------------------------------------------------
+
+  private trash(): TrashItem[] {
+    return (this.store?.allTrash() ?? []).map((r) => ({
+      id: r.id, kind: r.kind, scope: r.scope, role: r.role, path: r.path, size: r.size, deletedAt: noteUpdatedAt(r.deletedAt),
+      by: r.by, reason: r.reason, cleanupId: r.cleanupId,
+    }));
+  }
+
+  private emitTrash() {
+    if (!this.project) return;
+    this.emit({ event: "trash.updated", trash: this.trash() });
+  }
+
+  private purgeOldTrash() {
+    if (!this.store || !this.project) return;
+    try {
+      purgeTrash(this.project, this.store, Date.now() - this.limits.trashDays * 86_400_000);
+    } catch (e) {
+      this.emit({ event: "log", level: "warn", message: `trash not purged: ${(e as Error).message}` });
+    }
+  }
+
+  /** Checks a reference from the app: the role of a role note must exist; an artifact has no scope. Returns the folder role. */
+  private checkRef(ref: ItemRef): string | null {
+    if (ref.kind === "artifact") return null;
+    if (ref.scope === null) throw new Error("a note needs a scope");
+    return this.requestRole(ref.scope, ref.role);
+  }
+
+  /** The user deletes notes and artifacts: they go to the trash. An item that is not there is skipped. */
+  trashPutRequest(items: ItemRef[]): { trashed: number } {
+    const project = this.requireProject();
+    const store = this.store!;
+    const refs = items.map((ref) => ({ ref, folder: this.checkRef(ref) }));
+    const done: ItemRef[] = [];
+    for (const { ref, folder } of refs) {
+      try {
+        if (ref.kind === "note") trashNote(project, store, ref.scope!, folder, ref.path, { by: YOU.name, reason: "deleted" });
+        else trashArtifact(project, store, ref.path, { by: YOU.name, reason: "deleted" });
+        done.push(ref);
+      } catch {
+        // not there: skipped
+      }
+    }
+    if (done.length > 0) {
+      const text = done.length === 1 ? `You removed ${done[0]!.kind} ${done[0]!.path}` : `You removed ${done.length} items`;
+      this.logMessage(null, { id: null, name: done.every((d) => d.kind === "artifact") ? "Artifacts" : "Notes" }, done.every((d) => d.kind === "artifact") ? "artifact" : "memory", text);
+      if (done.some((d) => d.kind === "note")) this.emitNotes();
+      if (done.some((d) => d.kind === "artifact")) this.emitArtifacts();
+      this.emitTrash();
+    }
+    return { trashed: done.length };
+  }
+
+  cleanupRunRequest(target: CleanupTarget, role: string | null, mode: "clean", items: ItemRef[] | null): CleanupResult;
+  cleanupRunRequest(target: CleanupTarget, role: string | null, mode: CleanupMode, items: ItemRef[] | null): CleanupResult | Promise<CleanupResult>;
+  cleanupRunRequest(target: CleanupTarget, role: string | null, mode: CleanupMode, items: ItemRef[] | null): CleanupResult | Promise<CleanupResult> {
+    if (mode === "optimize") {
+      if (target === "artifacts") throw new Error("Artifacts cannot be optimized");
+      return this.runOptimize({ target, role, items, trigger: "manual", runId: null });
+    }
+    return this.runCleanup({ target, role, mode, items, trigger: "manual", runId: null });
+  }
+
+  private lastAutoCleanup = { runId: "", at: 0 };
+
+  /**
+   * The automatic cleanup pass for a run that ends: the mechanical clean, then (setting) Optimize for each scope over the note budget.
+   * Never throws; the Optimize chain is not awaited. Two triggers for the same run within 5 seconds run it once.
+   */
+  private autoCleanup(runId: string): void {
+    if (!this.cleanupSettings.auto || !this.project || !this.store) return;
+    const now = Date.now();
+    if (this.lastAutoCleanup.runId === runId && now - this.lastAutoCleanup.at < 5000) return;
+    this.lastAutoCleanup = { runId, at: now };
+    const warn = (message: string) => this.emit({ event: "log", level: "warn", message });
+    try {
+      this.runCleanup({ target: "all", role: null, mode: "clean", items: null, trigger: "auto", runId });
+    } catch (e) {
+      warn(`Automatic cleanup failed: ${(e as Error).message}`);
+    }
+    if (!this.cleanupSettings.optimize) return;
+    const scopes: { target: "shared" | "role"; role: string | null }[] = [];
+    try {
+      const project = this.project;
+      const budget = this.limits.noteBudgetChars;
+      if (this.scopeChars("shared", null) > budget) scopes.push({ target: "shared", role: null });
+      const roles = [...new Set(scanNotes(project).filter((f) => f.scope === "role").map((f) => f.role!))];
+      for (const r of roles) if (this.scopeChars("role", r) > budget) scopes.push({ target: "role", role: r });
+    } catch (e) {
+      warn(`Automatic optimize skipped: ${(e as Error).message}`);
+      return;
+    }
+    if (scopes.length === 0) return;
+    void (async () => {
+      for (const sc of scopes) {
+        try {
+          await this.runOptimize({ target: sc.target, role: sc.role, items: null, trigger: "auto", runId });
+        } catch (e) {
+          warn(`Automatic optimize of ${sc.role ?? "shared notes"} failed: ${(e as Error).message}`);
+        }
+      }
+    })().catch((e) => warn(`Automatic optimize failed: ${(e as Error).message}`));
+  }
+
+  /** The mechanical Clean up: empty and duplicate notes and stale artifacts go to the trash, repeated lines in notes are removed. */
+  runCleanup(opts: { target: CleanupTarget; role: string | null; mode: CleanupMode; items: ItemRef[] | null; trigger: "manual" | "auto"; runId: string | null }): CleanupResult {
+    if (opts.mode === "optimize") throw new Error("Optimize runs through runOptimize");
+    const project = this.requireProject();
+    const store = this.store!;
+    const { target, items } = opts;
+    const roleFolder = target === "role" ? this.requestRole("role", opts.role) : null;
+    const rules = this.cleanupRules();
+    const none: CleanupResult = { id: null, trashed: 0, changed: 0, savedChars: 0 };
+
+    const wanted = new Set((items ?? []).map((i) => (i.kind === "artifact" ? `artifact\u0000${i.path}` : `note\u0000${cleanupNoteKey({ scope: i.scope!, role: i.scope === "role" ? i.role : null, path: i.path })}`)));
+    const keep = (kind: "note" | "artifact", key: string) => items === null || wanted.has(`${kind}\u0000${key}`);
+
+    const bodies = new Map<string, string>();
+    let notes: CleanupNote[] = [];
+    if (target !== "artifacts") {
+      const access = store.allAccess();
+      const last = this.lastNoteAccess(access);
+      const starts = this.runStarts();
+      const pins = new Set(store.allPins().filter((p) => p.kind === "note").map((p) => cleanupNoteKey({ scope: p.scope as NoteScope, role: p.role, path: p.path })));
+      for (const f of scanNotes(project)) {
+        if (target === "shared" && f.scope !== "shared") continue;
+        if (target === "role" && !(f.scope === "role" && f.role === roleFolder)) continue;
+        let body: string;
+        try {
+          body = readNote(project, f.scope, f.role, f.path);
+        } catch {
+          continue;
+        }
+        const key = cleanupNoteKey(f);
+        const at = last.get(key) ?? null;
+        bodies.set(key, body);
+        notes.push({ scope: f.scope, role: f.role, path: f.path, body, pinned: pins.has(key), lastAccessAt: at, runsSinceAccess: at === null ? 0 : starts.filter((t) => t > at).length });
+      }
+    }
+    const notePlan = planNoteCleanup(notes, rules.notes);
+    const trashNotes = notePlan.trash.filter((t) => keep("note", cleanupNoteKey(t)));
+    const trashed = new Set(trashNotes.map((t) => cleanupNoteKey(t)));
+    const rewrites = notePlan.rewrite.filter((r) => keep("note", cleanupNoteKey(r)) && !trashed.has(cleanupNoteKey(r)));
+
+    let trashArts: { name: string; reason: string }[] = [];
+    if (target === "artifacts" || target === "all") {
+      const access = store.allArtifactAccess();
+      const pins = new Set(store.allPins().filter((p) => p.kind === "artifact").map((p) => p.path));
+      const list: CleanupArtifact[] = this.artifacts().map((a) => {
+        const rows = access.filter((r) => r.name === a.name);
+        const lastWrite = rows.filter((r) => r.kind === "write").sort((x, y) => y.at - x.at)[0];
+        return { name: a.name, kind: a.kind, pinned: pins.has(a.name), lastAccessAt: rows.reduce<number | null>((m, r) => (m === null || r.at > m ? r.at : m), null), lastWriteRunId: lastWrite?.runId ?? null };
+      });
+      const active = [store.runId];
+      trashArts = planArtifactCleanup(list, { ...rules.artifacts, activeRunIds: active }).filter((t) => keep("artifact", t.name));
+    }
+
+    const id = crypto.randomUUID();
+    let nTrashed = 0;
+    let changed = 0;
+    let saved = 0;
+    const rewritten: string[] = [];
+    for (const t of trashNotes) {
+      try {
+        const row = trashNote(project, store, t.scope, t.role, t.path, { by: "Cleanup", reason: t.reason, cleanupId: id });
+        nTrashed++;
+        saved += row.size;
+      } catch {
+        // gone meanwhile
+      }
+    }
+    for (const t of trashArts) {
+      try {
+        const row = trashArtifact(project, store, t.name, { by: "Cleanup", reason: t.reason, cleanupId: id });
+        nTrashed++;
+        saved += row.size;
+      } catch {
+        // gone meanwhile
+      }
+    }
+    const changes: CleanupChangeRow[] = [];
+    for (const r of rewrites) {
+      const folder = r.scope === "role" ? r.role : null;
+      const before = bodies.get(cleanupNoteKey(r)) ?? "";
+      try {
+        changes.push(this.cleanupWrite(id, r.scope, folder, r.path, r.body, before));
+        changed++;
+        saved += Math.max(0, before.length - r.body.length);
+        rewritten.push(r.path);
+      } catch {
+        // gone meanwhile
+      }
+    }
+    if (nTrashed === 0 && changed === 0) return none;
+    store.addCleanup({ id, at: Date.now(), runId: opts.runId, trigger: opts.trigger, mode: opts.mode, trashed: nTrashed, changed, savedChars: saved, undoneAt: null });
+    for (const c of changes) store.addCleanupChange(c);
+    const parts = [`${nTrashed} trashed`];
+    if (changed > 0) parts.push(`${changed} shortened`);
+    parts.push(`${sizeText(saved)} saved`);
+    this.logMessage(null, { id: null, name: "Cleanup" }, "memory", `Cleanup: ${parts.join(", ")}`);
+    if (changed > 0 || trashNotes.length > 0) this.emitNotes();
+    if (trashArts.length > 0) this.emitArtifacts();
+    this.emitTrash();
+    this.emit({ event: "cleanup.finished", id, trigger: opts.trigger, mode: opts.mode, runId: opts.runId, trashed: nTrashed, changed, savedChars: saved });
+    return { id, trashed: nTrashed, changed, savedChars: saved };
+  }
+
+  /** Optimize: one cheap model call per note scope rewrites the notes; the result is applied as one undoable cleanup. */
+  async runOptimize(opts: { target: "shared" | "role" | "all"; role: string | null; items: ItemRef[] | null; trigger: "manual" | "auto"; runId: string | null }): Promise<CleanupResult> {
+    if ((opts.target as string) === "artifacts") throw new Error("Artifacts cannot be optimized");
+    const project = this.requireProject();
+    const store = this.store!;
+    const roleFolder = opts.target === "role" ? this.requestRole("role", opts.role) : null;
+    if (this.optimizing) throw new Error("Optimize is already running");
+    this.optimizing = true;
+    try {
+      const account = this.defaultAccount ? this.accounts.get(this.defaultAccount) : undefined;
+      if (!account) throw new Error("There is no account to run Optimize with");
+      const scopes: { scope: NoteScope; role: string | null; label: string }[] = [];
+      if (opts.target === "shared" || opts.target === "all") scopes.push({ scope: "shared", role: null, label: "shared notes, read by every agent" });
+      if (opts.target === "role") scopes.push({ scope: "role", role: roleFolder, label: `notes of the role ${roleFolder}` });
+      if (opts.target === "all") {
+        const roles = [...new Set(scanNotes(project).filter((f) => f.scope === "role").map((f) => f.role!))];
+        for (const r of roles) scopes.push({ scope: "role", role: r, label: `notes of the role ${r}` });
+      }
+      const wanted = opts.items === null ? null : new Set(opts.items.filter((i) => i.kind !== "artifact").map((i) => cleanupNoteKey({ scope: i.scope!, role: i.scope === "role" ? i.role : null, path: i.path })));
+      const id = crypto.randomUUID();
+      const rules = this.noteRules();
+      const last = this.lastNoteAccess(store.allAccess());
+      const starts = this.runStarts();
+      const pins = new Set(store.allPins().filter((p) => p.kind === "note").map((p) => cleanupNoteKey({ scope: p.scope as NoteScope, role: p.role, path: p.path })));
+      let nTrashed = 0;
+      let nWritten = 0;
+      let saved = 0;
+      const failures: string[] = [];
+      const changes: CleanupChangeRow[] = [];
+      for (const s of scopes) {
+        const files = scanScope(project, s.scope, s.role);
+        const before = new Map(files.map((f) => [f.path, f.mtimeMs]));
+        const notes: OptimizeInput["notes"] = [];
+        for (const f of files) {
+          let body: string;
+          try {
+            body = readNote(project, s.scope, s.role, f.path);
+          } catch {
+            continue;
+          }
+          const key = cleanupNoteKey({ scope: s.scope, role: s.role, path: f.path });
+          const hints = missingPaths(body, (p) => existsSync(join(project, p))).map((p) => `names a file that no longer exists: ${p}`);
+          const at = last.get(key) ?? null;
+          const runs = at === null ? 0 : starts.filter((t) => t > at).length;
+          if (isUnreadStale({ scope: s.scope, role: s.role, path: f.path, body, pinned: false, lastAccessAt: at, runsSinceAccess: runs }, rules)) hints.push(`not read for ${runs} runs`);
+          notes.push({ path: f.path, body, pinned: pins.has(key) || (wanted !== null && !wanted.has(key)), hints });
+        }
+        if (!notes.some((n) => !n.pinned && n.body.length > 0)) continue;
+        const input: OptimizeInput = { scopeLabel: s.label, budgetChars: this.limits.noteBudgetChars, notes };
+        const n = inputChars(input);
+        if (n > OPTIMIZE_MAX_INPUT_CHARS) {
+          failures.push(`${s.label} is too large to optimize in one call (${n} characters)`);
+          continue;
+        }
+        try {
+          const { text, result } = await this.modelRewrite(account, buildOptimizePrompt(input));
+          this.bookkeeping("usage", () => this.usage?.recordResult({ id: `system:optimize:${crypto.randomUUID()}`, name: "Optimize", role: "system", account: account.name, workflowRun: null, model: OPTIMIZE_MODEL }, result));
+          const after = new Map(scanScope(project, s.scope, s.role).map((f) => [f.path, f.mtimeMs]));
+          if (after.size !== before.size || [...before].some(([p, m]) => after.get(p) !== m)) throw new Error("notes changed while optimizing; nothing was applied");
+          const parsed = parseOptimizeOutput(text, input);
+          if ("error" in parsed) throw new Error(parsed.error);
+          const diff = diffPlan(input, parsed.plan);
+          const old = new Map(notes.map((x) => [x.path, x.body]));
+          for (const t of diff.trash) {
+            try {
+              trashNote(project, store, s.scope, s.role, t.path, { by: "Cleanup", reason: t.reason, cleanupId: id });
+              nTrashed++;
+            } catch {
+              // gone meanwhile
+            }
+          }
+          for (const w of diff.write) {
+            changes.push(this.cleanupWrite(id, s.scope, s.role, w.path, w.body, old.get(w.path) ?? null));
+            nWritten++;
+          }
+          saved += diff.savedChars;
+        } catch (e) {
+          failures.push(`${s.label} skipped: ${(e as Error).message}`);
+        }
+      }
+      if (nTrashed === 0 && nWritten === 0) {
+        if (failures.length > 0) throw new Error(`Optimize made no changes: ${failures[0]}`);
+        return { id: null, trashed: 0, changed: 0, savedChars: 0 };
+      }
+      saved = Math.max(0, saved);
+      store.addCleanup({ id, at: Date.now(), runId: opts.runId, trigger: opts.trigger, mode: "optimize", trashed: nTrashed, changed: nWritten, savedChars: saved, undoneAt: null });
+      for (const c of changes) store.addCleanupChange(c);
+      let text = `Optimize: ${nTrashed} ${nTrashed === 1 ? "note" : "notes"} merged into ${nWritten}, ${sizeText(saved)} saved`;
+      for (const f of failures) text += `; ${f}`;
+      this.logMessage(null, { id: null, name: "Cleanup" }, "memory", text);
+      this.emitNotes();
+      this.emitTrash();
+      this.emit({ event: "cleanup.finished", id, trigger: opts.trigger, mode: "optimize", runId: opts.runId, trashed: nTrashed, changed: nWritten, savedChars: saved });
+      return { id, trashed: nTrashed, changed: nWritten, savedChars: saved };
+    } finally {
+      this.optimizing = false;
+    }
+  }
+
+  /** The model call of Optimize: one turn on a cheap model with no tools. */
+  private async modelRewrite(account: Account, prompt: string): Promise<{ text: string; result: unknown }> {
+    if (this.opts.rewrite) return this.opts.rewrite(account, prompt);
+    await this.ensureAccount(account);
+    const cwd = join(tmpdir(), "metal-probe");
+    mkdirSync(cwd, { recursive: true });
+    const input = new InputQueue();
+    const q = query({
+      prompt: input,
+      options: { model: OPTIMIZE_MODEL, cwd, env: buildEnv(account.configDir), settingSources: [], strictMcpConfig: true, tools: [], maxTurns: 1 },
+    });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        input.close();
+        q.close();
+        reject(new Error("Optimize timed out"));
+      }, OPTIMIZE_TIMEOUT_MS);
+    });
+    const run = (async () => {
+      input.push(prompt);
+      let text = "";
+      let result: unknown = null;
+      for await (const m of q as AsyncIterable<any>) {
+        if (m.type === "assistant" && !m.parent_tool_use_id) {
+          for (const block of m.message?.content ?? []) if (block.type === "text" && typeof block.text === "string") text += block.text;
+        }
+        if (m.type === "result") {
+          result = m;
+          break;
+        }
+      }
+      return { text, result };
+    })();
+    try {
+      return await Promise.race([run, timeout]);
+    } finally {
+      clearTimeout(timer);
+      input.close();
+      q.close();
+      run.catch(() => {});
+    }
+  }
+
+  /** Writes a note as "Cleanup" and records access and version; returns the role folder. */
+  private putCleanupNote(scope: NoteScope, role: string | null, path: string, body: string): string | null {
+    const who: Person = { id: null, name: "Cleanup" };
+    const folder = scope === "role" ? role : null;
+    const mtime = writeNote(this.requireProject(), scope, folder, path, body);
+    this.recordAccess(scope, folder, path, "write", who, Math.floor(mtime));
+    this.recordVersion(scope, folder, path, who, body, Math.floor(mtime));
+    return folder;
+  }
+
+  /** Writes a note as "Cleanup" and returns the change row for undo. `before` is null for a new note. */
+  private cleanupWrite(cleanupId: string, scope: NoteScope, role: string | null, path: string, body: string, before: string | null): CleanupChangeRow {
+    const folder = this.putCleanupNote(scope, role, path, body);
+    return { cleanupId, scope, role: folder, path, before, after: body };
+  }
+
+  cleanupUndoRequest(id: string): Record<string, never> {
+    const project = this.requireProject();
+    const store = this.store!;
+    const cleanup = store.getCleanup(id);
+    if (!cleanup) throw new Error("That cleanup is not known");
+    if (cleanup.undoneAt !== null) throw new Error("That cleanup was already undone");
+    const who: Person = { id: null, name: "Cleanup" };
+    let putBack = 0;
+    let skipped = 0;
+    const failures: string[] = [];
+    for (const c of store.cleanupChanges(id)) {
+      let current: string;
+      try {
+        current = readNote(project, c.scope, c.role, c.path);
+      } catch {
+        skipped++;
+        continue;
+      }
+      if (current !== c.after) {
+        skipped++;
+        continue;
+      }
+      try {
+        if (c.before === null) trashNote(project, store, c.scope, c.role, c.path, { by: "Cleanup", reason: "undo" });
+        else this.putCleanupNote(c.scope, c.role, c.path, c.before);
+        putBack++;
+      } catch (e) {
+        failures.push(`${c.path}: ${(e as Error).message}`);
+      }
+    }
+    const rows: TrashRow[] = [];
+    for (const t of store.trashByCleanup(id)) {
+      try {
+        rows.push(restoreTrash(project, store, t.id));
+      } catch (e) {
+        failures.push(`${t.path}: ${(e as Error).message}`);
+      }
+    }
+    for (const row of rows) {
+      if (row.kind === "note") {
+        const scope = row.scope as NoteScope;
+        const mtime = Math.floor(statSync(resolveNote(project, scope, row.role, row.path)).mtimeMs);
+        this.recordAccess(scope, row.role, row.path, "write", who, mtime);
+        this.recordVersion(scope, row.role, row.path, who, row.body ?? "", mtime);
+      } else {
+        this.recordArtifactAccess(row.path, "write", who);
+      }
+    }
+    if (rows.length > 0) this.emitTrash();
+    if (rows.length + putBack > 0) {
+      this.emitNotes();
+      this.emitArtifacts();
+    }
+    if (rows.length + putBack === 0) {
+      throw new Error(`Nothing could be undone: ${skipped} skipped because they changed since${failures.length ? `; ${failures.join("; ")}` : ""}`);
+    }
+    store.markCleanupUndone(id, Date.now());
+    let text = `Undid cleanup: ${rows.length} restored, ${putBack} ${putBack === 1 ? "note" : "notes"} put back`;
+    if (skipped > 0) text += `, ${skipped} skipped because they changed since`;
+    if (failures.length > 0) text += `, ${failures.length} failed (${failures.join("; ")})`;
+    this.logMessage(null, who, "memory", text);
+    return {};
+  }
+
+  trashRestoreRequest(ids: string[]): { restored: number; failed: { id: string; error: string }[] } {
+    const project = this.requireProject();
+    const store = this.store!;
+    const failed: { id: string; error: string }[] = [];
+    const rows = [];
+    for (const id of ids) {
+      try {
+        rows.push(restoreTrash(project, store, id));
+      } catch (e) {
+        failed.push({ id, error: (e as Error).message });
+      }
+    }
+    for (const row of rows) {
+      if (row.kind === "note") {
+        const scope = row.scope as NoteScope;
+        const mtime = Math.floor(statSync(resolveNote(project, scope, row.role, row.path)).mtimeMs);
+        this.recordAccess(scope, row.role, row.path, "write", YOU, mtime);
+        this.recordVersion(scope, row.role, row.path, YOU, row.body ?? "", mtime);
+      } else {
+        this.recordArtifactAccess(row.path, "write", YOU);
+      }
+    }
+    if (rows.length > 0) {
+      const text = rows.length === 1 ? `You restored ${rows[0]!.kind} ${rows[0]!.path}` : `You restored ${rows.length} items`;
+      const arts = rows.every((r) => r.kind === "artifact");
+      this.logMessage(null, { id: null, name: arts ? "Artifacts" : "Notes" }, arts ? "artifact" : "memory", text);
+      if (rows.some((r) => r.kind === "note")) this.emitNotes();
+      if (rows.some((r) => r.kind === "artifact")) this.emitArtifacts();
+      this.emitTrash();
+    }
+    return { restored: rows.length, failed };
+  }
+
+  trashEmptyRequest(): Record<string, never> {
+    emptyTrash(this.requireProject(), this.store!);
+    this.emitTrash();
+    return {};
+  }
+
+  pinSetRequest(item: ItemRef, pinned: boolean): Record<string, never> {
+    const project = this.requireProject();
+    const folder = this.checkRef(item);
+    if (pinned) {
+      // Pinning what is not there is an error; unpinning it is fine.
+      if (item.kind === "note") readNote(project, item.scope!, folder, item.path);
+      else readArtifactText(project, item.path);
+    }
+    this.store!.setPin({ kind: item.kind, scope: item.kind === "note" ? item.scope : null, role: folder, path: item.path }, pinned);
+    if (item.kind === "note") this.emitNotes();
+    else this.emitArtifacts();
     return {};
   }
 
@@ -4065,6 +4674,7 @@ export class Orchestrator implements AgentHost {
 }
 
 /** The user as the writer of a note. */
+/** Days a thing stays in the trash. */
 const YOU: Person = { id: null, name: "You" };
 
 /** A sender or receiver in the message log; a null id is not an agent (the user, the notes). */

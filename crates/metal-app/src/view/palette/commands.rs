@@ -34,6 +34,8 @@ pub enum Cmd {
     ResumeAccount(String),
     CheckServers,
     ReloadRoles,
+    CleanupAll,
+    OptimizeNotes,
     Commit,
     Push,
     Pull,
@@ -155,6 +157,10 @@ fn background_tasks_exist(f: &Facts) -> Applicable {
     yes_if(f.background_tasks > 0)
 }
 
+fn cleanup_possible(f: &Facts) -> Applicable {
+    yes_if(f.cleanup_available)
+}
+
 fn open_pr(f: &Facts) -> Applicable {
     yes_if(f.has_repo() && f.pr_branch.is_some())
 }
@@ -175,6 +181,8 @@ pub static SPECS: &[Spec] = &[
     Spec { id: "clear-done", title: "Clear done tasks\u{2026}", group: Group::CmdTasks, icon: "trash-2", keywords: "remove finished tasks", keys: None, description: "asks first", cmd: Cmd::ClearDone, enabled: done_tasks_exist },
     Spec { id: "check-servers", title: "Check all tool servers", group: Group::CmdTools, icon: "refresh-cw", keywords: "mcp servers connection", keys: Some("\u{2318}R"), description: "", cmd: Cmd::CheckServers, enabled: always },
     Spec { id: "reload-roles", title: "Reload roles", group: Group::CmdTools, icon: "refresh-cw", keywords: "role files", keys: Some("\u{2318}R"), description: "reads the role folders again", cmd: Cmd::ReloadRoles, enabled: always },
+    Spec { id: "cleanup-all", title: "Clean up notes and artifacts", group: Group::CmdTools, icon: "trash-2", keywords: "cleanup clean duplicates stale memory trash", keys: None, description: "removes duplicates, stale notes and old artifacts; restorable from the trash", cmd: Cmd::CleanupAll, enabled: cleanup_possible },
+    Spec { id: "optimize-notes", title: "Optimize all notes", group: Group::CmdTools, icon: "zap", keywords: "optimize merge shorten memory cleanup", keys: None, description: "a small model merges and shortens the notes; can be undone", cmd: Cmd::OptimizeNotes, enabled: cleanup_possible },
     Spec { id: "commit", title: "Commit staged changes", group: Group::CmdCode, icon: "git-commit-horizontal", keywords: "git", keys: None, description: "uses the message in the commit box", cmd: Cmd::Commit, enabled: commit_enabled },
     Spec { id: "push", title: "Push", group: Group::CmdCode, icon: "upload", keywords: "git remote", keys: None, description: "asks first", cmd: Cmd::Push, enabled: push_enabled },
     Spec { id: "pull", title: "Pull", group: Group::CmdCode, icon: "download", keywords: "git remote", keys: None, description: "fast-forward only; asks first", cmd: Cmd::Pull, enabled: pull_enabled },
@@ -612,6 +620,9 @@ mod tests {
     fn task_and_tool_commands() {
         let all = commands(&facts());
         assert!(has(&all, "new-task") && has(&all, "check-servers") && has(&all, "reload-roles") && has(&all, "export-usage"));
+        assert!(has(&all, "cleanup-all") && has(&all, "optimize-notes"));
+        let busy = commands(&Facts { cleanup_available: false, ..facts() });
+        assert!(!has(&busy, "cleanup-all") && !has(&busy, "optimize-notes"));
         assert!(!has(&all, "clear-done"));
         let done = metal_protocol::Task {
             id: 1,

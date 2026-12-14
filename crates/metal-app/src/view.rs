@@ -31,7 +31,7 @@ mod figure_views;
 pub(crate) mod figures;
 mod graph;
 mod master;
-mod memory;
+pub(crate) mod memory;
 mod needs;
 mod palette;
 mod registry;
@@ -172,6 +172,8 @@ pub struct AppView {
     reports: reports::ReportState,
     /// Which Mac notifications the user wants.
     notifications: proto::Notifications,
+    /// The cleanup switches of Settings.
+    cleanup_settings: proto::CleanupSettings,
     /// Posts the Mac notifications and knows whether the window is in front.
     notifier: notify::Notifier,
     /// Background tasks of the run, their popover and the restart confirmation.
@@ -297,6 +299,7 @@ impl AppView {
             worktree_setup: None,
             reports: reports::ReportState::default(),
             notifications: proto::Notifications::default(),
+            cleanup_settings: proto::CleanupSettings::default(),
             notifier,
             background: background::State::default(),
             palette: None,
@@ -396,6 +399,8 @@ impl AppView {
         self.limits = snapshot.limits;
         self.limit_layers = snapshot.limit_layers;
         self.notifications = snapshot.notifications;
+        self.cleanup_settings = snapshot.cleanup_settings;
+        self.set_trash(snapshot.trash);
         self.apply_memory_snapshot(snapshot.notes, snapshot.tasks, snapshot.artifacts, snapshot.worktrees);
         self.workflows.set_roles(snapshot.roles.clone());
         self.apply_role_options(snapshot.role_options);
@@ -475,7 +480,7 @@ impl AppView {
             accounts: &self.accounts,
             runs: self.workflows.runs(),
         };
-        let plan = notify::decide(&known, &event, &self.notifications, self.notifier.active);
+        let plan = notify::decide(&known, &event, &self.notifications, self.notifier.active, &self.cleanup_settings);
         // A question that raised nothing leaves a line saying why (stderr), so a missing notification can be traced.
         if let Some(line) = notify::question_outcome(&known, &event, &self.notifications, self.notifier.active, &plan) {
             eprintln!("metal: notification: {line}");
@@ -531,6 +536,7 @@ impl AppView {
                 self.limit_layers = limit_layers;
             }
             proto::Event::NotificationsUpdated { notifications } => self.notifications = notifications,
+            proto::Event::CleanupSettingsUpdated { settings } => self.cleanup_settings = settings,
             proto::Event::McpUpdated { servers } => {
                 self.mcp = servers;
                 // An error stays until the account is connected or the user tries again.
@@ -548,6 +554,12 @@ impl AppView {
             }
             proto::Event::MemoryUpdated { notes } => self.set_notes(notes),
             proto::Event::ArtifactsUpdated { artifacts } => self.set_artifacts(artifacts),
+            proto::Event::TrashUpdated { trash } => self.set_trash(trash),
+            proto::Event::CleanupFinished { id, trigger, mode, trashed, changed, saved_chars, .. } => {
+                if trigger == proto::CleanupTrigger::Auto {
+                    self.set_auto_cleanup(id, mode, trashed, changed, saved_chars);
+                }
+            }
             proto::Event::TaskUpdated { task } => self.upsert_task(task),
             proto::Event::TasksRemoved { ids } => self.remove_tasks(&ids),
             proto::Event::ProjectUpdated { default_account } => {

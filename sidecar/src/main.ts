@@ -44,6 +44,8 @@ async function dispatch(req: Request): Promise<unknown> {
       return orchestrator.resumeAccount(req.params.account);
     case "limits.set":
       return orchestrator.setLimit(req.params.scope, req.params.key, req.params.account, req.params.value);
+    case "cleanup.settings_set":
+      return orchestrator.setCleanupSetting(req.params.key, req.params.value);
     case "notifications.set":
       return orchestrator.setNotification(req.params.key, req.params.value);
     case "mcp.check":
@@ -84,6 +86,18 @@ async function dispatch(req: Request): Promise<unknown> {
       return orchestrator.taskDeleteRequest(req.params.id);
     case "tasks.clear_done":
       return orchestrator.tasksClearDoneRequest();
+    case "trash.put":
+      return orchestrator.trashPutRequest(req.params.items);
+    case "trash.restore":
+      return orchestrator.trashRestoreRequest(req.params.ids);
+    case "trash.empty":
+      return orchestrator.trashEmptyRequest();
+    case "cleanup.run":
+      return orchestrator.cleanupRunRequest(req.params.target, req.params.role, req.params.mode, req.params.items);
+    case "cleanup.undo":
+      return orchestrator.cleanupUndoRequest(req.params.id);
+    case "pin.set":
+      return orchestrator.pinSetRequest(req.params.item, req.params.pinned);
     case "artifact.delete":
       return orchestrator.artifactDeleteRequest(req.params.name);
     case "project.account.set":

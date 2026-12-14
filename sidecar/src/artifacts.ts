@@ -5,6 +5,7 @@ import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSy
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { localTime, type Artifact, type ArtifactKind } from "./protocol";
 import { latestPerName } from "./memory";
+import type { PinRow } from "./store";
 
 export const MAX_NAME_CHARS = 120;
 /** The most an agent may put into one artifact, in UTF-8 bytes (1 MB). */
@@ -202,7 +203,8 @@ export interface ArtifactAccessRow {
 }
 
 /** The wire list, newest `updatedAt` first. Index rows without a file are ignored; files without a row get a guessed kind and no writers. */
-export function buildArtifacts(files: ArtifactFile[], rows: ArtifactRow[], access: ArtifactAccessRow[], currentRun: string): Artifact[] {
+export function buildArtifacts(files: ArtifactFile[], rows: ArtifactRow[], access: ArtifactAccessRow[], currentRun: string, pins: PinRow[] = []): Artifact[] {
+  const pinned = new Set(pins.filter((p) => p.kind === "artifact").map((p) => p.path));
   const rowOf = new Map(rows.map((r) => [r.name, r]));
   const byName = new Map<string, ArtifactAccessRow[]>();
   for (const a of access) {
@@ -224,6 +226,7 @@ export function buildArtifacts(files: ArtifactFile[], rows: ArtifactRow[], acces
           updatedAt: localTime(new Date(f.mtimeMs)),
           writers: latestPerName(mine.filter((r) => r.kind === "write"), currentRun),
           readers: latestPerName(mine.filter((r) => r.kind === "read"), currentRun),
+          pinned: pinned.has(f.name),
         } satisfies Artifact,
       };
     })

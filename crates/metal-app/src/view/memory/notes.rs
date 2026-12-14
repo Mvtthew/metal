@@ -4,6 +4,9 @@
 
 use super::*;
 use crate::ui::components::IconBtn;
+use crate::ui::forms::{CheckState, Checkbox};
+use super::cleanup::{EMPTY_TRASH_BODY, EMPTY_TRASH_TITLE, note_ref};
+use proto::{CleanupMode, CleanupTarget, ItemRef, TrashItem, TrashKind};
 use crate::ui::data::{DiffHunk as UiHunk, DiffLine as UiLine};
 
 // ---- pure logic ---------------------------------------------------------------
@@ -607,6 +610,8 @@ impl AppView {
 
     pub(in crate::view) fn set_notes(&mut self, notes: Vec<Note>) {
         self.memory.notes = notes;
+        let notes = &self.memory.notes;
+        cleanup::prune(&mut self.memory.selected_notes, |k| notes.iter().any(|n| note_key(n) == *k));
         self.sync_memory_body();
     }
 
@@ -717,6 +722,58 @@ pub(super) fn centred(content: impl IntoElement) -> AnyElement {
     div().flex().flex_1().size_full().items_center().justify_center().p(px(24.)).child(content).into_any_element()
 }
 
+/// "7.2 KB": the size in thousands of characters, without a trailing ".0".
+pub fn kb_text(chars: usize) -> String {
+    if chars < 1000 {
+        return format!("{chars} B");
+    }
+    let tenths = (chars + 50) / 100;
+    if tenths % 10 == 0 { format!("{} KB", tenths / 10) } else { format!("{}.{} KB", tenths / 10, tenths % 10) }
+}
+
+/// "7.2 KB / 6 KB": what the notes hold against what they may hold.
+pub fn budget_text(chars: usize, budget: usize) -> String {
+    format!("{} / {}", kb_text(chars), kb_text(budget))
+}
+
+pub fn over_budget(chars: usize, budget: usize) -> bool {
+    chars > budget
+}
+
+/// "Trash (3)".
+pub fn trash_label(n: usize) -> String {
+    format!("Trash ({n})")
+}
+
+/// "3 selected".
+pub fn selected_text(n: usize) -> String {
+    format!("{n} selected")
+}
+
+pub fn delete_note_title(path: &str) -> String {
+    format!("Delete {path}?")
+}
+
+pub const DELETE_NOTE_BODY: &str = "It moves to the trash and can be restored for 30 days.";
+
+/// The trashed notes of one scope; of one role when `role` is given.
+pub fn trash_of<'a>(trash: &'a [TrashItem], scope: NoteScope, role: Option<&str>) -> Vec<&'a TrashItem> {
+    trash.iter().filter(|i| i.kind == TrashKind::Note && i.scope == Some(scope) && (role.is_none() || i.role.as_deref() == role)).collect()
+}
+
+/// "Deleted 2 h ago by You \u{b7} too long".
+pub fn trash_meta(item: &TrashItem, now: i64) -> String {
+    let mut text = format!("Deleted {} by {}", time_label(&item.deleted_at, now), item.by);
+    if !item.reason.trim().is_empty() {
+        text.push_str(&format!(" \u{b7} {}", item.reason.trim()));
+    }
+    text
+}
+
+fn key_ref(key: &NoteKey) -> ItemRef {
+    ItemRef { kind: TrashKind::Note, scope: Some(key.scope), role: key.role.clone(), path: key.path.clone() }
+}
+
 impl AppView {
     /// The header of Notes & artifacts (the notes and the artifacts share it): the three tabs and the filter.
     pub(in crate::view) fn declare_notes_header(&self, cx: &mut Context<Self>) {
@@ -729,6 +786,12 @@ impl AppView {
                 view.update(cx, |this, cx| this.select_memory_tab(tab, cx));
             }));
         }
+        let busy = self.memory.cleanup_busy;
+        spec = spec.action(
+            Btn::new("memory-clean-all", "Clean everything")
+                .disabled(busy)
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.run_cleanup(CleanupTarget::All, None, CleanupMode::Clean, None, cx))),
+        );
         if let Some(filter) = self.memory.filter.clone() {
             spec = spec.action(filter);
         }
@@ -743,28 +806,196 @@ impl AppView {
     pub(in crate::view) fn render_notes(&self, window_height: f32, cx: &mut Context<Self>) -> AnyElement {
         self.declare_notes_header(cx);
         let tab = self.memory.tab;
+        let scope = tab.scope().unwrap_or(NoteScope::Shared);
         let now = resume_time::now_epoch();
         let list = notes_in_tab(&self.memory.notes, tab);
-        let Some(selected) = selected_note(&list, self.memory.selected.as_ref()) else {
+        let selected = selected_note(&list, self.memory.selected.as_ref());
+        // The role the tab shows: the one of the note in view.
+        let role = if tab == Tab::Role { selected.and_then(|n| n.role.clone()) } else { None };
+        let chars: u64 = list.iter().filter(|n| tab != Tab::Role || n.role == role).map(|n| n.size).sum();
+        let trashed = trash_of(&self.memory.trash, scope, role.as_deref());
+        let strip = self.render_notes_strip(chars as usize, role.clone(), trashed.len(), cx);
+        let mut dialog = None;
+        let body: AnyElement = if self.memory.show_trash {
+            let list_pane = self.render_trash_list(&trashed, now, cx);
+            let right = centred(div().text_size(px(12.5)).text_color(tokens(cx).mu).child("Restore a note to read it again."));
+            AreaScreen::new("notes-trash-area").list(300., list_pane).detail(right).into_any_element()
+        } else if let Some(selected) = selected {
+            let key = note_key(selected);
+            let history = self.memory.history.as_ref().filter(|h| h.key == key);
+            let (width, left, right) = match history {
+                Some(history) => (280., self.render_history_list(history, selected, now, cx), self.render_history_detail(history, selected, now, cx)),
+                None => (300., self.render_note_list(&list, selected, now, cx), self.render_note_detail(selected, now, window_height, cx)),
+            };
+            dialog = self.render_notes_dialog(selected, now, cx);
+            AreaScreen::new("notes-area").list(width, left).detail(right).into_any_element()
+        } else {
             let title = if tab == Tab::Role { "No role notes yet" } else { "No shared notes yet" };
-            return centred(empty_state("book-open", title, empty_notes_text(tab), None, cx));
+            centred(empty_state("book-open", title, empty_notes_text(tab), None, cx))
         };
-        let key = note_key(selected);
-        let history = self.memory.history.as_ref().filter(|h| h.key == key);
-        let (width, left, right) = match history {
-            Some(history) => (280., self.render_history_list(history, selected, now, cx), self.render_history_detail(history, selected, now, cx)),
-            None => (300., self.render_note_list(&list, selected, now, cx), self.render_note_detail(selected, now, window_height, cx)),
-        };
-        let dialog = self.render_notes_dialog(selected, now, cx);
+        let dialog = dialog.or_else(|| self.render_trash_dialog(selected, cx));
         div()
             .id("notes")
             .relative()
             .flex()
+            .flex_col()
             .flex_1()
             .size_full()
-            .child(AreaScreen::new("notes-area").list(width, left).detail(right))
+            .child(strip)
+            .child(div().relative().flex().flex_1().min_h_0().child(body))
             .children(dialog)
             .into_any_element()
+    }
+
+    /// Above the panes: the size of the notes against the budget, Clean up and the trash.
+    fn render_notes_strip(&self, chars: usize, role: Option<String>, trashed: usize, cx: &mut Context<Self>) -> Div {
+        let t = tokens(cx);
+        let busy = self.memory.cleanup_busy;
+        let target = if self.memory.tab == Tab::Role { CleanupTarget::Role } else { CleanupTarget::Shared };
+        let show_trash = self.memory.show_trash;
+        let budget = self.limits.note_budget_chars as usize;
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(16.))
+                    .py(px(8.))
+                    .border_b_1()
+                    .border_color(t.line)
+                    .child(div().text_size(px(12.)).text_color(if over_budget(chars, budget) { t.amb_tx } else { t.tx2 }).child(budget_text(chars, budget)))
+                    .child(div().flex_1())
+                    .child(
+                        Btn::new("notes-cleanup", "Clean up")
+                            .size(BtnSize::Small)
+                            .disabled(busy)
+                            .on_click({
+                                let role = role.clone();
+                                cx.listener(move |this, _: &ClickEvent, _, cx| this.run_cleanup(target, role.clone(), CleanupMode::Clean, None, cx))
+                            }),
+                    )
+                    .child(
+                        Btn::new("notes-optimize", if self.memory.cleanup_mode == Some(CleanupMode::Optimize) { "Optimizing\u{2026}" } else { "Optimize" })
+                            .size(BtnSize::Small)
+                            .disabled(busy)
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.run_cleanup(target, role.clone(), CleanupMode::Optimize, None, cx))),
+                    )
+                    .when(trashed > 0 || show_trash, |d| {
+                        d.child(
+                            Btn::new("notes-trash-toggle", trash_label(trashed))
+                                .size(BtnSize::Small)
+                                .icon("trash-2")
+                                .kind(if show_trash { BtnKind::Primary } else { BtnKind::Outline })
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_show_trash(cx))),
+                        )
+                    }),
+            )
+            .children(self.render_cleanup_notice(cx).map(|line| line.px(px(16.)).py(px(6.))))
+    }
+
+    /// The trashed notes of the scope in place of the list of notes.
+    fn render_trash_list(&self, items: &[&TrashItem], now: i64, cx: &mut Context<Self>) -> Div {
+        let t = tokens(cx);
+        let mono = mono_font(cx);
+        let rows: Vec<AnyElement> = items
+            .iter()
+            .enumerate()
+            .map(|(ix, item)| {
+                let id = item.id.clone();
+                let path = match (&item.role, item.scope) {
+                    (Some(role), Some(NoteScope::Role)) => format!("{role}/{}", item.path),
+                    _ => item.path.clone(),
+                };
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(10.))
+                    .py(px(9.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(3.))
+                            .child(div().truncate().font_family(mono.clone()).text_size(px(11.5)).text_color(t.tx).child(path))
+                            .child(div().text_size(px(11.5)).text_color(t.tx2).child(trash_meta(item, now))),
+                    )
+                    .child(Btn::new(("trash-restore", ix), "Restore").size(BtnSize::Small).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.restore_trash(vec![id.clone()], cx))))
+                    .into_any_element()
+            })
+            .collect();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .p(px(10.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .px(px(6.))
+                    .pb(px(6.))
+                    .child(Btn::new("trash-back", "Back to notes").size(BtnSize::Small).icon("arrow-left").on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_show_trash(cx))))
+                    .child(div().flex_1())
+                    .child(
+                        Btn::new("trash-empty", "Empty trash\u{2026}")
+                            .size(BtnSize::Small)
+                            .kind(BtnKind::Destructive)
+                            .disabled(self.memory.trash.is_empty())
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.ask_empty_trash(cx))),
+                    ),
+            )
+            .children(rows)
+            .when(items.is_empty(), |d| d.child(div().px(px(6.)).py(px(8.)).text_size(px(11.5)).text_color(t.mu).child("Nothing in the trash.")))
+    }
+
+    /// The confirmations of deleting a note and of emptying the trash.
+    fn render_trash_dialog(&self, selected: Option<&Note>, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.memory.empty_trash_confirm {
+            let dialog = confirmation(
+                ConfirmTone::Destructive,
+                EMPTY_TRASH_TITLE,
+                EMPTY_TRASH_BODY,
+                vec![
+                    Btn::new("trash-empty-no", "Cancel").on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel_empty_trash(cx))).into_any_element(),
+                    Btn::new("trash-empty-yes", "Empty trash")
+                        .kind(BtnKind::ConfirmDestructive)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.memory.empty_trash_confirm = false;
+                            this.empty_trash(cx);
+                        }))
+                        .into_any_element(),
+                ],
+                cx,
+            );
+            return Some(modal("trash-empty-dialog", dialog, cx.listener(|this, _: &ClickEvent, _, cx| this.cancel_empty_trash(cx)), cx).into_any_element());
+        }
+        let note = selected.filter(|n| self.memory.note_delete_confirm.as_ref() == Some(&note_key(n)))?;
+        let item = note_ref(note);
+        let dialog = confirmation(
+            ConfirmTone::Destructive,
+            delete_note_title(&display_path(note)),
+            DELETE_NOTE_BODY,
+            vec![
+                Btn::new("note-delete-no", "Cancel").on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel_delete_note(cx))).into_any_element(),
+                Btn::new("note-delete-yes", "Delete")
+                    .kind(BtnKind::ConfirmDestructive)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.memory.note_delete_confirm = None;
+                        this.trash_items(vec![item.clone()], cx);
+                    }))
+                    .into_any_element(),
+            ],
+            cx,
+        );
+        Some(modal("note-delete-dialog", dialog, cx.listener(|this, _: &ClickEvent, _, cx| this.cancel_delete_note(cx)), cx).into_any_element())
     }
 
     pub(in crate::view) fn render_note_list(&self, list: &[&Note], selected: &Note, now: i64, cx: &mut Context<Self>) -> Div {
@@ -779,40 +1010,63 @@ impl AppView {
             .map(|(ix, note)| {
                 let key = note_key(note);
                 let is_selected = key == selected_key;
+                let checked = self.memory.selected_notes.contains(&key);
+                let view = cx.entity();
+                let toggle_key = key.clone();
                 div()
-                    .id(("note-row", ix))
                     .flex()
-                    .flex_col()
-                    .gap(px(3.))
-                    .px(px(10.))
+                    .items_start()
+                    .gap(px(6.))
+                    .pl(px(8.))
+                    .pr(px(10.))
                     .py(px(9.))
                     .rounded(px(8.))
                     .border_1()
                     .border_color(if is_selected { t.ac_line } else { clear() })
                     .bg(if is_selected { t.sel } else { clear() })
-                    .cursor_pointer()
                     .when(!is_selected, |d| d.hover(move |s| s.bg(t.s2)))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.select_note(key.clone(), cx)))
-                    .child(div().truncate().font_family(mono.clone()).text_size(px(11.5)).text_color(t.tx).child(display_path(note)))
+                    .child(div().pt(px(1.)).child(Checkbox::new(("note-check", ix), if checked { CheckState::On } else { CheckState::Off }).on_click(move |_, _, cx| {
+                        view.update(cx, |this, cx| this.toggle_note_selected(toggle_key.clone(), cx));
+                    })))
                     .child(
                         div()
+                            .id(("note-row", ix))
                             .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .text_size(px(11.5))
-                            .text_color(t.tx2)
-                            .child(div().min_w_0().truncate().child(note_meta(note, now)))
-                            .child(div().flex_1())
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(3.))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.select_note(key.clone(), cx)))
                             .child(
                                 div()
                                     .flex()
-                                    .flex_none()
                                     .items_center()
-                                    .gap(px(3.))
-                                    .text_size(px(11.))
-                                    .text_color(t.fa)
-                                    .child(icon("eye", 12., t.fa))
-                                    .child(note.readers.len().to_string()),
+                                    .gap(px(6.))
+                                    .child(div().min_w_0().truncate().font_family(mono.clone()).text_size(px(11.5)).text_color(t.tx).child(display_path(note)))
+                                    .when(note.pinned, |d| d.child(small_tag("pinned", TagKind::Info, cx)))
+                                    .when(note.stale, |d| d.child(small_tag("stale", TagKind::Amber, cx))),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .text_size(px(11.5))
+                                    .text_color(t.tx2)
+                                    .child(div().min_w_0().truncate().child(note_meta(note, now)))
+                                    .child(div().flex_1())
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_none()
+                                            .items_center()
+                                            .gap(px(3.))
+                                            .text_size(px(11.))
+                                            .text_color(t.fa)
+                                            .child(icon("eye", 12., t.fa))
+                                            .child(note.readers.len().to_string()),
+                                    ),
                             ),
                     )
                     .into_any_element()
@@ -835,6 +1089,7 @@ impl AppView {
                     .child(div().flex_1())
                     .child(div().text_size(px(11.)).text_color(t.fa).child(if filter.trim().is_empty() { list.len().to_string() } else { format!("{} of {}", shown.len(), list.len()) })),
             )
+            .when(!self.memory.selected_notes.is_empty(), |d| d.child(self.render_selection_bar(cx)))
             .children(rows)
             .when(shown.is_empty(), |d| d.child(div().px(px(6.)).py(px(8.)).text_size(px(11.5)).text_color(t.mu).child(format!("No note matches \u{201c}{}\u{201d}.", filter.trim()))))
             .child(
@@ -846,6 +1101,43 @@ impl AppView {
                     .text_color(t.fa)
                     .child(markdown("notes-list-foot", "Notes are created by agents with `memory_write`. You can edit, restore or read them here.")),
             )
+    }
+
+    /// "3 selected" with Delete, Clean up and Clear above the list.
+    fn render_selection_bar(&self, cx: &mut Context<Self>) -> Div {
+        let t = tokens(cx);
+        let refs: Vec<ItemRef> = self.memory.selected_notes.iter().map(key_ref).collect();
+        let (delete_refs, clean_refs, optimize_refs) = (refs.clone(), refs.clone(), refs);
+        let busy = self.memory.cleanup_busy;
+        let target = if self.memory.tab == Tab::Role { CleanupTarget::Role } else { CleanupTarget::Shared };
+        let role = self.memory.selected_notes.first().and_then(|k| k.role.clone());
+        let optimize_role = role.clone();
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.))
+            .px(px(8.))
+            .py(px(6.))
+            .mb(px(4.))
+            .rounded(px(8.))
+            .bg(t.s2)
+            .child(div().text_size(px(11.5)).text_color(t.tx).child(selected_text(self.memory.selected_notes.len())))
+            .child(div().flex_1())
+            .child(Btn::new("notes-sel-delete", "Delete").size(BtnSize::Small).kind(BtnKind::Destructive).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.trash_items(delete_refs.clone(), cx))))
+            .child(
+                Btn::new("notes-sel-clean", "Clean up")
+                    .size(BtnSize::Small)
+                    .disabled(busy)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.run_cleanup(target, role.clone(), CleanupMode::Clean, Some(clean_refs.clone()), cx))),
+            )
+            .child(
+                Btn::new("notes-sel-optimize", "Optimize")
+                    .size(BtnSize::Small)
+                    .disabled(busy)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.run_cleanup(target, optimize_role.clone(), CleanupMode::Optimize, Some(optimize_refs.clone()), cx))),
+            )
+            .child(Btn::new("notes-sel-clear", "Clear").size(BtnSize::Small).kind(BtnKind::Ghost).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.clear_selection(cx))))
     }
 
     pub(in crate::view) fn render_note_detail(&self, note: &Note, now: i64, window_height: f32, cx: &mut Context<Self>) -> Div {
@@ -879,6 +1171,27 @@ impl AppView {
                         .into_any_element(),
                 ],
                 None => vec![
+                    Btn::new("note-pin", if note.pinned { "Unpin" } else { "Pin" })
+                        .on_click({
+                            let (item, pinned) = (note_ref(note), !note.pinned);
+                            cx.listener(move |this, _: &ClickEvent, _, cx| this.set_pin(item.clone(), pinned, cx))
+                        })
+                        .into_any_element(),
+                    Btn::new("note-optimize", "Optimize")
+                        .disabled(self.memory.cleanup_busy)
+                        .on_click({
+                            let (item, role) = (note_ref(note), note.role.clone());
+                            let target = if note.scope == NoteScope::Role { CleanupTarget::Role } else { CleanupTarget::Shared };
+                            cx.listener(move |this, _: &ClickEvent, _, cx| this.run_cleanup(target, role.clone(), CleanupMode::Optimize, Some(vec![item.clone()]), cx))
+                        })
+                        .into_any_element(),
+                    Btn::new("note-delete", "Delete\u{2026}")
+                        .kind(BtnKind::Destructive)
+                        .on_click({
+                            let key = key.clone();
+                            cx.listener(move |this, _: &ClickEvent, _, cx| this.ask_delete_note(key.clone(), cx))
+                        })
+                        .into_any_element(),
                     Btn::new("note-history", "History").icon("history").on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_history(cx))).into_any_element(),
                     Btn::new("note-edit", "Edit")
                         .kind(BtnKind::Primary)
@@ -1260,11 +1573,54 @@ mod tests {
         Changes, Decision, DiffLine, DiffRow, Leave, MAX_DIFF_LINES, NoteKey, Tab, all_added, change_counts, changed_notice, changes_for, collapse_diff, conflict_saved,
         counts_text, decide_leave, discard_prompt, display_path, editor_rows, empty_notes_text, exact_time, is_unsaved, kept_text, kept_version, landing, last_writer, line_diff,
         list_title, newest_is_current, note_key, note_matches, note_meta, notes_in_tab, scope_tag, selected_note, selected_version, skipped_text, theirs_heading, to_hunk,
-        version_counts, version_label, whole_hunk,
+        version_counts, version_label, whole_hunk, DELETE_NOTE_BODY, EMPTY_TRASH_BODY, budget_text, delete_note_title, kb_text, over_budget, selected_text, trash_label, trash_meta, trash_of,
     };
     use crate::ui::data::DiffLine as UiLine;
     use core::prelude::v1::test;
-    use metal_protocol::{NoteScope, NoteVersion};
+    use metal_protocol::{NoteScope, NoteVersion, TrashItem, TrashKind};
+
+    fn trashed(id: &str, scope: NoteScope, role: Option<&str>, kind: TrashKind) -> TrashItem {
+        TrashItem { id: id.into(), kind, scope: Some(scope), role: role.map(Into::into), path: "a.md".into(), size: 10, deleted_at: "2026-12-07T14:00:00.000+01:00".into(), by: "You".into(), reason: "old".into(), cleanup_id: None }
+    }
+
+    #[test]
+    fn the_budget_text_sets_the_size_against_the_budget() {
+        assert_eq!(kb_text(950), "950 B");
+        assert_eq!(kb_text(6000), "6 KB");
+        assert_eq!(kb_text(7200), "7.2 KB");
+        assert_eq!(budget_text(7200, 6000), "7.2 KB / 6 KB");
+        assert!(over_budget(6001, 6000));
+        assert!(!over_budget(6000, 6000));
+    }
+
+    #[test]
+    fn the_trash_and_selection_labels_carry_the_count() {
+        assert_eq!(trash_label(3), "Trash (3)");
+        assert_eq!(selected_text(2), "2 selected");
+    }
+
+    #[test]
+    fn the_delete_dialog_names_the_path_and_the_restore_period() {
+        assert_eq!(delete_note_title("team/a.md"), "Delete team/a.md?");
+        assert_eq!(DELETE_NOTE_BODY, "It moves to the trash and can be restored for 30 days.");
+        assert!(EMPTY_TRASH_BODY.contains("permanently deletes everything in the trash, notes and artifacts"));
+    }
+
+    #[test]
+    fn the_trash_of_a_tab_holds_its_notes_of_the_role_shown() {
+        let items = vec![
+            trashed("1", NoteScope::Shared, None, TrashKind::Note),
+            trashed("2", NoteScope::Role, Some("dev"), TrashKind::Note),
+            trashed("3", NoteScope::Role, Some("qa"), TrashKind::Note),
+            trashed("4", NoteScope::Shared, None, TrashKind::Artifact),
+        ];
+        let ids = |v: Vec<&TrashItem>| v.iter().map(|i| i.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(trash_of(&items, NoteScope::Shared, None)), ["1"]);
+        assert_eq!(ids(trash_of(&items, NoteScope::Role, Some("dev"))), ["2"]);
+        assert_eq!(ids(trash_of(&items, NoteScope::Role, None)), ["2", "3"]);
+        assert!(trash_meta(&items[0], now()).starts_with("Deleted "));
+        assert!(trash_meta(&items[0], now()).ends_with("by You \u{b7} old"));
+    }
 
     #[test]
     fn role_notes_show_their_role_in_the_path_and_the_tag() {

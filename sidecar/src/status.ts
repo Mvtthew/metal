@@ -67,7 +67,7 @@ export function deriveState(r: { final: boolean; openAgents: number; runningAgen
 }
 
 /** The lines `.metal/.gitignore` must have: the state is machine-specific and must not be committed. */
-const IGNORED = ["state.db*", "worktrees/", `${STATUS_FILE}*`];
+const IGNORED = ["state.db*", "worktrees/", "trash/", `${STATUS_FILE}*`];
 
 /** Creates `<project>/.metal/.gitignore`, or appends the lines an existing one lacks. Never throws for a file it cannot write. */
 export function ensureMetalGitignore(metalDir: string): void {

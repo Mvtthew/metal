@@ -63,6 +63,8 @@ pub struct Facts<'a> {
     pub can_new_session: bool,
     /// How many background tasks the run has.
     pub background_tasks: usize,
+    /// A project is open and no cleanup is running.
+    pub cleanup_available: bool,
 }
 
 impl Facts<'_> {
@@ -238,6 +240,10 @@ fn limit_key_name(key: proto::LimitKey) -> &'static str {
         proto::LimitKey::AsksPerPair => "asksPerPair",
         proto::LimitKey::AskTimeoutMinutes => "askTimeoutMinutes",
         proto::LimitKey::MaxWaitMinutes => "maxWaitMinutes",
+        proto::LimitKey::NoteBudgetChars => "noteBudgetChars",
+        proto::LimitKey::NoteUnreadRuns => "noteUnreadRuns",
+        proto::LimitKey::CleanupUnreadDays => "cleanupUnreadDays",
+        proto::LimitKey::TrashDays => "trashDays",
     }
 }
 
@@ -537,6 +543,7 @@ pub(super) mod fixtures {
             notes_editable: false,
             can_new_session: true,
             background_tasks: 0,
+            cleanup_available: true,
         }
     }
 }
@@ -558,6 +565,8 @@ mod tests {
             updated_at: "2026-12-07T21:59:00.000+01:00".into(),
             writers: vec![proto::Access { agent_id: None, name: writer.into(), time: "2026-12-07T21:59:00.000+01:00".into() }],
             readers: vec![],
+            pinned: false,
+            stale: false,
         }
     }
 
@@ -598,7 +607,7 @@ mod tests {
         let tester = agent("a7.7", "Tester #1", "tester", AgentStatus::NeedsApproval, Some("a7.2"));
         let agents = [dev, tester];
         let f = Facts { agents: &agents, ..facts() };
-        let r = rank(local_items(&f), "redis", &TYPED_ORDER, PER_GROUP, NOW);
+        let r = rank(local_items(&f), "store.rs", &TYPED_ORDER, PER_GROUP, NOW);
         let titles: Vec<&str> = r.rows().map(|i| i.title.as_str()).collect();
         assert_eq!(titles, ["Developer #2"]);
         assert_eq!(r.groups[0].items[0].detail, "editing src/limits/store.rs \u{2014} Redis store");

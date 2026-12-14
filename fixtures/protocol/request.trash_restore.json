@@ -1,0 +1,1 @@
+{ "id": 81, "method": "trash.restore", "params": { "ids": ["t1", "t2"] } }

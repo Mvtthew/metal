@@ -1,0 +1,1 @@
+{ "id": 84, "method": "cleanup.run", "params": { "target": "role", "role": "developer", "mode": "clean", "items": [ { "kind": "note", "scope": "shared", "role": null, "path": "plans/old.md" } ] } }

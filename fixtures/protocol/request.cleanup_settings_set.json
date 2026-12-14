@@ -1,0 +1,8 @@
+{
+  "id": 14,
+  "method": "cleanup.settings_set",
+  "params": {
+    "key": "optimize",
+    "value": false
+  }
+}

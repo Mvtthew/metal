@@ -16,7 +16,7 @@ let o: Orchestrator;
 const spies: { mockRestore(): void }[] = [];
 
 const ROLE = (name: string, extra = "") =>
-  `---\nname: ${name}\nmodel: claude-haiku-5-5\ntools: [Read]\nmetal_tools: [report_result, memory_read, memory_write, memory_search, artifact_put, artifact_get, artifact_list, task_create, task_update, task_list]\n${extra}---\nYou are ${name}.\n`;
+  `---\nname: ${name}\nmodel: claude-haiku-5-5\ntools: [Read]\nmetal_tools: [report_result, memory_read, memory_write, memory_search, memory_delete, artifact_put, artifact_get, artifact_list, task_create, task_update, task_list]\n${extra}---\nYou are ${name}.\n`;
 
 /** Polls until `f` is true. `again` runs every 300 ms of waiting (a file watcher can miss a change made right after it started, when the machine is busy). */
 async function until(what: string, f: () => boolean, again?: () => void, ms = 3000) {
@@ -472,7 +472,7 @@ test("the memory, task and worktree tools are registered per role and call the h
   const master = await o.spawnChild(boss(), "dev", "x");
   const registered = (s: AgentSession) => ((s as any).metalServer().instance as any)._registeredTools as Record<string, { handler: (a: any, x: any) => Promise<any>; annotations?: any }>;
   const tools = registered(master);
-  expect(Object.keys(tools).sort()).toEqual(["artifact_get", "artifact_list", "artifact_put", "memory_read", "memory_search", "memory_write", "report_result", "task_create", "task_list", "task_update", "wait"]);
+  expect(Object.keys(tools).sort()).toEqual(["artifact_get", "artifact_list", "artifact_put", "memory_delete", "memory_read", "memory_search", "memory_write", "report_result", "task_create", "task_list", "task_update", "wait"]);
   expect(tools.artifact_get!.annotations?.readOnlyHint).toBe(true);
   expect(tools.artifact_list!.annotations?.readOnlyHint).toBe(true);
   expect(tools.artifact_put!.annotations?.readOnlyHint).toBeUndefined();
@@ -488,6 +488,8 @@ test("the memory, task and worktree tools are registered per role and call the h
   const bad = await tools.memory_read!.handler({ scope: "shared", path: "../x.md" }, {});
   expect(bad.isError).toBe(true);
   expect(text(bad)).toContain("memory_read failed");
+  expect(text(await tools.memory_delete!.handler({ path: "a.md" }, {}))).toContain("Deleted a.md");
+  expect((await tools.memory_delete!.handler({ path: "a.md" }, {})).isError).toBe(true);
   expect(text(await tools.artifact_list!.handler({}, {}))).toBe("No artifacts yet.");
   expect(text(await tools.artifact_put!.handler({ name: "plan.md", content: "# P\nstep one\n", kind: "plan" }, {}))).toBe("Saved artifact plan.md (13 bytes). Pass this name to others instead of the content.");
   expect(text(await tools.artifact_get!.handler({ name: "plan.md" }, {}))).toContain("step one");

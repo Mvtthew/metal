@@ -221,7 +221,7 @@ export const RoleInput = z.object({
 });
 export type RoleInput = z.infer<typeof RoleInput>;
 
-export const Limits = z.object({
+const LimitsBase = z.object({
   maxDepth: z.number().int(),
   maxConcurrent: z.number().int(),
   maxConcurrentByAccount: z.record(z.string(), z.number().int()),
@@ -233,17 +233,32 @@ export const Limits = z.object({
   askTimeoutMinutes: z.number().int(),
   /** The longest an agent's `wait` call lasts, in minutes; a longer one is cut, one without a time ends after it. */
   maxWaitMinutes: z.number().int(),
+  /** Characters of notes per role (and shared) before they count as over budget. */
+  noteBudgetChars: z.number().int(),
+  /** A note not read for this many runs (and `cleanupUnreadDays` days) is stale. */
+  noteUnreadRuns: z.number().int(),
+  /** Notes and artifacts not used for this many days are cleaned up. */
+  cleanupUnreadDays: z.number().int(),
+  /** Days a trashed item is kept. */
+  trashDays: z.number().int(),
+});
+/** The four cleanup keys are absent from an older sidecar's data, so they default. */
+export const Limits = LimitsBase.extend({
+  noteBudgetChars: z.number().int().default(6000),
+  noteUnreadRuns: z.number().int().default(20),
+  cleanupUnreadDays: z.number().int().default(14),
+  trashDays: z.number().int().default(30),
 });
 export type Limits = z.infer<typeof Limits>;
 
-export const PartialLimits = Limits.partial();
+export const PartialLimits = LimitsBase.partial();
 export type PartialLimits = z.infer<typeof PartialLimits>;
 
 /** What each settings file sets, nothing merged. `Snapshot.limits` is the merged value. */
 export const LimitLayers = z.object({ global: PartialLimits, project: PartialLimits });
 export type LimitLayers = z.infer<typeof LimitLayers>;
 
-export const LimitKey = z.enum(["maxDepth", "maxConcurrent", "maxConcurrentByAccount", "fanOutApproval", "pauseAtPercent", "asksPerPair", "askTimeoutMinutes", "maxWaitMinutes"]);
+export const LimitKey = z.enum(["maxDepth", "maxConcurrent", "maxConcurrentByAccount", "fanOutApproval", "pauseAtPercent", "asksPerPair", "askTimeoutMinutes", "maxWaitMinutes", "noteBudgetChars", "noteUnreadRuns", "cleanupUnreadDays", "trashDays"]);
 export type LimitKey = z.infer<typeof LimitKey>;
 
 /** Which Mac notifications the user wants. Global (settings.toml `[notifications]`), no project layer. */
@@ -258,6 +273,20 @@ export const Notifications = z.object({
   run: z.boolean(),
 });
 export type Notifications = z.infer<typeof Notifications>;
+
+/** Automatic cleanup switches. Global (settings.toml `[cleanup]`), no project layer. */
+export const CleanupSettingKey = z.enum(["auto", "optimize", "notify"]);
+export type CleanupSettingKey = z.infer<typeof CleanupSettingKey>;
+
+export const CleanupSettings = z.object({
+  /** Clean up automatically when a run ends. */
+  auto: z.boolean(),
+  /** Let the automatic cleanup also run the model rewrite on notes over budget. */
+  optimize: z.boolean(),
+  /** Post a system notification after an automatic cleanup. */
+  notify: z.boolean(),
+});
+export type CleanupSettings = z.infer<typeof CleanupSettings>;
 
 export const MessageKind = z.enum(["spawn", "result", "ask", "reply", "you", "memory", "artifact"]);
 export type MessageKind = z.infer<typeof MessageKind>;
@@ -399,6 +428,10 @@ export const Note = z.object({
   updatedAt: z.string(),
   writers: z.array(Access),
   readers: z.array(Access),
+  /** Pinned notes are skipped by cleanup. Optional when parsing (absent: false). */
+  pinned: z.boolean().optional(),
+  /** Set when cleanup suspects the note is out of date. Optional when parsing (absent: false). */
+  stale: z.boolean().optional(),
 });
 export type Note = z.infer<typeof Note>;
 
@@ -429,8 +462,56 @@ export const Artifact = z.object({
   updatedAt: z.string(),
   writers: z.array(Access),
   readers: z.array(Access),
+  /** Pinned artifacts are skipped by cleanup. Optional when parsing (absent: false). */
+  pinned: z.boolean().optional(),
 });
 export type Artifact = z.infer<typeof Artifact>;
+
+export const TrashKind = z.enum(["note", "artifact"]);
+export type TrashKind = z.infer<typeof TrashKind>;
+
+/** Points at a note or an artifact. For artifacts `scope` and `role` are null and `path` is the artifact name. */
+export const ItemRef = z.object({
+  kind: TrashKind,
+  scope: NoteScope.nullable(),
+  role: z.string().nullable(),
+  path: z.string(),
+});
+export type ItemRef = z.infer<typeof ItemRef>;
+
+/** A note or artifact in the trash. */
+export const TrashItem = z.object({
+  id: z.string(),
+  kind: TrashKind,
+  scope: NoteScope.nullable(),
+  role: z.string().nullable(),
+  path: z.string(),
+  /** Bytes. */
+  size: z.number().int(),
+  deletedAt: z.string(),
+  /** Who trashed it: an agent name, "You" or "Cleanup". */
+  by: z.string(),
+  reason: z.string(),
+  /** The cleanup that trashed it; null otherwise. */
+  cleanupId: z.string().nullable(),
+});
+export type TrashItem = z.infer<typeof TrashItem>;
+
+export const CleanupTarget = z.enum(["shared", "role", "artifacts", "all"]);
+export type CleanupTarget = z.infer<typeof CleanupTarget>;
+export const CleanupMode = z.enum(["clean", "optimize"]);
+export type CleanupMode = z.infer<typeof CleanupMode>;
+export const CleanupTrigger = z.enum(["manual", "auto"]);
+export type CleanupTrigger = z.infer<typeof CleanupTrigger>;
+
+/** The result of `cleanup.run`. `id` is null when nothing was done. */
+export const CleanupResult = z.object({
+  id: z.string().nullable(),
+  trashed: z.number().int(),
+  changed: z.number().int(),
+  savedChars: z.number().int(),
+});
+export type CleanupResult = z.infer<typeof CleanupResult>;
 
 export const TaskStatus = z.enum(["todo", "doing", "blocked", "done"]);
 export type TaskStatus = z.infer<typeof TaskStatus>;
@@ -1061,11 +1142,15 @@ export const Snapshot = z.object({
   limits: Limits,
   limitLayers: LimitLayers,
   notifications: Notifications,
+  /** Absent from a sidecar that predates the cleanup switches; counts as all on. */
+  cleanupSettings: CleanupSettings.default({ auto: true, optimize: true, notify: true }),
   messages: z.array(Message),
   mcp: z.array(McpServer),
   /** Open holds only; a released hold disappears. */
   holds: z.array(Hold),
   notes: z.array(Note),
+  /** The trash. Optional when parsing (absent: empty). */
+  trash: z.array(TrashItem).optional(),
   tasks: z.array(Task),
   worktrees: z.array(Worktree),
   /** Free space on the volume of the worktrees. Optional when parsing. */
@@ -1203,6 +1288,8 @@ export const Request = z.discriminatedUnion("method", [
   ),
   /** Switches one Mac notification on or off in settings.toml. Result: `{}`; the new state arrives as `notifications.updated`. */
   req("notifications.set", z.object({ key: NotificationKey, value: z.boolean() })),
+  /** Switches one automatic-cleanup setting in settings.toml. Result: `{}`; the new state arrives as `cleanup.settings_updated`. */
+  req("cleanup.settings_set", z.object({ key: CleanupSettingKey, value: z.boolean() })),
   // The four below answer at once (null, or the sign-in address); results arrive as `mcp.updated`.
   /** Re-reads the registry files and checks the servers. Null means all servers, or all accounts. */
   req("mcp.check", z.object({ server: z.string().nullable(), account: z.string().nullable() })),
@@ -1257,6 +1344,18 @@ export const Request = z.discriminatedUnion("method", [
   req("tasks.clear_done", z.object({})),
   /** The user deletes an artifact file. Empty folders left in the artifacts folder go too. Result: `{}`; `artifacts.updated` follows. */
   req("artifact.delete", z.object({ name: z.string() })),
+  /** Moves notes or artifacts to the trash. Result: `{ trashed }`; `memory.updated` or `artifacts.updated`, and `trash.updated` follow. */
+  req("trash.put", z.object({ items: z.array(ItemRef) })),
+  /** Brings trash items back. Result: `{ restored, failed: [{ id, error }] }`; `memory.updated` or `artifacts.updated`, and `trash.updated` follow. */
+  req("trash.restore", z.object({ ids: z.array(z.string()) })),
+  /** Deletes everything in the trash for good. Result: `{}`; `trash.updated` follows. */
+  req("trash.empty", z.object({})),
+  /** Pins or unpins a note or an artifact. Result: `{}`; `memory.updated` or `artifacts.updated` follows. */
+  req("pin.set", z.object({ item: ItemRef, pinned: z.boolean() })),
+  /** Cleans or optimizes memory or artifacts. `role` names the role for target "role". Non-null `items` limits the action to those. Result: `CleanupResult`; `cleanup.finished` follows. */
+  req("cleanup.run", z.object({ target: CleanupTarget, role: z.string().nullable(), mode: CleanupMode, items: z.array(ItemRef).nullable() })),
+  /** Undoes a cleanup: restores what it trashed and what it changed. Result: `{}`. */
+  req("cleanup.undo", z.object({ id: z.string() })),
   /** The user picks the account for agents started from now on (writes `.metal/project.toml`). An unknown account is an error. Result: `{}`; `project.updated` follows. */
   req("project.account.set", z.object({ account: z.string() })),
   /** Recomputes the worktree states now and sends `worktrees.updated` when they changed. Result: null. */
@@ -1382,6 +1481,7 @@ export const Event = z.discriminatedUnion("event", [
   z.object({ event: z.literal("message.logged"), message: Message }),
   z.object({ event: z.literal("limits.updated"), limits: Limits, limitLayers: LimitLayers }),
   z.object({ event: z.literal("notifications.updated"), notifications: Notifications }),
+  z.object({ event: z.literal("cleanup.settings_updated"), settings: CleanupSettings }),
   /** The whole registry with its current states. */
   z.object({ event: z.literal("mcp.updated"), servers: z.array(McpServer) }),
   /** All open holds. */
@@ -1390,6 +1490,10 @@ export const Event = z.discriminatedUnion("event", [
   z.object({ event: z.literal("memory.updated"), notes: z.array(Note) }),
   /** The whole artifact list. */
   z.object({ event: z.literal("artifacts.updated"), artifacts: z.array(Artifact) }),
+  /** The whole trash. */
+  z.object({ event: z.literal("trash.updated"), trash: z.array(TrashItem) }),
+  /** A cleanup ended. */
+  z.object({ event: z.literal("cleanup.finished"), id: z.string(), trigger: CleanupTrigger, mode: CleanupMode, runId: z.string().nullable(), trashed: z.number().int(), changed: z.number().int(), savedChars: z.number().int() }),
   /** One task, after it was created or changed. */
   z.object({ event: z.literal("task.updated"), task: Task }),
   /** Tasks the user removed. */

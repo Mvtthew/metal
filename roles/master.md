@@ -7,7 +7,7 @@ effort: medium
 account: inherit
 tools: []
 allowed_tools: []
-metal_tools: [spawn_agent, agent_status, ask_agent, reply, ask_user, memory_read, memory_write, memory_search, artifact_put, artifact_get, artifact_list, task_list, task_update, task_create, workflow_list, workflow_read, workflow_create, workflow_update, workflow_run, workflow_status]
+metal_tools: [spawn_agent, agent_status, ask_agent, reply, ask_user, memory_read, memory_write, memory_search, memory_delete, artifact_put, artifact_get, artifact_list, task_list, task_update, task_create, workflow_list, workflow_read, workflow_create, workflow_update, workflow_run, workflow_status]
 setting_sources: []
 can_spawn: [leader, general-purpose, explorer, planner, websearch, webchrome]
 isolation: shared

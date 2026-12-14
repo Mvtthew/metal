@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 
 use gpui_kit::*;
 use metal_protocol as proto;
-use proto::{AgentStatus, ApprovalStatus, Event, NotificationKey, Notifications, QuestionStatus, RunStatus, StepStatus};
+use proto::{AgentStatus, ApprovalStatus, CleanupSettings, CleanupTrigger, Event, NotificationKey, Notifications, QuestionStatus, RunStatus, StepStatus};
 
 /// The identifier and name the system shows the app under.
 pub const APP_ID: &str = "dev.metal.Metal";
@@ -68,7 +68,7 @@ pub fn clip(text: &str, max: usize) -> String {
 
 /// What `event` raises and retracts, given the state before it. Notifications are raised only
 /// while the window is not `active` and their switch is on; retracting does not depend on either.
-pub fn decide(known: &Known, event: &Event, switches: &Notifications, active: bool) -> Plan {
+pub fn decide(known: &Known, event: &Event, switches: &Notifications, active: bool, cleanup: &CleanupSettings) -> Plan {
     let mut plan = Plan::default();
     let mut raise = |key: NotificationKey, note: Note| {
         if !active && switches.get(key) {
@@ -155,6 +155,13 @@ pub fn decide(known: &Known, event: &Event, switches: &Notifications, active: bo
                     NotificationKey::Run,
                     Note { tag: "master".into(), title: "Master is waiting for you".into(), body: clip(&agent.now, OTHER_MAX) },
                 );
+            }
+        }
+        Event::CleanupFinished { trigger: CleanupTrigger::Auto, mode, trashed, changed, saved_chars, .. } => {
+            if !active && cleanup.notify {
+                if let Some(body) = crate::view::memory::cleanup::cleanup_counts(*mode, *trashed, *changed, *saved_chars) {
+                    plan.post.push(Note { tag: "cleanup".into(), title: "Cleanup finished".into(), body: clip(&body, OTHER_MAX) });
+                }
             }
         }
         _ => {}
@@ -365,7 +372,7 @@ impl Notifier {
 mod tests {
     // Not `super::*`: that would bring GPUI's `test` macro in and shadow the built-in attribute.
     use super::{BTreeSet, Known, Note, Notifier, Op, Plan, Target, clip, decide, path_in_bundle, question_outcome, prefixed_tag, project_key, split_tag, target_of, titled};
-    use metal_protocol::{
+    use metal_protocol::{self as proto, CleanupSettings, CleanupTrigger, 
         AccountState, AgentInfo, AgentStatus, Approval, ApprovalStatus, Event, Notifications, Question, QuestionStatus, RunStatus, StartedBy, StepKind,
         StepRun, StepStatus, WorkflowRun,
     };
@@ -497,22 +504,22 @@ mod tests {
     #[test]
     fn approval_row() {
         let event = Event::ApprovalRequested { approval: approval("p1", ApprovalStatus::Pending) };
-        let plan = decide(&NONE, &event, &on(), false);
+        let plan = decide(&NONE, &event, &on(), false, &CleanupSettings::default());
         assert_eq!(
             plan.post,
             vec![Note { tag: "approval:p1".into(), title: "Reader needs your approval".into(), body: "Bash: git push origin main".into() }]
         );
-        assert!(decide(&NONE, &event, &on(), true).post.is_empty(), "window in front");
-        assert!(decide(&NONE, &event, &off(), false).post.is_empty(), "switched off");
+        assert!(decide(&NONE, &event, &on(), true, &CleanupSettings::default()).post.is_empty(), "window in front");
+        assert!(decide(&NONE, &event, &off(), false, &CleanupSettings::default()).post.is_empty(), "switched off");
         let known = [approval("p1", ApprovalStatus::Pending)];
-        assert!(decide(&Known { approvals: &known, ..NONE }, &event, &on(), false).post.is_empty(), "already known");
+        assert!(decide(&Known { approvals: &known, ..NONE }, &event, &on(), false, &CleanupSettings::default()).post.is_empty(), "already known");
     }
 
     #[test]
     fn approval_body_is_one_line_of_at_most_120_characters() {
         let mut a = approval("p1", ApprovalStatus::Pending);
         a.summary = format!("line one\nline two {}", "x".repeat(300));
-        let plan = decide(&NONE, &Event::ApprovalRequested { approval: a }, &on(), false);
+        let plan = decide(&NONE, &Event::ApprovalRequested { approval: a }, &on(), false, &CleanupSettings::default());
         let body = &plan.post[0].body;
         assert!(!body.contains('\n'));
         assert_eq!(body.chars().count(), 120);
@@ -522,18 +529,18 @@ mod tests {
     #[test]
     fn question_row() {
         let event = Event::QuestionAsked { question: question("q1", QuestionStatus::Pending) };
-        let plan = decide(&NONE, &event, &on(), false);
+        let plan = decide(&NONE, &event, &on(), false, &CleanupSettings::default());
         assert_eq!(plan.post, vec![Note { tag: "question:q1".into(), title: "Reader asks you".into(), body: "Which branch?".into() }]);
-        assert!(decide(&NONE, &event, &on(), true).post.is_empty());
-        assert!(decide(&NONE, &event, &off(), false).post.is_empty());
+        assert!(decide(&NONE, &event, &on(), true, &CleanupSettings::default()).post.is_empty());
+        assert!(decide(&NONE, &event, &off(), false, &CleanupSettings::default()).post.is_empty());
         let known = [question("q1", QuestionStatus::Pending)];
-        assert!(decide(&Known { questions: &known, ..NONE }, &event, &on(), false).post.is_empty());
+        assert!(decide(&Known { questions: &known, ..NONE }, &event, &on(), false, &CleanupSettings::default()).post.is_empty());
         // A switch of another kind does not silence it.
         let only_approval = Notifications { question: false, ..on() };
-        assert!(decide(&NONE, &event, &only_approval, false).post.is_empty());
+        assert!(decide(&NONE, &event, &only_approval, false, &CleanupSettings::default()).post.is_empty());
         let mut long = question("q2", QuestionStatus::Pending);
         long.text = "w ".repeat(200);
-        let plan = decide(&NONE, &Event::QuestionAsked { question: long }, &on(), false);
+        let plan = decide(&NONE, &Event::QuestionAsked { question: long }, &on(), false, &CleanupSettings::default());
         assert_eq!(plan.post[0].body.chars().count(), 160);
     }
 
@@ -548,7 +555,7 @@ mod tests {
     /// What the app does on a question event: decide on what was known, then apply the plan.
     fn ask(notifier: &mut Notifier, known: &[Question], id: &str) -> Vec<Op> {
         let event = Event::QuestionAsked { question: question(id, QuestionStatus::Pending) };
-        let plan = decide(&Known { questions: known, ..NONE }, &event, &on(), notifier.active);
+        let plan = decide(&Known { questions: known, ..NONE }, &event, &on(), notifier.active, &CleanupSettings::default());
         notifier.plan_ops(plan, false)
     }
 
@@ -594,7 +601,7 @@ mod tests {
     fn a_question_event_says_why_it_raised_nothing() {
         let asked = Event::QuestionAsked { question: question("q1", QuestionStatus::Pending) };
         let outcome = |known: &Known, event: &Event, switches: &Notifications, active: bool| {
-            let plan = decide(known, event, switches, active);
+            let plan = decide(known, event, switches, active, &CleanupSettings::default());
             question_outcome(known, event, switches, active, &plan).unwrap()
         };
         assert!(outcome(&NONE, &asked, &on(), false).ends_with("raised"));
@@ -614,14 +621,14 @@ mod tests {
         let waiting = run("w1", RunStatus::Running, vec![step("s1", StepKind::Agent, StepStatus::Done), step("g1", StepKind::Gate, StepStatus::Gate)]);
         let event = Event::WorkflowUpdated { run: waiting.clone() };
         let before = [run("w1", RunStatus::Running, vec![step("s1", StepKind::Agent, StepStatus::Running), step("g1", StepKind::Gate, StepStatus::Pending)])];
-        let plan = decide(&Known { runs: &before, ..NONE }, &event, &on(), false);
+        let plan = decide(&Known { runs: &before, ..NONE }, &event, &on(), false, &CleanupSettings::default());
         assert_eq!(plan.post, vec![Note { tag: "gate:w1:g1".into(), title: "review waits for you".into(), body: "Step g1".into() }]);
         // A run seen for the first time with a waiting gate counts as new.
-        assert_eq!(posted(&decide(&NONE, &event, &on(), false)), vec!["gate:w1:g1"]);
-        assert!(decide(&Known { runs: &before, ..NONE }, &event, &on(), true).post.is_empty());
-        assert!(decide(&Known { runs: &before, ..NONE }, &event, &off(), false).post.is_empty());
+        assert_eq!(posted(&decide(&NONE, &event, &on(), false, &CleanupSettings::default())), vec!["gate:w1:g1"]);
+        assert!(decide(&Known { runs: &before, ..NONE }, &event, &on(), true, &CleanupSettings::default()).post.is_empty());
+        assert!(decide(&Known { runs: &before, ..NONE }, &event, &off(), false, &CleanupSettings::default()).post.is_empty());
         let known = [waiting];
-        assert!(decide(&Known { runs: &known, ..NONE }, &event, &on(), false).post.is_empty(), "already waiting");
+        assert!(decide(&Known { runs: &known, ..NONE }, &event, &on(), false, &CleanupSettings::default()).post.is_empty(), "already waiting");
     }
 
     #[test]
@@ -630,16 +637,16 @@ mod tests {
         paused.queued = 2;
         let event = Event::AccountUpdated { account: paused.clone() };
         let before = [account("work", false)];
-        let plan = decide(&Known { accounts: &before, ..NONE }, &event, &on(), false);
+        let plan = decide(&Known { accounts: &before, ..NONE }, &event, &on(), false, &CleanupSettings::default());
         assert_eq!(plan.post, vec![Note { tag: "account:work".into(), title: "Account work is paused".into(), body: "usage 90%. 2 agents queued".into() }]);
-        assert!(decide(&Known { accounts: &before, ..NONE }, &event, &on(), true).post.is_empty());
-        assert!(decide(&Known { accounts: &before, ..NONE }, &event, &off(), false).post.is_empty());
+        assert!(decide(&Known { accounts: &before, ..NONE }, &event, &on(), true, &CleanupSettings::default()).post.is_empty());
+        assert!(decide(&Known { accounts: &before, ..NONE }, &event, &off(), false, &CleanupSettings::default()).post.is_empty());
         let known = [paused.clone()];
-        assert!(decide(&Known { accounts: &known, ..NONE }, &event, &on(), false).post.is_empty(), "already paused");
+        assert!(decide(&Known { accounts: &known, ..NONE }, &event, &on(), false, &CleanupSettings::default()).post.is_empty(), "already paused");
         paused.queued = 1;
-        assert_eq!(decide(&Known { accounts: &before, ..NONE }, &Event::AccountUpdated { account: paused.clone() }, &on(), false).post[0].body, "usage 90%. 1 agent queued");
+        assert_eq!(decide(&Known { accounts: &before, ..NONE }, &Event::AccountUpdated { account: paused.clone() }, &on(), false, &CleanupSettings::default()).post[0].body, "usage 90%. 1 agent queued");
         paused.queued = 0;
-        assert_eq!(decide(&Known { accounts: &before, ..NONE }, &Event::AccountUpdated { account: paused }, &on(), false).post[0].body, "usage 90%");
+        assert_eq!(decide(&Known { accounts: &before, ..NONE }, &Event::AccountUpdated { account: paused }, &on(), false, &CleanupSettings::default()).post[0].body, "usage 90%");
     }
 
     #[test]
@@ -648,96 +655,96 @@ mod tests {
         let mut done = run("w1", RunStatus::Done, vec![]);
         done.note = Some("All steps passed".into());
         let event = Event::WorkflowUpdated { run: done.clone() };
-        let plan = decide(&Known { runs: &running, ..NONE }, &event, &on(), false);
+        let plan = decide(&Known { runs: &running, ..NONE }, &event, &on(), false, &CleanupSettings::default());
         assert_eq!(plan.post, vec![Note { tag: "run:w1".into(), title: "review finished".into(), body: "Run 3: All steps passed".into() }]);
-        let failed = decide(&Known { runs: &running, ..NONE }, &Event::WorkflowUpdated { run: run("w1", RunStatus::Failed, vec![]) }, &on(), false);
+        let failed = decide(&Known { runs: &running, ..NONE }, &Event::WorkflowUpdated { run: run("w1", RunStatus::Failed, vec![]) }, &on(), false, &CleanupSettings::default());
         assert_eq!((failed.post[0].title.as_str(), failed.post[0].body.as_str()), ("review failed", "Run 3"));
-        assert!(decide(&Known { runs: &running, ..NONE }, &event, &on(), true).post.is_empty());
-        assert!(decide(&Known { runs: &running, ..NONE }, &event, &off(), false).post.is_empty());
+        assert!(decide(&Known { runs: &running, ..NONE }, &event, &on(), true, &CleanupSettings::default()).post.is_empty());
+        assert!(decide(&Known { runs: &running, ..NONE }, &event, &off(), false, &CleanupSettings::default()).post.is_empty());
         let known = [done];
-        assert!(decide(&Known { runs: &known, ..NONE }, &event, &on(), false).post.is_empty(), "already finished");
-        assert!(decide(&NONE, &event, &on(), false).post.is_empty(), "never seen running");
+        assert!(decide(&Known { runs: &known, ..NONE }, &event, &on(), false, &CleanupSettings::default()).post.is_empty(), "already finished");
+        assert!(decide(&NONE, &event, &on(), false, &CleanupSettings::default()).post.is_empty(), "never seen running");
     }
 
     #[test]
     fn stopped_interrupted_and_child_runs_raise_nothing() {
         let running = [run("w1", RunStatus::Running, vec![])];
         for status in [RunStatus::Stopped, RunStatus::Interrupted] {
-            let plan = decide(&Known { runs: &running, ..NONE }, &Event::WorkflowUpdated { run: run("w1", status, vec![]) }, &on(), false);
+            let plan = decide(&Known { runs: &running, ..NONE }, &Event::WorkflowUpdated { run: run("w1", status, vec![]) }, &on(), false, &CleanupSettings::default());
             assert!(plan.post.is_empty(), "{status:?}");
         }
         let mut child = run("w2", RunStatus::Done, vec![]);
         child.parent_run_id = Some("w1".into());
         let running_child = [run("w2", RunStatus::Running, vec![])];
-        assert!(decide(&Known { runs: &running_child, ..NONE }, &Event::WorkflowUpdated { run: child }, &on(), false).post.is_empty());
+        assert!(decide(&Known { runs: &running_child, ..NONE }, &Event::WorkflowUpdated { run: child }, &on(), false, &CleanupSettings::default()).post.is_empty());
     }
 
     #[test]
     fn master_row() {
         let running = [agent("m1", None, AgentStatus::Running)];
         let event = Event::AgentUpdated { agent: agent("m1", None, AgentStatus::Idle) };
-        let plan = decide(&Known { agents: &running, ..NONE }, &event, &on(), false);
+        let plan = decide(&Known { agents: &running, ..NONE }, &event, &on(), false, &CleanupSettings::default());
         assert_eq!(plan.post, vec![Note { tag: "master".into(), title: "Master is waiting for you".into(), body: "Waiting for your next message".into() }]);
-        assert!(decide(&Known { agents: &running, ..NONE }, &event, &on(), true).post.is_empty());
-        assert!(decide(&Known { agents: &running, ..NONE }, &event, &off(), false).post.is_empty());
+        assert!(decide(&Known { agents: &running, ..NONE }, &event, &on(), true, &CleanupSettings::default()).post.is_empty());
+        assert!(decide(&Known { agents: &running, ..NONE }, &event, &off(), false, &CleanupSettings::default()).post.is_empty());
         let idle = [agent("m1", None, AgentStatus::Idle)];
-        assert!(decide(&Known { agents: &idle, ..NONE }, &event, &on(), false).post.is_empty(), "already idle");
+        assert!(decide(&Known { agents: &idle, ..NONE }, &event, &on(), false, &CleanupSettings::default()).post.is_empty(), "already idle");
         // Master was not running before: nothing.
         let queued = [agent("m1", None, AgentStatus::Starting)];
-        assert!(decide(&Known { agents: &queued, ..NONE }, &event, &on(), false).post.is_empty());
+        assert!(decide(&Known { agents: &queued, ..NONE }, &event, &on(), false, &CleanupSettings::default()).post.is_empty());
         // The run switch gates it.
         let no_run = Notifications { run: false, ..on() };
-        assert!(decide(&Known { agents: &running, ..NONE }, &event, &no_run, false).post.is_empty());
+        assert!(decide(&Known { agents: &running, ..NONE }, &event, &no_run, false, &CleanupSettings::default()).post.is_empty());
     }
 
     #[test]
     fn master_waits_for_open_children_and_pending_requests() {
         let event = Event::AgentUpdated { agent: agent("m1", None, AgentStatus::Idle) };
         let mut agents = vec![agent("m1", None, AgentStatus::Running), agent("c1", Some("m1"), AgentStatus::Done), agent("c2", Some("c1"), AgentStatus::Running)];
-        assert!(decide(&Known { agents: &agents, ..NONE }, &event, &on(), false).post.is_empty(), "a grandchild is still open");
+        assert!(decide(&Known { agents: &agents, ..NONE }, &event, &on(), false, &CleanupSettings::default()).post.is_empty(), "a grandchild is still open");
         agents[2].status = AgentStatus::Done;
-        assert_eq!(posted(&decide(&Known { agents: &agents, ..NONE }, &event, &on(), false)), vec!["master"]);
+        assert_eq!(posted(&decide(&Known { agents: &agents, ..NONE }, &event, &on(), false, &CleanupSettings::default())), vec!["master"]);
         // An open agent of an earlier Master does not count.
         agents.push(agent("old", None, AgentStatus::Interrupted));
         agents.push(agent("oldchild", Some("old"), AgentStatus::Interrupted));
-        assert_eq!(posted(&decide(&Known { agents: &agents, ..NONE }, &event, &on(), false)), vec!["master"]);
+        assert_eq!(posted(&decide(&Known { agents: &agents, ..NONE }, &event, &on(), false, &CleanupSettings::default())), vec!["master"]);
         let approvals = [approval("p1", ApprovalStatus::Pending)];
-        assert!(decide(&Known { agents: &agents, approvals: &approvals, ..NONE }, &event, &on(), false).post.is_empty());
+        assert!(decide(&Known { agents: &agents, approvals: &approvals, ..NONE }, &event, &on(), false, &CleanupSettings::default()).post.is_empty());
         let questions = [question("q1", QuestionStatus::Pending)];
-        assert!(decide(&Known { agents: &agents, questions: &questions, ..NONE }, &event, &on(), false).post.is_empty());
+        assert!(decide(&Known { agents: &agents, questions: &questions, ..NONE }, &event, &on(), false, &CleanupSettings::default()).post.is_empty());
         let answered = [approval("p1", ApprovalStatus::Allowed)];
-        assert_eq!(posted(&decide(&Known { agents: &agents, approvals: &answered, ..NONE }, &event, &on(), false)), vec!["master"]);
+        assert_eq!(posted(&decide(&Known { agents: &agents, approvals: &answered, ..NONE }, &event, &on(), false, &CleanupSettings::default())), vec!["master"]);
         // A child agent going idle is not Master.
         let child = Event::AgentUpdated { agent: agent("c1", Some("m1"), AgentStatus::Idle) };
-        assert!(decide(&Known { agents: &agents, ..NONE }, &child, &on(), false).post.is_empty());
+        assert!(decide(&Known { agents: &agents, ..NONE }, &child, &on(), false, &CleanupSettings::default()).post.is_empty());
     }
 
     #[test]
     fn answered_things_are_retracted_whatever_the_switches() {
         for resolved in [ApprovalStatus::Allowed, ApprovalStatus::Denied, ApprovalStatus::Cancelled] {
-            let plan = decide(&NONE, &Event::ApprovalResolved { approval: approval("p1", resolved) }, &off(), true);
+            let plan = decide(&NONE, &Event::ApprovalResolved { approval: approval("p1", resolved) }, &off(), true, &CleanupSettings::default());
             assert_eq!(plan.dismiss, vec!["approval:p1"]);
             assert!(plan.post.is_empty());
         }
         for status in [QuestionStatus::Answered, QuestionStatus::Expired] {
-            assert_eq!(decide(&NONE, &Event::QuestionAnswered { question: question("q1", status) }, &on(), false).dismiss, vec!["question:q1"]);
+            assert_eq!(decide(&NONE, &Event::QuestionAnswered { question: question("q1", status) }, &on(), false, &CleanupSettings::default()).dismiss, vec!["question:q1"]);
         }
         // A pending one retracts nothing.
-        assert!(decide(&NONE, &Event::ApprovalRequested { approval: approval("p1", ApprovalStatus::Pending) }, &on(), false).dismiss.is_empty());
-        assert!(decide(&NONE, &Event::QuestionAsked { question: question("q1", QuestionStatus::Pending) }, &on(), false).dismiss.is_empty());
+        assert!(decide(&NONE, &Event::ApprovalRequested { approval: approval("p1", ApprovalStatus::Pending) }, &on(), false, &CleanupSettings::default()).dismiss.is_empty());
+        assert!(decide(&NONE, &Event::QuestionAsked { question: question("q1", QuestionStatus::Pending) }, &on(), false, &CleanupSettings::default()).dismiss.is_empty());
         // An account that resumes.
-        assert_eq!(decide(&NONE, &Event::AccountUpdated { account: account("work", false) }, &on(), false).dismiss, vec!["account:work"]);
-        assert!(decide(&NONE, &Event::AccountUpdated { account: account("work", true) }, &on(), false).dismiss.is_empty());
+        assert_eq!(decide(&NONE, &Event::AccountUpdated { account: account("work", false) }, &on(), false, &CleanupSettings::default()).dismiss, vec!["account:work"]);
+        assert!(decide(&NONE, &Event::AccountUpdated { account: account("work", true) }, &on(), false, &CleanupSettings::default()).dismiss.is_empty());
     }
 
     #[test]
     fn answered_gates_are_retracted() {
         let answered = run("w1", RunStatus::Running, vec![step("g1", StepKind::Gate, StepStatus::Done), step("g2", StepKind::Gate, StepStatus::Gate)]);
-        let plan = decide(&NONE, &Event::WorkflowUpdated { run: answered }, &off(), true);
+        let plan = decide(&NONE, &Event::WorkflowUpdated { run: answered }, &off(), true, &CleanupSettings::default());
         assert_eq!(plan.dismiss, vec!["gate:w1:g1"]);
         // A run that ends takes its gates with it.
         let stopped = run("w1", RunStatus::Stopped, vec![step("g1", StepKind::Gate, StepStatus::Stopped)]);
-        assert_eq!(decide(&NONE, &Event::WorkflowUpdated { run: stopped }, &on(), false).dismiss, vec!["gate:w1:g1"]);
+        assert_eq!(decide(&NONE, &Event::WorkflowUpdated { run: stopped }, &on(), false, &CleanupSettings::default()).dismiss, vec!["gate:w1:g1"]);
     }
 
     #[test]
@@ -802,5 +809,23 @@ mod tests {
         assert!(path_in_bundle("/Users/me/metal/target/Metal.app/Contents/MacOS/Metal"));
         assert!(!path_in_bundle("/Users/me/metal/target/debug/metal-app"));
         assert!(!path_in_bundle("/Users/me/Metal.app/Contents/Resources/x"));
+    }
+
+    fn cleanup_finished(trigger: CleanupTrigger, trashed: u64, changed: u64, saved: u64) -> Event {
+        Event::CleanupFinished { id: "c1".into(), trigger, mode: proto::CleanupMode::Clean, run_id: None, trashed, changed, saved_chars: saved }
+    }
+
+    #[test]
+    fn automatic_cleanup_notifies_only_with_changes_switch_on_and_window_behind() {
+        let all = CleanupSettings::default();
+        let event = cleanup_finished(CleanupTrigger::Auto, 3, 1, 4200);
+        let plan = decide(&NONE, &event, &off(), false, &all);
+        assert_eq!(posted(&plan), vec!["cleanup"]);
+        assert_eq!(plan.post[0].title, "Cleanup finished");
+        assert!(plan.post[0].body.starts_with("3 moved to trash, 1 shortened"), "{}", plan.post[0].body);
+        assert!(decide(&NONE, &cleanup_finished(CleanupTrigger::Manual, 3, 1, 4200), &on(), false, &all).post.is_empty(), "manual");
+        assert!(decide(&NONE, &event, &on(), false, &CleanupSettings { notify: false, ..all }).post.is_empty(), "switch off");
+        assert!(decide(&NONE, &cleanup_finished(CleanupTrigger::Auto, 0, 0, 0), &on(), false, &all).post.is_empty(), "nothing changed");
+        assert!(decide(&NONE, &event, &on(), true, &all).post.is_empty(), "window in front");
     }
 }

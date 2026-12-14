@@ -373,6 +373,7 @@ impl AppView {
             notes_editable: self.route == Route::Notes && self.note_editable(),
             can_new_session: self.can_new_session(),
             background_tasks: self.background.count(),
+            cleanup_available: self.has_project && !self.cleanup_is_busy(),
         }
     }
 
@@ -612,6 +613,16 @@ impl AppView {
             Cmd::CheckServers => {
                 if self.open_screen(Route::Servers, cx) {
                     self.check_mcp(None, cx);
+                }
+            }
+            Cmd::CleanupAll => {
+                if self.open_screen(Route::Notes, cx) {
+                    self.run_cleanup(proto::CleanupTarget::All, None, proto::CleanupMode::Clean, None, cx);
+                }
+            }
+            Cmd::OptimizeNotes => {
+                if self.open_screen(Route::Notes, cx) {
+                    self.run_cleanup(proto::CleanupTarget::All, None, proto::CleanupMode::Optimize, None, cx);
                 }
             }
             Cmd::ReloadRoles => {

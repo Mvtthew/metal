@@ -1,0 +1,1 @@
+{ "id": 83, "method": "pin.set", "params": { "item": { "kind": "note", "scope": "shared", "role": null, "path": "plans/old.md" }, "pinned": true } }

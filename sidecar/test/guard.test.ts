@@ -48,7 +48,7 @@ describe("limits", () => {
   test("missing files give the defaults", () => {
     const { root, project } = dirs(null, null);
     expect(loadLimits(project, root)).toEqual(DEFAULT_LIMITS);
-    expect(DEFAULT_LIMITS).toEqual({ maxDepth: 4, maxConcurrent: 3, maxConcurrentByAccount: {}, fanOutApproval: 4, pauseAtPercent: 85, asksPerPair: 5, askTimeoutMinutes: 10, maxWaitMinutes: 120 });
+    expect(DEFAULT_LIMITS).toEqual({ maxDepth: 4, maxConcurrent: 3, maxConcurrentByAccount: {}, fanOutApproval: 4, pauseAtPercent: 85, asksPerPair: 5, askTimeoutMinutes: 10, maxWaitMinutes: 120, noteBudgetChars: 6000, noteUnreadRuns: 20, cleanupUnreadDays: 14, trashDays: 30 });
   });
 
   test("global settings, overridden key by key by the project", () => {
@@ -65,6 +65,10 @@ describe("limits", () => {
       asksPerPair: 5,
       askTimeoutMinutes: 10,
       maxWaitMinutes: 120,
+      noteBudgetChars: 6000,
+      noteUnreadRuns: 20,
+      cleanupUnreadDays: 14,
+      trashDays: 30,
     });
   });
 

@@ -611,11 +611,12 @@ pub fn active_section(tops: &[Option<f32>], at_bottom: bool, clicked: usize, vie
 }
 
 /// The orchestration tools the editor names in words, in the order of the design.
-pub const ORCHESTRATION: [(&str, &str); 6] = [
+pub const ORCHESTRATION: [(&str, &str); 7] = [
     ("spawn_agent", "Start agents"),
     ("ask_user", "Ask the user"),
     ("memory_write", "Write notes"),
     ("memory_read", "Read notes"),
+    ("memory_delete", "Delete notes"),
     ("ask_agent", "Ask other agents"),
     ("artifact_put", "Hand over artifacts"),
 ];
