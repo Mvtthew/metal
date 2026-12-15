@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AgentSession } from "../src/agent";
@@ -336,6 +336,79 @@ test("an interrupted agent's worktree and branch are kept by the start-up reconc
   o.stop(dev.info.id);
   await sessions(o).get(dev.info.id)!.finished;
   expect(existsSync(path)).toBe(false);
+});
+
+/** A project repo, a Master and a dev with a worktree and a session; the app quits (dev interrupted) or not. */
+async function devWithWorktree(quit: boolean) {
+  const g = async (...args: string[]) => {
+    const r = await git(project, ["-c", "user.name=T", "-c", "user.email=t@example.com", ...args]);
+    if (r.code !== 0) throw new Error(r.stderr);
+  };
+  await g("init", "-b", "main");
+  writeFileSync(join(project, "a.txt"), "one\n");
+  await g("add", "a.txt");
+  await g("commit", "-m", "first");
+  let o = makeOrchestrator();
+  o.openProject(project);
+  await o.ready();
+  await o.sendToMaster("hello");
+  const master = sessions(o).get("a1.1")!;
+  const dev = await child(o, master, "dev", "change it");
+  await waitFor("the worktree", () => dev.info.branch);
+  await waitFor("its session", () => dev.wasOpened);
+  initSession(dev, "sess-dev");
+  const { branch, cwd } = dev.info;
+  if (quit) {
+    o.shutdown();
+    all.pop();
+    o = makeOrchestrator();
+    o.openProject(project);
+    await o.ready();
+  }
+  opened = [];
+  return { g, o, dev: sessions(o).get(dev.info.id)!, branch: branch!, path: cwd };
+}
+
+test("an interrupted agent whose worktree folder was removed gets it again when it is resumed, and is told", async () => {
+  const { o, dev, path } = await devWithWorktree(true);
+  rmSync(path, { recursive: true, force: true });
+  await o.resumeAgent(dev.info.id);
+  await waitFor("the session of dev", () => opened.find((x) => x.id === dev.info.id));
+  expect(existsSync(path)).toBe(true);
+  expect(opened.find((x) => x.id === dev.info.id)!.options.cwd).toBe(path);
+  expect(inputs(dev).join("\n")).toContain("Your worktree folder had been removed; it is back");
+});
+
+test("an interrupted agent whose folder and branch are both gone cannot be resumed: it stops and no session opens", async () => {
+  const { g, o, dev, branch, path } = await devWithWorktree(true);
+  rmSync(path, { recursive: true, force: true });
+  await g("worktree", "prune");
+  await g("branch", "-D", branch);
+  await o.resumeAgent(dev.info.id);
+  await waitFor("the stop", () => dev.info.status === "stopped");
+  expect(o.eventsOf(dev.info.id).map((e) => e.text).join("\n")).toContain("cannot be resumed");
+  expect(opened.find((x) => x.id === dev.info.id)).toBeUndefined();
+});
+
+test("a paused agent whose worktree folder was removed gets it again when it is resumed", async () => {
+  const { o, dev, path } = await devWithWorktree(false);
+  (dev as any).turnOpen = false; // the fake session never ends a turn
+  await o.pauseAgent(dev.info.id);
+  expect(dev.info.status).toBe("paused");
+  rmSync(path, { recursive: true, force: true });
+  await o.resumeAgent(dev.info.id);
+  expect(existsSync(path)).toBe(true);
+  expect(dev.info.status).not.toBe("paused");
+});
+
+test("an agent whose folder is already gone closes without the slow-close warning and says so in its result", async () => {
+  const { o, dev, path } = await devWithWorktree(false);
+  (o as any).opts.worktrees = { closeNoteMs: 40 };
+  rmSync(path, { recursive: true, force: true });
+  const note = await (o as any).worktreeClosing(dev);
+  expect(note).toContain("is gone; the branch is kept");
+  await Bun.sleep(80);
+  expect(events.some((e) => e.event === "log" && e.message.includes("took longer than"))).toBe(false);
 });
 
 test("the fixture of an interrupted agent parses, and the old shapes still do", () => {

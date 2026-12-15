@@ -940,6 +940,13 @@ export class Orchestrator implements AgentHost {
     if (!agent.isOpen || !agent.isPaused) throw new Error(`${agent.info.name} is not paused.`);
     await agent.pauseSettled();
     if (!agent.isOpen || !agent.isPaused) return; // stopped, or resumed by someone else, meanwhile
+    if (agent.wasOpened && this.workplaceGone(agent)) {
+      // Before anything changes: a refusal leaves the agent paused as it was. Not awaited when the folder is there, so agents
+      // resumed together keep their order in the queue.
+      const note = await this.workplaceReady(agent);
+      if (!agent.isOpen || !agent.isPaused) return;
+      if (note) agent.noteForResume(note);
+    }
     const parked = this.parked.get(agent);
     this.parked.delete(agent);
     const account = agent.account.name;
@@ -999,6 +1006,12 @@ export class Orchestrator implements AgentHost {
 
   /** MCP pre-flight and guards of a resume, the same as for a new agent. */
   private async restartPrepared(agent: AgentSession, fromUser: boolean) {
+    const note = await this.workplaceReady(agent);
+    if (!agent.isOpen) return;
+    if (note) {
+      if (agent.info.sessionId) agent.noteForResume(note);
+      else agent.addStartNote(note);
+    }
     const missing = await this.preflight(agent.role, agent.account, agent.info.name);
     if (!agent.isOpen) return;
     if (missing.length) {
@@ -1603,12 +1616,12 @@ export class Orchestrator implements AgentHost {
    * folder, branch and base (null for an agent in the project folder); `fresh` when the worktree had been removed as empty and a new one
    * was made at the same path. Throws a refusal with the reason, for example when the branch is gone too.
    */
-  private async restoreWorkplace(agent: AgentSession): Promise<{ path: string; branch: string; base: string; fresh: boolean; restored: boolean; marked: boolean; setup: string | null } | null> {
+  private async restoreWorkplace(agent: AgentSession, verb: "reopened" | "resumed" = "reopened"): Promise<{ path: string; branch: string; base: string; fresh: boolean; restored: boolean; marked: boolean; setup: string | null } | null> {
     const branch = agent.info.branch;
     if (!branch) return null;
     const name = agent.info.name;
     const wt = this.worktrees;
-    if (!wt) throw new Error(`${name} cannot be reopened: it worked on branch ${branch}, but this project has no worktrees now. Start a new agent instead.`);
+    if (!wt) throw new Error(`${name} cannot be ${verb}: it worked on branch ${branch}, but this project has no worktrees now. Start a new agent instead.`);
     // An agent that shared another's worktree (in_worktree_of) needs the owner's: its row says who the owner is.
     const owner = wt.get(branch)?.agentId ?? agent.info.id;
     const who = this.agents.get(owner)?.info ?? agent.info;
@@ -1631,13 +1644,36 @@ export class Orchestrator implements AgentHost {
       return { path: row.path, branch: row.branch, base: row.base, fresh: row.fresh === true, restored: row.restored === true, marked: row.wasMarked === true, setup };
     } catch (e) {
       if (e instanceof BranchGoneError && agent.worktreeEnd === "merged") {
-        throw new Error(`${name} cannot be reopened: its branch ${branch} was merged and removed, so its work is already in the project. Start a new agent instead.`);
+        throw new Error(`${name} cannot be ${verb}: its branch ${branch} was merged and removed, so its work is already in the project. Start a new agent instead.`);
       }
       if (e instanceof BranchGoneError && agent.worktreeEnd === "discarded") {
-        throw new Error(`${name} cannot be reopened: its worktree and branch ${branch} were removed with force, so its work is gone. Start a new agent instead.`);
+        throw new Error(`${name} cannot be ${verb}: its worktree and branch ${branch} were removed with force, so its work is gone. Start a new agent instead.`);
       }
-      throw new Error(`${name} cannot be reopened: ${(e as Error).message}. Start a new agent instead.`);
+      throw new Error(`${name} cannot be ${verb}: ${(e as Error).message}. Start a new agent instead.`);
     }
+  }
+
+  /** True when the agent works in a worktree whose folder is not there (removed by a clean-up, or by hand). No git call. */
+  private workplaceGone(agent: AgentSession): boolean {
+    const branch = agent.info.branch;
+    const wt = this.worktrees;
+    if (!branch || !wt) return false;
+    const known = wt.get(branch);
+    return !known || known.removedAt != null || !existsSync(agent.info.cwd);
+  }
+
+  /** An interrupted or paused agent is about to continue: its worktree folder must be there. Returns a note for the agent when it had to be made again; throws a refusal when it cannot be. */
+  private async workplaceReady(agent: AgentSession): Promise<string | null> {
+    if (!this.workplaceGone(agent)) return null;
+    const place = await this.restoreWorkplace(agent, "resumed");
+    if (!place) return null;
+    agent.setWorktreeEnd(null);
+    if (place.path !== agent.info.cwd || place.branch !== agent.info.branch) agent.setWorkplace(place.path, place.branch);
+    this.queueWorktreeRefresh();
+    const first = place.fresh
+      ? `Your earlier worktree had no changes and was removed; you have a fresh one at the same path, on the current ${place.base}.`
+      : "Your worktree folder had been removed; it is back at the same path, on the same branch, with your commits. Uncommitted changes that were in it are gone.";
+    return place.setup ? `${first} ${place.setup}` : first;
   }
 
   suspendOnLimit(agent: AgentSession): boolean {
@@ -4038,6 +4074,12 @@ export class Orchestrator implements AgentHost {
     const branch = agent.info.branch;
     const row = wt && branch ? wt.get(branch) : undefined;
     if (!wt || !branch || !row) return;
+    if (row.removedAt == null && !existsSync(row.path)) {
+      // The folder is gone already: there is nothing to clean up or to wait for; the next reconcile marks the row.
+      void this.refreshWorktrees();
+      if (row.agentId !== agent.info.id) return;
+      return Promise.resolve(`Worktree: the folder of branch ${branch} is gone; the branch is kept.`);
+    }
     const closing = this.worktreeClosed(agent);
     if (row.agentId !== agent.info.id) {
       closing.catch(() => {}); // a sharer: no note, nothing to wait for
@@ -4073,7 +4115,7 @@ export class Orchestrator implements AgentHost {
     const owner = row.agentId === agent.info.id;
     let note = "";
     try {
-      const result = await wt.cleanup(branch);
+      const result = await wt.cleanup(branch, { first: true });
       if (result === "deleted") this.markWorktreeEnd(branch, "empty"); // the session is fine and nothing was lost: a reopen makes a fresh worktree
       if (result === null) wt.invalidateSize(branch); // it stays: its size is measured again now that its agent is gone
       if (owner) {

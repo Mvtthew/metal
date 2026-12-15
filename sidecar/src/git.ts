@@ -11,12 +11,36 @@ export { git, gitEnv, type GitResult } from "./worktree";
 
 /** Git commands that change a repository run through one queue per repository, so two of them never fight over a lock file. */
 export class GitQueue {
-  private chain: Promise<unknown> = Promise.resolve();
+  private waiting: { fn: () => Promise<unknown>; first: boolean; resolve: (v: unknown) => void; reject: (e: unknown) => void }[] = [];
+  private running = false;
 
-  run<T>(fn: () => Promise<T>): Promise<T> {
-    const run = this.chain.then(fn, fn);
-    this.chain = run.catch(() => {});
-    return run;
+  /** One job at a time, in order. A `first` job goes ahead of the waiting jobs that are not `first`, never ahead of the running one. */
+  run<T>(fn: () => Promise<T>, opts?: { first?: boolean }): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      const job = { fn, first: opts?.first === true, resolve: resolve as (v: unknown) => void, reject };
+      if (job.first) {
+        let at = 0;
+        while (at < this.waiting.length && this.waiting[at]?.first) at++;
+        this.waiting.splice(at, 0, job);
+      } else {
+        this.waiting.push(job);
+      }
+      this.pump();
+    });
+  }
+
+  private pump(): void {
+    if (this.running) return;
+    const job = this.waiting.shift();
+    if (!job) return;
+    this.running = true;
+    Promise.resolve()
+      .then(job.fn)
+      .then(job.resolve, job.reject)
+      .finally(() => {
+        this.running = false;
+        this.pump();
+      });
   }
 }
 

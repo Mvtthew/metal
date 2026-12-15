@@ -315,6 +315,8 @@ export class AgentSession {
   /** The paragraph Metal added to the result when the agent closed (the state of its worktree); null without one. */
   closingNote: string | null = null;
   private nudged = false;
+  /** What the host found out before a resume (for example that its worktree folder had to be made again): goes into the first message of the resumed session. */
+  private resumeNote: string | null = null;
   /** Set by `reopen` until the first message of the new episode is made (see `startResumed`): who reopened the agent and how it had ended. */
   private reopenedBy: { by: string; ending: AgentEnding | null; note: string | null } | null = null;
   /** Idle because the account's usage limit failed its turn: the inbox is kept until `resumeAfterLimit`. */
@@ -567,6 +569,11 @@ export class AgentSession {
     return server in this.mcpConfigs;
   }
 
+  /** A sentence for the message that resumes this agent (after a restart or a pause), kept until that message is sent. */
+  noteForResume(text: string) {
+    if (text) this.resumeNote = this.resumeNote ? `${this.resumeNote} ${text}` : text;
+  }
+
   /** Text for the first message, after the MCP notes. */
   addStartNote(text: string) {
     if (text) this.startNotes.push(text);
@@ -670,6 +677,8 @@ export class AgentSession {
     this.resumeFrom = this.info.sessionId;
     const roleRestart = this.roleRestart;
     this.roleRestart = null;
+    const resumeNote = this.resumeNote;
+    this.resumeNote = null;
     const options = this.buildOptions();
     this.q = this.openSession(options);
     void this.pump(this.q);
@@ -679,7 +688,7 @@ export class AgentSession {
       this.reopenedBy = null;
       const how = ending === null ? "finished" : ENDING_LABEL[ending];
       const reports = (this.role.metalTools as string[]).includes("report_result");
-      const head = `You had ended (${how}). ${by === "you" ? "The user" : by} reopened you.${note ? ` ${note}` : ""} Your earlier result was delivered; do what is asked below${reports ? " and call report_result again with what is new" : ""}.`;
+      const head = `You had ended (${how}). ${by === "you" ? "The user" : by} reopened you.${note ? ` ${note}` : ""}${resumeNote ? ` ${resumeNote}` : ""} Your earlier result was delivered; do what is asked below${reports ? " and call report_result again with what is new" : ""}.`;
       const before = [head, ...this.held.splice(0), ...this.inbox.splice(0)];
       const notes = this.mcpUnavailable.map(unavailableNote);
       if (this.queue.length > 0) this.flushQueue(before, notes);
@@ -692,7 +701,7 @@ export class AgentSession {
       // A restart with the current role: an agent that was mid-turn or paused is told; an idle one gets nothing and stays idle
       // (and keeps waiting, when it waited); one whose background command died with the old session is told so.
       const note = roleRestart.busy ? ROLE_RESTART_NOTE : roleRestart.wasPaused ? `You were paused by the user. ${ROLE_RESTART_NOTE}` : null;
-      const head = note === null && lost === "" ? [] : [`${note === null ? "" : `${note}${hint}`}${lost}`.trim()];
+      const head = note === null && lost === "" && !resumeNote ? [] : [`${note === null ? "" : `${note}${hint}`}${lost}${resumeNote ? ` ${resumeNote}` : ""}`.trim()];
       const input = [...this.held.splice(0), ...this.inbox.splice(0)];
       if (head.length > 0 || input.length > 0) {
         const notes = head.length > 0 ? this.mcpUnavailable.map(unavailableNote) : [];
@@ -711,7 +720,8 @@ export class AgentSession {
     if (!fromUser && !expired && lost === "" && this.held.length === 0 && this.inbox.length === 0 && this.queue.length === 0 && this.resumeWaiting()) return;
     const wake = expired ? this.waitWake(this.waiting!) : null;
     if (wake) this.record("user", wake.recorded, { from: "Metal" });
-    const head = fromUser ? (hint || lost ? `The app was restarted.${hint}${lost}` : null) : `The app was restarted. A command that was running at that moment was cut off: run it again if you still need its result. Continue where you stopped.${hint}${lost}`;
+    const extra = resumeNote ? ` ${resumeNote}` : "";
+    const head = fromUser ? (hint || lost || extra ? `The app was restarted.${hint}${lost}${extra}` : null) : `The app was restarted. A command that was running at that moment was cut off: run it again if you still need its result. Continue where you stopped.${hint}${lost}${extra}`;
     const notes = this.mcpUnavailable.map(unavailableNote);
     const before = [...(head === null ? [] : [head]), ...this.held.splice(0), ...this.inbox.splice(0), ...(wake ? [wake.input] : [])];
     if (this.queue.length > 0) this.flushQueue(before, notes);
@@ -1128,7 +1138,9 @@ export class AgentSession {
     if (this.settled || !this.resuming) return;
     this.resuming = false;
     const hint = this.openChildrenHint();
-    const head = fromUser ? (hint ? `You were paused by the user.${hint}` : null) : `You were paused by the user. Continue where you stopped.${hint}`;
+    const extra = this.resumeNote ? ` ${this.resumeNote}` : "";
+    this.resumeNote = null;
+    const head = fromUser ? (hint || extra ? `You were paused by the user.${hint}${extra}` : null) : `You were paused by the user. Continue where you stopped.${hint}${extra}`;
     this.flushQueue(head === null ? [] : [head], [], "You were paused by the user. Continue where you stopped.");
   }
 

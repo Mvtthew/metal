@@ -1,3 +1,4 @@
+import { tmpdir } from "node:os";
 import { beforeEach, expect, spyOn, test } from "bun:test";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -93,7 +94,7 @@ test("the owner's closing note is waited for 5 s at most; a sharer's result does
   (o as any).opts.worktrees = { closeNoteMs: 40 };
   const cleaning = deferred<boolean>(); // a cleanup that is stuck behind other git work
   const fake = {
-    get: (branch: string) => ({ branch, base: "main", agentId: owner.info.id, path: "/nowhere", agent: "x", runId: "run-1" }),
+    get: (branch: string) => ({ branch, base: "main", agentId: owner.info.id, path: tmpdir(), agent: "x", runId: "run-1" }),
     cleanup: () => cleaning.promise,
     inspect: async () => ({ ahead: 1, dirty: false, junk: false }),
     list: async () => [],

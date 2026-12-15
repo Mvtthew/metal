@@ -260,8 +260,8 @@ export class WorktreeManager {
     for (const row of deps.store?.load() ?? []) this.rows.set(row.branch, row);
   }
 
-  private serial<T>(fn: () => Promise<T>): Promise<T> {
-    return this.queue.run(fn);
+  private serial<T>(fn: () => Promise<T>, opts?: { first?: boolean }): Promise<T> {
+    return this.queue.run(fn, opts);
   }
 
   private now(): number {
@@ -416,12 +416,12 @@ export class WorktreeManager {
    * The worktrees as sent to the app. A clean one with no agent in it is left out: it is about to be removed. One whose folder was removed
    * (clean, and its work is merged or pushed) is listed as `removed`, with its last lines figure and no look at git beyond its commit count.
    * A worktree an agent works in is looked at in full every time. One with no open agent is looked at in full at most every
-   * `idleInspectMs` (60 s): in between, what the last look found is reused, with its lines figure. The look itself runs in the
+   * `idleInspectMs` (60 s): in between, what the last look found is reused, with its lines figure. Each look runs as its own job in the
    * shared git queue; the lines are measured after it, outside the queue, so a slow measure never holds up a merge or a commit.
    * That look is also when a worktree that became removable (its branch was pushed or merged) is removed.
    */
   async list(): Promise<Worktree[]> {
-    const looked = await this.serial(() => this.lookAtAll());
+    const looked = await this.lookAtAll();
     const out: Worktree[] = [];
     for (const { row, seen, state } of looked) {
       if (seen.figure === undefined) {
@@ -457,49 +457,52 @@ export class WorktreeManager {
     return out;
   }
 
-  /** Inside the git queue: the look at each listed worktree, fresh or reused. */
+  /** The look at each listed worktree, fresh or reused; each look is its own job in the git queue, so a clean-up can go between two. */
   private async lookAtAll(): Promise<{ row: WorktreeRow; seen: Seen; state: Listed }[]> {
     const found: { row: WorktreeRow; seen: Seen; state: Listed }[] = [];
     const now = this.now();
     const reuseFor = this.deps.idleInspectMs ?? IDLE_INSPECT_MS;
     for (const row of [...this.rows.values()]) {
-      const open = this.busy(row.branch);
-      const gone = row.removedAt != null;
-      let seen = this.seen.get(row.branch);
-      if (open || !seen || seen.open || (!gone && now - seen.at >= reuseFor)) {
-        let i: Inspection;
-        try {
-          i = await inspect(this.project, row);
-        } catch {
-          this.seen.delete(row.branch);
-          continue; // the folder is gone; reconcile drops the row
-        }
-        let commits: Worktree["unmergedCommits"] = [];
-        if (i.ahead > 0 && stateOf(open, i) !== "clean" && !gone) commits = await unmergedCommits(this.project, row);
-        seen = { at: now, open, inspection: i, commits, figure: undefined };
-        this.seen.set(row.branch, seen);
-        // Nobody works in it, nothing is uncommitted, and its commits are merged or pushed elsewhere: the folder is not needed.
-        if (!open && !gone && !i.dirty && i.ahead > 0) {
-          try {
-            if (await this.retire(row, i)) {
-              seen.commits = [];
-              found.push({ row, seen, state: "removed" });
-              continue;
-            }
-          } catch {
-            // kept as it is; the next look tries again
-          }
-        }
-      }
-      if (gone) {
-        found.push({ row, seen, state: "removed" });
-        continue;
-      }
-      const state = stateOf(open, seen.inspection);
-      if (state === "clean") continue;
-      found.push({ row, seen, state });
+      const e = await this.serial(() => this.lookAt(row, now, reuseFor));
+      if (e) found.push(e);
     }
     return found;
+  }
+
+  /** Inside the git queue: the look at one worktree, or null when it is not listed (or was dropped since the list began). */
+  private async lookAt(row: WorktreeRow, now: number, reuseFor: number): Promise<{ row: WorktreeRow; seen: Seen; state: Listed } | null> {
+    if (this.rows.get(row.branch) !== row) return null;
+    const open = this.busy(row.branch);
+    const gone = row.removedAt != null;
+    let seen = this.seen.get(row.branch);
+    if (open || !seen || seen.open || (!gone && now - seen.at >= reuseFor)) {
+      let i: Inspection;
+      try {
+        i = await inspect(this.project, row);
+      } catch {
+        this.seen.delete(row.branch);
+        return null; // the folder is gone; reconcile drops the row
+      }
+      let commits: Worktree["unmergedCommits"] = [];
+      if (i.ahead > 0 && stateOf(open, i) !== "clean" && !gone) commits = await unmergedCommits(this.project, row);
+      seen = { at: now, open, inspection: i, commits, figure: undefined };
+      this.seen.set(row.branch, seen);
+      // Nobody works in it, nothing is uncommitted, and its commits are merged or pushed elsewhere: the folder is not needed.
+      if (!open && !gone && !i.dirty && i.ahead > 0) {
+        try {
+          if (await this.retire(row, i)) {
+            seen.commits = [];
+            return { row, seen, state: "removed" };
+          }
+        } catch {
+          // kept as it is; the next look tries again
+        }
+      }
+    }
+    if (gone) return { row, seen, state: "removed" };
+    const state = stateOf(open, seen.inspection);
+    if (state === "clean") return null;
+    return { row, seen, state };
   }
 
   /**
@@ -535,7 +538,7 @@ export class WorktreeManager {
    * no commits that are not in the base ("deleted"). A clean one whose commits are not in the base but are safe elsewhere (merged into a
    * remote-tracking base, or pushed) loses its folder only; its branch and row are kept, marked removed ("removed"). Anything else is kept (null).
    */
-  cleanup(branch: string): Promise<CleanupResult> {
+  cleanup(branch: string, opts?: { first?: boolean }): Promise<CleanupResult> {
     return this.serial(async () => {
       this.invalidate(branch);
       const row = this.rows.get(branch);
@@ -560,7 +563,7 @@ export class WorktreeManager {
         return "deleted";
       }
       return (await this.retire(row, i)) ? "removed" : null;
-    });
+    }, opts);
   }
 
   /**
