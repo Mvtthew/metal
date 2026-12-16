@@ -465,6 +465,11 @@ impl AppView {
     }
 
     /// The pending call for this request id, if the memory screen made it.
+    /// The trash entries, for the Screenshots screen.
+    pub(super) fn memory_trash(&self) -> &[proto::TrashItem] {
+        &self.memory.trash
+    }
+
     pub(super) fn take_memory_call(&mut self, id: i64) -> Option<Call> {
         u64::try_from(id).ok().and_then(|id| self.memory.pending.remove(&id))
     }

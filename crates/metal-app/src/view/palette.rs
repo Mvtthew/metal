@@ -367,6 +367,7 @@ impl AppView {
             open_tasks: self.open_task_count(),
             to_merge: self.worktrees_with_work(),
             reviews: self.workflows.reviews_waiting(),
+            screenshots_pending: super::screenshots::pending_count(&self.screenshots),
             lines: self.lines.as_ref(),
             graph_shown: self.graph_shown(),
             can_save: self.palette_can_save(cx),

@@ -1,0 +1,12 @@
+{
+  "id": 75,
+  "method": "screenshot.review",
+  "params": {
+    "id": "s2",
+    "decision": "reject",
+    "note": "Avatar is too small",
+    "regions": [
+      { "x": 0.1, "y": 0.2, "w": 0.25, "h": 0.5, "text": "Make this larger" }
+    ]
+  }
+}

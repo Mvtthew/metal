@@ -21,6 +21,7 @@ const ICONS: &[(&str, &str)] = &[
     ("inbox", include_str!("../../../../assets/icons/inbox.svg")),
     ("square-kanban", include_str!("../../../../assets/icons/square-kanban.svg")),
     ("book-open", include_str!("../../../../assets/icons/book-open.svg")),
+    ("image", include_str!("../../../../assets/icons/image.svg")),
     ("git-branch", include_str!("../../../../assets/icons/git-branch.svg")),
     ("workflow", include_str!("../../../../assets/icons/workflow.svg")),
     ("chart-column", include_str!("../../../../assets/icons/chart-column.svg")),

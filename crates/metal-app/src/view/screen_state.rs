@@ -12,6 +12,7 @@ use gpui_kit::*;
 
 use super::graph::GraphView;
 use super::memory::FilterBox;
+use super::screenshots::{CompareMode, ScreenshotFilter, ViewMode};
 use super::settings::SettingsTab;
 
 /// The memory of one window's screens.
@@ -26,6 +27,22 @@ pub struct ScreenState {
     /// The size of the viewport of the graph, in pt, written while painting (for "zoom to fit").
     pub graph_viewport: Rc<Cell<(f32, f32)>>,
     /// The timeline's "Filter by agent or text" box, made when the timeline is first drawn.
+    /// The status tab of the Screenshots screen.
+    pub screenshots_filter: ScreenshotFilter,
+    /// The Screenshots detail shows the image at its real size.
+    pub screenshots_actual: bool,
+    /// Single image, reference next to it, or before / after.
+    pub screenshots_mode: ViewMode,
+    /// How before / after is drawn.
+    pub screenshots_compare: CompareMode,
+    /// Left edge and width of the slider box in window pt, written while painting.
+    pub screenshots_slider_box: Rc<Cell<(f32, f32)>>,
+    /// "Mark regions" is on.
+    pub screenshots_mark: bool,
+    /// Left, top, width and height of the image in window pt, written while painting.
+    pub screenshots_image_box: Rc<Cell<(f32, f32, f32, f32)>>,
+    /// A rectangle being dragged: start and current pointer position in window pt.
+    pub screenshots_drag: Rc<Cell<Option<((f32, f32), (f32, f32))>>>,
     pub timeline_query: Option<Entity<FilterBox>>,
 }
 

@@ -467,10 +467,56 @@ export const Artifact = z.object({
 });
 export type Artifact = z.infer<typeof Artifact>;
 
-export const TrashKind = z.enum(["note", "artifact"]);
+export const ScreenshotSource = z.enum(["file", "url", "window"]);
+export type ScreenshotSource = z.infer<typeof ScreenshotSource>;
+export const ScreenshotStatus = z.enum(["pending", "approved", "rejected"]);
+export type ScreenshotStatus = z.infer<typeof ScreenshotStatus>;
+export const ScreenshotDecision = z.enum(["approve", "reject"]);
+export type ScreenshotDecision = z.infer<typeof ScreenshotDecision>;
+
+/** A marked area of a screenshot, as fractions of the image (0 to 1), with the comment on it. */
+export const ScreenshotRegion = z.object({
+  x: z.number(),
+  y: z.number(),
+  w: z.number(),
+  h: z.number(),
+  text: z.string(),
+});
+export type ScreenshotRegion = z.infer<typeof ScreenshotRegion>;
+
+/** An image an agent hands over for review. */
+export const Screenshot = z.object({
+  id: z.string(),
+  runId: z.string(),
+  agentId: z.string(),
+  /** Display name of the agent. */
+  agent: z.string(),
+  /** The key the agent gives the screen, e.g. "settings/billing". */
+  screen: z.string(),
+  title: z.string(),
+  note: z.string(),
+  /** Absolute path of the image file. */
+  path: z.string(),
+  referencePath: z.string().optional(),
+  /** Pixels; 0 when unknown. */
+  width: z.number().int(),
+  height: z.number().int(),
+  source: ScreenshotSource,
+  status: ScreenshotStatus,
+  /** Empty until decided. */
+  verdictNote: z.string(),
+  regions: z.array(ScreenshotRegion),
+  /** The agent is blocked on this review. */
+  waiting: z.boolean(),
+  createdAt: z.string(),
+  decidedAt: z.string().optional(),
+});
+export type Screenshot = z.infer<typeof Screenshot>;
+
+export const TrashKind = z.enum(["note", "artifact", "screenshot"]);
 export type TrashKind = z.infer<typeof TrashKind>;
 
-/** Points at a note or an artifact. For artifacts `scope` and `role` are null and `path` is the artifact name. */
+/** Points at a note, an artifact or a screenshot. For artifacts `scope` and `role` are null and `path` is the artifact name; for screenshots they are null and `path` is the screenshot id. */
 export const ItemRef = z.object({
   kind: TrashKind,
   scope: NoteScope.nullable(),
@@ -1158,6 +1204,7 @@ export const Snapshot = z.object({
   /** The worktree setup command of the project and its approval. Optional when parsing (absent: no command). */
   worktreeSetup: WorktreeSetup.optional(),
   artifacts: z.array(Artifact),
+  screenshots: z.array(Screenshot).default([]),
   /** The workflow library, sorted by name. */
   workflows: z.array(Workflow),
   /** The 20 newest runs of the project, newest first. */
@@ -1344,6 +1391,13 @@ export const Request = z.discriminatedUnion("method", [
   req("tasks.clear_done", z.object({})),
   /** The user deletes an artifact file. Empty folders left in the artifacts folder go too. Result: `{}`; `artifacts.updated` follows. */
   req("artifact.delete", z.object({ name: z.string() })),
+  /** The user decides a screenshot review. Result: `{}`; `screenshots.updated` follows. */
+  req(
+    "screenshot.review",
+    z.object({ id: z.string(), decision: ScreenshotDecision, note: z.string().nullable(), regions: z.array(ScreenshotRegion) }),
+  ),
+  /** The user deletes a screenshot. Result: `{}`; `screenshots.updated` follows. */
+  req("screenshot.delete", z.object({ id: z.string() })),
   /** Moves notes or artifacts to the trash. Result: `{ trashed }`; `memory.updated` or `artifacts.updated`, and `trash.updated` follow. */
   req("trash.put", z.object({ items: z.array(ItemRef) })),
   /** Brings trash items back. Result: `{ restored, failed: [{ id, error }] }`; `memory.updated` or `artifacts.updated`, and `trash.updated` follow. */
@@ -1490,6 +1544,7 @@ export const Event = z.discriminatedUnion("event", [
   z.object({ event: z.literal("memory.updated"), notes: z.array(Note) }),
   /** The whole artifact list. */
   z.object({ event: z.literal("artifacts.updated"), artifacts: z.array(Artifact) }),
+  z.object({ event: z.literal("screenshots.updated"), screenshots: z.array(Screenshot) }),
   /** The whole trash. */
   z.object({ event: z.literal("trash.updated"), trash: z.array(TrashItem) }),
   /** A cleanup ended. */

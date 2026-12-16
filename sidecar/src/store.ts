@@ -4,6 +4,7 @@ import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import type { ArtifactAccessRow, ArtifactRow } from "./artifacts";
+import type { ScreenshotRegionRow, ScreenshotRow } from "./screenshots";
 import type { AccessRow, NoteVersionRow } from "./memory";
 import type { AgentEvent, AgentInfo, Approval, Message, QueuedMessage, Question, ToolDetail, WorkflowRun } from "./protocol";
 import { ensureMetalGitignore } from "./status";
@@ -132,7 +133,7 @@ export interface CleanupChangeRow {
 
 export interface TrashRow {
   id: string;
-  kind: "note" | "artifact";
+  kind: "note" | "artifact" | "screenshot";
   scope: "shared" | "role" | null;
   role: string | null;
   path: string;
@@ -176,10 +177,18 @@ export class Store {
       CREATE INDEX IF NOT EXISTS note_access_note ON note_access (scope, role, path);
       CREATE TABLE IF NOT EXISTS note_versions (scope TEXT NOT NULL, role TEXT NOT NULL, path TEXT NOT NULL, at INTEGER NOT NULL, run_id TEXT NOT NULL, agent_id TEXT, agent TEXT NOT NULL, body TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS note_versions_note ON note_versions (scope, role, path);
+      CREATE TABLE IF NOT EXISTS capture_apps (app TEXT PRIMARY KEY, allowed_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS always_rules (role TEXT NOT NULL, rule TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (role, rule));
       CREATE TABLE IF NOT EXISTS artifacts (name TEXT PRIMARY KEY, kind TEXT NOT NULL, created_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS artifact_access (name TEXT NOT NULL, kind TEXT NOT NULL, run_id TEXT NOT NULL, agent_id TEXT, agent TEXT NOT NULL, at INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS artifact_access_name ON artifact_access (name);
+      CREATE TABLE IF NOT EXISTS screenshots (
+        id TEXT PRIMARY KEY, run_id TEXT NOT NULL, agent_id TEXT NOT NULL, agent TEXT NOT NULL, screen TEXT NOT NULL, title TEXT NOT NULL,
+        note TEXT NOT NULL, file TEXT NOT NULL, ref_file TEXT, width INTEGER NOT NULL, height INTEGER NOT NULL, source TEXT NOT NULL,
+        status TEXT NOT NULL, verdict_note TEXT NOT NULL, created_at INTEGER NOT NULL, decided_at INTEGER
+      );
+      CREATE TABLE IF NOT EXISTS screenshot_regions (screenshot_id TEXT NOT NULL, x REAL NOT NULL, y REAL NOT NULL, w REAL NOT NULL, h REAL NOT NULL, text TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS screenshot_regions_id ON screenshot_regions (screenshot_id);
       CREATE TABLE IF NOT EXISTS tasks (id INTEGER PRIMARY KEY, owner_run TEXT, data TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS counters (name TEXT PRIMARY KEY, value INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS workflow_runs (number INTEGER PRIMARY KEY, id TEXT NOT NULL, status TEXT NOT NULL, data TEXT NOT NULL, results TEXT NOT NULL);
@@ -578,6 +587,19 @@ export class Store {
     return out;
   }
 
+  /** Apps whose windows agents may capture without asking ("allow always"); the key is the lower-cased name without ".app". */
+  allowCaptureApp(app: string) {
+    this.db.query("INSERT OR IGNORE INTO capture_apps (app, allowed_at) VALUES (?, ?)").run(app, Date.now());
+  }
+
+  revokeCaptureApp(app: string) {
+    this.db.query("DELETE FROM capture_apps WHERE app = ?").run(app);
+  }
+
+  captureApps(): string[] {
+    return (this.db.query("SELECT app FROM capture_apps ORDER BY allowed_at, rowid").all() as { app: string }[]).map((r) => r.app);
+  }
+
   saveQuestion(question: Question) {
     this.db.query("INSERT OR REPLACE INTO questions (run_id, id, data) VALUES (?, ?, ?)").run(this.runId, question.id, JSON.stringify(question));
   }
@@ -653,6 +675,48 @@ export class Store {
   deleteArtifact(name: string) {
     this.db.query("DELETE FROM artifacts WHERE name = ?").run(name);
     this.db.query("DELETE FROM artifact_access WHERE name = ?").run(name);
+  }
+
+  saveScreenshot(r: ScreenshotRow) {
+    this.db
+      .query(
+        `INSERT OR REPLACE INTO screenshots (id, run_id, agent_id, agent, screen, title, note, file, ref_file, width, height, source, status, verdict_note, created_at, decided_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(r.id, r.runId, r.agentId, r.agent, r.screen, r.title, r.note, r.file, r.refFile, r.width, r.height, r.source, r.status, r.verdictNote, r.createdAt, r.decidedAt);
+  }
+
+  private screenshotFrom(r: any): ScreenshotRow {
+    return {
+      id: r.id, runId: r.run_id, agentId: r.agent_id, agent: r.agent, screen: r.screen, title: r.title, note: r.note, file: r.file,
+      refFile: r.ref_file ?? null, width: r.width, height: r.height, source: r.source, status: r.status, verdictNote: r.verdict_note,
+      createdAt: r.created_at, decidedAt: r.decided_at ?? null,
+    };
+  }
+
+  allScreenshots(): ScreenshotRow[] {
+    return (this.db.query("SELECT * FROM screenshots ORDER BY created_at DESC, rowid DESC").all() as any[]).map((r) => this.screenshotFrom(r));
+  }
+
+  getScreenshot(id: string): ScreenshotRow | null {
+    const r = this.db.query("SELECT * FROM screenshots WHERE id = ?").get(id) as any;
+    return r ? this.screenshotFrom(r) : null;
+  }
+
+  deleteScreenshot(id: string) {
+    this.db.query("DELETE FROM screenshots WHERE id = ?").run(id);
+    this.db.query("DELETE FROM screenshot_regions WHERE screenshot_id = ?").run(id);
+  }
+
+  setScreenshotRegions(id: string, regions: Omit<ScreenshotRegionRow, "screenshotId">[]) {
+    this.db.query("DELETE FROM screenshot_regions WHERE screenshot_id = ?").run(id);
+    const ins = this.db.query("INSERT INTO screenshot_regions (screenshot_id, x, y, w, h, text) VALUES (?, ?, ?, ?, ?, ?)");
+    for (const g of regions) ins.run(id, g.x, g.y, g.w, g.h, g.text);
+  }
+
+  allScreenshotRegions(): ScreenshotRegionRow[] {
+    const rows = this.db.query("SELECT screenshot_id, x, y, w, h, text FROM screenshot_regions ORDER BY rowid").all() as any[];
+    return rows.map((r) => ({ screenshotId: r.screenshot_id, x: r.x, y: r.y, w: r.w, h: r.h, text: r.text }));
   }
 
   addTrash(row: TrashRow): void {

@@ -2,7 +2,7 @@
 
 A Mac app (Rust, GPUI) that shows and drives a tree of Claude Code agents. A master session is always visible, agents have role-based tool lists, and their messages, shared memory and workflows are visible. Single-developer use only, never shared. All usage runs on flat-fee subscriptions, never on per-token API billing.
 
-Last updated: 2026-12-16 (twenty-fifth session). M2 to M6 are done. The whole UI was redesigned (direction "Desk") and new functions were added: usage and cost, lines changed, git tools, the ⌘K palette, motion and "New session". Version 1.0.0 was released on 2026-12-08; the current version is 1.6.4 (see "Next session: start here").
+Last updated: 2026-12-16 (twenty-sixth session). M2 to M6 are done. The whole UI was redesigned (direction "Desk") and new functions were added: usage and cost, lines changed, git tools, the ⌘K palette, motion and "New session". Version 1.0.0 was released on 2026-12-08; the current version is 1.7.0 (see "Next session: start here").
 
 ## Status
 
@@ -32,12 +32,14 @@ The repository holds:
 
 ## Next session: start here
 
-Twenty-fifth session, 2026-12-16: version 1.6.4, scroll positions are kept. Lists lost their place when a tab, screen or agent was left, or took the place of another tab, because most scrollers kept the offset in GPUI element state (dropped when not drawn) and several shared one id or one handle. Now `ScrollStore` (`crates/metal-app/src/view/scroll.rs`, `AppView.scrolls`) holds one `ScrollHandle` per key, and every pane tracks a handle whose key names its content (agent, tab, note, role, file, workflow run).
-- **Chat.** One handle per agent (`agent_scroll_for` in `chat_ui.rs`). `select_agent` goes to the end only the first time an agent is opened; `finish_events_call` only when the list was empty or the reader is near the end.
-- **Timeline.** The docked panel and the full screen have separate handles; opening the screen no longer resets it to the newest.
-- **`AreaScreen`** (`ui/layout.rs`): `.scrolls(store, key)` and `.pane_scroll(store, pane, key)`.
-- **Not tracked:** `welcome-recent` (a separate view with no store), the note diff preview (`notes.rs`), dialogs, popovers and the palette. The store is never cleared (`ScrollStore::clear` is unused).
-- **Next:** this was built from the code and **not seen in the window**: check each case of the list in `~/.claude/plans/sometimes-metal-app-scroll-sorted-diffie-of-0d134115-5344-4257-9309-bff405b465c0.md` ("Verification") on demo data, then bundle. The "Next" of session 24 (look at the cleanup controls, one real Optimize) is still open; see `docs/history/sessions.md`.
+Twenty-sixth session, 2026-12-16: version 1.7.0, the Screenshots page and screenshot tools. Agents put screenshots on a new page (sidebar, after "Notes & artifacts", ctrl-cmd-S) and the user approves or rejects each one; a rejection goes back to the agent. The plan and the survey answers are in `~/.claude/plans/lets-add-screenshots-page-proud-swing-of-9f81ad2d-fae0-4073-a48d-7c8a6fe25767.md`.
+- **Sidecar.** `sidecar/src/screenshots.ts` (files in `.metal/screenshots/<run>/`, ignored by git; tables `screenshots`, `screenshot_regions`), `sidecar/src/capture.ts` (headless Chrome, window listing through JXA, `screencapture`). Tools `screenshot_submit`, `screenshot_url`, `screenshot_window`, `screenshot_list`; only `roles/webchrome.md` lists them, other roles opt in. `wait: true` holds the tool call until the verdict; a wait is released (not restored) when the agent stops or the sidecar restarts, and the verdict then arrives as a message, to the master if the agent is closed.
+- **Window capture** asks once per app. The rule format cannot match a tool's input, so the allow list is the table `capture_apps` (`Store.captureApps`, `revokeCaptureApp`), project-wide. **No UI lists or revokes it yet.**
+- **Protocol.** `Screenshot`, `screenshot.review`, `screenshot.delete`, `screenshots.updated`, `Snapshot.screenshots`, `TrashKind` "screenshot".
+- **App.** `view/screenshots.rs`: tabs by status and Trash, list by run then agent, Fit / Actual size, Reference and Before / after (side by side, slider) by the `screen` key, region notes drawn on the image and sent with the verdict. `NeedKind::Screenshot` on Needs you.
+- **Seen on demo data** (two passes, driven by script). **Not done with a real agent:** no run has called the tools, `screenshot_window` was never captured for real (window listing and a real `screenshot_url` capture were), and Screen Recording permission for the bundled app is untested.
+- **Known gaps:** no `full_page` for URLs (set a taller `height`); the Trash row shows the id, not the title; a run header shows the run id; "Mark regions" stays on across items. `test/git-tools.test.ts` (`commit`, `push`) times out at 5 s when the machine is busy and passes when it is quiet.
+- **Next:** one real run with a `webchrome` agent (`screenshot_url` with `wait: true`, reject with a region, then approve), one real window capture, a Settings row for the allowed apps. Still open from session 25: the scroll cases were not seen in the window; from session 24: the cleanup controls and one real Optimize.
 
 ## History
 

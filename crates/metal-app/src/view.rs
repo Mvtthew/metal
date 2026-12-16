@@ -44,6 +44,7 @@ mod sidebar;
 mod timeline;
 mod usage;
 mod runpanel;
+mod screenshots;
 mod screen_state;
 pub(crate) mod scroll;
 mod session;
@@ -124,6 +125,27 @@ pub struct AppView {
     holds: Vec<proto::Hold>,
     /// The server shown in the Registry detail pane; the first one when `None` or gone.
     mcp_selected: Option<String>,
+    /// Screenshots the agents handed over for review, newest first as the sidecar sends them.
+    screenshots: Vec<proto::Screenshot>,
+    /// The screenshot chosen on the Screenshots screen.
+    screenshot_selected: Option<String>,
+    /// The comment box of the Screenshots review bar, made on the first frame.
+    screenshot_note: Option<Entity<gpui_kit::component::input::TextareaState>>,
+    screenshot_note_sub: Option<Subscription>,
+    /// The screenshot the comment box was last cleared for.
+    screenshot_note_for: Option<String>,
+    /// Review and delete requests in flight: request id to screenshot id.
+    screenshot_pending: HashMap<u64, String>,
+    /// Position of the before / after divider, 0 to 1.
+    screenshot_slider: f32,
+    /// The comment box is emptied at the next frame (after a successful verdict).
+    screenshot_note_clear: bool,
+    screenshot_error: Option<String>,
+    /// Region notes being drawn for the screenshot in `screenshot_regions_for`.
+    screenshot_regions: Vec<screenshots::RegionDraft>,
+    screenshot_regions_for: Option<String>,
+    /// Rectangles drawn but without an input yet (made in `sync_screenshot_input`).
+    screenshot_regions_new: Vec<(f32, f32, f32, f32)>,
     /// Requests the Registry waits for, by request id.
     mcp_pending: HashMap<u64, registry::McpCall>,
     /// The last error of a Registry action, by server and account (`None`: the whole server).
@@ -275,6 +297,18 @@ impl AppView {
             registry: registry_edit::State::default(),
             holds: Vec::new(),
             mcp_selected: None,
+            screenshots: Vec::new(),
+            screenshot_selected: None,
+            screenshot_note: None,
+            screenshot_note_sub: None,
+            screenshot_note_for: None,
+            screenshot_pending: HashMap::new(),
+            screenshot_slider: 0.5,
+            screenshot_note_clear: false,
+            screenshot_error: None,
+            screenshot_regions: Vec::new(),
+            screenshot_regions_for: None,
+            screenshot_regions_new: Vec::new(),
             mcp_pending: HashMap::new(),
             mcp_errors: HashMap::new(),
             secret_inputs: HashMap::new(),
@@ -346,6 +380,16 @@ impl AppView {
                     cx.notify();
                     return;
                 }
+                if let Some(id) = u64::try_from(response.id).ok() {
+                    if let Some(shot_id) = self.screenshot_pending.remove(&id) {
+                        if response.ok && self.screenshot_note_for.as_deref() == Some(shot_id.as_str()) {
+                            self.screenshot_note_clear = true;
+                        }
+                        self.screenshot_error = (!response.ok).then(|| response.error.unwrap_or_else(|| "The request failed.".into()));
+                        cx.notify();
+                        return;
+                    }
+                }
                 if let Some(call) = self.take_report_call(response.id) {
                     self.finish_report_call(call, response, cx);
                     return;
@@ -397,6 +441,8 @@ impl AppView {
         timeline::trim_messages(&mut self.messages, timeline::MAX_TIMELINE_MESSAGES);
         self.mcp = snapshot.mcp;
         self.holds = snapshot.holds;
+        self.screenshots = snapshot.screenshots;
+        self.screenshot_selected = screenshots::kept_selection(self.screenshot_selected.as_deref(), &self.screenshots);
         self.registry.retain_holds(&self.holds);
         self.limits = snapshot.limits;
         self.limit_layers = snapshot.limit_layers;
@@ -564,6 +610,7 @@ impl AppView {
             }
             proto::Event::MemoryUpdated { notes } => self.set_notes(notes),
             proto::Event::ArtifactsUpdated { artifacts } => self.set_artifacts(artifacts),
+            proto::Event::ScreenshotsUpdated { screenshots } => self.set_screenshots(screenshots, cx),
             proto::Event::TrashUpdated { trash } => self.set_trash(trash),
             proto::Event::CleanupFinished { id, trigger, mode, trashed, changed, saved_chars, .. } => {
                 if trigger == proto::CleanupTrigger::Auto {
@@ -720,6 +767,7 @@ impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::ui::feedback::begin_frame(window, cx);
         self.sync_question_inputs(window, cx);
+        self.sync_screenshot_input(window, cx);
         self.sync_secret_inputs(window, cx);
         self.sync_workflow_inputs(window, cx);
         self.sync_roles(window, cx);

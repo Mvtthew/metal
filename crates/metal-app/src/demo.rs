@@ -1406,6 +1406,47 @@ const DIFF_BODY: &str = r#"diff --git a/src/limits/store.rs b/src/limits/store.r
 
 const LOAD_TEST_JS: &str = "import http from 'k6/http';\n\nexport const options = { vus: 200, duration: '2m' };\n\nexport default function () {\n  http.get('https://staging.harbor.example/v1/orders', { headers: { 'X-Api-Key': 'demo' } });\n}\n";
 
+fn screenshots(c: &Clock) -> Vec<Screenshot> {
+    let shot = |id: &str, run: &str, agent: (&str, &str), screen: &str, title: &str, note: &str, status: ScreenshotStatus, waiting: bool, age: i64| Screenshot {
+        id: id.into(),
+        run_id: run.into(),
+        agent_id: agent.0.into(),
+        agent: agent.1.into(),
+        screen: screen.into(),
+        title: title.into(),
+        note: note.into(),
+        path: demo_image_path(),
+        reference_path: None,
+        width: 1280,
+        height: 800,
+        source: ScreenshotSource::Url,
+        status,
+        verdict_note: String::new(),
+        regions: vec![],
+        waiting,
+        created_at: c.ago(age),
+        decided_at: None,
+    };
+    let chrome = (A_CHROME1, "WebChrome #1");
+    let dev2 = (A_DEV2, "Developer #2");
+    let mut rejected = shot("s2", "run-7", chrome, "docs/rate-limits", "Rate limits page, 429 example", "The example block is cut off at the right.", ScreenshotStatus::Rejected, false, mins(40));
+    rejected.reference_path = Some(demo_image_path());
+    rejected.verdict_note = "The code block overflows; wrap it or add a scroll bar.".into();
+    rejected.regions = vec![ScreenshotRegion { x: 0.52, y: 0.38, w: 0.4, h: 0.22, text: "Cut off here".into() }];
+    rejected.decided_at = Some(c.ago(mins(35)));
+    let mut approved_old = shot("s4", "run-7", dev2, "settings/limits", "Limits form, first version", "", ScreenshotStatus::Approved, false, mins(90));
+    approved_old.decided_at = Some(c.ago(mins(80)));
+    let mut approved_past = shot("s5", "run-3", ("a2", "WebChrome #1"), "home", "Landing page after the header change", "", ScreenshotStatus::Approved, false, mins(60 * 30));
+    approved_past.decided_at = Some(c.ago(mins(60 * 29)));
+    vec![
+        shot("s1", "run-7", chrome, "docs/rate-limits", "Rate limits page, second try", "Wrapped the code block.", ScreenshotStatus::Pending, true, mins(10)),
+        rejected,
+        shot("s3", "run-7", dev2, "settings/limits", "Limits form with the new fields", "Per-minute and burst inputs added.", ScreenshotStatus::Pending, false, mins(15)),
+        approved_old,
+        approved_past,
+    ]
+}
+
 fn artifacts(c: &Clock) -> (Vec<Artifact>, HashMap<String, String>) {
     let spec: [(&str, ArtifactKind, &str, i64, i64, Option<(&str, &str)>, Vec<(Option<&str>, &str, i64)>); 4] = [
         (
@@ -1784,6 +1825,7 @@ pub fn build_with(now_epoch: i64, offset: i32, variants: Variants) -> Demo {
         tasks: tasks(&c),
         worktrees: worktrees(&c),
         artifacts,
+        screenshots: screenshots(&c),
         workflows: workflow_defs(&c),
         workflow_runs: workflow_runs(&c),
         role_options: role_options(&crew.roles),

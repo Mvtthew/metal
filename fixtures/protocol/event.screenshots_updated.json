@@ -1,0 +1,45 @@
+{
+  "event": "screenshots.updated",
+  "screenshots": [
+    {
+      "id": "s1",
+      "runId": "r1",
+      "agentId": "a4",
+      "agent": "Developer #1",
+      "screen": "settings/billing",
+      "title": "Billing page",
+      "note": "New invoice table",
+      "path": "/Users/mat/project/.metal/screenshots/s1.png",
+      "width": 1440,
+      "height": 900,
+      "source": "window",
+      "status": "pending",
+      "verdictNote": "",
+      "regions": [],
+      "waiting": true,
+      "createdAt": "2026-12-07T14:30:00.000+01:00"
+    },
+    {
+      "id": "s2",
+      "runId": "r1",
+      "agentId": "a4",
+      "agent": "Developer #1",
+      "screen": "settings/profile",
+      "title": "Profile page",
+      "note": "",
+      "path": "/Users/mat/project/.metal/screenshots/s2.png",
+      "referencePath": "/Users/mat/project/design/profile.png",
+      "width": 1280,
+      "height": 800,
+      "source": "file",
+      "status": "rejected",
+      "verdictNote": "Avatar is too small",
+      "regions": [
+        { "x": 0.1, "y": 0.2, "w": 0.25, "h": 0.5, "text": "Make this larger" }
+      ],
+      "waiting": false,
+      "createdAt": "2026-12-07T14:10:00.000+01:00",
+      "decidedAt": "2026-12-07T14:12:00.000+01:00"
+    }
+  ]
+}

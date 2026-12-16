@@ -100,6 +100,10 @@ async function dispatch(req: Request): Promise<unknown> {
       return orchestrator.pinSetRequest(req.params.item, req.params.pinned);
     case "artifact.delete":
       return orchestrator.artifactDeleteRequest(req.params.name);
+    case "screenshot.review":
+      return orchestrator.screenshotReviewRequest(req.params.id, req.params.decision, req.params.note, req.params.regions);
+    case "screenshot.delete":
+      return orchestrator.screenshotDeleteRequest(req.params.id);
     case "project.account.set":
       return orchestrator.projectAccountSet(req.params.account);
     case "worktrees.refresh":

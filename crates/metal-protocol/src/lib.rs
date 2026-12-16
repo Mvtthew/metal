@@ -937,12 +937,80 @@ pub struct Artifact {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum ScreenshotSource {
+    File,
+    Url,
+    Window,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScreenshotStatus {
+    Pending,
+    Approved,
+    Rejected,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScreenshotDecision {
+    Approve,
+    Reject,
+}
+
+/// A marked area of a screenshot, as fractions of the image (0 to 1), with the comment on it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScreenshotRegion {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    pub text: String,
+}
+
+/// An image an agent hands over for review.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Screenshot {
+    pub id: String,
+    pub run_id: String,
+    pub agent_id: String,
+    /// Display name of the agent.
+    pub agent: String,
+    /// The key the agent gives the screen, e.g. `settings/billing`.
+    pub screen: String,
+    pub title: String,
+    pub note: String,
+    /// Absolute path of the image file.
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_path: Option<String>,
+    /// Pixels; 0 when unknown.
+    pub width: u32,
+    pub height: u32,
+    pub source: ScreenshotSource,
+    pub status: ScreenshotStatus,
+    /// Empty until decided.
+    pub verdict_note: String,
+    pub regions: Vec<ScreenshotRegion>,
+    /// The agent is blocked on this review.
+    pub waiting: bool,
+    pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_at: Option<String>,
+}
+
+/// What a trash entry points at: a note, an artifact or a screenshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TrashKind {
     Note,
     Artifact,
+    Screenshot,
 }
 
-/// Points at a note or an artifact. For an artifact `scope` and `role` are `None` and `path` is the name.
+/// Points at a note, an artifact or a screenshot. For an artifact `scope` and `role` are `None` and `path`
+/// is the name; for a screenshot they are `None` and `path` is the screenshot id.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ItemRef {
@@ -1548,6 +1616,9 @@ pub struct Snapshot {
     /// Absent from a sidecar that predates artifacts.
     #[serde(default)]
     pub artifacts: Vec<Artifact>,
+    /// Absent from a sidecar that predates screenshots.
+    #[serde(default)]
+    pub screenshots: Vec<Screenshot>,
     /// The workflow library. Absent from a sidecar that predates workflows.
     #[serde(default)]
     pub workflows: Vec<WorkflowDef>,
@@ -2520,6 +2591,12 @@ pub enum Command {
     /// `artifacts.updated`.
     #[serde(rename = "artifact.delete")]
     ArtifactDelete { name: String },
+    /// Decides a screenshot review. The answer is `{}`; the new list arrives as `screenshots.updated`.
+    #[serde(rename = "screenshot.review")]
+    ScreenshotReview { id: String, decision: ScreenshotDecision, note: Option<String>, regions: Vec<ScreenshotRegion> },
+    /// Deletes one screenshot. The answer is `{}`; the new list arrives as `screenshots.updated`.
+    #[serde(rename = "screenshot.delete")]
+    ScreenshotDelete { id: String },
     /// Moves notes or artifacts to the trash. The answer is `{ trashed }`.
     #[serde(rename = "trash.put")]
     TrashPut { items: Vec<ItemRef> },
@@ -2774,6 +2851,9 @@ pub enum Event {
     /// The whole list of artifacts.
     #[serde(rename = "artifacts.updated")]
     ArtifactsUpdated { artifacts: Vec<Artifact> },
+    /// The whole list of screenshots.
+    #[serde(rename = "screenshots.updated")]
+    ScreenshotsUpdated { screenshots: Vec<Screenshot> },
     /// The whole trash.
     #[serde(rename = "trash.updated")]
     TrashUpdated { trash: Vec<TrashItem> },
@@ -3256,6 +3336,42 @@ mod tests {
             panic!()
         };
         assert_eq!((trigger, saved_chars, run_id), (CleanupTrigger::Auto, 1450, None));
+    }
+
+    #[test]
+    fn screenshot_shapes_decode() {
+        let Ok(Incoming::Event(Event::ScreenshotsUpdated { screenshots })) =
+            parse_line(&by_name("event.screenshots_updated.json"))
+        else {
+            panic!("not screenshots.updated");
+        };
+        assert_eq!(screenshots.len(), 2);
+        assert_eq!((screenshots[0].status, screenshots[0].waiting), (ScreenshotStatus::Pending, true));
+        assert!(screenshots[0].reference_path.is_none() && screenshots[0].decided_at.is_none());
+        assert_eq!((screenshots[1].status, screenshots[1].regions.len()), (ScreenshotStatus::Rejected, 1));
+        let expected: serde_json::Value = serde_json::from_str(&by_name("event.screenshots_updated.json")).unwrap();
+        let event = Event::ScreenshotsUpdated { screenshots };
+        assert_eq!(serde_json::to_value(&event).unwrap(), expected);
+        let raw = by_name("request.screenshot_review.json");
+        let request: Request = serde_json::from_str(&raw).unwrap();
+        let Command::ScreenshotReview { ref decision, ref note, ref regions, .. } = request.command else {
+            panic!("not screenshot.review");
+        };
+        assert_eq!((*decision, regions.len()), (ScreenshotDecision::Reject, 1));
+        assert!(note.is_some());
+        assert_eq!(
+            serde_json::to_value(&request).unwrap(),
+            serde_json::from_str::<serde_json::Value>(&raw).unwrap()
+        );
+        let Request { command, .. } = serde_json::from_str(&by_name("request.screenshot_delete.json")).unwrap();
+        assert!(matches!(command, Command::ScreenshotDelete { ref id } if !id.is_empty()));
+    }
+
+    #[test]
+    fn a_snapshot_without_screenshots_still_parses() {
+        let Ok(Incoming::Response(r)) = parse_line(&by_name("response.snapshot.json")) else { panic!() };
+        let snapshot: Snapshot = serde_json::from_value(r.result).unwrap();
+        assert!(snapshot.screenshots.is_empty());
     }
 
     #[test]

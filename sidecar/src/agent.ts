@@ -54,6 +54,12 @@ export interface OpenWork {
 }
 
 /** What an agent needs from the orchestrator. */
+/** What a capture tool returns: text, and the image as base64 PNG when it is small enough to show. */
+export interface ToolOutput {
+  text: string;
+  image?: string;
+}
+
 export interface AgentHost {
   agentChanged(agent: AgentInfo): void;
   agentEvent(entry: AgentEvent): void;
@@ -112,6 +118,10 @@ export interface AgentHost {
   artifactPut(agent: AgentSession, name: string, content: string, kind: ArtifactKind | undefined): string;
   artifactGet(agent: AgentSession, name: string, offset: number | undefined, limit: number | undefined): string;
   artifactList(agent: AgentSession): string;
+  screenshotSubmit(agent: AgentSession, args: { path: string; screen: string; title?: string; note?: string; reference?: string; wait?: boolean }): string | Promise<string>;
+  screenshotUrl(agent: AgentSession, args: { url: string; screen: string; width?: number; height?: number; wait_ms?: number; title?: string; note?: string; reference?: string; wait?: boolean }): Promise<ToolOutput>;
+  screenshotWindow(agent: AgentSession, args: { app: string; window_title?: string; screen: string; title?: string; note?: string; reference?: string; wait?: boolean }): Promise<ToolOutput>;
+  screenshotList(agent: AgentSession): string;
   taskCreate(agent: AgentSession, input: { title: string; detail?: string; owner?: string }): string;
   taskUpdate(agent: AgentSession, input: { id: number; status?: TaskStatus; note?: string; owner?: string; title?: string; detail?: string }): string;
   taskList(agent: AgentSession, status: TaskStatus | undefined): string;
@@ -1509,6 +1519,23 @@ export class AgentSession {
         return { ...text(`${name} failed: ${(e as Error).message}`), isError: true };
       }
     };
+    const guardedAsync = async (name: string, fn: () => string | Promise<string>) => {
+      try {
+        return text(await fn());
+      } catch (e) {
+        return { ...text(`${name} failed: ${(e as Error).message}`), isError: true };
+      }
+    };
+    const guardedImage = async (name: string, fn: () => Promise<ToolOutput>) => {
+      try {
+        const r = await fn();
+        const content: ({ type: "text"; text: string } | { type: "image"; data: string; mimeType: string })[] = [{ type: "text", text: r.text }];
+        if (r.image) content.push({ type: "image", data: r.image, mimeType: "image/png" });
+        return { content };
+      } catch (e) {
+        return { ...text(`${name} failed: ${(e as Error).message}`), isError: true };
+      }
+    };
     const scope = z.enum(["shared", "role"]).optional().describe('"shared" (default): notes for every agent. "role": the memory of your own role.');
     if (has("memory_read")) {
       tools.push(
@@ -1583,6 +1610,72 @@ export class AgentSession {
           "List the project's artifacts (files agents hand to each other by name): name, kind, who saved it last, size and time. Use it to find a name you were not given.",
           {},
           () => guarded("artifact_list", () => this.host.artifactList(this)),
+          PARALLEL,
+        ),
+      );
+    }
+    if (has("screenshot_submit")) {
+      tools.push(
+        tool(
+          "screenshot_submit",
+          "Submit an image file (PNG, JPEG or WebP, at most 10 MB) to the user's Screenshots page for approval. `screen` is a stable key for the screen, such as settings/billing; reuse it on every new capture of that screen so versions can be compared. Set `wait: true` to hold until the user decides and get the verdict back; use it when your next step depends on approval.",
+          {
+            path: z.string().describe("The image file, absolute or relative to your working folder."),
+            screen: z.string().describe("Stable key for the screen, e.g. settings/billing."),
+            title: z.string().optional().describe("A short title (default: the screen key)."),
+            note: z.string().optional().describe("What the user should look at."),
+            reference: z.string().optional().describe("Path of the design or mockup this was aiming for."),
+            wait: z.boolean().optional().describe("Hold until the user decides and return the verdict."),
+          },
+          (a) => guardedAsync("screenshot_submit", () => this.host.screenshotSubmit(this, a)),
+        ),
+      );
+    }
+    if (has("screenshot_url")) {
+      tools.push(
+        tool(
+          "screenshot_url",
+          "Open a URL in a headless browser at a given viewport (default 1280x800; set a larger height to capture a long page), save the image to the user's Screenshots page for approval and return the image. `wait_ms` is how long the page may settle before the capture (default 2000). Works for http, https and file URLs. `screen` is a stable key for the screen, such as settings/billing; reuse it on every new capture. Set `wait: true` to hold until the user decides and get the verdict back.",
+          {
+            url: z.string().describe("The page: an http, https or file URL."),
+            screen: z.string().describe("Stable key for the screen, e.g. settings/billing."),
+            width: z.number().optional().describe("Viewport width in pixels (320 to 3840, default 1280)."),
+            height: z.number().optional().describe("Viewport height in pixels (240 to 10000, default 800)."),
+            wait_ms: z.number().optional().describe("Milliseconds the page may settle (0 to 15000, default 2000)."),
+            title: z.string().optional().describe("A short title (default: the URL's host and path)."),
+            note: z.string().optional().describe("What the user should look at."),
+            reference: z.string().optional().describe("Path of the design or mockup this was aiming for."),
+            wait: z.boolean().optional().describe("Hold until the user decides and return the verdict."),
+          },
+          (a) => guardedImage("screenshot_url", () => this.host.screenshotUrl(this, a)),
+        ),
+      );
+    }
+    if (has("screenshot_window")) {
+      tools.push(
+        tool(
+          "screenshot_window",
+          "Capture an open window of a Mac app by app name (for native apps), save it to the user's Screenshots page for approval and return the image. The user is asked to approve each app once. `screen` is a stable key for the screen; set `wait: true` to hold until the user decides.",
+          {
+            app: z.string().describe('The app name as the Mac shows it, e.g. "Safari".'),
+            window_title: z.string().optional().describe("Part of the window title, when the app has several windows."),
+            screen: z.string().describe("Stable key for the screen, e.g. settings/billing."),
+            title: z.string().optional().describe("A short title (default: the app name and window)."),
+            note: z.string().optional().describe("What the user should look at."),
+            reference: z.string().optional().describe("Path of the design or mockup this was aiming for."),
+            wait: z.boolean().optional().describe("Hold until the user decides and return the verdict."),
+          },
+          (a) => guardedImage("screenshot_window", () => this.host.screenshotWindow(this, a)),
+        ),
+      );
+    }
+    if (has("screenshot_list")) {
+      tools.push(
+        tool(
+          "screenshot_list",
+          "List the screenshots submitted in this run: id, screen, title and status, with the user's note and marked areas when one was rejected.",
+          {},
+          () => guarded("screenshot_list", () => this.host.screenshotList(this)),
           PARALLEL,
         ),
       );

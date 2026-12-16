@@ -465,7 +465,7 @@ mod tests {
         // Go lists every place in order, then Back and Forward.
         assert_eq!(
             item_names(&menus[4]),
-            ["Master", "Needs you", "Tasks", "Notes & artifacts", "Code", "Workflows", "Usage", "Roles", "Tool servers", "Settings", "Back", "Forward", "Search"]
+            ["Master", "Needs you", "Tasks", "Notes & artifacts", "Screenshots", "Code", "Workflows", "Usage", "Roles", "Tool servers", "Settings", "Back", "Forward", "Search"]
         );
         assert_eq!(item_names(&menus[7]), ["Keyboard Shortcuts"]);
         assert_eq!(item_names(&menus[5]), ["Pause or Resume", "Interrupt", "Stop\u{2026}", "Message Master\u{2026}", "New Session"]);

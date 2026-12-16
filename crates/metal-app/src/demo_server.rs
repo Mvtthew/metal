@@ -590,6 +590,29 @@ impl DemoServer {
                 Some(body) => out.push(ok(id, json!({ "body": body, "truncated": false }))),
                 None => out.push(refused(id)),
             },
+            Command::ScreenshotReview { id: shot_id, decision, note, regions } => {
+                let time = self.time();
+                match self.demo.snapshot.screenshots.iter_mut().find(|s| s.id == shot_id) {
+                    Some(shot) => {
+                        shot.status = if decision == metal_protocol::ScreenshotDecision::Approve { metal_protocol::ScreenshotStatus::Approved } else { metal_protocol::ScreenshotStatus::Rejected };
+                        shot.verdict_note = note.unwrap_or_default();
+                        shot.regions = regions;
+                        shot.decided_at = Some(time);
+                        shot.waiting = false;
+                        out.push(ok(id, json!({})));
+                        out.push(event(&Event::ScreenshotsUpdated { screenshots: self.demo.snapshot.screenshots.clone() }));
+                    }
+                    None => out.push(refused(id)),
+                }
+            }
+            Command::ScreenshotDelete { id: shot_id } => {
+                self.demo.snapshot.screenshots.retain(|s| s.id != shot_id);
+                let deleted_at = self.time();
+                self.demo.snapshot.trash.push(proto::TrashItem { id: format!("trash-{shot_id}"), kind: proto::TrashKind::Screenshot, scope: None, role: None, path: shot_id.clone(), size: 0, deleted_at, by: "You".into(), reason: "deleted".into(), cleanup_id: None });
+                out.push(ok(id, json!({})));
+                out.push(event(&Event::TrashUpdated { trash: self.demo.snapshot.trash.clone() }));
+                out.push(event(&Event::ScreenshotsUpdated { screenshots: self.demo.snapshot.screenshots.clone() }));
+            }
             Command::RoleRead { name } => match self.demo.role_prompts.get(&name) {
                 Some(prompt) => out.push(ok(id, json!({ "prompt": prompt, "updatedAt": self.time() }))),
                 None => out.push(refused(id)),

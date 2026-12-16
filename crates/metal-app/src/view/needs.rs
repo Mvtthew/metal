@@ -6,7 +6,7 @@ use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use metal_protocol as proto;
-use proto::{Approval, ApprovalDecision, ApprovalStatus, Hold, HoldStatus, Question, QuestionStatus, StepRun, WorkflowRun};
+use proto::{Approval, ApprovalDecision, ApprovalStatus, Hold, HoldStatus, Question, QuestionStatus, Screenshot, ScreenshotStatus, StepRun, WorkflowRun};
 
 use super::shell::{Route, duration_label, time_label};
 use super::workflows::waiting_gates;
@@ -52,6 +52,7 @@ pub enum NeedKind {
     Question,
     Hold,
     Gate,
+    Screenshot,
 }
 
 /// One waiting item, reduced to what the three places show.
@@ -80,6 +81,7 @@ impl NeedItem {
             NeedKind::Question => "message-circle-question",
             NeedKind::Hold => "unplug",
             NeedKind::Gate => "door-open",
+            NeedKind::Screenshot => "image",
         }
     }
 
@@ -90,6 +92,7 @@ impl NeedItem {
             NeedKind::Question => "question",
             NeedKind::Hold => "held",
             NeedKind::Gate => "gate",
+            NeedKind::Screenshot => "screenshot",
         }
     }
 
@@ -105,7 +108,7 @@ fn epoch_of(time: &str) -> i64 {
 
 /// Every waiting item, longest waiting first. Equal times keep the order approvals, questions,
 /// held spawns, gates. The list is empty exactly when nothing waits.
-pub fn collect(approvals: &[Approval], questions: &[Question], holds: &[Hold], gates: &[(&WorkflowRun, &StepRun)]) -> Vec<NeedItem> {
+pub fn collect(approvals: &[Approval], questions: &[Question], holds: &[Hold], gates: &[(&WorkflowRun, &StepRun)], screenshots: &[Screenshot]) -> Vec<NeedItem> {
     let mut items: Vec<NeedItem> = Vec::new();
     items.extend(approvals.iter().filter(|a| a.status == ApprovalStatus::Pending).map(|a| NeedItem {
         kind: NeedKind::Approval,
@@ -142,6 +145,15 @@ pub fn collect(approvals: &[Approval], questions: &[Question], holds: &[Hold], g
         time: step.started_at.clone().unwrap_or_else(|| run.started_at.clone()),
         text: step.title.clone(),
         gate: Some((run.id.clone(), step.id.clone())),
+    }));
+    items.extend(screenshots.iter().filter(|s| s.status == ScreenshotStatus::Pending).map(|s| NeedItem {
+        kind: NeedKind::Screenshot,
+        id: s.id.clone(),
+        agent_id: Some(s.agent_id.clone()),
+        name: s.agent.clone(),
+        time: s.created_at.clone(),
+        text: if s.note.is_empty() { s.title.clone() } else { format!("{} \u{2014} {}", s.title, s.note) },
+        gate: None,
     }));
     items.sort_by_key(|item| epoch_of(&item.time));
     items
@@ -310,7 +322,7 @@ impl AppView {
     /// Everything that waits, longest waiting first.
     pub(super) fn needs(&self) -> Vec<NeedItem> {
         let gates = waiting_gates(self.workflows.runs());
-        collect(&self.approvals, &self.questions, &self.holds, &gates)
+        collect(&self.approvals, &self.questions, &self.holds, &gates, &self.screenshots)
     }
 
     /// Creates the answer box of every pending question that has none and drops the boxes of the
@@ -484,6 +496,48 @@ impl AppView {
                             }),
                     )
                     .when_some(self.render_hold_error(&hold, cx), |card, error| card.child(error))
+                    .into_any_element()
+            }
+            NeedKind::Screenshot => {
+                let Some(shot) = self.screenshots.iter().find(|s| s.id == item.id).cloned() else { return div().into_any_element() };
+                let id = shot.id.clone();
+                self.need_card_frame(cx)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(icon("image", 14., t.amb_tx))
+                            .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.tx).child(item.card_title()))
+                            .child(waited_el(waited)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(10.))
+                            .child(
+                                div()
+                                    .size(px(72.))
+                                    .flex_none()
+                                    .rounded(px(8.))
+                                    .overflow_hidden()
+                                    .border_1()
+                                    .border_color(t.line2)
+                                    .bg(t.s2)
+                                    .child(img(std::path::PathBuf::from(&shot.path)).size_full().object_fit(ObjectFit::Cover)),
+                            )
+                            .child(div().flex_1().min_w_0().text_size(px(12.)).line_height(relative(1.45)).text_color(t.tx2).child(item.text.clone())),
+                    )
+                    .child(
+                        div().flex().items_center().gap(px(6.)).child(
+                            Btn::new(SharedString::from(format!("{place}-review-{}", item.id)), "Review")
+                                .size(BtnSize::Small)
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.screenshot_selected = Some(id.clone());
+                                    this.open_screen(Route::Screenshots, cx);
+                                })),
+                        ),
+                    )
                     .into_any_element()
             }
             NeedKind::Gate => {
@@ -810,11 +864,39 @@ mod tests {
         ];
         let questions = [question("q1", "Leader #1", "2026-12-07T10:03:00.000+01:00", QuestionStatus::Pending), question("q2", "Leader #1", "2026-12-07T10:04:00.000+01:00", QuestionStatus::Answered)];
         let holds = [hold("h1", "Explorer #2", "2026-12-07T10:05:00.000+01:00", HoldStatus::Open), hold("h2", "Explorer #3", "2026-12-07T10:06:00.000+01:00", HoldStatus::Connected)];
-        let items = collect(&approvals, &questions, &holds, &[]);
+        let items = collect(&approvals, &questions, &holds, &[], &[]);
         assert_eq!(waiting_total(&items), 3);
         assert_eq!(items.iter().map(|i| i.kind).collect::<Vec<_>>(), [NeedKind::Approval, NeedKind::Question, NeedKind::Hold]);
-        assert!(collect(&[], &[], &[], &[]).is_empty());
-        assert_eq!(waiting_total(&collect(&[], &[], &[], &[])), 0);
+        assert!(collect(&[], &[], &[], &[], &[]).is_empty());
+        assert_eq!(waiting_total(&collect(&[], &[], &[], &[], &[])), 0);
+    }
+
+    #[test]
+    fn a_pending_screenshot_is_a_need_and_a_decided_one_is_not() {
+        let shot = |id: &str, status: metal_protocol::ScreenshotStatus| metal_protocol::Screenshot {
+            id: id.into(),
+            run_id: "run-1".into(),
+            agent_id: "a1".into(),
+            agent: "Dev #1".into(),
+            screen: "home".into(),
+            title: "Home".into(),
+            note: "check the header".into(),
+            path: "/tmp/x.png".into(),
+            reference_path: None,
+            width: 0,
+            height: 0,
+            source: metal_protocol::ScreenshotSource::File,
+            status,
+            verdict_note: String::new(),
+            regions: vec![],
+            waiting: false,
+            created_at: "2026-12-07T10:00:00.000+01:00".into(),
+            decided_at: None,
+        };
+        let items = collect(&[], &[], &[], &[], &[shot("s1", metal_protocol::ScreenshotStatus::Pending), shot("s2", metal_protocol::ScreenshotStatus::Approved)]);
+        assert_eq!(items.len(), 1);
+        assert_eq!((items[0].kind, items[0].id.as_str(), items[0].word()), (NeedKind::Screenshot, "s1", "screenshot"));
+        assert_eq!(items[0].text, "Home \u{2014} check the header");
     }
 
     #[test]
@@ -822,18 +904,18 @@ mod tests {
         let approvals = [approval("a1", "A", "2026-12-07T10:10:00.000+01:00", ApprovalStatus::Pending)];
         let questions = [question("q1", "B", "2026-12-07T09:00:00.000+01:00", QuestionStatus::Pending), question("q2", "C", "2026-12-07T10:10:00.000+01:00", QuestionStatus::Pending)];
         let holds = [hold("h1", "D", "2026-12-07T10:10:00.000+01:00", HoldStatus::Open)];
-        let items = collect(&approvals, &questions, &holds, &[]);
+        let items = collect(&approvals, &questions, &holds, &[], &[]);
         assert_eq!(items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), ["q1", "a1", "q2", "h1"]);
         // Times are compared as moments, not as text: 10:00 in +02:00 is before 09:30 in +01:00.
         let approvals = [approval("late", "A", "2026-12-07T09:30:00.000+01:00", ApprovalStatus::Pending), approval("early", "B", "2026-12-07T10:00:00.000+02:00", ApprovalStatus::Pending)];
-        let items = collect(&approvals, &[], &[], &[]);
+        let items = collect(&approvals, &[], &[], &[], &[]);
         assert_eq!(items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), ["early", "late"]);
     }
 
     #[test]
     fn the_sidebar_shows_the_newest_three() {
         let approvals: Vec<Approval> = (0..5).map(|i| approval(&format!("a{i}"), "A", &format!("2026-12-07T10:0{i}:00.000+01:00"), ApprovalStatus::Pending)).collect();
-        let items = collect(&approvals, &[], &[], &[]);
+        let items = collect(&approvals, &[], &[], &[], &[]);
         let cards = sidebar_cards(&items);
         assert_eq!(cards.shown.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), ["a4", "a3", "a2"]);
         assert_eq!(cards.more, 2);
@@ -848,7 +930,7 @@ mod tests {
         let approvals = [approval("a1", "Developer #1", "2026-12-07T10:00:00.000+01:00", ApprovalStatus::Pending)];
         let questions = [question("q1", "Leader #1", "2026-12-07T10:01:00.000+01:00", QuestionStatus::Pending)];
         let holds = [hold("h1", "Explorer #2", "2026-12-07T10:02:00.000+01:00", HoldStatus::Open)];
-        let items = collect(&approvals, &questions, &holds, &[]);
+        let items = collect(&approvals, &questions, &holds, &[], &[]);
         let titles: Vec<String> = items.iter().map(|i| i.card_title()).collect();
         assert_eq!(titles, ["Developer #1 \u{b7} approval", "Leader #1 \u{b7} question", "Explorer #2 \u{b7} held"]);
         let icons: Vec<&str> = items.iter().map(|i| i.icon()).collect();

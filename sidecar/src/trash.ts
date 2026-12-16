@@ -2,6 +2,7 @@
 import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, renameSync, rmdirSync, rmSync, unlinkSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { artifactsRoot, resolveArtifact } from "./artifacts";
+import { screenshotRunDir, type ScreenshotRegionRow, type ScreenshotRow } from "./screenshots";
 import { readNote, resolveNote, scopeDir, writeNote } from "./memory";
 import type { NoteScope } from "./protocol";
 import type { Store, TrashRow } from "./store";
@@ -14,6 +15,10 @@ export function trashRoot(project: string): string {
 
 function artifactTrashFile(project: string, id: string): string {
   return join(trashRoot(project), "artifacts", id);
+}
+
+function screenshotTrashDir(project: string, id: string): string {
+  return join(trashRoot(project), "screenshots", id);
 }
 
 function removeEmptyParents(start: string, root: string): void {
@@ -79,6 +84,46 @@ export function trashArtifact(project: string, store: Store, name: string, meta:
   return row;
 }
 
+export function trashScreenshot(project: string, store: Store, id: string, meta: TrashMeta): TrashRow {
+  const shot = store.getScreenshot(id);
+  if (!shot) throw new Error(`there is no screenshot ${id}`);
+  const regions = store.allScreenshotRegions().filter((g) => g.screenshotId === id);
+  const trashId = crypto.randomUUID();
+  const dir = screenshotRunDir(project, shot.runId);
+  const dest = screenshotTrashDir(project, trashId);
+  let size = 0;
+  for (const f of [shot.file, shot.refFile]) {
+    if (!f) continue;
+    const from = join(dir, f);
+    if (!existsSync(from)) continue;
+    size += lstatSync(from).size;
+    moveFile(from, join(dest, f));
+  }
+  removeEmptyParents(dir, join(project, ".metal", "screenshots"));
+  const row: TrashRow = {
+    id: trashId, kind: "screenshot", scope: null, role: null, path: id, body: null, size, deletedAt: meta.now ?? Date.now(),
+    by: meta.by, reason: meta.reason, cleanupId: meta.cleanupId ?? null, meta: JSON.stringify({ shot, regions }),
+  };
+  store.addTrash(row);
+  store.deleteScreenshot(id);
+  return row;
+}
+
+function restoreScreenshot(project: string, store: Store, row: TrashRow): void {
+  const m = JSON.parse(row.meta ?? "null") as { shot: ScreenshotRow; regions: ScreenshotRegionRow[] } | null;
+  if (!m?.shot) throw new Error("the screenshot's data is gone from the trash");
+  if (store.getScreenshot(m.shot.id)) throw new Error(`${row.path} already exists`);
+  const dir = screenshotRunDir(project, m.shot.runId);
+  const from = screenshotTrashDir(project, row.id);
+  for (const f of [m.shot.file, m.shot.refFile]) {
+    if (!f) continue;
+    if (existsSync(join(from, f))) moveFile(join(from, f), join(dir, f));
+  }
+  rmSync(from, { recursive: true, force: true });
+  store.saveScreenshot(m.shot);
+  store.setScreenshotRegions(m.shot.id, m.regions);
+}
+
 export function restoreTrash(project: string, store: Store, id: string): TrashRow {
   const row = store.getTrash(id);
   if (!row) throw new Error("not in trash");
@@ -86,6 +131,8 @@ export function restoreTrash(project: string, store: Store, id: string): TrashRo
     const scope = row.scope as NoteScope;
     if (existsSync(resolveNote(project, scope, row.role, row.path))) throw new Error(`${row.path} already exists`);
     writeNote(project, scope, row.role, row.path, row.body ?? "");
+  } else if (row.kind === "screenshot") {
+    restoreScreenshot(project, store, row);
   } else {
     const target = resolveArtifact(project, row.path);
     if (existsSync(target)) throw new Error(`${row.path} already exists`);
@@ -101,6 +148,7 @@ export function restoreTrash(project: string, store: Store, id: string): TrashRo
 
 function drop(project: string, store: Store, row: TrashRow): void {
   if (row.kind === "artifact") rmSync(artifactTrashFile(project, row.id), { force: true });
+  if (row.kind === "screenshot") rmSync(screenshotTrashDir(project, row.id), { recursive: true, force: true });
   store.removeTrash(row.id);
 }
 

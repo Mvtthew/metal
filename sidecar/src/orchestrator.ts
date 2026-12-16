@@ -1,11 +1,11 @@
 import { localTime, type RoleError, type RoleInput, type RoleOptions, type RoleScope, type NoteVersion, type Artifact, type ArtifactKind, type Hold, type McpImportServer, type McpScope, type McpServerInput, type LimitKey, type LimitLayers, type Limits, type Message, type MessageKind, type NotificationKey, type Notifications, type CleanupSettingKey, type CleanupSettings, type Note, type NoteScope, type Task, type TaskStatus, type Workflow, type WorkflowEdit, type WorkflowInput, type WorkflowSource, type Worktree, type DiskState, type WorktreeSetup, type ItemRef, type TrashItem, type CleanupResult, type CleanupTarget, type CleanupMode } from "./protocol";
 // Owns one project's run: accounts, roles, the agent tree and the approvals inbox.
 import { query } from "@anthropic-ai/claude-agent-sdk";
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync, watch, writeFileSync, type FSWatcher } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, watch, writeFileSync, type FSWatcher } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { prepareAttachments } from "./attachments";
-import { AgentSession, ENDING_LABEL, InputQueue, roleSignature, type AgentHost, type AskTarget, type OpenWork } from "./agent";
+import { AgentSession, ENDING_LABEL, InputQueue, roleSignature, type AgentHost, type AskTarget, type OpenWork, type ToolOutput } from "./agent";
 import { buildEnv, configRoot, loadAccounts, type Account } from "./env";
 import {
   DEFAULT_LIMITS,
@@ -37,7 +37,9 @@ import type { AccountState, AgentEnding, AgentEvent, AgentInfo, AgentStatus, App
 import { Router, RouterError, USER, type Outcome, type Party, type Resolution, type RoutedQuestion } from "./router";
 import { METAL_TOOLS, displayPath, guardRoleFile, loadRoleSet, parseRole, roleFileIn, roleFileText, roleVersion, checkRoleName, withoutFile, writeRoleFile, builtinRolesDir, type Role, type RoleSet } from "./roles";
 import { DEFAULT_ARTIFACT_RULES, DEFAULT_NOTE_RULES, isUnreadStale, missingPaths, noteKey as cleanupNoteKey, planArtifactCleanup, planNoteCleanup, type ArtifactRules, type CleanupArtifact, type CleanupNote, type NoteRules } from "./cleanup";
-import { emptyTrash, purgeTrash, restoreTrash, trashArtifact, trashNote } from "./trash";
+import { emptyTrash, purgeTrash, restoreTrash, trashArtifact, trashNote, trashScreenshot } from "./trash";
+import { appKey, captureUrl, captureWindow, listWindows, pickWindow, type Run } from "./capture";
+import { buildScreenshots, formatRegions, formatScreenshots, imageSize, removeImage, screenshotRunDir, storeImage, validateScreen, type ScreenshotRow } from "./screenshots";
 import { Store, TASK_COUNTER, type CleanupChangeRow, type TrashRow, type ResumeData, type StoredAgent } from "./store";
 import {
   artifactsRoot,
@@ -66,6 +68,7 @@ import { buildOptimizePrompt, diffPlan, inputChars, OPTIMIZE_MAX_INPUT_CHARS, pa
 import { UsageTracker, type AgentRef } from "./usage";
 import { Ledger, ledgerPath } from "./usage-ledger";
 import { UsageReports } from "./usage-report";
+import type { Screenshot, ScreenshotDecision, ScreenshotRegion, ScreenshotSource } from "./protocol";
 import type { SearchParams, SearchResult, LinesReport, LinesReportParams, UsageExportParams, UsagePrices, UsageReport, UsageReportParams } from "./protocol";
 import { checkLibrary, checkSteps, checkWorkflowName, isReadableName, loadWorkflows, mergeLayers, nextReview, normalizeDefSteps, parseWorkflow, projectWorkflowsDir, readLayers, readProjectWorkflow, staleReviews, workflowFileText, workflowListText, type ReviewRow } from "./workflow";
 import { WorkflowRuns } from "./workflow-runs";
@@ -142,7 +145,7 @@ interface PendingApproval {
   input: Record<string, unknown>;
   resolve: (d: "allow" | "deny") => void;
   /** "fan_out": the spawn_agent check in spawnChild; "allow_always" then means the whole role. */
-  kind: "tool" | "fan_out";
+  kind: "tool" | "fan_out" | "capture_app";
   /** Set for the approval to run a workflow the user has not accepted yet: the workflow's name. */
   workflow?: string;
 }
@@ -159,6 +162,8 @@ export class Orchestrator implements AgentHost {
   private runtimeRules = new Map<string, string[]>();
   private agents = new Map<string, AgentSession>();
   private approvals = new Map<string, PendingApproval>();
+  /** Screenshot id -> the resolver of the `screenshot_submit` call that waits for the verdict, with the agent that made it. */
+  private screenshotWaits = new Map<string, { agent: AgentSession; resolve: (r: string) => void }>();
   private resolvedApprovals: Approval[] = [];
   private counters = new Map<string, number>();
   private nextAgent = 1;
@@ -199,6 +204,8 @@ export class Orchestrator implements AgentHost {
   private linkingTasks = new Set<number>();
   /** Roles whose spawns need no fan-out approval for the rest of this run. */
   private fanOutAlways = new Set<string>();
+  /** Apps (see `appKey`) whose windows may be captured without asking; kept in the store table `capture_apps`. */
+  private captureApps = new Set<string>();
   /** Spawns past the guard but not yet created, per spawner, so parallel calls are counted. */
   private reservedSpawns = new Map<AgentSession, number>();
   readonly mcp: McpManager;
@@ -280,6 +287,8 @@ export class Orchestrator implements AgentHost {
       questionTimeoutMs?: number;
       /** Replaces the billing probe of an account (tests). It must set `state.ok`. */
       probe?: (account: Account, state: AccountState) => Promise<void>;
+      /** Replaces the process runner of the capture tools (tests): the browser and `screencapture` never start. */
+      run?: Run;
       /** Replaces the model call of Optimize (tests): the prompt in, the answer text and the final result message out. */
       rewrite?: (account: Account, prompt: string) => Promise<{ text: string; result: unknown }>;
       mcp?: { secrets?: SecretStore; sessions?: McpSessions; timing?: Partial<McpTiming> };
@@ -388,6 +397,7 @@ export class Orchestrator implements AgentHost {
       this.restoreEarlierRuns();
     }
     this.runtimeRules = this.store.alwaysRules();
+    this.captureApps = new Set(this.store.captureApps());
     this.startUsage(dir);
     this.board ??= new TaskBoard(this.store.runId, this.store.loadTasks(), (id) => {
       const a = this.agents.get(id);
@@ -472,6 +482,7 @@ export class Orchestrator implements AgentHost {
     this.artifactsJson = JSON.stringify(snapshot.artifacts);
     this.emit({ event: "artifacts.updated", artifacts: snapshot.artifacts });
     this.watchArtifacts();
+    this.emit({ event: "screenshots.updated", screenshots: snapshot.screenshots });
     this.emit({ event: "trash.updated", trash: snapshot.trash ?? [] });
     this.watchWorkflows();
     this.checkDisk();
@@ -613,6 +624,7 @@ export class Orchestrator implements AgentHost {
       holds: this.allHolds(),
       notes: this.project ? this.notes() : [],
       artifacts: this.project ? this.artifacts() : [],
+      screenshots: this.project ? this.screenshots() : [],
       trash: this.project ? this.trash() : [],
       tasks: this.board?.list() ?? [],
       worktrees: this.worktreeList.map((w) => ({ ...w })),
@@ -764,6 +776,7 @@ export class Orchestrator implements AgentHost {
     const role = this.roles.get(agent.info.role);
     if (!role) throw new Error(`the role "${agent.info.role}" is no longer defined`);
     this.cancelApprovals(agent);
+    this.releaseScreenshotWaits(agent);
     agent.beginRoleRestart(role, this.opts.modelOverride ?? role.model);
     this.persist(agent);
     this.refreshRoleStale();
@@ -802,6 +815,7 @@ export class Orchestrator implements AgentHost {
     // Stopping an agent stops everything it started.
     for (const child of this.agents.values()) if (child.parent === agent && (child.isOpen || child.isInterrupted)) this.stop(child.info.id);
     this.cancelApprovals(agent);
+    this.releaseScreenshotWaits(agent);
     this.parked.delete(agent);
     agent.stop(reason);
   }
@@ -917,6 +931,7 @@ export class Orchestrator implements AgentHost {
     if (held) this.parkHeld(agent);
     const done = agent.pause();
     this.cancelApprovals(agent);
+    this.releaseScreenshotWaits(agent);
     return done;
   }
 
@@ -1067,6 +1082,15 @@ export class Orchestrator implements AgentHost {
     if (!p) throw new Error(`no pending approval ${approvalId}`);
     if (decision === "allow_always" && p.kind === "fan_out") {
       this.fanOutAlways.add(p.agent.role.name);
+    } else if (decision === "allow_always" && p.kind === "capture_app") {
+      const app = appKey(String(p.input.app ?? ""));
+      this.captureApps.add(app);
+      this.store?.allowCaptureApp(app);
+      this.finishApproval(p, "allow", true);
+      for (const other of [...this.approvals.values()]) {
+        if (other !== p && other.kind === "capture_app" && appKey(String(other.input.app ?? "")) === app) this.finishApproval(other, "allow", true);
+      }
+      return;
     } else if (decision === "allow_always" && p.workflow === undefined) {
       const role = p.agent.role;
       const list = this.runtimeRules.get(role.name) ?? [];
@@ -1204,6 +1228,7 @@ export class Orchestrator implements AgentHost {
   /** The sidecar is closing: the agent's approvals are cancelled and its questions settled as for a stop, then it is saved as interrupted. */
   private suspendForShutdown(agent: AgentSession) {
     this.cancelApprovals(agent);
+    this.releaseScreenshotWaits(agent);
     this.parked.delete(agent);
     this.suspended.delete(agent);
     this.router.agentClosed(agent.info.id);
@@ -1746,6 +1771,7 @@ export class Orchestrator implements AgentHost {
   agentClosed(agent: AgentSession, result: string): Promise<string> | void {
     this.linkTask(agent, "closed", result);
     this.cancelApprovals(agent);
+    this.releaseScreenshotWaits(agent);
     this.parked.delete(agent);
     this.runs.parentClosed(agent);
     if (agent.parent) this.logMessage(agent, agent.parent, "result", result);
@@ -1808,7 +1834,8 @@ export class Orchestrator implements AgentHost {
   }
 
   turnEnded(agent: AgentSession) {
-    this.cancelApprovals(agent); // the call that waited for the user is gone with the turn
+    this.cancelApprovals(agent);
+    this.releaseScreenshotWaits(agent); // the call that waited for the user is gone with the turn
     if (agent.info.branch) this.queueWorktreeRefresh();
   }
 
@@ -2579,6 +2606,180 @@ export class Orchestrator implements AgentHost {
     return {};
   }
 
+  // ---- screenshots ---------------------------------------------------------
+
+  private screenshots(): Screenshot[] {
+    if (!this.project || !this.store) return [];
+    return buildScreenshots(this.project, this.store.allScreenshots(), this.store.allScreenshotRegions(), new Set(this.screenshotWaits.keys()));
+  }
+
+  private emitScreenshots() {
+    if (!this.project) return;
+    this.emit({ event: "screenshots.updated", screenshots: this.screenshots() });
+  }
+
+  screenshotSubmit(
+    agent: AgentSession,
+    args: { path: string; screen: string; title?: string; note?: string; reference?: string; wait?: boolean; source?: ScreenshotSource },
+  ): string | Promise<string> {
+    const project = this.requireProject();
+    const store = this.store!;
+    const screen = validateScreen(args.screen);
+    const src = resolve(agent.info.cwd, args.path);
+    return this.storeScreenshot(agent, { ...args, screen }, src);
+  }
+
+  private storeScreenshot(
+    agent: AgentSession,
+    args: { screen: string; title?: string; note?: string; reference?: string; wait?: boolean; source?: ScreenshotSource },
+    src: string,
+  ): string | Promise<string> {
+    const project = this.requireProject();
+    const store = this.store!;
+    const screen = args.screen;
+    const refSrc = args.reference ? resolve(agent.info.cwd, args.reference) : null;
+    const id = crypto.randomUUID().slice(0, 8);
+    const runId = store.runId;
+    const file = storeImage(project, runId, id, src, "");
+    let refFile: string | null = null;
+    try {
+      if (refSrc) refFile = storeImage(project, runId, id, refSrc, ".ref");
+    } catch (e) {
+      removeImage(project, runId, file);
+      throw e;
+    }
+    const size = imageSize(join(screenshotRunDir(project, runId), file));
+    const row: ScreenshotRow = {
+      id, runId, agentId: agent.info.id, agent: agent.info.name, screen, title: args.title?.trim() || screen, note: args.note ?? "", file, refFile,
+      width: size.width, height: size.height, source: args.source ?? "file", status: "pending", verdictNote: "", createdAt: Date.now(), decidedAt: null,
+    };
+    store.saveScreenshot(row);
+    this.logMessage(agent, { id: null, name: "Screenshots" }, "artifact", `Submitted screenshot ${id} of ${screen} for review`);
+    if (!args.wait) {
+      this.emitScreenshots();
+      return `Submitted ${id} for review. The verdict arrives as a message if it is rejected; screenshot_list shows the status.`;
+    }
+    const verdict = new Promise<string>((resolve) => this.screenshotWaits.set(id, { agent, resolve }));
+    this.emitScreenshots();
+    return verdict;
+  }
+
+  /** The agent sees the image too when it is at most 3 MB. */
+  private captureResult(text: string, file: string): ToolOutput {
+    const size = statSync(file).size;
+    if (size > 3 * 1024 * 1024) return { text: `${text} The image is too large to show here.` };
+    return { text, image: readFileSync(file).toString("base64") };
+  }
+
+  async screenshotUrl(
+    agent: AgentSession,
+    args: { url: string; screen: string; width?: number; height?: number; wait_ms?: number; title?: string; note?: string; reference?: string; wait?: boolean },
+  ): Promise<ToolOutput> {
+    this.requireProject();
+    const screen = validateScreen(args.screen);
+    const dir = mkdtempSync(join(tmpdir(), "metal-capture-"));
+    try {
+      const out = join(dir, "page.png");
+      await captureUrl({ url: args.url, width: args.width, height: args.height, waitMs: args.wait_ms }, out, this.opts.run);
+      let host = args.url;
+      try {
+        const u = new URL(args.url);
+        host = `${u.host}${u.pathname === "/" ? "" : u.pathname}`;
+      } catch {
+        // captureUrl has refused it already
+      }
+      const text = await this.storeScreenshot(agent, { ...args, screen, title: args.title?.trim() || host, source: "url" }, out);
+      return this.captureResult(text, out);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  async screenshotWindow(
+    agent: AgentSession,
+    args: { app: string; window_title?: string; screen: string; title?: string; note?: string; reference?: string; wait?: boolean },
+  ): Promise<ToolOutput> {
+    this.requireProject();
+    const screen = validateScreen(args.screen);
+    const key = appKey(args.app);
+    if (!key) throw new Error("the app name is empty");
+    if (!this.captureApps.has(key)) {
+      const input = { app: args.app };
+      const decision = await this.openApproval(agent, "screenshot_window", input, `Capture a window of "${args.app}"`, "An agent wants to capture a window of this app; you are asked once per app.", "capture_app");
+      if (decision !== "allow") throw new Error(`the user did not allow capturing windows of "${args.app}"`);
+    }
+    const run = this.opts.run;
+    const win = pickWindow(await listWindows(run), args.app, args.window_title);
+    const dir = mkdtempSync(join(tmpdir(), "metal-capture-"));
+    try {
+      const out = join(dir, "window.png");
+      await captureWindow(win.id, out, run);
+      const text = await this.storeScreenshot(agent, { ...args, screen, title: args.title?.trim() || `${args.app} window`, source: "window" }, out);
+      return this.captureResult(text, out);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  screenshotList(_agent: AgentSession): string {
+    const runId = this.store?.runId;
+    return formatScreenshots(this.screenshots().filter((s) => s.runId === runId));
+  }
+
+  screenshotReviewRequest(id: string, decision: ScreenshotDecision, note: string | null, regions: ScreenshotRegion[]): Record<string, never> {
+    const store = this.store;
+    const row = store?.getScreenshot(id);
+    if (!store || !row) throw new Error(`there is no screenshot ${id}`);
+    if (row.status !== "pending") throw new Error(`screenshot ${id} was already ${row.status}`);
+    const clamp = (v: number) => (Number.isFinite(v) ? Math.min(1, Math.max(0, v)) : 0);
+    const clean = regions.map((g) => ({ x: clamp(g.x), y: clamp(g.y), w: clamp(g.w), h: clamp(g.h), text: g.text }));
+    const approved = decision === "approve";
+    row.status = approved ? "approved" : "rejected";
+    row.verdictNote = note?.trim() ?? "";
+    row.decidedAt = Date.now();
+    store.saveScreenshot(row);
+    store.setScreenshotRegions(id, clean);
+    const lines = [`Screenshot ${id} (${row.screen}, "${row.title}") was ${approved ? "approved" : "rejected"} by the user.`];
+    if (row.verdictNote) lines.push(`Note: ${row.verdictNote}`);
+    if (clean.length) lines.push("Marked areas:", ...formatRegions(clean));
+    const text = lines.join("\n");
+    const waiter = this.screenshotWaits.get(id);
+    if (waiter) {
+      this.screenshotWaits.delete(id);
+      waiter.resolve(text);
+    } else if (!approved) {
+      const owner = this.agents.get(row.agentId);
+      try {
+        if (owner?.isOpen) {
+          owner.receive(`Screenshot ${id} rejected`, text, "user");
+          this.resumeForMessage(owner);
+        } else if (this.master?.isOpen) {
+          this.master.receive(`Screenshot ${id} rejected`, `${row.agent}'s screenshot was rejected (that agent is no longer open).\n${text}`, "user");
+          this.resumeForMessage(this.master);
+        }
+      } catch {
+        // the agent ended meanwhile
+      }
+    }
+    this.logMessage(null, { id: row.agentId, name: row.agent }, "you", text);
+    this.emitScreenshots();
+    return {};
+  }
+
+  screenshotDeleteRequest(id: string): Record<string, never> {
+    const project = this.requireProject();
+    const waiter = this.screenshotWaits.get(id);
+    if (waiter) {
+      this.screenshotWaits.delete(id);
+      waiter.resolve("The screenshot was deleted before review.");
+    }
+    const row = trashScreenshot(project, this.store!, id, { by: YOU.name, reason: "deleted" });
+    this.logMessage(null, { id: null, name: "Screenshots" }, "artifact", `You removed screenshot ${row.path}`);
+    this.emitScreenshots();
+    this.emitTrash();
+    return {};
+  }
+
   // ---- trash and pins ------------------------------------------------------
 
   private trash(): TrashItem[] {
@@ -3029,7 +3230,7 @@ export class Orchestrator implements AgentHost {
         const mtime = Math.floor(statSync(resolveNote(project, scope, row.role, row.path)).mtimeMs);
         this.recordAccess(scope, row.role, row.path, "write", YOU, mtime);
         this.recordVersion(scope, row.role, row.path, YOU, row.body ?? "", mtime);
-      } else {
+      } else if (row.kind === "artifact") {
         this.recordArtifactAccess(row.path, "write", YOU);
       }
     }
@@ -3039,6 +3240,7 @@ export class Orchestrator implements AgentHost {
       this.logMessage(null, { id: null, name: arts ? "Artifacts" : "Notes" }, arts ? "artifact" : "memory", text);
       if (rows.some((r) => r.kind === "note")) this.emitNotes();
       if (rows.some((r) => r.kind === "artifact")) this.emitArtifacts();
+      if (rows.some((r) => r.kind === "screenshot")) this.emitScreenshots();
       this.emitTrash();
     }
     return { restored: rows.length, failed };
@@ -3052,6 +3254,7 @@ export class Orchestrator implements AgentHost {
 
   pinSetRequest(item: ItemRef, pinned: boolean): Record<string, never> {
     const project = this.requireProject();
+    if (item.kind === "screenshot") throw new Error("screenshots cannot be pinned");
     const folder = this.checkRef(item);
     if (pinned) {
       // Pinning what is not there is an error; unpinning it is fine.
@@ -4564,6 +4767,18 @@ export class Orchestrator implements AgentHost {
   /** The agent's pending approvals end without the user's decision: it was stopped, failed or closed, or its turn ended. */
   private cancelApprovals(agent: AgentSession) {
     for (const p of [...this.approvals.values()]) if (p.agent === agent) this.finishApproval(p, "cancel");
+  }
+
+  /** The agent's `screenshot_submit` calls that wait for a verdict end without one. */
+  private releaseScreenshotWaits(agent: AgentSession) {
+    let any = false;
+    for (const [id, w] of [...this.screenshotWaits]) {
+      if (w.agent !== agent) continue;
+      this.screenshotWaits.delete(id);
+      w.resolve("No verdict yet. The screenshot is still pending; a rejection will arrive as a message.");
+      any = true;
+    }
+    if (any) this.emitScreenshots();
   }
 
   private finishApproval(p: PendingApproval, decision: "allow" | "deny" | "cancel", always = false) {

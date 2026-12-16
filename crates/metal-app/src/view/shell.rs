@@ -41,7 +41,7 @@ pub const TRAFFIC_LIGHTS_HEIGHT: f32 = 34.;
 
 // ---- routes ----------------------------------------------------------------------------------
 
-/// Everything the centre of the window can show. The first ten are the places of the sidebar and
+/// Everything the centre of the window can show. The first eleven are the places of the sidebar and
 /// the Go menu; Graph and Timeline are the full-width versions of two run panel tabs; Past is the
 /// Crew list of agents that are no longer running; Agent is the Agent tab as a full-width view.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
@@ -50,6 +50,7 @@ pub enum Route {
     NeedsYou,
     Tasks,
     Notes,
+    Screenshots,
     Code,
     Workflows,
     Usage,
@@ -64,11 +65,12 @@ pub enum Route {
 
 impl Route {
     /// The places of the Go menu, in order.
-    pub const GO: [Route; 10] = [
+    pub const GO: [Route; 11] = [
         Route::Master,
         Route::NeedsYou,
         Route::Tasks,
         Route::Notes,
+        Route::Screenshots,
         Route::Code,
         Route::Workflows,
         Route::Usage,
@@ -84,6 +86,7 @@ impl Route {
             Route::NeedsYou => "Needs you",
             Route::Tasks => "Tasks",
             Route::Notes => "Notes & artifacts",
+            Route::Screenshots => "Screenshots",
             Route::Code => "Code",
             Route::Workflows => "Workflows",
             Route::Usage => "Usage",
@@ -104,6 +107,7 @@ impl Route {
             Route::NeedsYou => "inbox",
             Route::Tasks => "square-kanban",
             Route::Notes => "book-open",
+            Route::Screenshots => "image",
             Route::Code => "git-branch",
             Route::Workflows => "workflow",
             Route::Usage => "chart-column",
@@ -125,6 +129,7 @@ impl Route {
             Route::NeedsYou => "cmd-2",
             Route::Tasks => "cmd-3",
             Route::Notes => "cmd-4",
+            Route::Screenshots => "ctrl-cmd-s",
             Route::Code => "cmd-5",
             Route::Workflows => "cmd-6",
             Route::Usage => "cmd-7",
@@ -143,6 +148,7 @@ impl Route {
             Route::NeedsYou => "\u{2318}2",
             Route::Tasks => "\u{2318}3",
             Route::Notes => "\u{2318}4",
+            Route::Screenshots => "\u{2303}\u{2318}S",
             Route::Code => "\u{2318}5",
             Route::Workflows => "\u{2318}6",
             Route::Usage => "\u{2318}7",
@@ -1099,11 +1105,11 @@ mod tests {
     #[test]
     fn the_route_table_has_one_key_per_place() {
         let keys: Vec<&str> = Route::GO.iter().map(|r| r.keystroke().unwrap()).collect();
-        assert_eq!(keys, ["cmd-1", "cmd-2", "cmd-3", "cmd-4", "cmd-5", "cmd-6", "cmd-7", "cmd-8", "cmd-9", "cmd-,"]);
+        assert_eq!(keys, ["cmd-1", "cmd-2", "cmd-3", "cmd-4", "ctrl-cmd-s", "cmd-5", "cmd-6", "cmd-7", "cmd-8", "cmd-9", "cmd-,"]);
         let hints: Vec<&str> = Route::GO.iter().map(|r| r.key_hint()).collect();
-        assert_eq!(hints, ["\u{2318}1", "\u{2318}2", "\u{2318}3", "\u{2318}4", "\u{2318}5", "\u{2318}6", "\u{2318}7", "\u{2318}8", "\u{2318}9", "\u{2318},"]);
+        assert_eq!(hints, ["\u{2318}1", "\u{2318}2", "\u{2318}3", "\u{2318}4", "\u{2303}\u{2318}S", "\u{2318}5", "\u{2318}6", "\u{2318}7", "\u{2318}8", "\u{2318}9", "\u{2318},"]);
         let titles: Vec<&str> = Route::GO.iter().map(|r| r.title()).collect();
-        assert_eq!(titles, ["Master", "Needs you", "Tasks", "Notes & artifacts", "Code", "Workflows", "Usage", "Roles", "Tool servers", "Settings"]);
+        assert_eq!(titles, ["Master", "Needs you", "Tasks", "Notes & artifacts", "Screenshots", "Code", "Workflows", "Usage", "Roles", "Tool servers", "Settings"]);
         assert_eq!(Route::Graph.keystroke(), Some("ctrl-cmd-g"));
         assert_eq!(Route::Timeline.keystroke(), Some("ctrl-cmd-t"));
         // Past agents and the agent in full view are reached from the sidebar and the panel, with no key.

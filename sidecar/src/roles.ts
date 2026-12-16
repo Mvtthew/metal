@@ -7,7 +7,7 @@ import { z } from "zod";
 import { configRoot } from "./env";
 import { noteUpdatedAt } from "./memory";
 
-export const METAL_TOOLS = ["spawn_agent", "agent_status", "report_result", "ask_user", "ask_parent", "ask_agent", "reply", "stop_agent", "message_agent", "memory_read", "memory_write", "memory_search", "memory_delete", "artifact_put", "artifact_get", "artifact_list", "task_create", "task_update", "task_list", "workflow_list", "workflow_read", "workflow_create", "workflow_update", "workflow_run", "workflow_status", "wait"] as const;
+export const METAL_TOOLS = ["spawn_agent", "agent_status", "report_result", "ask_user", "ask_parent", "ask_agent", "reply", "stop_agent", "message_agent", "memory_read", "memory_write", "memory_search", "memory_delete", "artifact_put", "artifact_get", "artifact_list", "screenshot_submit", "screenshot_url", "screenshot_window", "screenshot_list", "task_create", "task_update", "task_list", "workflow_list", "workflow_read", "workflow_create", "workflow_update", "workflow_run", "workflow_status", "wait"] as const;
 
 /** What a role name looks like; the file is `<name>.md`. */
 export const ROLE_NAME = /^[a-z][a-z0-9-]*$/;

@@ -53,6 +53,8 @@ pub struct Facts<'a> {
     pub open_tasks: usize,
     pub to_merge: usize,
     pub reviews: usize,
+    /// Screenshots waiting for a decision.
+    pub screenshots_pending: usize,
     pub lines: Option<&'a LinesLive>,
     pub graph_shown: bool,
     /// The screen on show has a Save that does something.
@@ -283,12 +285,13 @@ pub fn area_detail(route: Route, f: &Facts) -> String {
             other => code_badge_text(&other).unwrap_or_default(),
         },
         Route::Workflows if f.reviews > 0 => format!("{} to review", f.reviews),
+        Route::Screenshots if f.screenshots_pending > 0 => format!("{} to review", f.screenshots_pending),
         _ => String::new(),
     }
 }
 
 /// The areas in the order the empty palette lists them: Master, Needs you, Tasks, Code, then the others.
-pub const GO_ORDER: [Route; 10] = [Route::Master, Route::NeedsYou, Route::Tasks, Route::Code, Route::Notes, Route::Workflows, Route::Usage, Route::Roles, Route::Servers, Route::Settings];
+pub const GO_ORDER: [Route; 11] = [Route::Master, Route::NeedsYou, Route::Tasks, Route::Code, Route::Notes, Route::Screenshots, Route::Workflows, Route::Usage, Route::Roles, Route::Servers, Route::Settings];
 
 pub fn go_items(f: &Facts, group: Group) -> Vec<Item> {
     GO_ORDER
@@ -537,6 +540,7 @@ pub(super) mod fixtures {
             open_tasks: 0,
             to_merge: 0,
             reviews: 0,
+            screenshots_pending: 0,
             lines: None,
             graph_shown: false,
             can_save: false,
@@ -644,7 +648,7 @@ mod tests {
         assert_eq!(go[1].detail, "2 waiting");
         assert_eq!(go[1].keys.as_deref(), Some("\u{2318}2"));
         assert_eq!(go[2].detail, "6 open");
-        assert_eq!(go.len(), 10);
+        assert_eq!(go.len(), 11);
         // The items that were opened before rank above others with the same text.
         let r = rank(locals, "developer", &TYPED_ORDER, PER_GROUP, NOW);
         assert!(r.rows().next().is_some_and(|i| i.recent));
