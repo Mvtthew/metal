@@ -784,9 +784,6 @@ impl AppView {
         if opened_memory {
             self.memory_opened();
         }
-        if target == Route::Timeline {
-            self.timeline_to_newest();
-        }
         if target != Route::Master {
             self.shell.sheet_open = false;
         }

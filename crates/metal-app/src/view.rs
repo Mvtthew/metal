@@ -45,6 +45,7 @@ mod timeline;
 mod usage;
 mod runpanel;
 mod screen_state;
+pub(crate) mod scroll;
 mod session;
 mod shortcuts;
 mod workflows;
@@ -144,7 +145,8 @@ pub struct AppView {
     /// The box under an agent: Cmd-Return sends.
     agent_input: Entity<TextareaState>,
     master_scroll: ScrollHandle,
-    agent_scroll: ScrollHandle,
+    /// Scroll handles kept per agent, panel and screen, so a list keeps its place while it is not drawn.
+    scrolls: scroll::ScrollStore,
     /// Streamed replies, opened rows, queues, pending images and the scroll follow of the two chats.
     chat: chat_ui::ChatState,
     /// The screen the last frame drew. A box focused on a screen that has just gone (the filter of
@@ -286,7 +288,7 @@ impl AppView {
             master_input,
             agent_input,
             master_scroll: ScrollHandle::new(),
-            agent_scroll: ScrollHandle::new(),
+            scrolls: scroll::ScrollStore::new(),
             chat: chat_ui::ChatState::default(),
             last_route: Route::Master,
             agent_focus_seq: std::cell::RefCell::new(None),
@@ -444,11 +446,12 @@ impl AppView {
             return;
         };
         let list = self.events.entry(agent_id.clone()).or_default();
+        let was_empty = list.is_empty();
         merge_events(list, stored);
-        if self.selected.as_deref() == Some(agent_id.as_str()) && !self.agent_focus_pending(&agent_id) {
-            self.agent_scroll.scroll_to_bottom();
+        if self.selected.as_deref() == Some(agent_id.as_str()) && !self.agent_focus_pending(&agent_id) && (was_empty || self.near_end(chat_ui::ChatKind::Agent)) {
+            self.agent_scroll_for(&agent_id).scroll_to_bottom();
         }
-        if self.master().is_some_and(|m| m.id == agent_id) {
+        if self.master().is_some_and(|m| m.id == agent_id) && (was_empty || self.near_end(chat_ui::ChatKind::Master)) {
             self.master_scroll.scroll_to_bottom();
         }
     }
@@ -458,7 +461,10 @@ impl AppView {
         self.request_events(&agent_id);
         if !self.agent_focus_pending(&agent_id) {
             *self.agent_focus_seq.borrow_mut() = None;
-            self.agent_scroll.scroll_to_bottom();
+            let (handle, created) = self.scrolls.handle_new(format!("agent:{agent_id}"));
+            if created {
+                handle.scroll_to_bottom();
+            }
         }
         if self.selected.as_deref() != Some(agent_id.as_str()) {
             self.chat.reset_follow(chat_ui::ChatKind::Agent);
@@ -521,14 +527,18 @@ impl AppView {
             }
             proto::Event::MessageLogged { message } => {
                 // Keep the newest message in view only when the user is at the top already.
-                let follow = self.timeline_at_top();
+                let follow_full = is_at_top_of(&self.timeline_scroll);
+                let follow_panel = is_at_top_of(&self.scrolls.handle(timeline::PANEL_KEY));
                 match self.messages.iter_mut().find(|m| m.seq == message.seq) {
                     Some(existing) => *existing = message,
                     None => self.messages.push(message),
                 }
                 timeline::trim_messages(&mut self.messages, timeline::MAX_TIMELINE_MESSAGES);
-                if follow {
-                    self.timeline_to_newest();
+                if follow_full {
+                    self.timeline_scroll.set_offset(gpui::point(gpui::px(0.), gpui::px(0.)));
+                }
+                if follow_panel {
+                    self.scrolls.handle(timeline::PANEL_KEY).set_offset(gpui::point(gpui::px(0.), gpui::px(0.)));
                 }
             }
             proto::Event::LimitsUpdated { limits, limit_layers } => {
@@ -808,4 +818,8 @@ mod tests {
         merge_events(&mut list, vec![]);
         assert_eq!(list.len(), 1);
     }
+}
+
+fn is_at_top_of(handle: &ScrollHandle) -> bool {
+    timeline::is_at_top(f32::from(handle.offset().y))
 }

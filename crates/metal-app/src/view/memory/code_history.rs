@@ -121,7 +121,7 @@ impl AppView {
             .border_r_1()
             .border_color(t.line)
             .child(head)
-            .child(div().id("history-branches-scroll").flex_1().min_h_0().overflow_y_scroll().child(list))
+            .child(div().id("history-branches-scroll").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.scrolls.handle("history-branches-scroll")).child(list))
             .child(div().flex_none().px(px(18.)).py(px(10.)).border_t_1().border_color(t.line).text_size(px(11.5)).line_height(relative(1.5)).text_color(t.fa).child("Agent branches are switched in their own worktrees, not here."))
     }
 
@@ -223,7 +223,7 @@ impl AppView {
                     .into_any_element()
             }
         };
-        div().flex().flex_col().flex_1().min_w_0().h_full().child(header).child(div().id("history-scroll").flex_1().min_h_0().overflow_y_scroll().child(body))
+        div().flex().flex_col().flex_1().min_w_0().h_full().child(header).child(div().id("history-scroll").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.scrolls.handle(format!("history-scroll:{reference}"))).child(body))
     }
 
     fn commit_table(&self, commits: &[GitCommit], now: i64, cx: &mut Context<Self>) -> DataTable {

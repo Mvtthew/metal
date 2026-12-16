@@ -586,6 +586,7 @@ impl AppView {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .track_scroll(&self.scrolls.handle("worktrees-scroll"))
                     .gap(px(12.))
                     .px(px(18.))
                     .py(px(16.))

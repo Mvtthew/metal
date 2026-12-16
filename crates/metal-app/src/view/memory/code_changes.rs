@@ -175,7 +175,7 @@ impl AppView {
             .w(px(WHERE_WIDTH))
             .h_full()
             .child(div().flex_none().px(px(18.)).pt(px(14.)).pb(px(8.)).child(section_label("Where", cx)))
-            .child(div().id("where-scroll").flex_1().min_h_0().overflow_y_scroll().child(list))
+            .child(div().id("where-scroll").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.scrolls.handle("where-scroll")).child(list))
             .child(
                 div()
                     .flex_none()
@@ -331,7 +331,7 @@ impl AppView {
             .when_some(reason.clone(), |d, reason| {
                 d.child(div().flex_none().mx(px(14.)).mb(px(6.)).text_size(px(11.5)).line_height(relative(1.5)).text_color(t.amb_tx).child(reason))
             })
-            .child(div().id("files-scroll").flex_1().min_h_0().overflow_y_scroll().child(files))
+            .child(div().id("files-scroll").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.scrolls.handle(format!("files-scroll:{place:?}"))).child(files))
             .child(commit_box)
     }
 
@@ -483,7 +483,7 @@ impl AppView {
             },
             Some(diff) => self.render_diff_body(diff, file, side, enabled, reason, &view, cx),
         };
-        div().flex().flex_col().flex_1().min_h_0().child(head).children(side_row).child(div().id("diff-scroll").flex_1().min_h_0().overflow_y_scroll().child(body)).into_any_element()
+        div().flex().flex_col().flex_1().min_h_0().child(head).children(side_row).child(div().id("diff-scroll").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.scrolls.handle(format!("diff-scroll:{place:?}:{}", file.path))).child(body)).into_any_element()
     }
 
     #[allow(clippy::too_many_arguments)]

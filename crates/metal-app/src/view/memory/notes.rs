@@ -819,7 +819,7 @@ impl AppView {
         let body: AnyElement = if self.memory.show_trash {
             let list_pane = self.render_trash_list(&trashed, now, cx);
             let right = centred(div().text_size(px(12.5)).text_color(tokens(cx).mu).child("Restore a note to read it again."));
-            AreaScreen::new("notes-trash-area").list(300., list_pane).detail(right).into_any_element()
+            AreaScreen::new("notes-trash-area").scrolls(&self.scrolls, "notes-trash").list(300., list_pane).detail(right).into_any_element()
         } else if let Some(selected) = selected {
             let key = note_key(selected);
             let history = self.memory.history.as_ref().filter(|h| h.key == key);
@@ -828,7 +828,13 @@ impl AppView {
                 None => (300., self.render_note_list(&list, selected, now, cx), self.render_note_detail(selected, now, window_height, cx)),
             };
             dialog = self.render_notes_dialog(selected, now, cx);
-            AreaScreen::new("notes-area").list(width, left).detail(right).into_any_element()
+            let mode = if history.is_some() { "history" } else { "notes" };
+            AreaScreen::new("notes-area")
+                .pane_scroll(&self.scrolls, "list", format!("notes/{tab:?}/{mode}/list"))
+                .pane_scroll(&self.scrolls, "detail", format!("notes/{tab:?}/{mode}/detail/{key:?}"))
+                .pane_scroll(&self.scrolls, "aside", format!("notes/{tab:?}/aside"))
+                .list(width, left)
+                .detail(right).into_any_element()
         } else {
             let title = if tab == Tab::Role { "No role notes yet" } else { "No shared notes yet" };
             centred(empty_state("book-open", title, empty_notes_text(tab), None, cx))

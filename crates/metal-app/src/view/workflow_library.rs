@@ -99,7 +99,7 @@ impl AppView {
                 .into_any_element()
         });
 
-        let screen = AreaScreen::new("wf-lists").narrow(narrow);
+        let screen = AreaScreen::new("wf-lists").scrolls(&self.scrolls, if tab == WfTab::Library { "wf-lists/library" } else { "wf-lists/runs" }).narrow(narrow);
         let screen = match tab {
             WfTab::Library => screen.detail(self.render_library(&groups, error, now, cx)).aside(320., self.render_runs_aside(&groups, now, cx)),
             WfTab::Runs => screen.detail(self.render_runs_tab(&groups, error, now, cx)),

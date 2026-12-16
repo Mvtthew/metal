@@ -158,7 +158,7 @@ impl AppView {
                     ),
             )
             // The graph pans and scrolls itself; the timeline list scrolls in the panel.
-            .child(div().id(("panel-scroll", route as usize)).flex().flex_1().min_h_0().when(route != Route::Graph, |d| d.overflow_scroll()).child(content))
+            .child(div().id(("panel-scroll", route as usize)).track_scroll(&self.scrolls.handle(format!("panel-scroll:{route:?}"))).flex().flex_1().min_h_0().when(route != Route::Graph, |d| d.overflow_scroll()).child(content))
             .into_any_element()
     }
 
@@ -238,6 +238,7 @@ impl AppView {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
+            .track_scroll(&self.scrolls.handle(format!("run-tab/{:?}", self.shell.run_tab)))
             .p(px(14.))
             .gap(px(14.))
             .child(top)
@@ -719,6 +720,7 @@ impl AppView {
         let waiting = self.render_agent_waiting(agent, needs, cx);
         let top = div()
             .id("agent-top")
+            .track_scroll(&self.scrolls.handle(format!("agent-top:{}", agent.id)))
             .flex()
             .flex_col()
             .flex_none()
@@ -744,7 +746,9 @@ impl AppView {
             vec![
                 tab("agent-tab-activity", "Activity", !task_tab, cx).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.shell.agent_task_tab = false;
-                    this.agent_scroll.scroll_to_bottom();
+                    if let Some(id) = this.selected.clone() {
+                        this.agent_scroll_for(&id).scroll_to_bottom();
+                    }
                     cx.notify();
                 })).into_any_element(),
                 tab("agent-tab-task", "Task", task_tab, cx).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -759,13 +763,14 @@ impl AppView {
         let focus = self.agent_focus_seq.borrow().clone().filter(|(id, _)| *id == agent.id);
         if let Some((_, seq)) = focus {
             if let Some(ix) = self.events.get(&agent.id).and_then(|list| list.iter().position(|e| e.seq == seq)) {
-                self.agent_scroll.scroll_to_top_of_item(ix);
+                self.agent_scroll_for(&agent.id).scroll_to_top_of_item(ix);
                 self.agent_focus_seq.borrow_mut().take();
             }
         }
         let log = if task_tab {
             div()
                 .id("agent-task")
+                .track_scroll(&self.scrolls.handle(format!("agent-task:{}", agent.id)))
                 .flex_1()
                 .min_h(px(80.))
                 .overflow_y_scroll()
@@ -1134,7 +1139,7 @@ impl AppView {
             div().flex().flex_col().w_full().gap(px(16.)).px(px(18.)).py(px(14.)).children(groups).into_any_element()
         };
 
-        let mut screen = AreaScreen::new("crew-past").narrow(narrow).detail(list);
+        let mut screen = AreaScreen::new("crew-past").scrolls(&self.scrolls, "crew-past").narrow(narrow).detail(list);
         if let Some(agent) = shown {
             screen = screen.aside(400., self.render_past_aside(agent, cx));
         }

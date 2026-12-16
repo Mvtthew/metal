@@ -1091,6 +1091,7 @@ impl AppView {
     /// canvas of steps and the aside with the form of the selected one.
     pub(in crate::view) fn render_workflow_editor(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(editor) = self.workflows.ed.editor.as_ref() else { return div().into_any_element() };
+        let editor_key = if editor.is_new { "new".to_string() } else { editor.name.clone() };
         let t = tokens(cx);
         let now = resume_time::now_epoch();
         let name = editor.typed_name(cx);
@@ -1240,6 +1241,7 @@ impl AppView {
                     .id("wf-editor-canvas")
                     .size_full()
                     .overflow_scroll()
+                    .track_scroll(&self.scrolls.handle(format!("wf-editor-canvas:{editor_key}")))
                     .child(if steps.is_empty() {
                         div()
                             .flex()
@@ -1350,6 +1352,7 @@ impl AppView {
             .border_l_1()
             .border_color(t.line)
             .overflow_y_scroll()
+            .track_scroll(&self.scrolls.handle(format!("wf-editor-aside:{editor_key}")))
             .child(aside_inner);
 
         div()

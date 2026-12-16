@@ -521,6 +521,7 @@ impl AppView {
                     .min_w_0()
                     .h_full()
                     .overflow_x_scroll()
+                    .track_scroll(&self.scrolls.handle("task-board-scroll"))
                     .pl(px(18.))
                     .pr(px(14.))
                     .py(px(16.))
@@ -591,6 +592,7 @@ impl AppView {
             .min_h_0()
             .gap(px(8.))
             .overflow_y_scroll()
+            .track_scroll(&self.scrolls.handle(format!("task-col-list:{ix}")))
             .children(cards)
             .when(empty, |d| {
                 d.child(

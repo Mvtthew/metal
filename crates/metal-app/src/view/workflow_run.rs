@@ -166,6 +166,7 @@ impl AppView {
             .w_full()
             .h(px(270.))
             .overflow_scroll()
+            .track_scroll(&self.scrolls.handle(format!("wf-graph:{}", run.id)))
             .border_b_1()
             .border_color(t.line)
             .child(workflow_graph::graph_canvas(&graph, t.line2, cards));
@@ -186,7 +187,7 @@ impl AppView {
             .bg(t.bg)
             .when(!notices.is_empty(), |page| page.child(div().flex().flex_col().flex_none().gap(px(8.)).px(px(18.)).pt(px(12.)).children(notices)))
             .child(canvas)
-            .child(div().id("wf-run-lower").flex().flex_col().flex_1().min_h_0().overflow_y_scroll().child(lower))
+            .child(div().id("wf-run-lower").flex().flex_col().flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.scrolls.handle(format!("wf-run-lower:{}", run.id))).child(lower))
             .into_any_element()
     }
 
@@ -643,6 +644,7 @@ impl AppView {
                 .w_full()
                 .max_h(px(max_height))
                 .overflow_y_scroll()
+                .track_scroll(&self.scrolls.handle(format!("wf-text:{}:{ix}", run.id)))
                 .px(px(10.))
                 .py(px(8.))
                 .rounded(px(6.))
@@ -686,6 +688,7 @@ impl AppView {
                                 .w_full()
                                 .max_h(px(max_height))
                                 .overflow_y_scroll()
+                                .track_scroll(&self.scrolls.handle(format!("wf-result:{}:{ix}", run.id)))
                                 .px(px(10.))
                                 .py(px(8.))
                                 .rounded(px(6.))

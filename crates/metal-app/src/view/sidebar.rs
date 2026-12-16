@@ -681,6 +681,7 @@ impl AppView {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .track_scroll(&self.scrolls.handle("strip-crew"))
                     .children(glyphs),
             )
             .child(icon_btn("strip-roles", Route::Roles, 30., cx))

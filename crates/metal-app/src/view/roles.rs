@@ -776,8 +776,6 @@ pub struct State {
     matrix_project_only: bool,
     /// The section the user picked last in the narrow index.
     section: usize,
-    /// The scrolling editor of the narrow layout; its children are the sections.
-    scroll: ScrollHandle,
 }
 
 impl Default for State {
@@ -802,7 +800,6 @@ impl Default for State {
             tab: RolesTab::Roles,
             matrix_project_only: false,
             section: 0,
-            scroll: ScrollHandle::new(),
         }
     }
 }
@@ -1585,7 +1582,7 @@ impl AppView {
         }
         // The editor has two columns when the pane beside the 260 pt list is wide enough for both.
         let two_columns = centre_w - 262. >= 820.;
-        AreaScreen::new("roles").narrow(false).list(260., self.render_roles_list(cx)).detail(self.render_role_detail(two_columns, cx)).into_any_element()
+        AreaScreen::new("roles").scrolls(&self.scrolls, "roles").pane_scroll(&self.scrolls, "detail", format!("roles/detail/{}", self.roles.shown_name().unwrap_or_default())).narrow(false).list(260., self.render_roles_list(cx)).detail(self.render_role_detail(two_columns, cx)).into_any_element()
     }
 
     // ---- rendering: the list -------------------------------------------------------
@@ -1870,7 +1867,7 @@ impl AppView {
     /// The index of sections beside the scrolling form of the narrow layout.
     fn render_narrow_editor(&self, editor: &Editor, cx: &mut Context<Self>) -> AnyElement {
         let t = tokens(cx);
-        let handle = &self.roles.scroll;
+        let handle = &self.scrolls.handle(format!("roles-editor/{}", self.roles.shown_name().unwrap_or_default()));
         let area = handle.bounds();
         let (offset, max) = (f32::from(handle.offset().y), f32::from(handle.max_offset().y));
         // The bounds of an item do not move with the scroll, the offset (zero or negative) does.
@@ -1888,7 +1885,7 @@ impl AppView {
                 .child(section.label())
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.roles.section = ix;
-                    this.roles.scroll.scroll_to_top_of_item(ix);
+                    this.scrolls.handle(format!("roles-editor/{}", this.roles.shown_name().unwrap_or_default())).scroll_to_top_of_item(ix);
                     cx.notify();
                     // The scroll happens while the next frame is laid out; once it has, draw again so the
                     // index marks the section that arrived.
@@ -1909,7 +1906,7 @@ impl AppView {
             .min_w_0()
             .h_full()
             .overflow_y_scroll()
-            .track_scroll(&self.roles.scroll)
+            .track_scroll(&self.scrolls.handle(format!("roles-editor/{}", self.roles.shown_name().unwrap_or_default())))
             .child(section(self.sec_general(editor, true, cx), false))
             .child(section(self.sec_files(editor, cx), false))
             .child(section(self.sec_prompt(editor, true, cx), false))
@@ -2352,6 +2349,7 @@ impl AppView {
             .min_w_0()
             .h_full()
             .overflow_y_scroll()
+            .track_scroll(&self.scrolls.handle("roles-matrix"))
             .child(v_flex().gap(px(14.)).px(px(18.)).py(px(16.)).child(legend).child(table))
             .into_any_element()
     }

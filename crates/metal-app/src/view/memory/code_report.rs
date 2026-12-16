@@ -75,7 +75,7 @@ impl AppView {
                 None => centred(empty_state("chart-column", "Loading the report", "Metal is adding up the lines of this range.", None, cx)),
             },
         };
-        div().id("code-report").flex().flex_col().flex_1().min_w_0().h_full().overflow_y_scroll().bg(t.bg).child(body).into_any_element()
+        div().id("code-report").flex().flex_col().flex_1().min_w_0().h_full().overflow_y_scroll().track_scroll(&self.scrolls.handle("code-report")).bg(t.bg).child(body).into_any_element()
     }
 
     fn render_lines_report(&self, report: &LinesReport, narrow: bool, cx: &mut Context<Self>) -> AnyElement {

@@ -248,11 +248,16 @@ impl ChatState {
 // ---- the clock, scrolling and events ---------------------------------------------------------
 
 impl AppView {
-    fn chat_scroll(&self, kind: ChatKind) -> &ScrollHandle {
+    fn chat_scroll(&self, kind: ChatKind) -> ScrollHandle {
         match kind {
-            ChatKind::Master => &self.master_scroll,
-            ChatKind::Agent => &self.agent_scroll,
+            ChatKind::Master => self.master_scroll.clone(),
+            ChatKind::Agent => self.agent_scroll_for(self.selected.as_deref().unwrap_or("")),
         }
+    }
+
+    /// The scroll handle of one agent's chat; it keeps its place while another agent is open.
+    pub(super) fn agent_scroll_for(&self, agent_id: &str) -> ScrollHandle {
+        self.scrolls.handle(format!("agent:{agent_id}"))
     }
 
     /// The agent a chat shows: Master's, or the one open in the Agent tab.
@@ -348,7 +353,7 @@ impl AppView {
         }
     }
 
-    fn near_end(&self, kind: ChatKind) -> bool {
+    pub(super) fn near_end(&self, kind: ChatKind) -> bool {
         let handle = self.chat_scroll(kind);
         near_bottom(f32::from(handle.offset().y), f32::from(handle.max_offset().y), NEAR_BOTTOM)
     }
@@ -873,7 +878,7 @@ impl AppView {
     pub(super) fn chat_scroller(&self, kind: ChatKind, id: &'static str, rows: Vec<AnyElement>, cx: &mut Context<Self>) -> Div {
         let pill = self.render_new_pill(kind, cx);
         div().relative().flex().flex_col().flex_1().min_h_0().child(
-            div().id(id).flex_1().min_h_0().overflow_y_scroll().track_scroll(self.chat_scroll(kind)).child(div().flex().flex_col().gap(px(2.)).children(rows)),
+            div().id(id).flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.chat_scroll(kind)).child(div().flex().flex_col().gap(px(2.)).children(rows)),
         ).children(pill)
     }
 }

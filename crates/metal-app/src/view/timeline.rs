@@ -203,14 +203,14 @@ pub fn is_at_top(offset_y: f32) -> bool {
     offset_y >= -2.
 }
 
-impl AppView {
-    pub(super) fn timeline_at_top(&self) -> bool {
-        is_at_top(f32::from(self.timeline_scroll.offset().y))
-    }
+/// Key of the docked run panel's timeline list in the scroll store.
+pub(super) const PANEL_KEY: &str = "timeline:panel";
 
-    /// Shows the newest message, at the top of the list.
+impl AppView {
+    /// Shows the newest message, at the top of both lists (the screen's and the run panel's).
     pub(super) fn timeline_to_newest(&self) {
         self.timeline_scroll.set_offset(gpui::point(px(0.), px(0.)));
+        self.scrolls.handle(PANEL_KEY).set_offset(gpui::point(px(0.), px(0.)));
     }
 
     /// The "Filter by agent or text" box; it is made the first time the timeline is drawn.
@@ -451,7 +451,7 @@ impl AppView {
                             ))
                             .into_any_element()
                     } else {
-                        div().id("timeline-list").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.timeline_scroll).children(rows).into_any_element()
+                        div().id("timeline-list").flex_1().min_h_0().overflow_y_scroll().track_scroll(&if compact { self.scrolls.handle(PANEL_KEY) } else { self.timeline_scroll.clone() }).children(rows).into_any_element()
                     })
                     .when(!empty, |d| d.child(div().flex_none().px(px(12.)).py(px(7.)).border_t_1().border_color(t.line).text_size(px(11.5)).text_color(t.mu).child(footer))),
             );

@@ -595,6 +595,7 @@ impl AppView {
             .min_w_0()
             .h_full()
             .overflow_y_scroll()
+            .track_scroll(&self.scrolls.handle("usage"))
             .bg(t.bg)
             .child(
                 div()

@@ -268,7 +268,7 @@ impl AppView {
             .flex()
             .flex_1()
             .size_full()
-            .child(AreaScreen::new("artifacts-area").list(300., self.render_artifact_list(&list, selected, now, cx)).detail(detail))
+            .child(AreaScreen::new("artifacts-area").scrolls(&self.scrolls, "artifacts").pane_scroll(&self.scrolls, "detail", format!("artifacts/detail/{}", selected.map(|a| a.name.as_str()).unwrap_or(""))).list(300., self.render_artifact_list(&list, selected, now, cx)).detail(detail))
             .children(dialog)
             .into_any_element()
     }

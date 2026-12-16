@@ -11,6 +11,7 @@ use gpui_kit::*;
 
 use super::components::{seg_group, seg_item};
 use super::theme::tokens;
+use crate::view::scroll::ScrollStore;
 
 type ClickFn = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
@@ -59,12 +60,25 @@ pub struct AreaScreen {
     aside: Option<(f32, AnyElement)>,
     picker: Option<AnyElement>,
     narrow: bool,
+    /// Scroll handles of the list, detail and aside panes, when the screen keeps their offsets.
+    handles: [Option<ScrollHandle>; 3],
 }
 
 impl AreaScreen {
     /// An empty scaffold; `id` must be unique among siblings (the panes derive their ids from it).
     pub fn new(id: impl Into<ElementId>) -> Self {
-        Self { id: id.into(), list: None, detail: None, aside: None, picker: None, narrow: false }
+        Self { id: id.into(), list: None, detail: None, aside: None, picker: None, narrow: false, handles: [None, None, None] }
+    }
+    /// Keeps each pane's scroll offset in the store, under `<key>/<pane>`.
+    pub fn scrolls(mut self, store: &ScrollStore, key: &str) -> Self {
+        self.handles = [store.handle(format!("{key}/list")), store.handle(format!("{key}/detail")), store.handle(format!("{key}/aside"))].map(Some);
+        self
+    }
+    /// Overrides the scroll key of one pane (`"list"`, `"detail"` or `"aside"`), for content that changes with a selection.
+    pub fn pane_scroll(mut self, store: &ScrollStore, pane: &str, key: impl Into<SharedString>) -> Self {
+        let ix = match pane { "list" => 0, "detail" => 1, _ => 2 };
+        self.handles[ix] = Some(store.handle(key));
+        self
     }
     /// Sets the narrow mode, from [`is_narrow`] of the window width.
     pub fn narrow(mut self, narrow: bool) -> Self {
@@ -102,8 +116,12 @@ impl RenderOnce for AreaScreen {
         let plan = pane_plan(self.narrow, self.list.is_some(), self.picker.is_some(), self.aside.is_some());
         let id = self.id;
         // A scrolling pane: its content keeps its natural height, the pane scrolls.
+        let handles = self.handles;
         let scroller = |pane: &'static str, content: AnyElement| {
-            div().id((id.clone(), pane)).flex().flex_col().flex_1().min_h_0().w_full().overflow_y_scroll().child(div().flex_none().w_full().child(content))
+            let ix = match pane { "list" => 0, "detail" => 1, _ => 2 };
+            let d = div().id((id.clone(), pane)).flex().flex_col().flex_1().min_h_0().w_full().overflow_y_scroll();
+            let d = match &handles[ix] { Some(h) => d.track_scroll(h), None => d };
+            d.child(div().flex_none().w_full().child(content))
         };
         let mut row = div().id(id.clone()).flex().flex_1().min_w_0().min_h_0().size_full();
         if plan.list {

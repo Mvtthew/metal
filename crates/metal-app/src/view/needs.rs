@@ -571,6 +571,7 @@ impl AppView {
                     .py(px(10.))
                     .max_h(relative(0.42))
                     .overflow_y_scroll()
+                    .track_scroll(&self.scrolls.handle("needs/tray-narrow"))
                     .border_b_1()
                     .border_color(t.line)
                     .when(count > 1, |col| {
@@ -629,6 +630,7 @@ impl AppView {
                 .py(px(12.))
                 .max_h(relative(0.42))
                 .overflow_y_scroll()
+                .track_scroll(&self.scrolls.handle("needs/tray"))
                 .bg(t.bg)
                 .border_b_1()
                 .border_color(t.line)
@@ -714,6 +716,7 @@ impl AppView {
 
         if resolved_tab {
             return AreaScreen::new("needs")
+                .scrolls(&self.scrolls, "needs/resolved")
                 .narrow(narrow)
                 .detail(div().flex().flex_col().px(px(18.)).py(px(16.)).max_w(px(760.)).child(aside_head).child(history))
                 .into_any_element();
@@ -748,6 +751,7 @@ impl AppView {
             div().flex().flex_col().gap(px(12.)).px(px(18.)).py(px(16.)).children(cards).into_any_element()
         };
         AreaScreen::new("needs")
+            .scrolls(&self.scrolls, "needs/active")
             .narrow(narrow)
             .detail(detail)
             .aside(330., div().flex().flex_col().px(px(16.)).py(px(16.)).child(aside_head).child(history))

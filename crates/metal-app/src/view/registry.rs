@@ -637,7 +637,7 @@ impl AppView {
         let selected = selected_server(&self.mcp, self.mcp_selected.as_deref());
         let body: AnyElement = if let Some(form) = self.render_registry_form(cx) {
             // The form takes the whole centre; the list and the detail step aside until it closes.
-            div().id("mcp-form-scroll").flex_1().min_w_0().h_full().overflow_y_scroll().child(div().max_w(px(820.)).px(px(18.)).py(px(14.)).child(form)).into_any_element()
+            div().id("mcp-form-scroll").flex_1().min_w_0().h_full().overflow_y_scroll().track_scroll(&self.scrolls.handle(format!("mcp-form/{}", self.mcp_selected.as_deref().unwrap_or("new")))).child(div().max_w(px(820.)).px(px(18.)).py(px(14.)).child(form)).into_any_element()
         } else if self.mcp.is_empty() {
             let action = h_flex()
                 .gap(px(8.))
@@ -663,7 +663,7 @@ impl AppView {
                 Some(server) => self.render_server_detail(server, cx),
                 None => div().into_any_element(),
             };
-            let area = AreaScreen::new("servers").narrow(narrow).detail(detail);
+            let area = AreaScreen::new("servers").scrolls(&self.scrolls, "servers").pane_scroll(&self.scrolls, "detail", format!("servers/detail/{}", selected.map(|s| s.name.as_str()).unwrap_or(""))).narrow(narrow).detail(detail);
             if narrow {
                 let current = selected.map(|s| s.name.clone()).unwrap_or_else(|| "No server".into());
                 let (view, shown) = (cx.entity(), selected.map(|s| s.name.clone()));

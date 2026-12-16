@@ -2,7 +2,7 @@
 
 A Mac app (Rust, GPUI) that shows and drives a tree of Claude Code agents. A master session is always visible, agents have role-based tool lists, and their messages, shared memory and workflows are visible. Single-developer use only, never shared. All usage runs on flat-fee subscriptions, never on per-token API billing.
 
-Last updated: 2026-12-14 (twenty-fourth session). M2 to M6 are done. The whole UI was redesigned (direction "Desk") and new functions were added: usage and cost, lines changed, git tools, the ⌘K palette, motion and "New session". Version 1.0.0 was released on 2026-12-08; the current version is 1.6.2 (see "Next session: start here").
+Last updated: 2026-12-16 (twenty-fifth session). M2 to M6 are done. The whole UI was redesigned (direction "Desk") and new functions were added: usage and cost, lines changed, git tools, the ⌘K palette, motion and "New session". Version 1.0.0 was released on 2026-12-08; the current version is 1.6.4 (see "Next session: start here").
 
 ## Status
 
@@ -32,15 +32,12 @@ The repository holds:
 
 ## Next session: start here
 
-Twenty-fourth session, 2026-12-14: version 1.6.0, cleanup for notes and artifacts, built in three phases; committed and pushed, not bundled. The four checks are clean (626 + 64 Rust tests, 991 sidecar tests). **Nothing was seen in the window and no real model call was made**: Optimize was tested with a stubbed model only. The plan with the user's decisions is `~/.claude/plans/can-we-add-auto-swift-dove-of-c5723e23-a94b-44d7-bae2-0db6cba6c3fc.md`. Later the same day, 1.6.1 and 1.6.2: a list in a message you sent wraps inside the bubble and the bubble grows with it (`render_user` in `chat_ui.rs`: the bubble is an item of a row, so its width is settled before its height). Seen in a window capture of the demo; the Master demo chat has a message with a list for this. Bundled and installed in `/Applications`.
-- **Trash and pins.** Deleting a note or an artifact moves it to a trash kept `trashDays` (30) days (`sidecar/src/trash.ts`, tables `trash` and `pins`; artifact files in `.metal/trash/`, ignored by git). `trash.put`, `trash.restore`, `trash.empty`, `pin.set`; `artifact.delete` now trashes. Pinned items are left out of every bulk and automatic action.
-- **Clean up (no model).** `sidecar/src/cleanup.ts`: empty and duplicate notes, notes not read for `noteUnreadRuns` runs and `cleanupUnreadDays` days, repeated lines; artifacts of kind `diff`/`other` or under `results/` from earlier runs, and artifacts unused for `cleanupUnreadDays` days. `Note.stale` marks unread notes and notes naming a file that is gone.
-- **Optimize (model).** `sidecar/src/optimize.ts` (prompt, validation) and `runOptimize` in the orchestrator: one `claude-haiku-5-5` call per scope, may merge and rename, rejected if it touches pinned notes or grows; a scope over 150,000 characters is refused (no batching). Usage is recorded under `system:optimize:<uuid>`, one entry per call.
-- **Undo.** Tables `cleanups` and `cleanup_changes`; `cleanup.undo` restores the trash rows and writes the old bodies back, skipping notes edited since.
-- **Agents.** Tool `memory_delete` (in the ten built-in role files; user and project role files need it added by hand); `memory_write` warns when the scope is over `noteBudgetChars`, which now also sets the injection threshold.
-- **Automatic.** `autoCleanup` runs on a new session (before the run rotates) and when a top-level workflow run ends: mechanical always, Optimize for scopes over budget. Switches `[cleanup]` `auto`, `optimize`, `notify` in the global settings file; four new limits. The app posts "Cleanup finished" from `cleanup.finished`.
-- **App.** Memory: size against budget, Clean up, Optimize, Trash (N), checkboxes and a selection bar, Pin, Delete…, Undo on the result line, "Clean everything"; two palette commands; a Cleanup card and four limit rows in Settings.
-- **Next:** open the app on demo data and a real project and look at every new control; run one real Optimize on a role over budget and check the result, the usage entry and Undo; then bundle. Open points: the timeline has no rows with buttons, so Undo is only on the Memory screen; Optimize entries are separate in Usage; `design/redesign/spec/screens.md` still describes the old artifact Remove dialog.
+Twenty-fifth session, 2026-12-16: version 1.6.4, scroll positions are kept. Lists lost their place when a tab, screen or agent was left, or took the place of another tab, because most scrollers kept the offset in GPUI element state (dropped when not drawn) and several shared one id or one handle. Now `ScrollStore` (`crates/metal-app/src/view/scroll.rs`, `AppView.scrolls`) holds one `ScrollHandle` per key, and every pane tracks a handle whose key names its content (agent, tab, note, role, file, workflow run).
+- **Chat.** One handle per agent (`agent_scroll_for` in `chat_ui.rs`). `select_agent` goes to the end only the first time an agent is opened; `finish_events_call` only when the list was empty or the reader is near the end.
+- **Timeline.** The docked panel and the full screen have separate handles; opening the screen no longer resets it to the newest.
+- **`AreaScreen`** (`ui/layout.rs`): `.scrolls(store, key)` and `.pane_scroll(store, pane, key)`.
+- **Not tracked:** `welcome-recent` (a separate view with no store), the note diff preview (`notes.rs`), dialogs, popovers and the palette. The store is never cleared (`ScrollStore::clear` is unused).
+- **Next:** this was built from the code and **not seen in the window**: check each case of the list in `~/.claude/plans/sometimes-metal-app-scroll-sorted-diffie-of-0d134115-5344-4257-9309-bff405b465c0.md` ("Verification") on demo data, then bundle. The "Next" of session 24 (look at the cleanup controls, one real Optimize) is still open; see `docs/history/sessions.md`.
 
 ## History
 
