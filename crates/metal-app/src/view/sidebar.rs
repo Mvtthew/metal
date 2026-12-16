@@ -10,7 +10,7 @@ use gpui_kit::*;
 use metal_protocol as proto;
 
 use super::needs::{NeedItem, agent_waits, sidebar_cards};
-use super::shell::{Route, RunTab, SidebarMode, TRAFFIC_LIGHTS_HEIGHT, crew_split, Guard, guard, names_list, time_label};
+use super::shell::{Route, RunTab, SidebarMode, TRAFFIC_LIGHTS_HEIGHT, crew_split, live_split, Guard, guard, names_list, time_label};
 use super::figure_views::lines_span;
 use super::figures;
 use super::{AppView, resume_time, settings};
@@ -76,7 +76,7 @@ impl AppView {
         let counts = [self.open_task_count(), self.worktrees_with_work(), self.workflows.reviews_waiting()];
 
         // Window row: room for the traffic lights, then the hide button.
-        let window_row = div()
+        let window_row = self.window_drag(div().id("sidebar-window-row"), cx)
             .flex()
             .items_center()
             .h(px(28.))
@@ -315,12 +315,12 @@ impl AppView {
     }
 
     /// One Crew row. `live` rows are indented below Master; past rows show when the agent started.
-    fn crew_row(&self, agent: &proto::AgentInfo, live: bool, needs: &[NeedItem], now: i64, cx: &mut Context<Self>) -> AnyElement {
+    fn crew_row(&self, agent: &proto::AgentInfo, live: bool, indent_to: Option<usize>, parent_role: Option<String>, needs: &[NeedItem], now: i64, cx: &mut Context<Self>) -> AnyElement {
         let t = tokens(cx);
         let id = agent.id.clone();
         let on_past = self.route == Route::Past;
         let selected = (on_past || (self.route == Route::Master && self.shell.run_tab == RunTab::Agent)) && self.selected.as_deref() == Some(agent.id.as_str());
-        let indent = if live { agent.depth.saturating_sub(1) } else { agent.depth };
+        let indent = indent_to.map(|i| i as f32).unwrap_or(if live { agent.depth.saturating_sub(1) } else { agent.depth } as f32);
         let closed = !agent.status.is_open();
         let started = (!live).then(|| agent.created_at.as_deref().and_then(|c| time_label(c, now))).flatten();
         // The row the arrow keys are on, while the list has the focus.
@@ -328,7 +328,7 @@ impl AppView {
         let phase = self.shell.agent_phases.get(&agent.id).copied().unwrap_or(motion::Phase::DONE);
         let row = list_row(SharedString::from(format!("agent-{}", agent.id)), selected, cx)
             .when(cursor && !selected, |row| row.bg(t.s3))
-            .pl(px(6. + 14. * indent as f32))
+            .pl(px(6. + 14. * indent))
             .child({
                 // The tooltip of the glyph is the status word ("Waiting" for an idle agent that called `wait`).
                 let word = agent_word(agent);
@@ -351,6 +351,7 @@ impl AppView {
                         .child(icon("refresh-cw", 14., t.amb_tx)),
                 )
             })
+            .children(parent_role.map(|role| div().flex_none().text_size(px(10.5)).text_color(t.fa).child(role)))
             .child(div().flex_1())
             .children(started.map(|text| div().flex_none().text_size(px(10.5)).text_color(t.fa).child(text)))
             .children((live && self.usage.is_some()).then(|| div().flex_none().text_size(px(10.5)).text_color(t.fa).child(self.agent_tokens_text(&agent.id))))
@@ -372,14 +373,24 @@ impl AppView {
         if self.shell.crew_past {
             crew.past.iter().flat_map(|g| g.agents.iter().map(|a| a.id.clone())).collect()
         } else {
-            crew.live.iter().filter(|a| a.parent_id.is_some()).map(|a| a.id.clone()).collect()
+            let live: Vec<&proto::AgentInfo> = crew.live.iter().copied().filter(|a| a.parent_id.is_some()).collect();
+            let split = live_split(&live);
+            let open = crew.live.first().is_some_and(|m| self.shell.finished_open.contains(&m.id));
+            let finished = split.finished.iter().filter(|_| open);
+            split.active.iter().chain(finished).map(|a| a.id.clone()).collect()
         }
     }
 
     /// Where the row of an agent is among the children of the Crew list (Past has a label per group).
     fn crew_child_index(&self, id: &str) -> Option<usize> {
         if !self.shell.crew_past {
-            return self.crew_ids().iter().position(|a| a == id);
+            let ids = self.crew_ids();
+            let ix = ids.iter().position(|a| a == id)?;
+            // The "Finished" header is one child between the active and the finished rows.
+            let crew = crew_split(&self.agents);
+            let live: Vec<&proto::AgentInfo> = crew.live.iter().copied().filter(|a| a.parent_id.is_some()).collect();
+            let split = live_split(&live);
+            return Some(if ix >= split.active.len() { ix + 1 } else { ix });
         }
         let crew = crew_split(&self.agents);
         let mut at = 0;
@@ -481,11 +492,51 @@ impl AppView {
                 .flat_map(|group| {
                     let runs = group.agents.iter().filter(|a| a.parent_id.is_none()).count();
                     let label = div().px(px(6.)).pt(px(5.)).pb(px(1.)).text_size(px(10.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.fa).child(format!("{} \u{b7} {runs}", group.title)).into_any_element();
-                    std::iter::once(label).chain(group.agents.iter().map(|a| self.crew_row(a, false, needs, now, cx)).collect::<Vec<_>>())
+                    std::iter::once(label).chain(group.agents.iter().map(|a| self.crew_row(a, false, None, None, needs, now, cx)).collect::<Vec<_>>())
                 })
                 .collect()
         } else {
-            live.iter().map(|a| self.crew_row(a, true, needs, now, cx)).collect()
+            let split = live_split(&live);
+            let mut rows: Vec<AnyElement> = split.active.iter().map(|a| self.crew_row(a, true, None, None, needs, now, cx)).collect();
+            if !split.finished.is_empty() {
+                let master = crew.live.first().map(|m| m.id.clone()).unwrap_or_default();
+                let open = self.shell.finished_open.contains(&master);
+                let mut label = div().flex().items_center().gap(px(6.)).child(format!("Finished \u{b7} {}", split.finished.len()));
+                if split.failed > 0 {
+                    label = label.child(div().text_color(t.red).child(format!("\u{b7} {} failed", split.failed)));
+                }
+                rows.push(
+                    div()
+                        .id("crew-finished-toggle")
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .px(px(6.))
+                        .py(px(4.))
+                        .rounded(px(8.))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(t.s1))
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.tx2)
+                        .child(icon(if open { "chevron-down" } else { "chevron-right" }, 12., t.fa))
+                        .child(label)
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            if !this.shell.finished_open.remove(&master) {
+                                this.shell.finished_open.insert(master.clone());
+                            }
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                );
+                if open {
+                    for a in &split.finished {
+                        let parent = a.parent_id.as_ref().and_then(|p| self.agents.iter().find(|x| &x.id == p)).map(|p| p.role.clone());
+                        rows.push(self.crew_row(a, true, Some(0), parent, needs, now, cx));
+                    }
+                }
+            }
+            rows
         };
         let empty = rows.is_empty();
         div()
@@ -669,7 +720,7 @@ impl AppView {
             .min_h_0()
             .gap(px(6.))
             .pb(px(10.))
-            .child(div().w_full().h(px(TRAFFIC_LIGHTS_HEIGHT)).flex_none().window_control_area(WindowControlArea::Drag))
+            .child(self.window_drag(div().id("strip-window-row"), cx).w_full().h(px(TRAFFIC_LIGHTS_HEIGHT)).flex_none().window_control_area(WindowControlArea::Drag))
             .when(wide_enough, |col| col.child(IconBtn::new("show-sidebar", "panel-left", "Show sidebar (\u{2318}0)").on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_sidebar(cx)))))
             .child(IconBtn::new("strip-search", "search", "Search or run (\u{2318}K)").on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_palette(window, cx))))
             .child(waiting)

@@ -170,6 +170,7 @@ impl AppView {
                         button.on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_run_panel(cx))).into_any_element()
                     }),
                 ],
+                cx,
             );
         }
 
@@ -210,7 +211,7 @@ impl AppView {
             .into_any_element();
         let mut row = vec![self.demo_tag(cx), self.background_button(cx)];
         row.extend(controls);
-        self.header_frame(t.line, back_button, tile, title, row)
+        self.header_frame(t.line, back_button, tile, title, row, cx)
     }
 
     /// The "Demo" tag of the header in demo mode, so a sample can't be taken for a real run.
@@ -219,9 +220,8 @@ impl AppView {
     }
 
     /// The common 54 pt row: optional Back button, tile, title block, controls.
-    fn header_frame(&self, line: Hsla, back: Option<AnyElement>, tile: Div, title: AnyElement, controls: Vec<Option<AnyElement>>) -> AnyElement {
-        div()
-            .id("header")
+    fn header_frame(&self, line: Hsla, back: Option<AnyElement>, tile: Div, title: AnyElement, controls: Vec<Option<AnyElement>>, cx: &mut Context<Self>) -> AnyElement {
+        self.window_drag(div().id("header"), cx)
             .flex()
             .flex_none()
             .items_center()
@@ -440,7 +440,33 @@ impl AppView {
         cx.notify();
     }
 
+    /// Makes a bar move the window (the window options leave the drag to the app): a press arms it,
+    /// the next move starts the system move, a double click zooms. Controls that take the press
+    /// (`prevent_default`) do not arm it.
+    pub(super) fn window_drag(&self, el: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
+        el.on_mouse_down(MouseButton::Left, cx.listener(|this, event: &MouseDownEvent, window, _| {
+            if window.default_prevented() {
+                this.shell.window_move_armed = false;
+            } else if event.click_count == 2 {
+                this.shell.window_move_armed = false;
+                window.titlebar_double_click();
+            } else {
+                this.shell.window_move_armed = true;
+            }
+        }))
+        .on_mouse_up(MouseButton::Left, cx.listener(|this, _: &MouseUpEvent, _, _| this.shell.window_move_armed = false))
+        .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, _| {
+            if event.pressed_button != Some(MouseButton::Left) {
+                this.shell.window_move_armed = false;
+            } else if this.shell.window_move_armed {
+                this.shell.window_move_armed = false;
+                window.start_window_move();
+            }
+        }))
+    }
+
     fn drag_end(&mut self, cx: &mut Context<Self>) {
+        self.shell.window_move_armed = false;
         if self.shell.drag.take().is_some() {
             self.save_ui_prefs();
             cx.notify();

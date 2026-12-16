@@ -539,6 +539,22 @@ pub fn crew_split(all: &[AgentInfo]) -> Crew<'_> {
     Crew { live, past }
 }
 
+/// The live rows below Master, split into agents still open and agents that ended.
+#[derive(Debug)]
+pub struct LiveRows<'a> {
+    pub active: Vec<&'a AgentInfo>,
+    pub finished: Vec<&'a AgentInfo>,
+    /// How many of the finished agents ended in an error.
+    pub failed: usize,
+}
+
+/// Splits the live rows by `AgentStatus::is_open`, keeping the order.
+pub fn live_split<'a>(live: &[&'a AgentInfo]) -> LiveRows<'a> {
+    let (active, finished): (Vec<&AgentInfo>, Vec<&AgentInfo>) = live.iter().copied().partition(|a| a.status.is_open());
+    let failed = finished.iter().filter(|a| a.status == AgentStatus::Error).count();
+    LiveRows { active, finished, failed }
+}
+
 // ---- the billing guard -----------------------------------------------------------------------
 
 /// What the accounts' billing check found, for the shield of the sidebar.
@@ -632,6 +648,8 @@ pub struct Shell {
     pub sheet_open: bool,
     /// The Crew list shows Past instead of Live.
     pub crew_past: bool,
+    /// Runs (by the id of their Master) whose "Finished" group of the Live Crew list is open.
+    pub finished_open: HashSet<String>,
     pub history: NavHistory,
     /// The last width of the window, set when it is drawn.
     pub window_width: f32,
@@ -655,6 +673,8 @@ pub struct Shell {
     pub placeholders: (String, String),
     /// The Crew list takes the keys ↑ ↓ and Space while it has focus; this is its row cursor.
     pub crew_focus: FocusHandle,
+    /// Left button went down on a window bar and no control took it: the next move drags the window.
+    pub window_move_armed: bool,
     pub crew_cursor: Option<String>,
     /// The scroll of the Crew list, so the arrow keys can bring the cursor row into view.
     pub crew_scroll: ScrollHandle,
@@ -690,6 +710,7 @@ impl Shell {
             run_tab: RunTab::Run,
             sheet_open: false,
             crew_past: false,
+            finished_open: HashSet::new(),
             history: NavHistory::default(),
             window_width: 1360.,
             drag: None,
@@ -699,6 +720,7 @@ impl Shell {
             stop_confirm: None,
             new_session_confirm: false,
             crew_focus,
+            window_move_armed: false,
             focus,
             focus_composer: false,
             agent_task_tab: false,
@@ -1395,6 +1417,33 @@ mod tests {
         let crew = crew_split(&all);
         assert_eq!(ids(&crew.live), ["m2", "c2"]);
         assert_eq!(ids(&crew.past[0].agents), ["m1", "c1"]);
+    }
+
+    #[test]
+    fn live_split_by_status() {
+        let all = [
+            agent("a", Some("m"), AgentStatus::Done),
+            agent("b", Some("m"), AgentStatus::Interrupted),
+            agent("c", Some("a"), AgentStatus::Error),
+            agent("d", Some("m"), AgentStatus::Stopped),
+            agent("e", Some("m"), AgentStatus::Error),
+        ];
+        let refs: Vec<&AgentInfo> = all.iter().collect();
+        let split = live_split(&refs);
+        let ids = |v: &[&AgentInfo]| v.iter().map(|a| a.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&split.active), ["b"]);
+        assert_eq!(ids(&split.finished), ["a", "c", "d", "e"]);
+        assert_eq!(split.failed, 2);
+    }
+
+    #[test]
+    fn live_split_nothing_finished() {
+        let all = [agent("a", Some("m"), AgentStatus::Interrupted)];
+        let refs: Vec<&AgentInfo> = all.iter().collect();
+        let split = live_split(&refs);
+        assert_eq!(split.active.len(), 1);
+        assert!(split.finished.is_empty());
+        assert_eq!(split.failed, 0);
     }
 
     fn account(name: &str, checked: bool, ok: bool, problem: Option<&str>) -> AccountState {

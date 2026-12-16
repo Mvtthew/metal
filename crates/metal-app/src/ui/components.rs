@@ -165,6 +165,8 @@ impl RenderOnce for Btn {
             .when_some(self.icon, |d, name| d.child(icon(name, self.size.icon(), text)))
             .child(self.label)
             .when_some(self.key, |d, key| d.child(div().text_size(px(11.)).font_weight(FontWeight::NORMAL).opacity(0.7).child(key)))
+            // A press on a button must not arm a window drag in the bar around it.
+            .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
             .when_some(self.on_click.filter(|_| !disabled), |d, f| d.on_click(move |e, w, cx| f(e, w, cx)))
     }
 }
@@ -225,6 +227,7 @@ impl RenderOnce for IconBtn {
             .active(move |s| s.bg(active))
             .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
             .child(icon(self.icon, self.icon_size, text))
+            .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
             .when_some(self.on_click, |d, f| d.on_click(move |e, w, cx| f(e, w, cx)))
     }
 }
