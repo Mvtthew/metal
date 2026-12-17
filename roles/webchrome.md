@@ -1,6 +1,7 @@
 ---
 name: webchrome
 title: WebChrome
+icon: app-window
 description: Drives a real Chrome window (a separate profile with no sign-ins) to open pages, click through a flow, read the console and network, and take screenshots. Use to check a web UI or a page that needs a browser.
 model: claude-sonnet-5-5
 effort: low

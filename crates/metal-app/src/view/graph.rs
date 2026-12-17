@@ -742,6 +742,7 @@ impl AppView {
                                 .line_height(px(LINE_1_H * z))
                                 .h(px(LINE_1_H * z))
                                 .child(glyph(status, (12. * z).max(6.), cx))
+                                .child(div().flex_none().child(crate::ui::icons::icon(self.role_icon_of(agent), (12. * z).max(6.), t.mu)))
                                 .child(
                                     div()
                                         .min_w_0()
@@ -873,6 +874,7 @@ impl AppView {
                             .items_center()
                             .gap(px(8.))
                             .child(glyph_for(SharedString::from(format!("pop-g-{}", agent.id)), Status::from(agent.status), 14.))
+                            .child(div().flex_none().child(crate::ui::icons::icon(self.role_icon_of(agent), 14., t.mu)))
                             .child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).font_weight(FontWeight::BOLD).text_color(t.tx).child(agent.name.clone()))
                             .child(IconBtn::new("graph-popover-close", "x", "Close").small().on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
                                 super::screen_state::with(cx, |s| s.graph.selected = None);

@@ -54,6 +54,8 @@ export const AgentInfo = z.object({
   parentId: z.string().nullable(),
   role: z.string(),
   name: z.string(),
+  /** The agent's number among agents of its role in its run; absent until the sidecar sets it. */
+  seq: z.number().int().optional(),
   status: AgentStatus,
   account: z.string(),
   model: z.string(),
@@ -184,6 +186,7 @@ export type AccountState = z.infer<typeof AccountState>;
 export const RoleSummary = z.object({
   name: z.string(),
   title: z.string(),
+  icon: z.string().optional(),
   model: z.string(),
   effort: z.string().nullable(),
   tiers: Tiers.default({}),
@@ -230,6 +233,7 @@ export type RoleScope = z.infer<typeof RoleScope>;
 /** A role as the editor sends it for `role.write`: every key of a role file except the name. `account` is "inherit" or an account name. */
 export const RoleInput = z.object({
   title: z.string(),
+  icon: z.string().optional(),
   description: z.string(),
   model: z.string(),
   effort: z.string().nullable(),

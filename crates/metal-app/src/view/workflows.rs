@@ -1742,6 +1742,7 @@ mod tests {
 
     fn agent(id: &str, name: &str) -> AgentInfo {
         AgentInfo {
+            seq: None,
             id: id.into(),
             parent_id: None,
             role: "explorer".into(),

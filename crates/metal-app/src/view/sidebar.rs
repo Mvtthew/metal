@@ -322,6 +322,11 @@ impl AppView {
         .into_any_element()
     }
 
+    /// The icon of an agent's role (the default icon when the role is unknown).
+    pub(super) fn role_icon_of(&self, agent: &proto::AgentInfo) -> &'static str {
+        crate::ui::icons::role_icon(self.role_list(), &agent.role)
+    }
+
     /// One Crew row. `live` rows are indented below Master; past rows show when the agent started.
     fn crew_row(&self, agent: &proto::AgentInfo, live: bool, indent_to: Option<usize>, parent_role: Option<String>, needs: &[NeedItem], now: i64, cx: &mut Context<Self>) -> AnyElement {
         let t = tokens(cx);
@@ -346,6 +351,7 @@ impl AppView {
                     .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(word).build(window, cx))
                     .child(glyph_for(SharedString::from(format!("crew-g-{}", agent.id)), Status::from(agent.status), 14.))
             })
+            .child(div().flex_none().child(icon(self.role_icon_of(agent), 14., t.mu)))
             .child(div().min_w_0().truncate().text_color(if closed { t.fa } else if selected { t.tx } else { t.tx2 }).child(agent.name.clone()))
             .when(agent_waits(needs, &agent.id), |row| row.child(div().flex_none().size(px(6.)).rounded_full().bg(t.amb)))
             // The full "role changed" tag leaves the name too little room in this row: an amber icon with the tooltip instead.

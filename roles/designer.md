@@ -1,6 +1,7 @@
 ---
 name: designer
 title: Designer
+icon: palette
 description: Makes UI/UX mockups as HTML pages for new or changed screens and takes them through the user's review until they are approved. Changes no project code. Use before implementation whenever a task creates new UI or changes how something is used.
 model: claude-opus-5-5
 effort: high

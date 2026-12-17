@@ -1,0 +1,38 @@
+{
+  "id": 4,
+  "method": "role.write",
+  "params": {
+    "baseUpdatedAt": null,
+    "name": "reader",
+    "role": {
+      "account": "inherit",
+      "allowedTools": [
+        "Read",
+        "Bash(git log *)"
+      ],
+      "canSpawn": [],
+      "description": "Reads.",
+      "effort": null,
+      "icon": "compass",
+      "isolation": "shared",
+      "mcpServers": [
+        {
+          "name": "github",
+          "optional": true
+        }
+      ],
+      "metalTools": [
+        "report_result"
+      ],
+      "model": "claude-sonnet-5-5",
+      "prompt": "You read.",
+      "promptMode": "append",
+      "settingSources": [],
+      "title": "Reader",
+      "tools": [
+        "Read"
+      ]
+    },
+    "scope": "project"
+  }
+}

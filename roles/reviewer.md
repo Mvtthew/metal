@@ -1,6 +1,7 @@
 ---
 name: reviewer
 title: Reviewer
+icon: eye
 description: Reads a finished change and reports real defects with file and line. Changes nothing. Tell it what the change was meant to do and where it is.
 model: claude-opus-5-5
 effort: high

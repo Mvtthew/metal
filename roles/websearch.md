@@ -1,6 +1,7 @@
 ---
 name: websearch
 title: WebSearch
+icon: globe
 description: Finds facts on the public web (documentation, release notes, error messages, comparisons) and reports them with source links. No access to the project files.
 model: claude-haiku-5-5
 effort: medium

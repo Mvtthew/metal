@@ -1,6 +1,7 @@
 ---
 name: developer
 title: Developer
+icon: code-xml
 description: Changes files to carry out one well-defined task, runs the build and tests for what it touched, and reports the changed files. Give it the exact goal and the area.
 model: claude-sonnet-5-5
 effort: medium

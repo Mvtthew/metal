@@ -1,6 +1,7 @@
 ---
 name: tester
 title: Tester
+icon: flask-conical
 description: Runs the project's build, tests and other checks and reports what passed and what failed, with the failing output. Does not fix anything.
 model: claude-sonnet-5-5
 effort: low

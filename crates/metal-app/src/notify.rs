@@ -421,6 +421,7 @@ mod tests {
 
     fn agent(id: &str, parent: Option<&str>, status: AgentStatus) -> AgentInfo {
         AgentInfo {
+            seq: None,
             id: id.into(),
             parent_id: parent.map(String::from),
             role: "master".into(),

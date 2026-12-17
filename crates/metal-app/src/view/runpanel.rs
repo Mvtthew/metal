@@ -609,6 +609,7 @@ impl AppView {
             .h(px(22.))
             .gap(px(8.))
             .child(div().flex_none().child(glyph_for(SharedString::from(format!("head-g-{}", agent.id)), status, 14.)))
+            .child(div().flex_none().child(icon(self.role_icon_of(agent), 16., t.mu)))
             .child(div().flex_shrink(1.).min_w_0().truncate().text_size(px(14.)).font_weight(FontWeight::BOLD).text_color(t.tx).child(agent.name.clone()))
             .child(div().flex_none().child(status_label_word(agent, cx)))
             .when(agent.reopened > 0, |row| row.child(div().flex_none().text_size(px(11.5)).text_color(t.mu).child(reopened_text(agent.reopened))))
@@ -1065,6 +1066,7 @@ impl AppView {
                                     .flex_none()
                                     .w(px(150.))
                                     .child(glyph_for(SharedString::from(format!("row-g-{}", agent.id)), Status::from(agent.status), 14.))
+                                    .child(div().flex_none().child(icon(self.role_icon_of(agent), 14., t.mu)))
                                     .child(div().truncate().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(t.tx).child(agent.name.clone())),
                             )
                             .when(show_role, |row| row.child(div().flex_none().w(px(90.)).truncate().text_size(px(12.)).text_color(t.mu).child(agent.role.clone())))
@@ -1184,6 +1186,7 @@ impl AppView {
                     .items_center()
                     .gap(px(8.))
                     .child(glyph_for(SharedString::from(format!("title-g-{}", agent.id)), status, 14.))
+                    .child(div().flex_none().child(icon(self.role_icon_of(agent), 14., t.mu)))
                     .child(div().min_w_0().truncate().text_size(px(14.)).font_weight(FontWeight::BOLD).text_color(t.tx).child(agent.name.clone()))
                     .child(div().flex_none().child(status_label_word(agent, cx)))
                     .when(agent.reopened > 0, |row| row.child(div().flex_none().text_size(px(11.5)).text_color(t.mu).child(reopened_text(agent.reopened)))),
@@ -1289,6 +1292,7 @@ mod past_tests {
 
     fn agent(id: &str, now: &str, task: &str) -> AgentInfo {
         AgentInfo {
+            seq: None,
             id: id.into(),
             parent_id: None,
             role: "developer".into(),

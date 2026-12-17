@@ -436,7 +436,7 @@ Key cap: 10.5 UI font, `mu` text, fill `s2`, 1px `line2` border, radius 4, paddi
 
 ### 5.7 List rows
 
-- Crew row: height 24, radius 6, gap 6, text 12; padding left 6 for the root, 20 for a child, 34 for a grandchild, right 6. Content: 14 glyph box, name, optional 6 px amber dot, spacer, count in mono 10.5 `fa` ("412k"). Finished rows show the name in `fa` colour. States: rest transparent, hover `s2`, selected `sel`. On the component sheet each row also shows a right-aligned word column 56 wide, 10.5 `fa` ("default", "hover", "selected").
+- Crew row: height 24, radius 6, gap 6, text 12; padding left 6 for the root, 20 for a child, 34 for a grandchild, right 6. Content: 14 glyph box, role icon (14, `mu`), name, optional 6 px amber dot, spacer, count in mono 10.5 `fa` ("412k"). Finished rows show the name in `fa` colour. States: rest transparent, hover `s2`, selected `sel`. On the component sheet each row also shows a right-aligned word column 56 wide, 10.5 `fa` ("default", "hover", "selected").
 - Section header in crew list: eyebrow "Crew", count in mono, right side "Live · Past" toggle (Live is `tx` 600, Past `fa`).
 - "Names of agents and roles are always links": link style `ac`, weight 500, no underline. A link opens the agent in the run panel, or the role in Roles. Sample wording: "Started by Leader #1 · role Developer. A link opens the agent in the run panel, or the role in Roles."
 - Sidebar nav row: height 28, padding 0 8, radius 7, gap 9, icon 15, text 12.5. Selected: fill `sel`, text `tx` 600, icon `ac`; others text `tx2` 400, icon `mu`. Right side holds a glyph, a mono count, or "⌘1" key hint 10.5 `fa`.

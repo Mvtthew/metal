@@ -199,7 +199,7 @@ fn run_item(r: &WorkflowRun) -> Item {
 }
 
 fn role_item(r: &RoleSummary) -> Item {
-    Item::new(Group::Roles, format!("role:{}", r.name), &r.title, IconSpec::Icon("users"), Action::Role(r.name.clone()))
+    Item::new(Group::Roles, format!("role:{}", r.name), &r.title, IconSpec::Icon(crate::ui::icons::static_icon_name(r.icon.as_deref().unwrap_or("")).unwrap_or(crate::ui::icons::DEFAULT_ROLE_ICON)), Action::Role(r.name.clone()))
         .secondary([r.name.clone(), r.description.clone(), r.model.clone(), r.source.clone()])
         .detail(format!("{} \u{b7} {}", r.model, r.source))
 }
@@ -478,6 +478,7 @@ pub(super) mod fixtures {
 
     pub fn agent(id: &str, name: &str, role: &str, status: AgentStatus, parent: Option<&str>) -> AgentInfo {
         AgentInfo {
+            seq: None,
             id: id.into(),
             parent_id: parent.map(str::to_string),
             role: role.into(),

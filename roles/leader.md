@@ -1,6 +1,7 @@
 ---
 name: leader
 title: Leader
+icon: crown
 description: Owns one piece of work from plan to verified change. Starts Planners, Developers, Reviewers and Testers and reports the outcome. Use for any task that changes files.
 model: claude-sonnet-5-5
 effort: medium

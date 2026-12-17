@@ -110,7 +110,42 @@ const ICONS: &[(&str, &str)] = &[
     ("paperclip", include_str!("../../../../assets/icons/paperclip.svg")),
     ("arrow-down", include_str!("../../../../assets/icons/arrow-down.svg")),
     ("check-check", include_str!("../../../../assets/icons/check-check.svg")),
+    ("code-xml", include_str!("../../../../assets/icons/code-xml.svg")),
+    ("palette", include_str!("../../../../assets/icons/palette.svg")),
+    ("compass", include_str!("../../../../assets/icons/compass.svg")),
+    ("map", include_str!("../../../../assets/icons/map.svg")),
+    ("flask-conical", include_str!("../../../../assets/icons/flask-conical.svg")),
+    ("crown", include_str!("../../../../assets/icons/crown.svg")),
+    ("app-window", include_str!("../../../../assets/icons/app-window.svg")),
+    ("wrench", include_str!("../../../../assets/icons/wrench.svg")),
+    ("bug", include_str!("../../../../assets/icons/bug.svg")),
+    ("rocket", include_str!("../../../../assets/icons/rocket.svg")),
+    ("brain", include_str!("../../../../assets/icons/brain.svg")),
+    ("shield", include_str!("../../../../assets/icons/shield.svg")),
+    ("database", include_str!("../../../../assets/icons/database.svg")),
+    ("hammer", include_str!("../../../../assets/icons/hammer.svg")),
+    ("telescope", include_str!("../../../../assets/icons/telescope.svg")),
+    ("pen-tool", include_str!("../../../../assets/icons/pen-tool.svg")),
 ];
+
+/// The icons a role can pick, in the order of the picker.
+pub const ROLE_ICONS: &[&str] = &[
+    "code-xml", "palette", "compass", "map", "flask-conical", "crown", "app-window", "wrench", "bug", "rocket", "brain", "shield", "database", "hammer", "telescope", "pen-tool", "bot",
+    "user", "users", "eye", "globe", "terminal", "search", "zap", "feather", "briefcase", "git-branch", "file-text",
+];
+
+/// The icon of a role that sets none.
+pub const DEFAULT_ROLE_ICON: &str = "user";
+
+/// The bundled icon called `name`, with a `'static` name.
+pub fn static_icon_name(name: &str) -> Option<&'static str> {
+    icon_names().find(|n| *n == name)
+}
+
+/// The icon of the role called `role`: its own if it is a bundled one, else the default.
+pub fn role_icon(roles: &[metal_protocol::RoleSummary], role: &str) -> &'static str {
+    roles.iter().find(|r| r.name == role).and_then(|r| r.icon.as_deref()).and_then(static_icon_name).unwrap_or(DEFAULT_ROLE_ICON)
+}
 
 /// The Lucide names of all bundled icons, in the order of the design's icon sheet.
 pub fn icon_names() -> impl Iterator<Item = &'static str> {
@@ -175,6 +210,31 @@ mod tests {
         }
         let on_disk = std::fs::read_dir(&dir).unwrap().filter(|e| e.as_ref().unwrap().path().extension().is_some_and(|x| x == "svg")).count();
         assert_eq!(on_disk, names.len(), "assets/icons holds a file that is not in the table");
+    }
+
+    #[test]
+    fn every_role_icon_is_bundled() {
+        for name in super::ROLE_ICONS {
+            assert!(icon_svg(name).is_some(), "{name} is not in ICONS");
+        }
+    }
+
+    #[test]
+    fn a_role_icon_resolves_with_a_fallback() {
+        use super::{DEFAULT_ROLE_ICON, role_icon};
+        let mut a = metal_protocol::RoleSummary::default();
+        a.name = "a".into();
+        a.icon = Some("rocket".into());
+        let mut b = metal_protocol::RoleSummary::default();
+        b.name = "b".into();
+        let mut c = metal_protocol::RoleSummary::default();
+        c.name = "c".into();
+        c.icon = Some("no-such-icon".into());
+        let roles = [a, b, c];
+        assert_eq!(role_icon(&roles, "a"), "rocket");
+        assert_eq!(role_icon(&roles, "b"), DEFAULT_ROLE_ICON);
+        assert_eq!(role_icon(&roles, "c"), DEFAULT_ROLE_ICON);
+        assert_eq!(role_icon(&roles, "zzz"), DEFAULT_ROLE_ICON);
     }
 
     #[test]

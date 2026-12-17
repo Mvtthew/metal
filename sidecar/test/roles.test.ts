@@ -122,6 +122,7 @@ describe("role file text", () => {
   const repo = loadRoleSet(null, { global: "/nonexistent" });
   const inputOf = (r: ReturnType<typeof parseRole>): RoleInput => ({
     title: r.title,
+    icon: r.icon,
     tiers: r.tiers,
     integration: r.integration,
     description: r.description,
@@ -161,6 +162,16 @@ describe("role file text", () => {
       const text = roleFileText(name, inputOf(role));
       expect(text.split("\n---\n")[0]).toBe(original.split("\n---\n")[0]!);
     }
+  });
+
+  test("icon is validated, optional, and written only when set", () => {
+    const text = readFileSync(repo.roles.get("explorer")!.file, "utf8");
+    expect(() => parseRole(text.replace(/^icon: .*$/m, "icon: Bad Icon"), "x.md", "global")).toThrow();
+    const bare = text.replace(/^icon: .*\n/m, "");
+    const role = parseRole(bare, "x.md", "global");
+    expect(role.icon).toBeUndefined();
+    expect(roleFileText("explorer", inputOf(role))).not.toContain("icon:");
+    expect(repo.roles.get("explorer")!.icon).toBe("compass");
   });
 
   test("keys with default values are left out, awkward strings are quoted", () => {

@@ -184,6 +184,9 @@ pub struct AgentInfo {
     pub parent_id: Option<String>,
     pub role: String,
     pub name: String,
+    /// The agent's number among agents of its role in its run; absent from older sidecars.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u32>,
     pub status: AgentStatus,
     pub account: String,
     pub model: String,
@@ -384,6 +387,8 @@ pub struct AccountState {
 pub struct RoleSummary {
     pub name: String,
     pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
     pub model: String,
     pub effort: Option<String>,
     #[serde(default, skip_serializing_if = "Tiers::is_empty")]
@@ -462,6 +467,8 @@ pub struct RoleBody {
 #[serde(rename_all = "camelCase")]
 pub struct RoleInput {
     pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
     pub description: String,
     pub model: String,
     pub effort: Option<String>,
@@ -4131,6 +4138,7 @@ mod tests {
     fn role_input() -> RoleInput {
         RoleInput {
             title: "Reader".into(),
+            icon: None,
             description: "Reads.".into(),
             model: "claude-sonnet-5-5".into(),
             effort: None,
@@ -4148,6 +4156,20 @@ mod tests {
             prompt_mode: "append".into(),
             prompt: "You read.".into(),
         }
+    }
+
+    #[test]
+    fn role_icon_is_written_and_read_back() {
+        let command = Command::RoleWrite {
+            name: "reader".into(),
+            scope: RoleScope::Project,
+            role: RoleInput { icon: Some("compass".into()), ..role_input() },
+            base_updated_at: None,
+        };
+        let json = serde_json::to_string(&Request { id: 4, command }).unwrap();
+        assert!(json.contains(r#""icon":"compass""#));
+        let back: Request = serde_json::from_str(&json).unwrap();
+        assert!(matches!(back.command, Command::RoleWrite { ref role, .. } if role.icon.as_deref() == Some("compass")));
     }
 
     #[test]

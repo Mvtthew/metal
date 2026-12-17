@@ -219,6 +219,7 @@ mod tests {
 
     fn agent(id: &str, name: &str, parent: Option<&str>, status: AgentStatus, run: &str) -> AgentInfo {
         AgentInfo {
+            seq: None,
             id: id.into(),
             parent_id: parent.map(str::to_string),
             role: if parent.is_none() { "master" } else { "developer" }.into(),

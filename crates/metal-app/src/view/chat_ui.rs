@@ -540,7 +540,7 @@ impl AppView {
             .gap(px(3.))
             .py(px(4.))
             .max_w(px(620.))
-            .child(div().text_size(px(11.)).text_color(t.fa).child(label))
+            .child(div().flex().items_center().gap(px(4.)).text_size(px(11.)).text_color(t.fa).child(div().flex_none().child(icon(self.role_icon_of(agent), 12., t.fa))).child(label))
             .child(div().text_color(t.tx).line_height(relative(1.5)).child(markdown(SharedString::from(format!("{id}-md")), text)))
             .into_any_element()
     }

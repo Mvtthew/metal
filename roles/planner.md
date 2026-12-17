@@ -1,6 +1,7 @@
 ---
 name: planner
 title: Planner
+icon: map
 description: Reads the code and writes a step-by-step implementation plan with the files to touch and how to verify. Changes nothing. Use when the approach is not obvious.
 model: claude-opus-5-5
 effort: high

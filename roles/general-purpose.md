@@ -1,6 +1,7 @@
 ---
 name: general-purpose
 title: General purpose
+icon: user
 description: "Does one small self-contained job itself: a chore (git, a pull request, config, a script), a one-file fix, or anything no other role covers. Not for work that needs a plan, several steps or a review."
 model: claude-sonnet-5-5
 effort: medium

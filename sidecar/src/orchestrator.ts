@@ -132,6 +132,32 @@ const PROBE_MODEL = "claude-haiku-5-5";
 const PROBE_MAX_AGE_MS = 10 * 60_000;
 const OPTIMIZE_MODEL = "claude-haiku-5-5";
 const OPTIMIZE_TIMEOUT_MS = 120_000;
+const NAME_TIMEOUT_MS = 15_000;
+
+/** A requested agent name cleaned up: one to three words, at most 32 characters; undefined when nothing is left. */
+export function cleanName(raw: string | undefined): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  let t = raw.replace(/[#"'`]/g, "").replace(/\s+/g, " ").trim();
+  t = t.replace(/[\s.,;:!?\-–—]+$/u, "");
+  t = t.split(" ").slice(0, 3).join(" ").slice(0, 32).trim();
+  t = t.replace(/[\s.,;:!?\-–—]+$/u, "");
+  return t === "" ? undefined : t;
+}
+
+/** `base`, or `base 2`, `base 3`, … when another agent of the run already has that name (case-insensitive). */
+export function uniqueName(base: string, runAgents: Iterable<{ id: string; name: string }>, exceptId?: string): string {
+  const taken = new Set<string>();
+  for (const a of runAgents) if (a.id !== exceptId) taken.add(a.name.toLowerCase());
+  if (!taken.has(base.toLowerCase())) return base;
+  for (let i = 2; ; i++) if (!taken.has(`${base} ${i}`.toLowerCase())) return `${base} ${i}`;
+}
+
+/** The number of an agent among those of its role: `seq`, or the `#n` of a name stored before `seq` existed. */
+function seqOf(info: { seq?: number; name: string }): number | undefined {
+  if (typeof info.seq === "number") return info.seq;
+  const m = /#(\d+)$/.exec(info.name);
+  return m ? Number(m[1]) : undefined;
+}
 /** How long the result of an agent that owns a worktree waits for the note about the worktree. */
 const CLOSE_NOTE_MS = 5000;
 /** How long a Developer's result waits for the merge into its feature branch. */
@@ -310,6 +336,8 @@ export class Orchestrator implements AgentHost {
       run?: Run;
       /** Replaces the model call of Optimize (tests): the prompt in, the answer text and the final result message out. */
       rewrite?: (account: Account, prompt: string) => Promise<{ text: string; result: unknown }>;
+      /** Replaces the model call that names a new agent (tests): the role title and task in, the name out. Without it, naming is skipped when `probe` is set or under `bun test`. */
+      nameAgent?: (input: { role: string; task: string }) => Promise<string | undefined>;
       mcp?: { secrets?: SecretStore; sessions?: McpSessions; timing?: Partial<McpTiming> };
       /** Milliseconds between worktree polls (default 5000), the quiet time before a note change is read (default 300), and the time over which changes of MCP server states go out as one `mcp.updated` (default 200; 0 sends each at once). Tests only. */
       watch?: { worktreePollMs?: number; notesDebounceMs?: number; mcpDebounceMs?: number };
@@ -1397,12 +1425,12 @@ export class Orchestrator implements AgentHost {
     return extra ? [...role.allowedTools, ...extra] : role.allowedTools;
   }
 
-  async spawnChild(parent: AgentSession, roleName: string, task: string, inWorktreeOf?: string, taskId?: number, tier?: Tier): Promise<AgentSession> {
-    const name = roleName.trim().toLowerCase();
-    if (!parent.role.canSpawn.includes(name)) {
+  async spawnChild(parent: AgentSession, roleName: string, task: string, inWorktreeOf?: string, taskId?: number, tier?: Tier, name?: string): Promise<AgentSession> {
+    const role = roleName.trim().toLowerCase();
+    if (!parent.role.canSpawn.includes(role)) {
       throw new Error(`the ${parent.role.title} role may not start "${roleName}". Allowed: ${parent.role.canSpawn.join(", ") || "none"}.`);
     }
-    return this.startChild(parent, name, task, task, { inWorktreeOf, fanOut: true, taskId, tier });
+    return this.startChild(parent, role, task, task, { inWorktreeOf, fanOut: true, taskId, tier, name });
   }
 
   /**
@@ -1415,7 +1443,7 @@ export class Orchestrator implements AgentHost {
     roleName: string,
     task: string,
     message: string,
-    opts: { inWorktreeOf?: string; fanOut: boolean; taskId?: number; tier?: Tier; workflow?: { run: string; step: string; item?: number; reportItems?: boolean } },
+    opts: { inWorktreeOf?: string; fanOut: boolean; taskId?: number; tier?: Tier; name?: string; workflow?: { run: string; step: string; item?: number; reportItems?: boolean } },
   ): Promise<AgentSession> {
     const pins: string[] = []; // worktrees made again for this agent: they stay while it is made
     try {
@@ -1430,7 +1458,7 @@ export class Orchestrator implements AgentHost {
     roleName: string,
     task: string,
     message: string,
-    opts: { inWorktreeOf?: string; fanOut: boolean; taskId?: number; tier?: Tier; workflow?: { run: string; step: string; item?: number; reportItems?: boolean } },
+    opts: { inWorktreeOf?: string; fanOut: boolean; taskId?: number; tier?: Tier; name?: string; workflow?: { run: string; step: string; item?: number; reportItems?: boolean } },
     pins: string[],
   ): Promise<AgentSession> {
     const name = roleName;
@@ -1462,7 +1490,7 @@ export class Orchestrator implements AgentHost {
           throw new Error("the user declined to start another agent. Continue your task with the agents you already have.");
         }
       }
-      child = await this.createAgent(role, parent, task, false, (account) => (diskNote !== null && this.disk?.low ? lowDiskNote(this.disk.freeBytes) : this.gate(account.name)), { text: message, from: parent.info.name }, workplace, opts.workflow, false, opts.taskId, resolved);
+      child = await this.createAgent(role, parent, task, false, (account) => (diskNote !== null && this.disk?.low ? lowDiskNote(this.disk.freeBytes) : this.gate(account.name)), { text: message, from: parent.info.name }, workplace, opts.workflow, false, opts.taskId, resolved, opts.name);
       if (workplace?.note) child.addStartNote(workplace.note);
     } finally {
       if (opts.taskId !== undefined) this.linkingTasks.delete(opts.taskId);
@@ -1515,7 +1543,7 @@ export class Orchestrator implements AgentHost {
       return;
     }
     try {
-      const n = /#(\d+)$/.exec(child.info.name)?.[1] ?? "1";
+      const n = seqOf(child.info) ?? 1;
       const ending = child.info.ending ?? null;
       const label = ending === null ? "" : ` (${ENDING_LABEL[ending]})`;
       const closed = (ending === null || ending === "reported" ? "" : `\n\n${child.info.name} is closed. message_agent reopens it with its context.`) + this.nowFree(child);
@@ -1735,7 +1763,9 @@ export class Orchestrator implements AgentHost {
 
   childByName(parent: AgentSession, name: string): AgentSession | undefined {
     const wanted = name.trim().toLowerCase();
-    return [...this.agents.values()].find((a) => a.parent === parent && a.info.name.toLowerCase() === wanted);
+    return [...this.agents.values()].find(
+      (a) => a.parent === parent && (a.info.name.toLowerCase() === wanted || a.info.id.toLowerCase() === wanted || (a.info.seq !== undefined && `${a.role.title} #${a.info.seq}`.toLowerCase() === wanted)),
+    );
   }
 
   askQuestion(asker: AgentSession, target: AskTarget, text: string): { id: string; waitingFor: string } | Promise<{ id: string; waitingFor: string }> {
@@ -2220,8 +2250,8 @@ export class Orchestrator implements AgentHost {
     let highest = 0;
     for (const a of this.agents.values()) {
       if (a.info.role !== role || runOf(a.info) !== joined) continue;
-      const m = /#(\d+)$/.exec(a.info.name);
-      if (m) highest = Math.max(highest, Number(m[1]));
+      const q = seqOf(a.info);
+      if (q !== undefined) highest = Math.max(highest, q);
     }
     const key = `${joined}\u0000${role}`;
     const n = Math.max(highest, this.counters.get(key) ?? 0) + 1;
@@ -2241,11 +2271,14 @@ export class Orchestrator implements AgentHost {
     dormant = false,
     taskId?: number,
     picked: ResolvedTier = resolveTier(role, "normal", this.opts.modelOverride),
+    requestedName?: string,
   ): Promise<AgentSession> {
     const account = this.accountFor(role);
     await this.ensureAccount(account);
     const n = this.nextNumber(role.name, parent);
-    const name = persistent ? role.title : `${role.title} #${n}`;
+    const run = this.store?.runId ?? null;
+    const given = persistent ? undefined : cleanName(requestedName);
+    const name = persistent ? role.title : given ? uniqueName(given, [...this.agents.values()].filter((a) => a.info.run === run).map((a) => a.info)) : `${role.title} #${n}`;
     // MCP pre-flight: after the fan-out check, before the pause and the slot cap.
     const missing = dormant ? [] : await this.preflight(role, account, name);
     const resolved = missing.length || dormant ? null : await this.mcp.resolveForRole(role, account.name).catch(() => null);
@@ -2277,11 +2310,36 @@ export class Orchestrator implements AgentHost {
       createdAt: localTime(),
     });
     if (resolved) agent.setMcp(resolved.servers, this.optionalOnly(role, resolved.unavailable));
+    agent.info.seq = n;
     this.agents.set(agent.info.id, agent);
     this.persist(agent);
     this.emit({ event: "agent.created", agent: { ...agent.info } });
     if (missing.length) this.registerHolds(agent, missing, first, parent);
+    if (!persistent && !given) {
+      this.nameAgent(agent).catch((e) => console.debug(`could not name ${agent.info.name}: ${(e as Error).message}`));
+    }
     return agent;
+  }
+
+  /** Gives a new agent a short name from its task, in the background. The old `Role #n` name still addresses it (`childByName`). */
+  private async nameAgent(agent: AgentSession): Promise<void> {
+    const input = { role: agent.role.title, task: agent.info.task.slice(0, 600) };
+    let raw: string | undefined;
+    if (this.opts.nameAgent) raw = await this.opts.nameAgent(input);
+    else {
+      if (this.opts.probe || process.env.NODE_ENV === "test") return;
+      const prompt = `Name an agent. Role: ${input.role}. Task:\n${input.task}\n\nReply with one to three words in Title Case that say what this agent is working on, nothing else. If the task is too generic to name, reply with the single word GENERIC.`;
+      const { text, result } = await this.oneShot(agent.account, prompt, NAME_TIMEOUT_MS, "Naming");
+      this.bookkeeping("usage", () => this.usage?.recordResult({ id: `system:name:${crypto.randomUUID()}`, name: "Naming", role: "system", account: agent.account.name, workflowRun: null, model: OPTIMIZE_MODEL }, result));
+      raw = text;
+    }
+    const name = cleanName(raw);
+    if (!name || name.toLowerCase() === "generic" || name.toLowerCase() === agent.role.title.toLowerCase()) return;
+    if (this.agents.get(agent.info.id) !== agent || agent.isClosed) return;
+    const run = agent.info.run;
+    const unique = uniqueName(name, [...this.agents.values()].filter((a) => a.info.run === run).map((a) => a.info), agent.info.id);
+    agent.info.name = unique;
+    this.agentChanged(agent.info);
   }
 
   private registerHolds(agent: AgentSession, missing: Missing[], first: FirstMessage, parent: AgentSession | null) {
@@ -3333,6 +3391,11 @@ export class Orchestrator implements AgentHost {
   /** The model call of Optimize: one turn on a cheap model with no tools. */
   private async modelRewrite(account: Account, prompt: string): Promise<{ text: string; result: unknown }> {
     if (this.opts.rewrite) return this.opts.rewrite(account, prompt);
+    return this.oneShot(account, prompt, OPTIMIZE_TIMEOUT_MS, "Optimize");
+  }
+
+  /** One turn on the cheap model with no tools. */
+  private async oneShot(account: Account, prompt: string, timeoutMs: number, label: string): Promise<{ text: string; result: unknown }> {
     await this.ensureAccount(account);
     const cwd = join(tmpdir(), "metal-probe");
     mkdirSync(cwd, { recursive: true });
@@ -3346,8 +3409,8 @@ export class Orchestrator implements AgentHost {
       timer = setTimeout(() => {
         input.close();
         q.close();
-        reject(new Error("Optimize timed out"));
-      }, OPTIMIZE_TIMEOUT_MS);
+        reject(new Error(`${label} timed out`));
+      }, timeoutMs);
     });
     const run = (async () => {
       input.push(prompt);
@@ -3535,6 +3598,7 @@ export class Orchestrator implements AgentHost {
       (r): RoleSummary => ({
         name: r.name,
         title: r.title,
+        icon: r.icon,
         model: r.model,
         effort: r.effort,
         tiers: r.tiers,

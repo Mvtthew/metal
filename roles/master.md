@@ -1,6 +1,7 @@
 ---
 name: master
 title: Master
+icon: bot
 description: The one agent the user talks to. Hands every piece of work to other agents and reports their results.
 model: claude-opus-5-5
 effort: medium

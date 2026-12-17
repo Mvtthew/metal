@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use super::*;
 use crate::ui::components::{Btn, BtnKind, BtnSize, ConfirmTone, IconBtn, Notice, NoticeKind, SaveScope, TagKind, confirmation, empty_state, mono_font, scope_switch, seg_group, seg_item, tag};
-use crate::ui::icons::icon;
+use crate::ui::icons::{DEFAULT_ROLE_ICON, ROLE_ICONS, icon, static_icon_name};
 use crate::ui::theme::tokens;
 use crate::ui::{
     AreaScreen, CheckState, Checkbox, Column, DataTable, HeaderSpec, HeaderTab, MenuEntry, MenuOption, Select, TextArea, TextField, declare_header, disk_changed_strip,
@@ -329,6 +329,7 @@ pub fn new_input(options: &RoleOptions) -> RoleInput {
         title: String::new(),
         description: String::new(),
         model: default_model(&options.models),
+        icon: None,
         effort: None,
         tiers: Default::default(),
         integration: Default::default(),
@@ -352,6 +353,7 @@ pub fn input_from(role: &RoleSummary, prompt: &str) -> RoleInput {
         title: role.title.clone(),
         description: role.description.clone(),
         model: role.model.clone(),
+        icon: role.icon.clone(),
         effort: role.effort.clone(),
         tiers: role.tiers.clone(),
         integration: role.integration,
@@ -1623,6 +1625,7 @@ impl AppView {
                                 .cursor_pointer()
                                 .when(selected, move |d| d.bg(sel).font_weight(FontWeight::SEMIBOLD))
                                 .when(!selected, move |d| d.hover(move |s| s.bg(hover)))
+                                .child(icon(static_icon_name(role.icon.as_deref().unwrap_or("")).unwrap_or(DEFAULT_ROLE_ICON), 14., t.mu))
                                 .child(div().min_w_0().truncate().child(role.title.clone()))
                                 .child(div().flex_1())
                                 .child(div().flex_none().text_size(px(10.5)).font_weight(FontWeight::NORMAL).text_color(t.mu).child(model_effort(role)))
@@ -1739,7 +1742,9 @@ impl AppView {
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.ask_remove_role(cx))),
             );
         }
+        let shown_icon = editor.and_then(|e| e.draft.icon.clone()).or_else(|| role.icon.clone());
         let header = row
+            .child(icon(static_icon_name(shown_icon.as_deref().unwrap_or("")).unwrap_or(DEFAULT_ROLE_ICON), 16., t.mu))
             .child(div().flex_none().text_size(px(15.)).font_weight(FontWeight::BOLD).text_color(t.tx).child(role.title.clone()))
             .child(tag(source_label(&role.source), TagKind::Neutral, Some(source_icon), cx))
             .child(div().min_w_0().truncate().text_size(px(12.)).text_color(t.mu).child(origin))
@@ -1838,6 +1843,7 @@ impl AppView {
                 .py(px(10.))
                 .border_b_1()
                 .border_color(t.line)
+                .child(icon(static_icon_name(role.and_then(|r| r.icon.as_deref()).unwrap_or("")).unwrap_or(DEFAULT_ROLE_ICON), 14., t.mu))
                 .child(picker)
                 .when(dirty, |r| r.child(tag("Unsaved", TagKind::Amber, None, cx)))
                 .child(div().flex_1())
@@ -1947,7 +1953,36 @@ impl AppView {
         seg_group(group, cx).flex_none().flex_wrap().max_w_full().into_any_element()
     }
 
-    /// Title, description, model, effort and account.
+    /// The grid of role icons; the current one is highlighted and a click picks it.
+    fn icon_grid(&self, current: Option<&str>, cx: &mut Context<Self>) -> AnyElement {
+        let t = tokens(cx);
+        let current = current.and_then(static_icon_name).unwrap_or(DEFAULT_ROLE_ICON);
+        let (hover, selected) = (t.s2, t.s3);
+        h_flex()
+            .flex_wrap()
+            .gap(px(4.))
+            .children(ROLE_ICONS.iter().map(|&name| {
+                let active = name == current;
+                let color = if active { t.tx } else { t.mu };
+                div()
+                    .id(SharedString::from(format!("role-icon-{name}")))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .size(px(28.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .when(active, move |d| d.bg(selected))
+                    .when(!active, move |d| d.hover(move |s| s.bg(hover)))
+                    .child(icon(name, 16., color))
+                    .tooltip(move |window, cx| Tooltip::new(name).build(window, cx))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.edit_draft(|d| d.icon = Some(name.to_string()), cx)))
+            }))
+            .into_any_element()
+    }
+
+    /// Title, icon, description, model, effort and account.
     fn sec_general(&self, e: &Editor, narrow: bool, cx: &mut Context<Self>) -> AnyElement {
         let accounts: Vec<String> = self.accounts.iter().map(|a| a.name.clone()).collect();
         let models = model_choices(&self.roles.options.models, &e.model);
@@ -1998,6 +2033,7 @@ impl AppView {
             labeled("Effort", self.pick_group(Pick::Effort, &e.effort, options, cx), cx).into_any_element()
         };
         let account = labeled("Account", self.pick_group(Pick::Account, &e.account, account_options, cx), cx);
+        let icon_row = labeled("Icon", self.icon_grid(e.draft.icon.as_deref(), cx), cx);
         let description = TextArea::new(&e.description).fill().label("Description other agents see");
         if narrow {
             v_flex()
@@ -2010,6 +2046,7 @@ impl AppView {
                         .child(model)
                         .child(effort),
                 )
+                .child(icon_row)
                 .child(description)
                 .child(account)
                 .into_any_element()
@@ -2017,6 +2054,7 @@ impl AppView {
             v_flex()
                 .gap(px(12.))
                 .child(TextField::new(&e.title).label("Title"))
+                .child(icon_row)
                 .child(description)
                 .child(model)
                 .child(effort)
@@ -2504,6 +2542,17 @@ mod tests {
         let f = Fields { allowed: &allowed, sources: sources_value(&base.setting_sources), ..fields(&base, "You build.") };
         assert_eq!(build_input(&base, &base, &f), base);
         assert!(!is_dirty(&build_input(&base, &base, &f), &base));
+    }
+
+    #[test]
+    fn picking_an_icon_makes_the_form_dirty_and_is_built_into_the_input() {
+        let base = input_from(&role("developer", "global"), "You build.");
+        let mut draft = base.clone();
+        draft.icon = Some("rocket".into());
+        let f = fields(&base, "You build.");
+        let built = build_input(&draft, &base, &f);
+        assert_eq!(built.icon.as_deref(), Some("rocket"));
+        assert!(is_dirty(&built, &base));
     }
 
     #[test]

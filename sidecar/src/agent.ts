@@ -67,7 +67,7 @@ export interface AgentHost {
   requestApproval(agent: AgentSession, toolName: string, input: Record<string, unknown>, reason?: string): Promise<"allow" | "deny">;
   rulesFor(role: Role): readonly string[];
   /** Starts a child and returns it at once; its result reaches the parent as a message when it ends (see Orchestrator.deliverResult). */
-  spawnChild(parent: AgentSession, roleName: string, task: string, inWorktreeOf?: string, taskId?: number, tier?: Tier): Promise<AgentSession>;
+  spawnChild(parent: AgentSession, roleName: string, task: string, inWorktreeOf?: string, taskId?: number, tier?: Tier, name?: string): Promise<AgentSession>;
   /** The description of a role from the role map; "" when it has none or the role is unknown. */
   roleDescription(roleName: string): string;
   childrenOf(agent: AgentSession): AgentInfo[];
@@ -1389,11 +1389,12 @@ export class AgentSession {
             task: z.string().describe("Complete, self-contained task description"),
             task_id: z.number().int().optional().describe("The task on the board this agent works on. Metal keeps its status: doing when the agent starts, done when it reports, blocked with a note otherwise."),
             tier: z.enum(["mechanical", "normal", "hard"]).optional().describe("How strong a model the agent gets. Leave out to use the task's tier, or normal."),
+            name: z.string().optional().describe("One to three words for what this agent will do, e.g. 'Auth tests'. Omit it for a generic task."),
             in_worktree_of: z.string().optional().describe("Agent id (for example \"a7.4\") of an agent that works on its own git branch: the new agent works in that agent's folder, on the same branch, instead of the project folder. \"feature\" means your feature branch, where all your Developers' work is merged"),
           },
           async (args) => {
             try {
-              const child = await this.host.spawnChild(this, args.role, args.task, args.in_worktree_of?.trim() || undefined, args.task_id, args.tier);
+              const child = await this.host.spawnChild(this, args.role, args.task, args.in_worktree_of?.trim() || undefined, args.task_id, args.tier, args.name);
               return text(`Started ${child.info.name} (id ${child.info.id}). Its result will reach you as a message.`);
             } catch (e) {
               return { ...text(`spawn_agent failed: ${(e as Error).message}`), isError: true };

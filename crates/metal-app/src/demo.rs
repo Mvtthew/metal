@@ -213,6 +213,7 @@ fn strings(items: &[&str]) -> Vec<String> {
 
 struct RoleDef {
     name: &'static str,
+    icon: &'static str,
     title: &'static str,
     model: &'static str,
     effort: &'static str,
@@ -241,6 +242,7 @@ fn role_defs() -> Vec<RoleDef> {
     vec![
         RoleDef {
             name: "master",
+            icon: "bot",
             title: "Master",
             model: OPUS,
             effort: "medium",
@@ -258,6 +260,7 @@ fn role_defs() -> Vec<RoleDef> {
         },
         RoleDef {
             name: "leader",
+            icon: "crown",
             title: "Leader",
             model: SONNET,
             effort: "high",
@@ -275,6 +278,7 @@ fn role_defs() -> Vec<RoleDef> {
         },
         RoleDef {
             name: "planner",
+            icon: "map",
             title: "Planner",
             model: OPUS,
             effort: "high",
@@ -292,6 +296,7 @@ fn role_defs() -> Vec<RoleDef> {
         },
         RoleDef {
             name: "explorer",
+            icon: "compass",
             title: "Explorer",
             model: HAIKU,
             effort: "low",
@@ -309,6 +314,7 @@ fn role_defs() -> Vec<RoleDef> {
         },
         RoleDef {
             name: "developer",
+            icon: "code-xml",
             title: "Developer",
             model: SONNET,
             effort: "high",
@@ -326,6 +332,7 @@ fn role_defs() -> Vec<RoleDef> {
         },
         RoleDef {
             name: "general-purpose",
+            icon: "user",
             title: "General purpose",
             model: SONNET,
             effort: "medium",
@@ -343,6 +350,7 @@ fn role_defs() -> Vec<RoleDef> {
         },
         RoleDef {
             name: "reviewer",
+            icon: "eye",
             title: "Reviewer",
             model: OPUS,
             effort: "high",
@@ -360,6 +368,7 @@ fn role_defs() -> Vec<RoleDef> {
         },
         RoleDef {
             name: "tester",
+            icon: "flask-conical",
             title: "Tester",
             model: SONNET,
             effort: "low",
@@ -377,6 +386,7 @@ fn role_defs() -> Vec<RoleDef> {
         },
         RoleDef {
             name: "websearch",
+            icon: "globe",
             title: "WebSearch",
             model: HAIKU,
             effort: "medium",
@@ -394,6 +404,7 @@ fn role_defs() -> Vec<RoleDef> {
         },
         RoleDef {
             name: "designer",
+            icon: "palette",
             title: "Designer",
             model: OPUS,
             effort: "high",
@@ -411,6 +422,7 @@ fn role_defs() -> Vec<RoleDef> {
         },
         RoleDef {
             name: "webchrome",
+            icon: "app-window",
             title: "WebChrome",
             model: SONNET,
             effort: "low",
@@ -442,6 +454,7 @@ impl RoleDef {
             _ => vec!["builtin"],
         };
         RoleSummary {
+            icon: Some(s(self.icon)),
             name: s(self.name),
             title: s(self.title),
             model: s(self.model),
@@ -499,9 +512,15 @@ trait Tweak: Sized {
     fn step(self, run: &str, step: &str, item: Option<u32>) -> Self;
     fn tier(self, tier: Tier, model: Option<&str>) -> Self;
     fn task(self, id: u64) -> Self;
+    /// A short task name in place of "Role #n".
+    fn named(self, name: &str) -> Self;
 }
 
 impl Tweak for AgentInfo {
+    fn named(mut self, name: &str) -> Self {
+        self.name = s(name);
+        self
+    }
     fn created(mut self, iso: String) -> Self {
         self.created_at = Some(iso);
         self
@@ -544,6 +563,7 @@ impl Crew {
         let def = self.roles.iter().find(|r| r.name == role).expect("known role");
         let started = !matches!(status, AgentStatus::Queued | AgentStatus::Held | AgentStatus::Starting);
         AgentInfo {
+            seq: (n > 0).then_some(n),
             id: s(id),
             parent_id: parent.map(String::from),
             role: s(role),
@@ -626,7 +646,7 @@ fn agents(c: &Clock, crew: &Crew) -> Vec<AgentInfo> {
         // run-5, three days ago: finished.
         a("a6", None, "master", 0, Done, "personal", "Talk to the user and coordinate the work.", "Reported the release notes").run("run-5").created(c.day(3, 9, 12)),
         a("a7", Some("a6"), "leader", 1, Done, "personal", "Write the 0.13 release notes from the merged pull requests.", "Done: release notes in CHANGELOG.md").run("run-5").created(c.day(3, 9, 15)),
-        a("a8", Some("a7"), "planner", 2, Done, "personal", "Group the merged changes into added, changed and fixed.", "Ended after writing changelog.md, no report sent").run("run-5").created(c.day(3, 9, 22)),
+        a("a8", Some("a7"), "planner", 2, Done, "personal", "Group the merged changes into added, changed and fixed.", "Ended after writing changelog.md, no report sent").run("run-5").created(c.day(3, 9, 22)).named("Changelog groups"),
         a("a9", Some("a7"), "explorer", 2, Done, "personal", "List the pull requests merged since v0.13.0.", "Reported 14 merged pull requests").run("run-5").created(c.day(3, 9, 18)),
         a("a10", Some("a7"), "reviewer", 2, Done, "work", "Read CHANGELOG.md for wrong or missing entries.", "Reported two wrong links").run("run-5").created(c.day(3, 10, 3)),
         // run-6, yesterday: interrupted when Metal quit.

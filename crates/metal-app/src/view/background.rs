@@ -460,6 +460,7 @@ mod tests {
 
     fn agent(id: &str, name: &str, role: &str, status: AgentStatus) -> AgentInfo {
         AgentInfo {
+            seq: None,
             id: id.into(),
             parent_id: None,
             role: role.into(),

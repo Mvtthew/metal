@@ -20,6 +20,8 @@ const Frontmatter = z
   .object({
     name: z.string().regex(ROLE_NAME),
     title: z.string().optional(),
+    /** A kebab-case icon name (Lucide) shown next to the role in the app. */
+    icon: z.string().regex(/^[a-z0-9-]+$/).optional(),
     /** One or two sentences on what the role is for; shown to agents that may start it. */
     description: z.string().default(""),
     model: z.string(),
@@ -49,6 +51,7 @@ export type RoleSource = "builtin" | "global" | "project";
 export interface Role {
   name: string;
   title: string;
+  icon?: string;
   description: string;
   model: string;
   effort: "low" | "medium" | "high" | "xhigh" | "max" | null;
@@ -102,6 +105,7 @@ export function parseRole(text: string, file: string, source: RoleSource): Role 
   return {
     name: f.name,
     title: f.title ?? f.name[0]!.toUpperCase() + f.name.slice(1),
+    icon: f.icon,
     description: f.description.trim(),
     model: f.model,
     effort: f.effort ?? null,
@@ -242,6 +246,7 @@ export function displayPath(file: string, project: string | null): string {
 /** What the editor sends for `role.write`: every key of a role file except its name, and the prompt. */
 export interface RoleInput {
   title: string;
+  icon?: string;
   description: string;
   model: string;
   effort: string | null;
@@ -285,6 +290,7 @@ export const flowList = (items: readonly string[]) => `[${items.map((i) => scala
 export function roleFileText(name: string, r: RoleInput): string {
   const lines = ["---", `name: ${scalar(name, false)}`];
   if (r.title !== "") lines.push(`title: ${scalar(r.title, false)}`);
+  if (r.icon) lines.push(`icon: ${scalar(r.icon, false)}`);
   if (r.description.trim() !== "") lines.push(`description: ${scalar(r.description.trim(), false)}`);
   lines.push(`model: ${scalar(r.model, false)}`);
   if (r.effort !== null) lines.push(`effort: ${scalar(r.effort, false)}`);

@@ -506,14 +506,20 @@ impl AppView {
     /// Opens an agent in the detail and loads its events when they were not seen yet.
     fn select_agent(&mut self, agent_id: String) {
         self.request_events(&agent_id);
+        let changed = self.selected.as_deref() != Some(agent_id.as_str());
+        if changed && let Some(previous) = self.selected.clone() {
+            // Its offset is in pixels and is not updated while it is hidden: remember that it was at the end.
+            self.scrolls.set_at_end(format!("agent:{previous}"), self.near_end(chat_ui::ChatKind::Agent));
+        }
         if !self.agent_focus_pending(&agent_id) {
             *self.agent_focus_seq.borrow_mut() = None;
-            let (handle, created) = self.scrolls.handle_new(format!("agent:{agent_id}"));
-            if created {
+            let key = format!("agent:{agent_id}");
+            let (handle, created) = self.scrolls.handle_new(key.clone());
+            if created || (changed && self.scrolls.was_at_end(key)) {
                 handle.scroll_to_bottom();
             }
         }
-        if self.selected.as_deref() != Some(agent_id.as_str()) {
+        if changed {
             self.chat.reset_follow(chat_ui::ChatKind::Agent);
         }
         self.selected = Some(agent_id);
