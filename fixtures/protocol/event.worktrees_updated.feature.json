@@ -1,0 +1,28 @@
+{
+  "event": "worktrees.updated",
+  "worktrees": [
+    {
+      "branch": "metal/feature/login",
+      "path": "/Users/me/acme/.metal/worktrees/feature-login",
+      "base": "main",
+      "agentId": null,
+      "agent": "Leader #1",
+      "state": "unmerged",
+      "ahead": 3,
+      "dirty": false,
+      "kind": "feature"
+    },
+    {
+      "branch": "metal/run-3/developer-1",
+      "path": "/Users/me/acme/.metal/worktrees/run-3-developer-1",
+      "base": "main",
+      "agentId": "a4",
+      "agent": "Developer #1",
+      "state": "active",
+      "ahead": 1,
+      "dirty": false,
+      "parent": "metal/feature/login",
+      "integrated": "merged"
+    }
+  ]
+}

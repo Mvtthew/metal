@@ -109,6 +109,74 @@ pub struct ToolDetail {
     pub truncated: bool,
 }
 
+/// How hard a task is; the role's `tiers` pick a model for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Tier {
+    Mechanical,
+    Normal,
+    Hard,
+}
+
+/// Whether a worktree belongs to one agent or is a feature branch agents merge into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorktreeKind {
+    #[default]
+    Agent,
+    Feature,
+}
+
+fn is_agent_kind(k: &WorktreeKind) -> bool {
+    *k == WorktreeKind::Agent
+}
+
+/// How an agent branch went into its feature branch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Integrated {
+    Merged,
+    Conflict,
+}
+
+/// Whether a role's work is integrated through a feature branch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Integration {
+    #[default]
+    None,
+    Feature,
+}
+
+fn is_no_integration(i: &Integration) -> bool {
+    *i == Integration::None
+}
+
+/// The model (and effort) a role uses for one tier.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TierSpec {
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+}
+
+/// The tier overrides of a role; `normal` is the role's own model.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Tiers {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mechanical: Option<TierSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hard: Option<TierSpec>,
+}
+
+impl Tiers {
+    pub fn is_empty(&self) -> bool {
+        self.mechanical.is_none() && self.hard.is_none()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentInfo {
@@ -160,6 +228,9 @@ pub struct AgentInfo {
     /// The task on the board this agent works on; Metal moves it with the agent. Absent from older sidecars.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<u64>,
+    /// The tier the agent was started at; absent for the role's own model (normal).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<Tier>,
     /// How many times the agent was reopened after it had ended. Absent from older sidecars (0).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub reopened: u32,
@@ -315,6 +386,10 @@ pub struct RoleSummary {
     pub title: String,
     pub model: String,
     pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Tiers::is_empty")]
+    pub tiers: Tiers,
+    #[serde(default, skip_serializing_if = "is_no_integration")]
+    pub integration: Integration,
     pub account: String,
     pub source: String,
     pub can_spawn: Vec<String>,
@@ -387,6 +462,10 @@ pub struct RoleInput {
     pub description: String,
     pub model: String,
     pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Tiers::is_empty")]
+    pub tiers: Tiers,
+    #[serde(default, skip_serializing_if = "is_no_integration")]
+    pub integration: Integration,
     /// `inherit` or an account name.
     pub account: String,
     pub tools: Vec<String>,
@@ -1121,6 +1200,14 @@ pub struct Task {
     pub note: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+    /// Ids of tasks that must be done first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub needs: Vec<u64>,
+    /// Files the task is expected to touch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<Tier>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1178,6 +1265,14 @@ pub struct Worktree {
     /// The commit the worktree was at when its folder was removed. Only for state `Removed`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head_sha: Option<String>,
+    /// For an agent worktree: the feature branch it merges into.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    #[serde(default, skip_serializing_if = "is_agent_kind")]
+    pub kind: WorktreeKind,
+    /// How the branch went into its parent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integrated: Option<Integrated>,
 }
 
 /// Free space on the volume that holds the worktrees. While `low`, new worktrees wait and the
@@ -2617,7 +2712,16 @@ pub enum Command {
     CleanupUndo { id: String },
     /// Adds a task as "You". The answer is a [`TaskCreated`]; the card arrives as `task.updated`.
     #[serde(rename = "task.create")]
-    TaskCreate { title: String, detail: String },
+    TaskCreate {
+        title: String,
+        detail: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        needs: Option<Vec<u64>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        files: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tier: Option<Tier>,
+    },
     /// Changes a task whoever owns it; `None` leaves a field as it is. The answer is `{}`.
     #[serde(rename = "task.update")]
     TaskUpdate {
@@ -2626,6 +2730,12 @@ pub enum Command {
         detail: Option<String>,
         status: Option<TaskStatus>,
         note: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        needs: Option<Vec<u64>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        files: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tier: Option<Tier>,
     },
     /// Removes one task. The answer is `{}`; `tasks.removed` follows.
     #[serde(rename = "task.delete")]
@@ -3195,6 +3305,21 @@ mod tests {
             panic!("not task.updated");
         };
         assert_eq!((task.status, task.owner_id, task.note), (TaskStatus::Todo, None, None));
+        assert!(task.needs.is_empty() && task.files.is_empty() && task.tier.is_none());
+        let Ok(Incoming::Event(Event::TaskUpdated { task })) = parse_line(&by_name("event.task_updated.needs.json")) else {
+            panic!("not task.updated");
+        };
+        assert_eq!(task.needs, vec![1, 2]);
+        assert_eq!(task.files, vec!["src/a.rs".to_string(), "src/b.rs".to_string()]);
+        assert_eq!(task.tier, Some(Tier::Hard));
+        let Ok(Incoming::Event(Event::WorktreesUpdated { worktrees })) = parse_line(&by_name("event.worktrees_updated.feature.json"))
+        else {
+            panic!("not worktrees.updated");
+        };
+        assert_eq!((worktrees[0].kind, worktrees[0].parent.clone(), worktrees[0].integrated), (WorktreeKind::Feature, None, None));
+        assert_eq!(worktrees[1].kind, WorktreeKind::Agent);
+        assert_eq!(worktrees[1].parent.as_deref(), Some("metal/feature/login"));
+        assert_eq!(worktrees[1].integrated, Some(Integrated::Merged));
         let Ok(Incoming::Event(Event::WorktreesUpdated { worktrees })) = parse_line(&by_name("event.worktrees_updated.json"))
         else {
             panic!("not worktrees.updated");
@@ -3257,7 +3382,7 @@ mod tests {
         let Request { command, .. } = serde_json::from_str(&by_name("request.task_update.json")).unwrap();
         assert_eq!(
             command,
-            Command::TaskUpdate { id: 3, title: None, detail: None, status: Some(TaskStatus::Doing), note: None }
+            Command::TaskUpdate { id: 3, title: None, detail: None, status: Some(TaskStatus::Doing), note: None, needs: None, files: None, tier: None }
         );
         let Request { command, .. } = serde_json::from_str(&by_name("request.task_create.json")).unwrap();
         assert!(matches!(command, Command::TaskCreate { ref title, .. } if title == "Write the release notes"));
@@ -3948,6 +4073,8 @@ mod tests {
             description: "Reads.".into(),
             model: "claude-sonnet-5-5".into(),
             effort: None,
+            tiers: Tiers::default(),
+            integration: Integration::None,
             account: "inherit".into(),
             tools: vec!["Read".into()],
             allowed_tools: vec!["Read".into(), "Bash(git log *)".into()],

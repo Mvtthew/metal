@@ -353,6 +353,7 @@ impl AppView {
             })
             .children(parent_role.map(|role| div().flex_none().text_size(px(10.5)).text_color(t.fa).child(role)))
             .child(div().flex_1())
+            .children(if live { model_tag(agent) } else { None }.map(|text| div().flex_none().text_size(px(10.5)).text_color(t.fa).child(text)))
             .children(started.map(|text| div().flex_none().text_size(px(10.5)).text_color(t.fa).child(text)))
             .children((live && self.usage.is_some()).then(|| div().flex_none().text_size(px(10.5)).text_color(t.fa).child(self.agent_tokens_text(&agent.id))))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -783,9 +784,36 @@ pub(super) fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// The model of a live Crew row: the family name in `model` and the tier when it is not the usual one.
+fn model_tag(agent: &proto::AgentInfo) -> Option<String> {
+    model_tag_of(&agent.model, agent.tier)
+}
+
+fn model_tag_of(model: &str, tier: Option<proto::Tier>) -> Option<String> {
+    let lower = model.to_lowercase();
+    let family = ["haiku", "sonnet", "opus", "fable"].into_iter().find(|f| lower.contains(f))?;
+    Some(match tier {
+        Some(proto::Tier::Mechanical) => format!("{family} \u{b7} mechanical"),
+        Some(proto::Tier::Hard) => format!("{family} \u{b7} hard"),
+        _ => family.to_string(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use core::prelude::v1::test;
+
+    use super::model_tag_of;
+    use metal_protocol::Tier;
+
+    #[test]
+    fn model_tag_names_family_and_tier() {
+        assert_eq!(model_tag_of("claude-sonnet-5-5", Some(Tier::Normal)).as_deref(), Some("sonnet"));
+        assert_eq!(model_tag_of("claude-sonnet-5-5", None).as_deref(), Some("sonnet"));
+        assert_eq!(model_tag_of("claude-haiku-4-5", Some(Tier::Mechanical)).as_deref(), Some("haiku \u{b7} mechanical"));
+        assert_eq!(model_tag_of("claude-sonnet-5-5", Some(Tier::Hard)).as_deref(), Some("sonnet \u{b7} hard"));
+        assert_eq!(model_tag_of("gpt-x", Some(Tier::Hard)), None);
+    }
 
     use super::project_line;
     use metal_protocol::GitSummary;

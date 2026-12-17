@@ -2,7 +2,7 @@
 //! drop (the card's menu keeps the keyboard path), and an aside to add or edit one task.
 
 use super::*;
-use crate::ui::components::IconBtn;
+use crate::ui::components::{IconBtn, TagKind, tag};
 use crate::ui::forms::IconMenu;
 
 /// Most cards the Done column lists; the rest is counted.
@@ -83,6 +83,45 @@ pub fn done_count(tasks: &[Task]) -> usize {
 
 pub fn owner_line(task: &Task) -> String {
     task.owner.clone().unwrap_or_else(|| "Unassigned".into())
+}
+
+/// "waits for #3, #5": the open tasks a to-do task needs; a need that no longer exists is ignored.
+pub fn waits_line(task: &Task, all: &[Task]) -> Option<String> {
+    if task.status != TaskStatus::Todo {
+        return None;
+    }
+    let open: Vec<String> = task
+        .needs
+        .iter()
+        .filter(|n| all.iter().any(|t| t.id == **n && t.status != TaskStatus::Done))
+        .map(|n| format!("#{n}"))
+        .collect();
+    if open.is_empty() { None } else { Some(format!("waits for {}", open.join(", "))) }
+}
+
+/// The first two files, then " +N" for the rest.
+pub fn files_line(task: &Task) -> Option<String> {
+    if task.files.is_empty() {
+        return None;
+    }
+    let mut line = task.files.iter().take(2).cloned().collect::<Vec<_>>().join(", ");
+    if task.files.len() > 2 {
+        line.push_str(&format!(" +{}", task.files.len() - 2));
+    }
+    Some(line)
+}
+
+pub fn tier_label(task: &Task) -> Option<&'static str> {
+    match task.tier {
+        Some(metal_protocol::Tier::Mechanical) => Some("mechanical"),
+        Some(metal_protocol::Tier::Hard) => Some("hard"),
+        _ => None,
+    }
+}
+
+/// A blocked task whose note says it conflicts with another task.
+pub fn is_conflict(task: &Task) -> bool {
+    task.status == TaskStatus::Blocked && task.note.as_deref().is_some_and(|n| n.starts_with("conflict with "))
 }
 
 /// Whether the title of the task form allows Add and Save.
@@ -368,7 +407,7 @@ impl AppView {
         let (editing, picked) = (form.editing, form.status);
         self.begin_task_action();
         let (command, call) = match editing {
-            None => (Command::TaskCreate { title: title.trim().to_string(), detail: detail.trim().to_string() }, Call::TaskCreate),
+            None => (Command::TaskCreate { title: title.trim().to_string(), detail: detail.trim().to_string(), needs: None, files: None, tier: None }, Call::TaskCreate),
             Some(id) => {
                 let Some(task) = self.memory.tasks.iter().find(|t| t.id == id) else { return };
                 let (title, detail) = task_edit_fields(task, &title, &detail);
@@ -378,7 +417,7 @@ impl AppView {
                     cx.notify();
                     return;
                 }
-                (Command::TaskUpdate { id, title, detail, status, note: None }, Call::TaskUpdate { id, form: true })
+                (Command::TaskUpdate { id, title, detail, status, note: None, needs: None, files: None, tier: None }, Call::TaskUpdate { id, form: true })
             }
         };
         if self.task_call(command, call) {
@@ -391,7 +430,7 @@ impl AppView {
 
     pub(in crate::view) fn set_task_status(&mut self, id: u64, status: TaskStatus, cx: &mut Context<Self>) {
         self.begin_task_action();
-        let command = Command::TaskUpdate { id, title: None, detail: None, status: Some(status), note: None };
+        let command = Command::TaskUpdate { id, title: None, detail: None, status: Some(status), note: None, needs: None, files: None, tier: None };
         self.task_call(command, Call::TaskUpdate { id, form: false });
         cx.notify();
     }
@@ -679,6 +718,10 @@ impl AppView {
             None => div().text_size(px(11.5)).text_color(t.fa).child("Unassigned").into_any_element(),
         };
         let detail = task.detail.clone().filter(|d| !d.trim().is_empty());
+        let waits = waits_line(task, &self.memory.tasks);
+        let files = files_line(task);
+        let tier = tier_label(task);
+        let conflict = is_conflict(task);
         let status = task.status;
         let menu_view = view.clone();
         let menu = IconMenu::new(("task-menu", ix), "ellipsis", "Move or remove").menu(move || {
@@ -741,6 +784,16 @@ impl AppView {
                     .child(div().flex_1().min_w_0().pr(px(24.)).text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.tx).child(task.title.clone()))
                     .child(icon("grip-vertical", 14., t.fa)),
             )
+            .when(tier.is_some() || conflict, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .when(conflict, |r| r.child(tag("conflict", TagKind::Invalid, None, cx)))
+                        .when_some(tier, |r, label| r.child(tag(label, TagKind::Neutral, None, cx))),
+                )
+            })
             .when_some(detail, |d, detail| d.child(div().min_w_0().text_size(px(11.5)).line_height(relative(1.45)).text_color(t.tx2).max_h(px(34.)).overflow_hidden().child(detail)))
             .when_some(task.note.clone().filter(|n| !n.trim().is_empty()), |d, note| {
                 d.child(
@@ -756,6 +809,8 @@ impl AppView {
                         .child(div().flex_1().min_w_0().max_h(px(51.)).overflow_hidden().child(note)),
                 )
             })
+            .when_some(waits, |d, line| d.child(div().min_w_0().text_size(px(11.5)).text_color(t.fa).child(line)))
+            .when_some(files, |d, line| d.child(div().min_w_0().overflow_hidden().text_size(px(11.5)).text_color(t.fa).child(line)))
             .child(div().flex().items_center().gap(px(6.)).child(div().flex_1().min_w_0().overflow_hidden().child(owner)).child(div().flex_none().text_size(px(10.5)).text_color(t.fa).child(time)));
 
         div()
@@ -930,7 +985,7 @@ mod tests {
     use super::super::fixtures::task;
     use super::{
         OwnerFilter, TaskNext, board_columns, clear_done_confirm, clear_done_title, done_count, drop_hint, empty_column_text, other_statuses, owner_line,
-        remove_task_body, status_label, task_edit_fields, task_edit_status, task_form_ready,
+        remove_task_body, status_label, waits_line, files_line, tier_label, is_conflict, task_edit_fields, task_edit_status, task_form_ready,
     };
     use core::prelude::v1::test;
     use metal_protocol::TaskStatus;
@@ -980,6 +1035,38 @@ mod tests {
         // Counts follow the filter; the "Clear" count does not.
         assert_eq!(board_columns(&tasks, OwnerFilter::Mine)[0].total, 1);
         assert_eq!(OwnerFilter::ALL.map(|f| f.label()), ["All owners", "Mine", "Unassigned"]);
+    }
+
+    #[test]
+    fn the_card_helpers_describe_needs_files_tier_and_conflict() {
+        use metal_protocol::Tier;
+        let mut a = task(1, TaskStatus::Todo, "");
+        let b = task(2, TaskStatus::Done, "");
+        let c = task(3, TaskStatus::Doing, "");
+        a.needs = vec![2, 3, 9];
+        let all = vec![a.clone(), b, c];
+        assert_eq!(waits_line(&a, &all).as_deref(), Some("waits for #3"));
+        a.status = TaskStatus::Doing;
+        assert_eq!(waits_line(&a, &all), None);
+        assert_eq!(files_line(&a), None);
+        a.files = vec!["a.rs".into(), "b.rs".into()];
+        assert_eq!(files_line(&a).as_deref(), Some("a.rs, b.rs"));
+        a.files.push("c.rs".into());
+        a.files.push("d.rs".into());
+        assert_eq!(files_line(&a).as_deref(), Some("a.rs, b.rs +2"));
+        assert_eq!(tier_label(&a), None);
+        a.tier = Some(Tier::Normal);
+        assert_eq!(tier_label(&a), None);
+        a.tier = Some(Tier::Hard);
+        assert_eq!(tier_label(&a), Some("hard"));
+        a.tier = Some(Tier::Mechanical);
+        assert_eq!(tier_label(&a), Some("mechanical"));
+        a.note = Some("conflict with #4".into());
+        assert!(!is_conflict(&a));
+        a.status = TaskStatus::Blocked;
+        assert!(is_conflict(&a));
+        a.note = Some("stuck".into());
+        assert!(!is_conflict(&a));
     }
 
     #[test]

@@ -288,22 +288,49 @@ export class WorktreeManager {
   }
 
   /** Creates the branch and the worktree from the project's current HEAD. With `pin` it stays pinned (never cleaned up) until `unpin`. */
-  create(role: string, agent: { id: string; name: string }, opts: { pin?: boolean } = {}): Promise<WorktreeRow> {
+  create(role: string, agent: { id: string; name: string }, opts: { pin?: boolean; from?: string } = {}): Promise<WorktreeRow> {
     const n = numberOf(agent.name);
     return this.serial(async () => {
-      const row = await this.makeFresh(branchName(this.deps.runId, role, n), worktreePath(this.project, this.deps.runId, role, n), { id: agent.id, name: agent.name, run: this.deps.runId });
+      const row = await this.makeFresh(branchName(this.deps.runId, role, n), worktreePath(this.project, this.deps.runId, role, n), { id: agent.id, name: agent.name, run: this.deps.runId }, { from: opts.from });
+      if (opts.pin) this.pinned.add(row.branch);
+      return row;
+    });
+  }
+
+  /** The feature worktree of a Leader, or undefined. */
+  featureOf(ownerId: string): WorktreeRow | undefined {
+    return [...this.rows.values()].find((r) => r.kind === "feature" && r.agentId === ownerId);
+  }
+
+  /** Every row cut from `featureBranch` (also those whose folder was removed). */
+  childrenOf(featureBranch: string): WorktreeRow[] {
+    return [...this.rows.values()].filter((r) => r.parent === featureBranch);
+  }
+
+  /** The feature branch `metal/<run>/feature-<n>` and its worktree from the project's HEAD, owned by `owner`. A second call returns the existing row (made again when its folder was removed). */
+  createFeature(owner: { id: string; name: string }, opts: { pin?: boolean } = {}): Promise<WorktreeRow> {
+    return this.serial(async () => {
+      const had = this.featureOf(owner.id);
+      if (had) {
+        const row = had.removedAt != null ? await this.restoreInner(had.branch, { path: had.path, agentId: had.agentId, agent: had.agent, run: had.runId }, opts) : had;
+        if (opts.pin) this.pinned.add(row.branch);
+        return row;
+      }
+      const n = numberOf(owner.name);
+      const row = await this.makeFresh(branchName(this.deps.runId, "feature", n), worktreePath(this.project, this.deps.runId, "feature", n), { id: owner.id, name: owner.name, run: this.deps.runId }, { kind: "feature" });
       if (opts.pin) this.pinned.add(row.branch);
       return row;
     });
   }
 
   /** Inside the git queue: a new branch `branch` and a worktree at `path`, both from the project's current HEAD, with their row. */
-  private async makeFresh(branch: string, path: string, agent: { id: string; name: string; run: string }): Promise<WorktreeRow> {
-    const base = await currentBase(this.project);
+  private async makeFresh(branch: string, path: string, agent: { id: string; name: string; run: string }, opts: { from?: string; kind?: "feature" } = {}): Promise<WorktreeRow> {
+    const from = opts.from;
+    const base = from ?? (await currentBase(this.project));
     // The commit the worktree starts at: the lines of its agent are counted from here (see lines.ts).
-    const forkSha = (await gitOk(this.project, ["rev-parse", "HEAD"])).trim();
-    await gitOk(this.project, ["worktree", "add", path, "-b", branch]);
-    const row: WorktreeRow = { branch, path, base, agent: agent.name, runId: agent.run, agentId: agent.id, forkSha };
+    const forkSha = (await gitOk(this.project, ["rev-parse", from ? `refs/heads/${from}` : "HEAD"])).trim();
+    await gitOk(this.project, ["worktree", "add", path, "-b", branch, ...(from ? [from] : [])]);
+    const row: WorktreeRow = { branch, path, base, agent: agent.name, runId: agent.run, agentId: agent.id, forkSha, ...(from ? { parent: from } : {}), ...(opts.kind ? { kind: opts.kind } : {}) };
     this.rows.set(branch, row);
     this.deps.store?.save(row);
     return row;
@@ -324,7 +351,16 @@ export class WorktreeManager {
     fallback: { path: string; agentId: string; agent: string; run: string | null },
     opts: { emptyBefore?: boolean; pin?: boolean } = {},
   ): Promise<WorktreeRow & { fresh?: boolean; restored?: boolean; wasMarked?: boolean }> {
-    return this.serial(async () => {
+    return this.serial(() => this.restoreInner(branch, fallback, opts));
+  }
+
+  /** `restore` inside the git queue. */
+  private async restoreInner(
+    branch: string,
+    fallback: { path: string; agentId: string; agent: string; run: string | null },
+    opts: { emptyBefore?: boolean; pin?: boolean } = {},
+  ): Promise<WorktreeRow & { fresh?: boolean; restored?: boolean; wasMarked?: boolean }> {
+    {
       this.invalidate(branch);
       let row = this.rows.get(branch);
       const wasMarked = row?.removedAt != null;
@@ -366,7 +402,7 @@ export class WorktreeManager {
       }
       if (opts.pin) this.pinned.add(branch);
       return { ...row, ...(there ? {} : { restored: true }), ...(wasMarked ? { wasMarked: true } : {}) };
-    });
+    }
   }
 
   /** Records top-level paths the setup command created in a worktree (they never make it dirty). */
@@ -447,6 +483,9 @@ export class WorktreeManager {
         added: figure?.added ?? 0,
         removed: figure?.removed ?? 0,
         unmergedCommits: seen.commits,
+        ...(row.kind === "feature" ? { kind: "feature" as const } : {}),
+        ...(row.parent ? { parent: row.parent } : {}),
+        ...(row.integrated ? { integrated: row.integrated } : {}),
         ...(row.forkSha ? { forkSha: row.forkSha } : {}),
         ...(figure?.stale ? { stale: true } : {}),
         ...(size !== null ? { sizeBytes: size } : {}),
@@ -505,6 +544,12 @@ export class WorktreeManager {
     return { row, seen, state };
   }
 
+  /** A feature worktree while a row is cut from it, and a package worktree that was merged into its feature branch: neither is cleaned up by itself. */
+  private keep(row: WorktreeRow): boolean {
+    if (row.kind === "feature") return this.childrenOf(row.branch).length > 0;
+    return !!row.parent && row.integrated === "merged";
+  }
+
   /**
    * Inside the git queue, for a worktree nobody works in that has no uncommitted changes: true when its HEAD is safe elsewhere (an
    * ancestor of the base, or in a remote-tracking branch). Reads only.
@@ -520,7 +565,7 @@ export class WorktreeManager {
 
   /** Inside the git queue: removes the folder of a clean worktree whose HEAD is safe elsewhere; the branch and the row stay (marked removed). */
   private async retire(row: WorktreeRow, i: Inspection): Promise<boolean> {
-    if (this.busy(row.branch) || row.removedAt != null || i.dirty) return false;
+    if (this.busy(row.branch) || row.removedAt != null || i.dirty || this.keep(row)) return false;
     const head = await this.headSafe(row);
     if (head === null) return false;
     await this.deps.beforeEnd?.(row, i);
@@ -542,7 +587,7 @@ export class WorktreeManager {
     return this.serial(async () => {
       this.invalidate(branch);
       const row = this.rows.get(branch);
-      if (!row || this.busy(branch)) return null;
+      if (!row || this.busy(branch) || this.keep(row)) return null;
       let i: Inspection;
       try {
         i = await inspect(this.project, row);
@@ -642,9 +687,20 @@ export class WorktreeManager {
    * removed already (kept for its branch) has only its branch to delete; without `force` a branch that is not merged is refused.
    */
   remove(branch: string, force: boolean): Promise<void> {
-    return this.serial(async () => {
+    return this.serial(() => this.removeInner(branch, force));
+  }
+
+  /** Inside the git queue: `remove`. A feature row with children that still have a folder is refused, unless `force`, which removes the children first. */
+  private async removeInner(branch: string, force: boolean): Promise<void> {
+    {
       this.invalidate(branch);
       const row = this.require(branch);
+      if (row.kind === "feature") {
+        const children = this.childrenOf(branch);
+        const live = children.filter((c) => c.removedAt == null);
+        if (live.length > 0 && !force) throw new Error(`${branch} still has ${live.length} worktree${live.length === 1 ? "" : "s"} cut from it (${live.map((c) => c.branch).join(", ")}). Remove it with force to remove them too.`);
+        for (const c of children) await this.removeInner(c.branch, true);
+      }
       if (this.busy(branch)) throw new Error(`${row.agent} is still working in ${branch}`);
       if (row.removedAt != null) {
         const del = await git(this.project, ["branch", force ? "-D" : "-d", branch]);
@@ -661,6 +717,49 @@ export class WorktreeManager {
       }
       await this.deps.beforeEnd?.(row, await inspect(this.project, row).catch(() => ({ ahead: 0, dirty: false, junk: false })));
       await this.removeNow(row, force || junkOnly || (row.setupPaths?.length ?? 0) > 0, force);
+    }
+  }
+
+  /**
+   * Merges `branch` (a package worktree cut from a feature branch) into its feature branch, in the feature folder, with a merge commit.
+   * Throws when either folder has uncommitted tracked changes. A conflict is aborted, so the feature folder stays clean, and the paths are returned.
+   * The branch's own worktree is kept.
+   */
+  mergeInto(branch: string): Promise<{ ok: true } | { ok: false; conflict: string[] }> {
+    return this.serial(async () => {
+      this.invalidate();
+      const row = this.require(branch);
+      const parent = row.parent ? this.rows.get(row.parent) : undefined;
+      if (!row.parent || !parent) throw new Error(`${branch} was not cut from a feature branch`);
+      if (this.busy(branch)) throw new Error(`${row.agent} is still working in ${branch}`);
+      if (row.removedAt == null && (await gitOk(row.path, ["status", "--porcelain", "--untracked-files=no"])).trim()) {
+        throw new Error(`${branch} has uncommitted changes. They would not be part of the merge.`);
+      }
+      if (parent.removedAt != null) await this.restoreInner(parent.branch, { path: parent.path, agentId: parent.agentId, agent: parent.agent, run: parent.runId });
+      if ((await gitOk(parent.path, ["status", "--porcelain", "--untracked-files=no"])).trim()) {
+        throw new Error(`the feature folder ${parent.branch} has uncommitted changes to tracked files. Commit or stash them first.`);
+      }
+      const ahead = Number((await gitOk(this.project, ["rev-list", "--count", `${parent.branch}..${branch}`])).trim());
+      if (ahead === 0) {
+        row.integrated = "merged";
+        this.deps.store?.save(row);
+        return { ok: true as const };
+      }
+      const r = await git(parent.path, ["merge", "--no-ff", "--no-edit", branch]);
+      if (r.code === 0) {
+        row.integrated = "merged";
+        this.deps.store?.save(row);
+        return { ok: true as const };
+      }
+      const merging = (await git(parent.path, ["rev-parse", "-q", "--verify", "MERGE_HEAD"])).code === 0;
+      const paths = merging ? (await git(parent.path, ["diff", "--name-only", "--diff-filter=U"])).stdout.split("\n").filter((l) => l !== "") : [];
+      if (merging) await git(parent.path, ["merge", "--abort"]);
+      if (merging && paths.length > 0) {
+        row.integrated = "conflict";
+        this.deps.store?.save(row);
+        return { ok: false as const, conflict: paths };
+      }
+      throw new Error(`git merge failed${merging ? " (the merge was aborted)" : ""}: ${(r.stderr || r.stdout).trim()}`);
     });
   }
 

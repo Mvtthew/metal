@@ -11,7 +11,7 @@ test("ids count up from 1; create stores title, detail and the creator", () => {
   expect(b.create({ title: "x", detail: "  ", createdBy: "Master" }).detail).toBeNull();
   expect(() => b.create({ title: "", createdBy: "m" })).toThrow(/empty/);
   expect(() => b.create({ title: "x".repeat(201), createdBy: "m" })).toThrow(/200/);
-  expect(() => b.create({ title: "x", detail: "x".repeat(2001), createdBy: "m" })).toThrow(/2000/);
+  expect(() => b.create({ title: "x", detail: "x".repeat(4001), createdBy: "m" })).toThrow(/4000/);
 });
 
 test("moving to doing with no owner makes the caller the owner; an explicit owner is kept", () => {
@@ -35,7 +35,7 @@ test("update changes status, note, title, detail; an empty note clears it; unkno
   expect(b.update(1, { note: "" }, a4).note).toBeNull();
   expect(b.update(1, { detail: "" }, a4).detail).toBeNull();
   expect(() => b.update(9, {}, a4)).toThrow(/no task 9/);
-  expect(() => b.update(1, { note: "x".repeat(2001) }, a4)).toThrow(/2000/);
+  expect(() => b.update(1, { note: "x".repeat(4001) }, a4)).toThrow(/4000/);
   expect(() => b.update(1, { title: " " }, a4)).toThrow(/empty/);
   expect(b.get(1)!.updatedAt >= b.get(1)!.createdAt).toBe(true);
 });
@@ -96,4 +96,48 @@ test("formatTasks shows the open agent a task is linked to", () => {
   b.create({ title: "one", createdBy: "m" });
   b.create({ title: "two", createdBy: "m" });
   expect(formatTasks(b.list(), new Map([[2, "Developer #1"]]))).toBe("#1 [todo] one\n#2 [todo] two [agent: Developer #1]");
+});
+
+import { filesOverlap } from "../src/tasks";
+
+test("needs: unknown id, self, cycle", () => {
+  const b = new TaskBoard("r1");
+  const t1 = b.create({ title: "a", createdBy: "x" });
+  expect(() => b.create({ title: "b", createdBy: "x", needs: [9] })).toThrow("#9");
+  const t2 = b.create({ title: "b", createdBy: "x", needs: [t1.id, t1.id] });
+  expect(t2.needs).toEqual([t1.id]);
+  expect(() => b.update(t1.id, { needs: [t1.id] }, a4)).toThrow("itself");
+  expect(() => b.update(t1.id, { needs: [t2.id] }, a4)).toThrow("cycle");
+});
+
+test("filesOverlap", () => {
+  expect(filesOverlap(["a.ts"], ["a.ts"])).toEqual(["a.ts"]);
+  expect(filesOverlap(["src/a.ts", "b.ts"], ["src/"])).toEqual(["src/a.ts"]);
+  expect(filesOverlap(["src/ui/"], ["src/"])).toEqual(["src/ui/"]);
+  expect(filesOverlap(["src/"], ["src/ui/"])).toEqual(["src/"]);
+  expect(filesOverlap(["a.ts"], ["b.ts", "c/"])).toEqual([]);
+  expect(filesOverlap(["./src/a.ts"], ["src/"])).toEqual(["src/a.ts"]);
+});
+
+test("unmetNeeds and freedBy", () => {
+  const b = new TaskBoard("r1");
+  const t1 = b.create({ title: "a", createdBy: "x" });
+  const t2 = b.create({ title: "b", createdBy: "x" });
+  const t3 = b.create({ title: "c", createdBy: "x", needs: [t1.id, t2.id] });
+  expect(b.unmetNeeds(t3.id).map((t) => t.id)).toEqual([1, 2]);
+  b.update(t1.id, { status: "done" }, a4);
+  expect(b.freedBy(t1.id)).toEqual([]);
+  b.update(t2.id, { status: "done" }, a4);
+  expect(b.freedBy(t2.id).map((t) => t.id)).toEqual([3]);
+  b.delete(t1.id);
+  expect(b.unmetNeeds(t3.id)).toEqual([]);
+});
+
+test("files are cleaned; old stored tasks load with empty lists", () => {
+  const b = new TaskBoard("r1", [{ task: { id: 1, title: "t", detail: null, status: "todo", ownerId: null, owner: null, createdBy: "x", note: null, createdAt: "x", updatedAt: "x" } as never, ownerRun: null }]);
+  expect(b.get(1)!.needs).toEqual([]);
+  expect(b.get(1)!.files).toEqual([]);
+  const t = b.create({ title: "n", createdBy: "x", files: [" ./a.ts ", "", "a.ts", "d/"], tier: "hard" });
+  expect(t.files).toEqual(["a.ts", "d/"]);
+  expect(formatTasks([b.update(t.id, { needs: [1] }, a4)])).toContain("needs #1");
 });

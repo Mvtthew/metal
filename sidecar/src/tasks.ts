@@ -1,8 +1,9 @@
 // The project's task board. Pure logic; the orchestrator persists each change and tells the app.
-import { localTime, type Task, type TaskStatus } from "./protocol";
+import { localTime, type Task, type TaskStatus, type Tier } from "./protocol";
 
 export const MAX_TITLE_CHARS = 200;
-export const MAX_TEXT_CHARS = 2000;
+export const MAX_TEXT_CHARS = 4000;
+export const MAX_FILES = 40;
 
 export interface Person {
   /** The agent id; null for the user. */
@@ -26,11 +27,35 @@ export interface TaskPatch {
   detail?: string | null;
   /** The owner is left alone, also when the task moves to `doing` without one (a change by the user). */
   keepOwner?: boolean;
+  /** Ids of tasks that must be done first. */
+  needs?: number[];
+  /** Files or folders (ending in /) the task owns. */
+  files?: string[];
+  /** Undefined: leave it; null clears it. */
+  tier?: Tier | null;
 }
 
 function limit(label: string, text: string, max: number): string {
   if (text.length > max) throw new Error(`the ${label} is longer than ${max} characters`);
   return text;
+}
+
+function cleanFiles(files: string[]): string[] {
+  const out: string[] = [];
+  for (const f of files) {
+    let e = f.trim();
+    while (e.startsWith("./")) e = e.slice(2);
+    if (e && !out.includes(e)) out.push(e);
+  }
+  if (out.length > MAX_FILES) throw new Error(`files has more than ${MAX_FILES} entries`);
+  return out;
+}
+
+/** The entries of `a` that collide with `b`: equal, or one is a folder (ends in /) that the other starts with. */
+export function filesOverlap(a: string[], b: string[]): string[] {
+  const na = cleanFiles(a);
+  const nb = cleanFiles(b);
+  return na.filter((x) => nb.some((y) => x === y || (y.endsWith("/") && x.startsWith(y)) || (x.endsWith("/") && y.startsWith(x))));
 }
 
 export class TaskBoard {
@@ -51,6 +76,8 @@ export class TaskBoard {
     this.runs.add(runId);
     this.next = Math.max(this.next, highWater + 1);
     for (const s of stored) {
+      s.task.needs ??= [];
+      s.task.files ??= [];
       this.items.set(s.task.id, s);
       this.next = Math.max(this.next, s.task.id + 1);
     }
@@ -77,10 +104,55 @@ export class TaskBoard {
     return this.items.get(id)!;
   }
 
-  create(input: { title: string; detail?: string | null; owner?: Person | null; createdBy: string }): Task {
+  /** The tasks in `needs` that are not done yet; a deleted task counts as met. */
+  unmetNeeds(id: number): Task[] {
+    const s = this.items.get(id);
+    if (!s) return [];
+    return s.task.needs.flatMap((n) => {
+      const d = this.items.get(n);
+      return d && d.task.status !== "done" ? [this.wire(d)] : [];
+    });
+  }
+
+  /** The `todo` tasks that list `id` in `needs` and have no unmet need left. */
+  freedBy(id: number): Task[] {
+    return [...this.items.values()]
+      .filter((s) => s.task.status === "todo" && s.task.needs.includes(id) && this.unmetNeeds(s.task.id).length === 0)
+      .sort((a, b) => a.task.id - b.task.id)
+      .map((s) => this.wire(s));
+  }
+
+  private checkNeeds(id: number | null, needs: number[]): number[] {
+    const out = [...new Set(needs)];
+    for (const n of out) {
+      if (n === id) throw new Error(`task #${n} cannot need itself`);
+      if (!this.items.has(n)) throw new Error(`needs: there is no task #${n}`);
+    }
+    if (id !== null) {
+      // A cycle: following needs from any of the new needs leads back to `id`.
+      const walk = (from: number, path: number[]): number[] | null => {
+        if (from === id) return [...path, id];
+        for (const n of this.items.get(from)?.task.needs ?? []) {
+          if (n !== id && path.includes(n)) continue;
+          const r = walk(n, [...path, from]);
+          if (r) return r;
+        }
+        return null;
+      };
+      for (const n of out) {
+        const r = walk(n, []);
+        if (r) throw new Error(`needs would make a cycle: ${r.map((x) => `#${x}`).join(" -> ")}`);
+      }
+    }
+    return out;
+  }
+
+  create(input: { title: string; detail?: string | null; owner?: Person | null; createdBy: string; needs?: number[]; files?: string[]; tier?: Tier | null }): Task {
     const title = limit("title", input.title.trim(), MAX_TITLE_CHARS);
     if (!title) throw new Error("the title is empty");
     const detail = input.detail?.trim() ? limit("detail", input.detail.trim(), MAX_TEXT_CHARS) : null;
+    const needs = this.checkNeeds(null, input.needs ?? []);
+    const files = cleanFiles(input.files ?? []);
     const now = localTime();
     const task: Task = {
       id: this.next++,
@@ -93,6 +165,9 @@ export class TaskBoard {
       note: null,
       createdAt: now,
       updatedAt: now,
+      needs,
+      files,
+      ...(input.tier ? { tier: input.tier } : {}),
     };
     const stored: StoredTask = { task, ownerRun: task.ownerId ? this.runId : null };
     this.items.set(task.id, stored);
@@ -113,6 +188,9 @@ export class TaskBoard {
     }
     if (patch.detail !== undefined) t.detail = patch.detail?.trim() ? limit("detail", patch.detail.trim(), MAX_TEXT_CHARS) : null;
     if (patch.note !== undefined) t.note = patch.note?.trim() ? limit("note", patch.note.trim(), MAX_TEXT_CHARS) : null;
+    if (patch.needs !== undefined) t.needs = this.checkNeeds(id, patch.needs);
+    if (patch.files !== undefined) t.files = cleanFiles(patch.files);
+    if (patch.tier !== undefined) t.tier = patch.tier;
     let ownerRun = s.ownerRun;
     if (patch.owner !== undefined) {
       t.ownerId = patch.owner?.id ?? null;
@@ -139,7 +217,7 @@ export class TaskBoard {
     this.runs.add(runId);
   }
 
-  /** Removes a task. An unknown id is an error. */
+  /** Removes a task. An unknown id is an error. Other tasks keep it in `needs`; a deleted need counts as met. */
   delete(id: number): void {
     if (!this.items.delete(id)) throw new Error(`there is no task ${id}`);
   }
@@ -161,7 +239,14 @@ export class TaskBoard {
 /** `linked` maps a task id to the name of the open agent started for it (spawn_agent task_id). */
 export function formatTasks(tasks: Task[], linked: ReadonlyMap<number, string> = new Map()): string {
   if (!tasks.length) return "No tasks.";
+  const status = new Map(tasks.map((t) => [t.id, t.status]));
   return tasks
-    .map((t) => `#${t.id} [${t.status}] ${t.owner ? `(${t.owner}${t.ownerId ? ` ${t.ownerId}` : ""}) ` : ""}${t.title}${t.note ? ` - ${t.note}` : ""}${linked.has(t.id) ? ` [agent: ${linked.get(t.id)}]` : ""}`)
+    .map((t) => {
+      const extra: string[] = [];
+      if (t.needs?.length) extra.push(`needs ${t.needs.map((n) => `#${n}${status.has(n) && status.get(n) !== "done" ? " (waits)" : ""}`).join(", ")}`);
+      if (t.tier && t.tier !== "normal") extra.push(`tier ${t.tier}`);
+      if (t.files?.length) extra.push(`files ${t.files.slice(0, 5).join(", ")}${t.files.length > 5 ? ` +${t.files.length - 5}` : ""}`);
+      return `#${t.id} [${t.status}] ${t.owner ? `(${t.owner}${t.ownerId ? ` ${t.ownerId}` : ""}) ` : ""}${t.title}${t.note ? ` - ${t.note}` : ""}${extra.length ? ` {${extra.join("; ")}}` : ""}${linked.has(t.id) ? ` [agent: ${linked.get(t.id)}]` : ""}`;
+    })
     .join("\n");
 }

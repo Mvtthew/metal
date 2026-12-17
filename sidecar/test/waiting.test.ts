@@ -99,6 +99,7 @@ test("the owner's closing note is waited for 5 s at most; a sharer's result does
     inspect: async () => ({ ahead: 1, dirty: false, junk: false }),
     list: async () => [],
     invalidate: () => {},
+    featureOf: () => undefined,
   };
   let owner!: AgentSession;
   const real = (o as any).worktrees;

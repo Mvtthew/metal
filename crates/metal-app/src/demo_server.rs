@@ -524,7 +524,7 @@ impl DemoServer {
                 }
                 out.push(ok(id, Value::Null));
             }
-            Command::TaskCreate { title, detail } => {
+            Command::TaskCreate { title, detail, .. } => {
                 let new_id = self.demo.snapshot.tasks.iter().map(|t| t.id).max().unwrap_or(0) + 1;
                 let time = self.time();
                 let task = proto::Task {
@@ -538,12 +538,15 @@ impl DemoServer {
                     note: None,
                     created_at: time.clone(),
                     updated_at: time,
+                    needs: Vec::new(),
+                    files: Vec::new(),
+                    tier: None,
                 };
                 self.demo.snapshot.tasks.push(task.clone());
                 out.push(ok(id, json!({ "id": new_id })));
                 out.push(event(&Event::TaskUpdated { task }));
             }
-            Command::TaskUpdate { id: task_id, title, detail, status, note } => {
+            Command::TaskUpdate { id: task_id, title, detail, status, note, .. } => {
                 let time = self.time();
                 match self.demo.snapshot.tasks.iter_mut().find(|t| t.id == task_id) {
                     Some(task) => {
@@ -890,7 +893,7 @@ mod tests {
     fn moving_a_task_works_and_other_requests_are_refused() {
         let mut server = server();
         let todo = server.demo.snapshot.tasks.iter().find(|t| t.status == TaskStatus::Todo).map(|t| t.id).unwrap();
-        let lines = server.handle(4, Command::TaskUpdate { id: todo, title: None, detail: None, status: Some(TaskStatus::Doing), note: None });
+        let lines = server.handle(4, Command::TaskUpdate { id: todo, title: None, detail: None, status: Some(TaskStatus::Doing), note: None, needs: None, files: None, tier: None });
         assert!(lines.iter().any(|l| l.contains("task.updated")));
         let lines = server.handle(5, Command::RolesReload {});
         assert!(lines[0].contains(NOTHING_SENT) && lines[0].contains("\"ok\":false"));

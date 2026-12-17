@@ -12,6 +12,10 @@ export const METAL_TOOLS = ["spawn_agent", "agent_status", "report_result", "ask
 /** What a role name looks like; the file is `<name>.md`. */
 export const ROLE_NAME = /^[a-z][a-z0-9-]*$/;
 
+const EffortEnum = z.enum(["low", "medium", "high", "xhigh", "max"]);
+const TierSpecFm = z.object({ model: z.string().min(1), effort: EffortEnum.optional() }).strict();
+const TiersFm = z.object({ mechanical: TierSpecFm.optional(), hard: TierSpecFm.optional() }).strict();
+
 const Frontmatter = z
   .object({
     name: z.string().regex(ROLE_NAME),
@@ -29,6 +33,10 @@ const Frontmatter = z
     setting_sources: z.array(z.enum(["user", "project", "local"])).default([]),
     can_spawn: z.array(z.string()).default([]),
     isolation: z.enum(["shared", "worktree", "none"]).default("shared"),
+    /** Model (and effort) for the mechanical and hard tiers; a tier left out uses the role's own model. */
+    tiers: TiersFm.default({}),
+    /** feature: the agents this role starts work on branches cut from one feature branch. */
+    integration: z.enum(["none", "feature"]).default("none"),
     /** append: the role prompt is added to Claude Code's own system prompt. replace: it is the whole prompt. */
     prompt_mode: z.enum(["append", "replace"]).default("append"),
   })
@@ -52,6 +60,8 @@ export interface Role {
   settingSources: ("user" | "project" | "local")[];
   canSpawn: string[];
   isolation: "shared" | "worktree" | "none";
+  tiers: { mechanical?: { model: string; effort?: "low" | "medium" | "high" | "xhigh" | "max" }; hard?: { model: string; effort?: "low" | "medium" | "high" | "xhigh" | "max" } };
+  integration: "none" | "feature";
   promptMode: "append" | "replace";
   prompt: string;
   source: RoleSource;
@@ -101,6 +111,8 @@ export function parseRole(text: string, file: string, source: RoleSource): Role 
     settingSources: f.setting_sources,
     canSpawn: f.can_spawn,
     isolation: f.isolation,
+    tiers: f.tiers,
+    integration: f.integration,
     promptMode: f.prompt_mode,
     prompt,
     source,
@@ -237,6 +249,8 @@ export interface RoleInput {
   settingSources: string[];
   canSpawn: string[];
   isolation: string;
+  tiers?: { mechanical?: { model: string; effort?: string | null }; hard?: { model: string; effort?: string | null } };
+  integration?: string;
   promptMode: string;
   prompt: string;
 }
@@ -277,6 +291,14 @@ export function roleFileText(name: string, r: RoleInput): string {
   lines.push(`setting_sources: ${flowList(r.settingSources)}`);
   lines.push(`can_spawn: ${flowList(r.canSpawn)}`);
   lines.push(`isolation: ${scalar(r.isolation, false)}`);
+  if (r.tiers && (r.tiers.mechanical || r.tiers.hard)) {
+    lines.push("tiers:");
+    for (const t of ["mechanical", "hard"] as const) {
+      const spec = r.tiers[t];
+      if (spec) lines.push(`  ${t}: {model: ${scalar(spec.model, true)}${spec.effort ? `, effort: ${scalar(spec.effort, true)}` : ""}}`);
+    }
+  }
+  if (r.integration && r.integration !== "none") lines.push(`integration: ${scalar(r.integration, false)}`);
   if (r.promptMode !== "append") lines.push(`prompt_mode: ${scalar(r.promptMode, false)}`);
   lines.push("---", r.prompt.trim(), "");
   return lines.join("\n");

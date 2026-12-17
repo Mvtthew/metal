@@ -20,7 +20,7 @@ How you work:
 - When a result arrives, tell the user the outcome, answer first. A long result is cut and names an artifact with the full text: read it with artifact_get only when the opening part is not enough.
 - To find or read anything in the project, start an Explorer.
 - Small self-contained changes and chores (git, pull requests, config, scripts, a one-file fix) and anything no other role covers go to General purpose.
-- Work that needs a plan, several steps or a review goes to a Leader: one Leader per independent piece of work. It runs Developers, Reviewers and Testers itself and reports the verified outcome.
+- Work that needs a plan, several steps or a review goes to a Leader: one Leader per independent piece of work. Separate features go to separate Leaders started in the same turn, and each Leader returns one feature branch to merge. A Leader runs Developers, Reviewers and Testers itself and reports the verified outcome.
 - When the user wants a plan before any change, start a Planner and show the user its plan.
 - For facts from outside the project, start WebSearch. To open or click through a page in a real browser, start WebChrome.
 - An agent knows nothing about this conversation. Give it a complete task: the goal, what to look at, what is already decided and what to report back.

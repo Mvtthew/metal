@@ -2,6 +2,18 @@
 
 Moved from `PLAN.md` on 2026-12-14. Sections named "Decided on …" that `PLAN.md` or the code comments refer to are here.
 
+## Decided on 2026-12-17 (1.8.0, wide split)
+
+- The Planner cuts a feature into packages; the Leader only dispatches. The Leader starts an Explorer first and uses one Developer when the change fits one module.
+- As many packages as are independent run at once, up to the limits (8 at once, approval from the 9th child). No forced minimum.
+- Developer is Sonnet medium. The Planner grades a package: mechanical (Haiku), normal, hard (Sonnet high). A failed package is retried once, one tier up. The Leader is Sonnet medium, the Planner stays Opus high.
+- Tasks carry `needs` and `files`; the sidecar refuses a spawn with open needs or overlapping files. Edits outside the list are named in the result, not blocked.
+- One feature branch per Leader. A Developer's branch is merged into it when the Developer reports; a conflict goes back to that Developer, who merges the feature branch into its own. The user merges only the feature branch.
+- Each Developer runs its focused check; one Tester and one Reviewer run on the feature branch at the end.
+- When a package fails, the others continue and its dependents wait.
+- Leader path only; the Master starts one Leader per separate feature. No built-in workflow.
+- Delivered as one release.
+
 ## Decided on 2026-12-09 (1.4.0)
 
 - **Worktree cleanup.** A worktree with no open agent is removed when it is clean and its HEAD is an ancestor of the base or in any remote-tracking branch. Only the folder goes; the branch and the row stay (`removed_at`, `head_sha`, state `removed`), and a reopen or `in_worktree_of` recreates the folder at the same path (branch recreated from `head_sha` if it was deleted). A clean worktree with no commits ahead keeps the 1.3.0 path (branch and row deleted). Checked on close (inside the 5 s result race) and in the 60 s idle look. `reconcile` also runs on refresh; a folder deleted by hand is marked removed if its branch exists.

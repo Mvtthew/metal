@@ -30,6 +30,25 @@ export type Attachment = z.infer<typeof Attachment>;
 export const AgentEnding = z.enum(["reported", "unreported", "failed", "stopped"]);
 export type AgentEnding = z.infer<typeof AgentEnding>;
 
+/** How hard a task is; a role's `tiers` pick a model for it. */
+export const Tier = z.enum(["mechanical", "normal", "hard"]);
+export type Tier = z.infer<typeof Tier>;
+/** An agent worktree belongs to one agent; a feature worktree is the branch agents merge into. */
+export const WorktreeKind = z.enum(["agent", "feature"]);
+export type WorktreeKind = z.infer<typeof WorktreeKind>;
+/** How an agent branch went into its feature branch. */
+export const Integrated = z.enum(["merged", "conflict"]);
+export type Integrated = z.infer<typeof Integrated>;
+/** Whether a role's work is integrated through a feature branch. */
+export const Integration = z.enum(["none", "feature"]);
+export type Integration = z.infer<typeof Integration>;
+/** The model (and effort) a role uses for one tier. */
+export const TierSpec = z.object({ model: z.string(), effort: z.string().nullable().optional() });
+export type TierSpec = z.infer<typeof TierSpec>;
+/** The tier overrides of a role; `normal` is the role's own model. */
+export const Tiers = z.object({ mechanical: TierSpec.optional(), hard: TierSpec.optional() });
+export type Tiers = z.infer<typeof Tiers>;
+
 export const AgentInfo = z.object({
   id: z.string(),
   parentId: z.string().nullable(),
@@ -39,6 +58,8 @@ export const AgentInfo = z.object({
   account: z.string(),
   model: z.string(),
   effort: z.string().nullable(),
+  /** The tier of the task the agent works on, when it has one. */
+  tier: Tier.optional(),
   cwd: z.string(),
   depth: z.number().int(),
   task: z.string(),
@@ -165,6 +186,8 @@ export const RoleSummary = z.object({
   title: z.string(),
   model: z.string(),
   effort: z.string().nullable(),
+  tiers: Tiers.default({}),
+  integration: Integration.default("none"),
   account: z.string(),
   source: z.enum(["builtin", "global", "project"]),
   canSpawn: z.array(z.string()),
@@ -208,6 +231,8 @@ export const RoleInput = z.object({
   description: z.string(),
   model: z.string(),
   effort: z.string().nullable(),
+  tiers: Tiers.default({}),
+  integration: Integration.default("none"),
   account: z.string(),
   tools: z.array(z.string()),
   allowedTools: z.array(z.string()),
@@ -576,6 +601,11 @@ export const Task = z.object({
   note: z.string().nullable(),
   createdAt: z.string(),
   updatedAt: z.string(),
+  /** Ids of tasks that must be done first. */
+  needs: z.array(z.number().int()).default([]),
+  /** Files the task is expected to touch. */
+  files: z.array(z.string()).default([]),
+  tier: Tier.nullable().optional(),
 });
 export type Task = z.infer<typeof Task>;
 
@@ -614,6 +644,11 @@ export const Worktree = z.object({
   removedAt: z.string().nullable().optional(),
   /** The commit the worktree was at when its folder was removed. Only for state `removed`. */
   headSha: z.string().nullable().optional(),
+  /** For an agent worktree: the feature branch it merges into. */
+  parent: z.string().nullable().optional(),
+  kind: WorktreeKind.optional(),
+  /** How the branch went into its parent. */
+  integrated: Integrated.nullable().optional(),
 });
 export type Worktree = z.infer<typeof Worktree>;
 
@@ -1382,9 +1417,9 @@ export const Request = z.discriminatedUnion("method", [
   /** The user opens an artifact. Result: `{ body, truncated }`; the body is cut at 200 000 characters. Counts as a read by "You" and so sends `artifacts.updated`. */
   req("artifact.read", z.object({ name: z.string() })),
   /** The user adds a task (created by "You", no owner). `detail` may be "". Result: `{ id }`; `task.updated` follows. */
-  req("task.create", z.object({ title: z.string(), detail: z.string() })),
+  req("task.create", z.object({ title: z.string(), detail: z.string(), needs: z.array(z.number().int()).optional(), files: z.array(z.string()).optional(), tier: Tier.optional() })),
   /** The user changes a task, whoever owns it; the owner stays. Each field may be null: leave it as it is. A "" detail or note clears it. Result: `{}`; `task.updated` follows. */
-  req("task.update", z.object({ id: z.number().int(), title: z.string().nullable(), detail: z.string().nullable(), status: TaskStatus.nullable(), note: z.string().nullable() })),
+  req("task.update", z.object({ id: z.number().int(), title: z.string().nullable(), detail: z.string().nullable(), status: TaskStatus.nullable(), note: z.string().nullable(), needs: z.array(z.number().int()).optional(), files: z.array(z.string()).optional(), tier: Tier.optional() })),
   /** The user removes a task. An unknown id is an error. Result: `{}`; `tasks.removed` follows. */
   req("task.delete", z.object({ id: z.number().int() })),
   /** The user removes every task with status `done`. Result: `{ removed }`; `tasks.removed` follows when it is more than 0. */

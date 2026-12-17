@@ -1,0 +1,18 @@
+{
+  "event": "task.updated",
+  "task": {
+    "id": 4,
+    "title": "Login screen",
+    "detail": null,
+    "status": "todo",
+    "ownerId": null,
+    "owner": null,
+    "createdBy": "Leader #1",
+    "note": null,
+    "createdAt": "2026-12-07T14:00:00.000+01:00",
+    "updatedAt": "2026-12-07T14:00:00.000+01:00",
+    "needs": [1, 2],
+    "files": ["src/a.rs", "src/b.rs"],
+    "tier": "hard"
+  }
+}

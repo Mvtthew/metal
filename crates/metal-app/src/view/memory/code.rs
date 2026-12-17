@@ -88,7 +88,37 @@ pub fn worktree_tags(worktree: &Worktree) -> Vec<(&'static str, TagKind)> {
         tags.push(("Merged", TagKind::Success));
         tags.push(("clean", TagKind::Neutral));
     }
+    if worktree.kind == proto::WorktreeKind::Feature {
+        tags.push(("feature", TagKind::Info));
+    }
+    if worktree.parent.is_some() {
+        match worktree.integrated {
+            Some(proto::Integrated::Merged) => tags.push(("merged", TagKind::Success)),
+            Some(proto::Integrated::Conflict) => tags.push(("conflict", TagKind::Invalid)),
+            None if worktree.state == WorktreeState::Active => tags.push(("working", TagKind::Neutral)),
+            None => {}
+        }
+    }
     tags
+}
+
+/// The rows in display order as (index, is_child): each feature row followed by the rows whose
+/// parent is its branch, then all other rows. A row whose parent is not listed is a normal row.
+pub fn worktree_order(list: &[Worktree]) -> Vec<(usize, bool)> {
+    let mut order = Vec::with_capacity(list.len());
+    let mut placed = vec![false; list.len()];
+    for (i, f) in list.iter().enumerate().filter(|(_, w)| w.kind == proto::WorktreeKind::Feature) {
+        order.push((i, false));
+        placed[i] = true;
+        for (j, c) in list.iter().enumerate() {
+            if !placed[j] && c.parent.as_deref() == Some(f.branch.as_str()) {
+                order.push((j, true));
+                placed[j] = true;
+            }
+        }
+    }
+    order.extend(placed.iter().enumerate().filter(|(_, p)| !**p).map(|(i, _)| (i, false)));
+    order
 }
 
 /// The Changes column: `4 files · +214 −38 · 5 commits`.
@@ -109,7 +139,7 @@ pub fn is_removed(worktree: &Worktree) -> bool {
 /// Merge needs a worktree no agent works in and nothing uncommitted. A removed one has no folder
 /// to merge from.
 pub fn can_merge(worktree: &Worktree) -> bool {
-    !matches!(worktree.state, WorktreeState::Active | WorktreeState::Removed) && !worktree.dirty
+    worktree.parent.is_none() && !matches!(worktree.state, WorktreeState::Active | WorktreeState::Removed) && !worktree.dirty
 }
 
 /// Remove needs a folder no agent works in. On a removed row it would only delete the branch, which
@@ -202,7 +232,9 @@ pub fn removed_group_label(count: usize) -> String {
 
 /// Why Merge is off, as its tooltip; `None` when it is on.
 pub fn merge_reason(worktree: &Worktree) -> Option<String> {
-    if worktree.state == WorktreeState::Removed {
+    if let Some(parent) = &worktree.parent {
+        Some(format!("Merged through {parent}"))
+    } else if worktree.state == WorktreeState::Removed {
         Some("The folder is removed; the branch is kept".into())
     } else if worktree.state == WorktreeState::Active {
         let who = worktree.agent.split(" #").next().unwrap_or(&worktree.agent);
@@ -494,7 +526,11 @@ impl AppView {
             table = table.fixed_first();
         }
         let (kept, removed) = split_removed(worktrees);
-        for (ix, w) in worktrees.iter().enumerate().filter(|(_, w)| has_folder(w)) {
+        for (ix, is_child) in worktree_order(worktrees) {
+            let w = &worktrees[ix];
+            if !has_folder(w) {
+                continue;
+            }
             let busy = self.busy(&w.branch);
             let confirming = self.memory.confirm.as_deref() == Some(w.branch.as_str());
             let (merge_branch, remove_branch) = (w.branch.clone(), w.branch.clone());
@@ -511,15 +547,17 @@ impl AppView {
                 .items_center()
                 .justify_end()
                 .gap(px(6.))
-                .child(with_tip(
-                    ("worktree-merge-tip", ix),
-                    merge_reason(w),
-                    Btn::new(("worktree-merge", ix), "Merge")
-                        .size(BtnSize::Small)
-                        .icon("git-merge")
-                        .disabled(merge_off)
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.merge_worktree(merge_branch.clone(), cx))),
-                ))
+                .children((!is_child).then(|| {
+                    with_tip(
+                        ("worktree-merge-tip", ix),
+                        merge_reason(w),
+                        Btn::new(("worktree-merge", ix), "Merge")
+                            .size(BtnSize::Small)
+                            .icon("git-merge")
+                            .disabled(merge_off)
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.merge_worktree(merge_branch.clone(), cx))),
+                    )
+                }))
                 .child(with_tip(
                     ("worktree-remove-tip", ix),
                     remove_reason(w).map(str::to_string),
@@ -530,7 +568,7 @@ impl AppView {
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.ask_remove_worktree(remove_branch.clone(), cx))),
                 ));
             table = table.row(vec![
-                div().min_w_0().truncate().font_family(mono.clone()).text_size(px(11.5)).text_color(t.tx).child(w.branch.clone()).into_any_element(),
+                div().min_w_0().truncate().when(is_child, |d| d.pl(px(14.))).font_family(mono.clone()).text_size(px(11.5)).text_color(t.tx).child(w.branch.clone()).into_any_element(),
                 agent,
                 div().text_size(px(11.)).text_color(t.tx2).child(w.base.clone()).into_any_element(),
                 tags.into_any_element(),
@@ -699,7 +737,7 @@ mod tests {
     use super::super::TagKind;
     use super::{
         CodeTab, can_merge, can_remove, changes_text, has_folder, kept_reason, lost_items, low_disk_text, merge_reason, remove_label, remove_reason, remove_title, removal_warning,
-        removed_group_label, removed_note, short_path, size_cell, size_text, split_removed, worktree_footer, worktree_tags, worktrees_summary,
+        removed_group_label, removed_note, worktree_order, short_path, size_cell, size_text, split_removed, worktree_footer, worktree_tags, worktrees_summary,
     };
     use core::prelude::v1::test;
     use metal_protocol::{DiskState, WorktreeState};
@@ -816,6 +854,43 @@ mod tests {
         assert!(can_remove(&worktree(WorktreeState::Dirty, 0, true)));
         assert!(can_merge(&worktree(WorktreeState::Unmerged, 2, false)));
         assert!(can_remove(&worktree(WorktreeState::Unmerged, 2, false)));
+    }
+
+    fn child(branch: &str, parent: &str) -> metal_protocol::Worktree {
+        let mut w = worktree(WorktreeState::Unmerged, 1, false);
+        (w.branch, w.parent) = (branch.into(), Some(parent.into()));
+        w
+    }
+
+    fn named(branch: &str, kind: metal_protocol::WorktreeKind) -> metal_protocol::Worktree {
+        let mut w = worktree(WorktreeState::Unmerged, 1, false);
+        (w.branch, w.kind) = (branch.into(), kind);
+        w
+    }
+
+    #[test]
+    fn children_follow_their_feature_row_and_orphans_stay_normal() {
+        use metal_protocol::WorktreeKind::{Agent, Feature};
+        let list = [named("loose", Agent), child("c1", "feat"), named("feat", Feature), child("c2", "feat")];
+        assert_eq!(worktree_order(&list), [(2, false), (1, true), (3, true), (0, false)]);
+        let orphan = [named("a", Agent), child("c", "gone")];
+        assert_eq!(worktree_order(&orphan), [(0, false), (1, false)]);
+    }
+
+    #[test]
+    fn a_child_row_cannot_be_merged_and_tags_how_it_was_integrated() {
+        use metal_protocol::Integrated;
+        let mut c = child("c", "feat");
+        assert!(!can_merge(&c));
+        assert_eq!(merge_reason(&c).as_deref(), Some("Merged through feat"));
+        c.integrated = Some(Integrated::Merged);
+        assert!(worktree_tags(&c).contains(&("merged", TagKind::Success)));
+        c.integrated = Some(Integrated::Conflict);
+        assert!(worktree_tags(&c).contains(&("conflict", TagKind::Invalid)));
+        c.integrated = None;
+        assert!(!worktree_tags(&c).iter().any(|(l, _)| matches!(*l, "merged" | "conflict" | "working")));
+        c.state = WorktreeState::Active;
+        assert!(worktree_tags(&c).contains(&("working", TagKind::Neutral)));
     }
 
     #[test]

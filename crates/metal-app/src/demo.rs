@@ -6,7 +6,7 @@
 //!
 //! Environment variables that pick a variant of the sample (read once, by [`build`]):
 //! - `METAL_DEMO=1`: demo mode itself.
-//! - `METAL_DEMO_LOW_DISK=1`: the disk is low (612 MB free, the worktrees take about 4 GB), so the
+//! - `METAL_DEMO_LOW_DISK=1`: the disk is low (612 MB free, the worktrees take about 10 GB), so the
 //!   window shows the low disk space warning.
 //! - `METAL_DEMO_SETUP=1`: the project's worktree setup command is not approved yet, so the window
 //!   asks for the approval (unset: it is approved and has run once).
@@ -429,6 +429,8 @@ impl RoleDef {
             title: s(self.title),
             model: s(self.model),
             effort: Some(s(self.effort)),
+            tiers: Default::default(),
+            integration: Default::default(),
             account: s(self.account),
             source: s(self.layer),
             can_spawn: strings(self.can_spawn),
@@ -477,6 +479,8 @@ trait Tweak: Sized {
     /// Works in its own worktree on this branch.
     fn branch(self, branch: &str) -> Self;
     fn step(self, run: &str, step: &str, item: Option<u32>) -> Self;
+    fn tier(self, tier: Tier, model: Option<&str>) -> Self;
+    fn task(self, id: u64) -> Self;
 }
 
 impl Tweak for AgentInfo {
@@ -496,6 +500,17 @@ impl Tweak for AgentInfo {
     }
     fn step(mut self, run: &str, step: &str, item: Option<u32>) -> Self {
         (self.workflow_run, self.workflow_step, self.workflow_item) = (Some(s(run)), Some(s(step)), item);
+        self
+    }
+    fn tier(mut self, tier: Tier, model: Option<&str>) -> Self {
+        self.tier = Some(tier);
+        if let Some(model) = model {
+            self.model = s(model);
+        }
+        self
+    }
+    fn task(mut self, id: u64) -> Self {
+        self.task_id = Some(id);
         self
     }
 }
@@ -538,6 +553,7 @@ impl Crew {
             reopened: 0,
             context_tokens: None,
             task_id: None,
+            tier: None,
         }
     }
 }
@@ -575,6 +591,8 @@ const A_EXPLORER2: &str = "a24";
 const A_EXPLORER3: &str = "a25";
 const A_SEARCH2: &str = "a26";
 const A_DEV3: &str = "a27";
+const A_DEV4: &str = "a28";
+const A_DEV5: &str = "a29";
 
 fn agents(c: &Clock, crew: &Crew) -> Vec<AgentInfo> {
     use AgentStatus::*;
@@ -618,6 +636,8 @@ fn agents(c: &Clock, crew: &Crew) -> Vec<AgentInfo> {
         a(A_EXPLORER2, Some(A_LEADER), "explorer", 2, Held, "work", "Read the open Linear issues about rate limits.", "Waiting for tool server linear: sign-in needed on work").run("run-7").created(c.ago(mins(20))),
         a(A_EXPLORER3, Some(A_LEADER), "explorer", 3, Idle, "personal", "Find where API keys are validated.", "Idle: reported where API keys are checked").run("run-7").created(c.ago(mins(75))),
         a(A_DEV3, Some(A_LEADER), "developer", 3, Idle, "personal", "Push the limiter branch and confirm the CI run is green.", "waiting for the CI run of the limiter branch").run("run-7").created(c.ago(mins(40))),
+        a(A_DEV4, Some(A_LEADER), "developer", 4, Running, "personal", "Package 3: response headers.", "Editing src/http/body.rs: the 429 body").run("run-7").created(c.ago(mins(95))).branch("metal/run-7/developer-4").tier(Tier::Mechanical, Some("claude-haiku-5-5")).task(15),
+        a(A_DEV5, Some(A_LEADER), "developer", 5, Running, "personal", "Package 4: Redis store wiring.", "Editing src/limits/pool/mod.rs: retries").run("run-7").created(c.ago(mins(95))).branch("metal/run-7/developer-5").tier(Tier::Hard, None).task(16),
         a(A_SEARCH2, Some(A_MASTER), "websearch", 2, Starting, "personal", "Find how other services word their 429 bodies.", "starting").run("run-7").created(c.ago(20)),
     ];
     // How the closed agents ended: a Master that finished normally has none; Planner #1 of run-5 ended without calling `report`.
@@ -895,6 +915,16 @@ fn events(c: &Clock) -> HashMap<String, Vec<AgentEvent>> {
         .turn(mins(73) - 10, "Turn 2 · 9k tokens · 21s")
         .done();
     let search2 = Log::new(c, A_SEARCH2).system(10, "Starting.").done();
+    let dev4 = Log::new(c, A_DEV4)
+        .user(mins(95), "Package 3: response headers.", Some("Leader #1"))
+        .tool(mins(60), "Edit", "Edit src/http/headers.rs +48 −0")
+        .tool(mins(7), "Edit", "Edit src/http/body.rs +22 −3")
+        .done();
+    let dev5 = Log::new(c, A_DEV5)
+        .user(mins(95), "Package 4: Redis store wiring.", Some("Leader #1"))
+        .tool(mins(50), "Edit", "Edit src/limits/pool/mod.rs +71 −0")
+        .tool(mins(4), "Edit", "Edit src/limits/pool/mod.rs +14 −2")
+        .done();
     let dev3 = Log::new(c, A_DEV3)
         .user(mins(40), "Push the limiter branch and confirm the CI run is green.", Some("Leader #1"))
         .tool(mins(39), "Bash", "Bash: git push origin metal/run-7/limiter")
@@ -914,7 +944,7 @@ fn events(c: &Clock) -> HashMap<String, Vec<AgentEvent>> {
         .system(mins(1560), "Interrupted: Metal quit while editing.")
         .done();
 
-    [master, leader, planner, explorer1, dev1, dev2, tester1, search1, chrome1, explorer2, explorer3, reviewer1, search2, dev3, past_master, past_dev].into_iter().collect()
+    [master, leader, planner, explorer1, dev1, dev2, tester1, search1, chrome1, explorer2, explorer3, reviewer1, search2, dev3, dev4, dev5, past_master, past_dev].into_iter().collect()
 }
 
 // ---- needs you -------------------------------------------------------------------------------
@@ -1028,9 +1058,9 @@ fn limits() -> (Limits, LimitLayers) {
     let by_account = |personal: u32| BTreeMap::from([(s("personal"), personal), (s("work"), 4)]);
     let merged = Limits {
         max_depth: 3,
-        max_concurrent: 6,
+        max_concurrent: 8,
         max_concurrent_by_account: by_account(8),
-        fan_out_approval: 5,
+        fan_out_approval: 9,
         pause_at_percent: 80.,
         asks_per_pair: 5,
         ask_timeout_minutes: 10,
@@ -1043,9 +1073,9 @@ fn limits() -> (Limits, LimitLayers) {
     let layers = LimitLayers {
         global: PartialLimits {
             max_depth: Some(3),
-            max_concurrent: Some(6),
+            max_concurrent: Some(8),
             max_concurrent_by_account: Some(by_account(6)),
-            fan_out_approval: Some(5),
+            fan_out_approval: Some(9),
             pause_at_percent: Some(90.),
             asks_per_pair: Some(5),
             ask_timeout_minutes: Some(10),
@@ -1156,6 +1186,9 @@ fn tasks(c: &Clock) -> Vec<Task> {
             note: note.map(String::from),
             created_at: c.ago(created),
             updated_at: c.ago(updated),
+            needs: Vec::new(),
+            files: Vec::new(),
+            tier: None,
         });
     };
     use TaskStatus::*;
@@ -1174,6 +1207,29 @@ fn tasks(c: &Clock) -> Vec<Task> {
     add("Integration tests against Redis", None, Blocked, Some((A_TESTER1, "Tester #1")), "Leader #1", Some(&format!("work account paused until {}", c.clock_ahead(mins(34)))), mins(68), mins(35));
     add("Add X-RateLimit-* headers to responses", Some("Limit, remaining and reset on every response."), Todo, dev1, "Leader #1", Some("Starts after governor lands"), mins(100), mins(100));
     add("Load test with k6 at 2× peak", Some("A script under tests/load, run against staging."), Todo, None, "You", None, mins(60), mins(60));
+    // The feature split into six packages (Leader #1, feature branch metal/run-7/feature-1).
+    let dev4 = Some((A_DEV4, "Developer #4"));
+    let dev5 = Some((A_DEV5, "Developer #5"));
+    let leader = Some((A_LEADER, "Leader #1"));
+    add("Package 1: limiter contract", Some("The CounterStore trait and the limiter types the other packages build on."), Done, leader, "Leader #1", Some("Merged into the feature branch"), mins(100), mins(70));
+    add("Package 2: config and env parsing", None, Done, Some((A_DEV3, "Developer #3")), "Leader #1", Some("Merged into the feature branch"), mins(95), mins(55));
+    add("Package 3: response headers", Some("X-RateLimit-* and Retry-After on every response."), Doing, dev4, "Leader #1", Some("Headers done; writing the 429 body"), mins(95), mins(7));
+    add("Package 4: Redis store wiring", Some("Connect the CounterStore to the pool; fall back when Redis is down."), Doing, dev5, "Leader #1", Some("Pool and fallback in place; adding retries"), mins(95), mins(4));
+    add("Package 5: admin bypass", Some("/admin stays open."), Blocked, None, "Leader #1", Some("conflict with metal/run-7/feature-1: src/http/limits.rs"), mins(90), mins(25));
+    add("Package 6: docs and load test", Some("Needs the config and the headers in place."), Todo, None, "Leader #1", None, mins(90), mins(90));
+    drop(add);
+    let set = |list: &mut Vec<Task>, id: u64, needs: &[u64], files: &[&str], tier: Option<Tier>| {
+        let t = list.iter_mut().find(|t| t.id == id).expect("known task");
+        t.needs = needs.to_vec();
+        t.files = files.iter().map(|f| s(f)).collect();
+        t.tier = tier;
+    };
+    set(&mut list, 13, &[], &["src/limits/mod.rs", "src/limits/types.rs"], Some(Tier::Hard));
+    set(&mut list, 14, &[13], &["src/config.rs"], None);
+    set(&mut list, 15, &[13], &["src/http/headers.rs", "src/http/limits.rs", "src/http/body.rs", "tests/headers.rs"], Some(Tier::Mechanical));
+    set(&mut list, 16, &[13], &["src/limits/pool/", "src/limits/store.rs"], None);
+    set(&mut list, 17, &[13], &["src/http/limits.rs"], None);
+    set(&mut list, 18, &[14, 15], &["README.md"], None);
     list
 }
 
@@ -1504,8 +1560,68 @@ fn worktrees(c: &Clock) -> Vec<Worktree> {
         size_bytes: None,
         removed_at: None,
         head_sha: None,
+        parent: None,
+        kind: Default::default(),
+        integrated: None,
     };
+    let feature = "metal/run-7/feature-1";
     vec![
+        Worktree {
+            ahead: 6,
+            files: 9,
+            added: 410,
+            removed: 22,
+            size_bytes: Some(1_900 * MB),
+            kind: WorktreeKind::Feature,
+            ..wt(feature, "run-7-feature-1", Some(A_LEADER), "Leader #1", WorktreeState::Active)
+        },
+        Worktree {
+            ahead: 2,
+            files: 2,
+            added: 60,
+            size_bytes: Some(900 * MB),
+            parent: Some(s(feature)),
+            integrated: Some(Integrated::Merged),
+            ..wt("metal/run-7/developer-3", "run-7-developer-3", Some(A_DEV3), "Developer #3", WorktreeState::Active)
+        },
+        Worktree {
+            ahead: 3,
+            files: 2,
+            added: 88,
+            size_bytes: Some(850 * MB),
+            parent: Some(s(feature)),
+            integrated: Some(Integrated::Merged),
+            ..wt("metal/run-7/package-1", "run-7-package-1", Some(A_LEADER), "Leader #1", WorktreeState::Active)
+        },
+        Worktree {
+            ahead: 2,
+            files: 1,
+            added: 31,
+            removed: 4,
+            size_bytes: Some(870 * MB),
+            parent: Some(s(feature)),
+            integrated: Some(Integrated::Conflict),
+            ..wt("metal/run-7/package-5", "run-7-package-5", None, "Developer #6", WorktreeState::Unmerged)
+        },
+        Worktree {
+            ahead: 1,
+            dirty: true,
+            files: 3,
+            added: 54,
+            size_bytes: Some(820 * MB),
+            parent: Some(s(feature)),
+            ..wt("metal/run-7/developer-4", "run-7-developer-4", Some(A_DEV4), "Developer #4", WorktreeState::Active)
+        },
+        Worktree {
+            ahead: 1,
+            dirty: true,
+            files: 3,
+            added: 97,
+            removed: 6,
+            size_bytes: Some(830 * MB),
+            parent: Some(s(feature)),
+            ..wt("metal/run-7/developer-5", "run-7-developer-5", Some(A_DEV5), "Developer #5", WorktreeState::Active)
+        },
         Worktree {
             ahead: 2,
             dirty: true,
@@ -1546,9 +1662,9 @@ fn worktrees(c: &Clock) -> Vec<Worktree> {
     ]
 }
 
-/// The disk: 48 GB free, or (`METAL_DEMO_LOW_DISK=1`) 612 MB, with the worktrees taking about 4 GB.
+/// The disk: 48 GB free, or (`METAL_DEMO_LOW_DISK=1`) 612 MB, with the worktrees taking about 10 GB.
 fn disk(low: bool) -> DiskState {
-    let worktrees_bytes = (2_100 + 740 + 1_434) * MB;
+    let worktrees_bytes = (2_100 + 740 + 1_434 + 1_900 + 900 + 850 + 870 + 820 + 830) * MB;
     let free_bytes = if low { 612 * MB } else { 48 * 1024 * MB };
     DiskState { free_bytes, threshold_bytes: 1024 * MB, low, worktrees_bytes }
 }
@@ -1919,7 +2035,7 @@ mod tests {
     fn crew_split_finds_the_live_tree_and_all_four_past_groups() {
         let demo = demo();
         let crew = crew_split(&demo.snapshot.agents);
-        assert_eq!(crew.live.len(), 14);
+        assert_eq!(crew.live.len(), 16);
         assert_eq!(crew.live[0].id, "a14");
         let titles: Vec<&str> = crew.past.iter().map(|g| g.title).collect();
         assert_eq!(titles, ["Interrupted", "Finished", "Stopped", "Failed"]);
@@ -2004,7 +2120,7 @@ mod tests {
             assert!(n >= 1, "{status:?}");
         }
         let count = |status| s.tasks.iter().filter(|t| t.status == status).count();
-        assert_eq!((count(TaskStatus::Todo), count(TaskStatus::Doing), count(TaskStatus::Blocked)), (2, 3, 1));
+        assert_eq!((count(TaskStatus::Todo), count(TaskStatus::Doing), count(TaskStatus::Blocked)), (3, 5, 2));
         assert!(count(TaskStatus::Done) >= 5);
         assert_eq!(s.wait_cycles_refused, 0); // nothing waits for an answer, so no ask is refused for a cycle
     }
@@ -2030,7 +2146,7 @@ mod tests {
         for artifact in &s.artifacts {
             assert_eq!(demo.artifact_bodies[&artifact.name].len() as u64, artifact.size);
         }
-        assert_eq!(s.worktrees.len(), 4);
+        assert_eq!(s.worktrees.len(), 10);
         assert!(s.worktrees.iter().any(|w| !w.dirty && w.ahead > 0) && s.worktrees.iter().any(|w| w.dirty && w.ahead > 0));
         // One removed folder (with its time and commit), and sizes on the others.
         let removed: Vec<_> = s.worktrees.iter().filter(|w| w.state == metal_protocol::WorktreeState::Removed).collect();

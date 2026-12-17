@@ -9,9 +9,9 @@ export type { Limits };
 
 export const DEFAULT_LIMITS: Limits = {
   maxDepth: 4,
-  maxConcurrent: 3,
+  maxConcurrent: 8,
   maxConcurrentByAccount: {},
-  fanOutApproval: 4,
+  fanOutApproval: 9,
   pauseAtPercent: 85,
   asksPerPair: 5,
   askTimeoutMinutes: 10,

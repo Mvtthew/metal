@@ -2,7 +2,7 @@
 
 A Mac app (Rust, GPUI) that shows and drives a tree of Claude Code agents. A master session is always visible, agents have role-based tool lists, and their messages, shared memory and workflows are visible. Single-developer use only, never shared. All usage runs on flat-fee subscriptions, never on per-token API billing.
 
-Last updated: 2026-12-16 (twenty-sixth session). M2 to M6 are done. The whole UI was redesigned (direction "Desk") and new functions were added: usage and cost, lines changed, git tools, the ⌘K palette, motion and "New session". Version 1.0.0 was released on 2026-12-08; the current version is 1.7.0 (see "Next session: start here").
+Last updated: 2026-12-17 (twenty-eighth session). M2 to M6 are done. The whole UI was redesigned (direction "Desk") and new functions were added: usage and cost, lines changed, git tools, the ⌘K palette, motion and "New session". Version 1.0.0 was released on 2026-12-08; the current version is 1.8.0 (see "Next session: start here").
 
 ## Status
 
@@ -32,11 +32,15 @@ The repository holds:
 
 ## Next session: start here
 
-Twenty-seventh session, 2026-12-16: version 1.7.1, the Crew "Finished" group and window dragging. Committed, pushed, bundled with `--release` and copied to `/Applications/Metal.app`. The plan and the survey answers are in `~/.claude/plans/i-want-to-have-smooth-lampson-of-7c7b4d69-d8f0-4e83-93df-e2a0a8ab8199.md`.
-- **Crew.** In Live mode, ended agents (`!status.is_open()`: Done, Error, Stopped) leave the tree and go into one flat "Finished · N" group at the end of the list (` · M failed` in red), collapsed by default; open rows show the parent's role. `live_split` in `view/shell.rs` (tested), `Shell.finished_open` (a set keyed by the live Master's id, in memory only), `render_crew`, `crew_row`, `crew_ids` and `crew_child_index` in `view/sidebar.rs`. Past mode and the collapsed strip are unchanged.
-- **Window drag.** The window options set `app_owns_titlebar_drag`, and `window_control_area(Drag)` does nothing on macOS, so nothing moved the window. `AppView::window_drag` (`view/chrome.rs`) arms on a left press, calls `start_window_move()` on the next move and `titlebar_double_click()` on a double click; it is on the header, the sidebar's window row and the strip's top spacer. `Btn` and `IconBtn` (`ui/components.rs`) now call `prevent_default()` on mouse-down so a press on them does not arm the drag. **Side effect to watch:** a press on a button no longer moves the focus to the enclosing focus-tracked element.
-- **Checks:** build clean, 646 + 66 Rust tests pass. **Not seen in the window.**
-- **Next:** on demo data check the group (click, arrow keys with it closed and open, Live / Past and back), drag and double-click on the three bars, and that header controls that are not `Btn` / `IconBtn` (tile, tags) still click without moving the window. Still open from session 26: one real `webchrome` run with screenshots, one real window capture, a Settings row for the allowed apps; see `docs/history/sessions.md`.
+Twenty-eighth session, 2026-12-17: version 1.8.0, the wide split. A feature is cut into packages that run at once on cheaper models and come back as one feature branch. Bundled with `--release` to `target/Metal.app`, not copied to `/Applications`. **Not committed, not seen in the window, no real run yet.** The plan and the survey answers are in `~/.claude/plans/lets-improve-splitting-for-glowing-wombat-of-d5cbe511-86b5-48bf-bbb7-32cd7b3c5ef7.md`.
+- **Roles.** Leader (Sonnet medium, `integration: feature`): Explorer first, then one Developer or a Planner split; starts every free task at once; one Tester and one Reviewer at the end with `in_worktree_of: "feature"`. Planner writes packages with `task_create` (`files`, `needs`, `tier`). Developer is Sonnet medium with `tiers` (mechanical: Haiku, hard: Sonnet high) and may run `git merge`. `tiers` and `integration` are frontmatter keys (`roles.ts`); the role editor carries them through but has no form for them.
+- **Tasks.** `Task.needs`, `files`, `tier` (`tasks.ts`: `filesOverlap`, `unmetNeeds`, `freedBy`; text limit 4,000). `startChildNow` refuses a spawn with open needs or files that overlap a running task (`checkNeedsAndFiles`); the parent's result ends with "Now free: …" (`nowFree`). `spawn_agent` takes `tier` (`resolveTier`); `AgentInfo.tier`.
+- **Feature branch.** `worktree.ts`: `createFeature`, `create(…, {from})`, `mergeInto`, `featureOf`, `childrenOf`; rows have `parent`, `kind`, `integrated`. `mergeOnReport` in `orchestrator.ts` merges a Developer's branch when it reports and closes its task after it: `done`, or `blocked` with a note starting `conflict with ` (the app keys on that prefix). The user's merge of a feature removes only the packages that were merged into it.
+- **Limits.** Defaults are now 8 at once and approval from the 9th child.
+- **App.** Task board (waits line, files, tier and conflict tags), Worktrees tab (feature rows with their packages, Merge on the feature row only), Crew rows (model family and tier), demo data for all of it.
+- **Checks:** build clean, 650 + 66 Rust tests and 1,044 sidecar tests pass, `tsc` clean.
+- **Known gaps:** "Now free" is not tested for a result cut for the Master; the board's column header says "Blocked" for a conflict (the card has a "conflict" tag); `tiers` cannot be edited in the role editor.
+- **Next:** see the four screens on demo data; one real run of a feature across four or more modules (expect an Explorer, a Planner, four or more Developers together, one feature branch) and compare cost and time with 1.7.1 in Usage, watching the account's rate limits at 8 agents; then commit and copy the bundle to `/Applications`. Still open from sessions 26 and 27: see `docs/history/sessions.md`.
 
 ## History
 
@@ -44,6 +48,7 @@ Moved out of this file on 2026-12-14 to keep it short. Open them only for the se
 
 - `docs/history/sessions.md`: the notes of sessions 15 to 18;
 - `docs/history/decisions.md`: every "Decided on …" section (1.1.0 to 1.4.0, non-blocking agents, approvals);
+- `docs/history/spikes.md`: the spike findings (SDK behaviour, plan limits, measured facts);
 - `docs/history/progress.md`: "M2 progress" to "M6 progress", with the known gaps of each milestone.
 
 The four checks, the map of the large files and the reading rules are in `CLAUDE.md`.
@@ -152,72 +157,6 @@ fixtures/protocol/*.json      sample messages parsed by both sides in tests
 roles/                        the nine default roles
 ```
 
-## Spike findings
-
-Run on SDK 0.3.337 with the bundled CLI 2.1.337 and Bun 1.4.3, about 30 short turns in total. "Tested" means observed in a script in `sidecar/spikes/`. "Docs" means read only.
-
-### Accounts and billing (tested)
-
-- Two concurrent sessions in one process, one per `CLAUDE_CONFIG_DIR`, both worked and reported different accounts. Stable over two runs.
-- Every session reported `apiKeySource: "none"`.
-- Usage is readable for both accounts, including Team:
-  - `rate_limit_event` arrives on every model turn, with five-hour and seven-day utilisation as a 0 to 1 fraction. Part of its shape is not in the type definitions.
-  - `/usage` sent as a prompt costs no model turn and returns session, weekly and model-scoped percentages with reset times.
-  - An experimental control request returns the same numbers. Its name says it may change.
-
-### Session control (tested)
-
-- Streaming input: two messages answered in one session with shared context.
-- `interrupt()` works. The turn ends with an error-type result, and the session continues. Treat that result as a normal outcome.
-- `resume` works after the host process is killed. The CLI child exits on its own within about 2 seconds.
-- An in-process MCP tool that blocks for 150 seconds completed. Longer waits are untested. The limit is set by `createSdkMcpServer({timeout})` or `MCP_TOOL_TIMEOUT` (docs).
-- Effort is `options.effort` with `low | medium | high | xhigh | max`. Confirmed taking effect for `low`.
-- The built-in subagent tool is listed as `Task`. `disallowedTools: ["Task"]` removes it. Disallow both `Task` and `Agent`.
-
-### Approvals (tested, changes the design)
-
-- `canUseTool` alone does not see every tool call. `echo hi` ran without the callback firing; `touch <file>` did fire it. Allow and deny both work, and the callback can wait 20 seconds.
-- A `PreToolUse` hook that returns `permissionDecision: "ask"` makes the callback fire for every call.
-- Consequence: each role gets a `PreToolUse` hook that asks for anything outside its pre-approved list. The inbox is fed by `canUseTool`.
-
-### MCP servers (tested unless marked)
-
-- `query.mcpServerStatus()` and the init message report each server as `connected`, `failed`, `needs-auth`, `pending` or `disabled`.
-- A working stdio server goes `pending` then `connected` in about 1.5 seconds. A missing command gives `failed` with the error text.
-- With `settingSources: []`, three claude.ai connectors still loaded. `strictMcpConfig: true` removed them. Always set it.
-- Pre-flight: open the session, poll `mcpServerStatus()` until nothing is `pending`, then send the first prompt.
-- Static credentials work: `headers` reach an HTTP server, `env` reaches a stdio server.
-- Browser sign-in (tested against a local fake OAuth server, no model turns):
-  - A server passed in code that supports client registration reports `needs-auth` before any prompt. One that does not support it reports `failed`.
-  - `mcpAuthenticate(name)` returns an `authUrl` and a localhost callback port. Opening that URL and letting the browser hit the callback moves the status to `connected` with no further call.
-  - `mcpSubmitOAuthCallbackUrl(name, url)` also completes it, followed by `reconnectMcpServer(name)`.
-  - A fresh session with the same server name and URL in the same profile is `connected` at once, so one Connect per server and account is enough.
-  - `mcpClearAuth(name)` signs out and removes the client registration.
-  - Sign-ins are stored inside the CLI's one credentials entry for the profile, not as separate Keychain entries.
-  - These three methods are untyped and undocumented. Not tested: a real provider and token refresh.
-- Connect flow for the app: a short session in the target profile calls `mcpAuthenticate`, the app opens `authUrl`, polls the status, and calls `reconnectMcpServer` on running agents.
-- Static tokens stay the fallback: the app stores the token in the Keychain and passes it in `headers`.
-- Running sessions: `setMcpServers` adds and removes servers, `reconnectMcpServer` retries after a login, `toggleMcpServer` disables and enables.
-
-### Plugins and skills (tested)
-
-- `plugins: [{type: 'local', path}]` loads a plugin, and its skills appear in the session.
-- No option loads a bare skills folder. Consequence: the sidecar packs each role's skills into one local plugin folder.
-- With clean settings, 20 bundled skills and 5 built-in plugins still load. `settings: {disableBundledSkills: true}` removes the bundled skills. Removing the built-in plugins is not solved yet.
-
-### Chrome (docs)
-
-- The SDK has no Chrome option. The CLI `--chrome` flag is reachable through `extraArgs` but undocumented for SDK use, and enabling it writes a native-messaging file. Not run.
-- Consequence: build the WebChrome role on a stdio browser MCP server (`chrome-devtools-mcp` or `@playwright/mcp`). Treat `--chrome` as an experiment.
-- The prototype shows `chrome-devtools` as a server that needs a browser login. That is sample data to show the Connect flow; the real server will be a local command.
-
-### Rust and GPUI (tested)
-
-- rustc and cargo 1.100.1, installed with rustup. That is exactly the documented minimum for the UI crates, so there is no headroom; add a `rust-toolchain.toml` when M2 starts.
-- Pinned from crates.io: `gpui-kit = "=0.12.0"` (brings `gpui-component 0.12.0` and `gpui-pre 0.3.15`), `serde = "=1.0.229"`, `serde_json = "=1.0.157"`. App code imports `gpui_kit::*`, not `gpui::*`.
-- A clean build took 86 seconds including downloads. The blank window opened without errors. `target/` is 3.4 GB and is git-ignored.
-- The UI crates require macOS 15 or later. A newer `gpui-pre` exists but must only be bumped together with `gpui-kit`.
-
 ## Milestones
 
 **M0. Prerequisites and spikes.** Done.
@@ -245,6 +184,6 @@ Run on SDK 0.3.337 with the bundled CLI 2.1.337 and Bun 1.4.3, about 30 short tu
 
 ## Risks
 
-- Plan limits assume "ordinary, individual usage". Whether many parallel agents count is unconfirmed, so the concurrency caps default to 3 per account and are configurable. The work account is under Commercial Terms, so employer rules may apply.
+- Plan limits assume "ordinary, individual usage". Whether many parallel agents count is unconfirmed, so the concurrency caps are configurable (default 8 per account since 1.8.0; it was 3). The work account is under Commercial Terms, so employer rules may apply.
 - The SDK surface changes often, and two things the design uses are unstable or untyped (the usage control request, part of `rate_limit_event`). The sidecar pins the SDK version.
 - Sessions write routine state into the profile directories (`~/.claude`, `~/.claude-work`) even with clean settings.

@@ -24,6 +24,34 @@ describe("tools that come with spawn_agent", () => {
     expect(master.metalTools).not.toContain("wait"); // no report_result: no wait
   });
 
+  test("tiers and integration parse; defaults are empty and none", () => {
+    const plain = parseRole(ROLE("plain"), "plain.md", "project");
+    expect(plain.tiers).toEqual({});
+    expect(plain.integration).toBe("none");
+    const extra = "tiers:\n  mechanical: {model: claude-haiku-5-5}\n  hard: {model: claude-sonnet-5-5, effort: high}\nintegration: feature\n";
+    const role = parseRole(ROLE("dev", extra), "dev.md", "project");
+    expect(role.tiers).toEqual({ mechanical: { model: "claude-haiku-5-5" }, hard: { model: "claude-sonnet-5-5", effort: "high" } });
+    expect(role.integration).toBe("feature");
+  });
+
+  test("an unknown tier key is an error", () => {
+    expect(() => parseRole(ROLE("dev", "tiers:\n  normal: {model: x}\n"), "dev.md", "project")).toThrow();
+    expect(() => parseRole(ROLE("dev", "tiers:\n  hard: {model: x, speed: 1}\n"), "dev.md", "project")).toThrow();
+    expect(() => parseRole(ROLE("dev", "integration: branch\n"), "dev.md", "project")).toThrow();
+  });
+
+  test("roleFileText writes tiers and integration only when set, and they parse back", () => {
+    const base = { title: "", description: "", model: "m", effort: null, account: "inherit", tools: [], allowedTools: [], metalTools: ["report_result"], mcpServers: [], settingSources: [], canSpawn: [], isolation: "shared", promptMode: "append", prompt: "P" };
+    const none = roleFileText("dev", { ...base, tiers: {}, integration: "none" });
+    expect(none).not.toContain("tiers");
+    expect(none).not.toContain("integration");
+    const text = roleFileText("dev", { ...base, tiers: { mechanical: { model: "claude-haiku-5-5" }, hard: { model: "claude-sonnet-5-5", effort: "high" } }, integration: "feature" });
+    expect(text).toContain("tiers:\n  mechanical: {model: claude-haiku-5-5}\n  hard: {model: claude-sonnet-5-5, effort: high}\nintegration: feature\n");
+    const role = parseRole(text, "dev.md", "project");
+    expect(role.tiers.hard).toEqual({ model: "claude-sonnet-5-5", effort: "high" });
+    expect(role.integration).toBe("feature");
+  });
+
   test("a file listing wait_agent loads without it", () => {
     const role = parseRole(ROLE("old", "can_spawn: [x]\n", "spawn_agent, wait_agent, report_result"), "old.md", "project");
     expect(role.writtenMetalTools).toEqual(["spawn_agent", "report_result"]);
@@ -94,6 +122,8 @@ describe("role file text", () => {
   const repo = loadRoleSet(null, { global: "/nonexistent" });
   const inputOf = (r: ReturnType<typeof parseRole>): RoleInput => ({
     title: r.title,
+    tiers: r.tiers,
+    integration: r.integration,
     description: r.description,
     model: r.model,
     effort: r.effort,
@@ -179,6 +209,8 @@ const input = (over: Partial<RoleInput> = {}): RoleInput => ({
   description: "Helps.",
   model: "claude-sonnet-5-5",
   effort: null,
+  tiers: {},
+  integration: "none",
   account: "inherit",
   tools: ["Read"],
   allowedTools: ["Read"],

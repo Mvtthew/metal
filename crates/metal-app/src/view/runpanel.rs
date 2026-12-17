@@ -1314,6 +1314,7 @@ mod past_tests {
             reopened: 0,
             context_tokens: None,
             task_id: None,
+            tier: None,
             now_since: None,
             role_stale: false,
         }
@@ -1338,7 +1339,7 @@ mod past_tests {
     #[test]
     fn the_task_row_has_the_title_or_just_the_number() {
         use metal_protocol::{Task, TaskStatus};
-        let task = Task { id: 7, title: "Redis counter store".into(), detail: None, status: TaskStatus::Doing, owner_id: None, owner: None, created_by: "x".into(), note: None, created_at: "t".into(), updated_at: "t".into() };
+        let task = Task { id: 7, title: "Redis counter store".into(), detail: None, status: TaskStatus::Doing, owner_id: None, owner: None, created_by: "x".into(), note: None, created_at: "t".into(), updated_at: "t".into(), needs: vec![], files: vec![], tier: None };
         assert_eq!(task_text(7, std::slice::from_ref(&task)), "#7 Redis counter store");
         assert_eq!(task_text(8, &[task]), "#8");
         assert_eq!(reopened_text(2), "reopened \u{d7}2");

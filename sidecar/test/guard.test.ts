@@ -48,7 +48,7 @@ describe("limits", () => {
   test("missing files give the defaults", () => {
     const { root, project } = dirs(null, null);
     expect(loadLimits(project, root)).toEqual(DEFAULT_LIMITS);
-    expect(DEFAULT_LIMITS).toEqual({ maxDepth: 4, maxConcurrent: 3, maxConcurrentByAccount: {}, fanOutApproval: 4, pauseAtPercent: 85, asksPerPair: 5, askTimeoutMinutes: 10, maxWaitMinutes: 120, noteBudgetChars: 6000, noteUnreadRuns: 20, cleanupUnreadDays: 14, trashDays: 30 });
+    expect(DEFAULT_LIMITS).toEqual({ maxDepth: 4, maxConcurrent: 8, maxConcurrentByAccount: {}, fanOutApproval: 9, pauseAtPercent: 85, asksPerPair: 5, askTimeoutMinutes: 10, maxWaitMinutes: 120, noteBudgetChars: 6000, noteUnreadRuns: 20, cleanupUnreadDays: 14, trashDays: 30 });
   });
 
   test("global settings, overridden key by key by the project", () => {
@@ -353,6 +353,6 @@ describe("fan-out approval", () => {
   });
 
   test("the reason names the spawner and the limit", () => {
-    expect(fanOutReason("Master", 3, limits())).toBe("Master already has 3 open agents. Starting another needs your approval (fan-out limit 4).");
+    expect(fanOutReason("Master", 3, limits({ fanOutApproval: 4 }))).toBe("Master already has 3 open agents. Starting another needs your approval (fan-out limit 4).");
   });
 });

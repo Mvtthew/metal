@@ -635,6 +635,9 @@ mod tests {
             note: None,
             created_at: "2026-12-07T21:30:00.000+01:00".into(),
             updated_at: "2026-12-07T21:30:00.000+01:00".into(),
+            needs: vec![],
+            files: vec![],
+            tier: None,
         };
         let tasks = [done];
         assert!(has(&commands(&Facts { tasks: &tasks, ..facts() }), "clear-done"));

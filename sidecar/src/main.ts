@@ -79,7 +79,7 @@ async function dispatch(req: Request): Promise<unknown> {
     case "artifact.read":
       return orchestrator.artifactReadRequest(req.params.name);
     case "task.create":
-      return orchestrator.taskCreateRequest(req.params.title, req.params.detail);
+      return orchestrator.taskCreateRequest(req.params.title, req.params.detail, req.params);
     case "task.update":
       return orchestrator.taskUpdateRequest(req.params.id, req.params);
     case "task.delete":

@@ -765,6 +765,9 @@ pub(super) mod fixtures {
             note: None,
             created_at: updated.into(),
             updated_at: updated.into(),
+            needs: vec![],
+            files: vec![],
+            tier: None,
         }
     }
 
@@ -787,6 +790,9 @@ pub(super) mod fixtures {
             size_bytes: None,
             removed_at: None,
             head_sha: None,
+            parent: None,
+            kind: Default::default(),
+            integrated: None,
         }
     }
 

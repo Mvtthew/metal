@@ -27,6 +27,12 @@ export interface WorktreeRow {
   headSha?: string | null;
   /** Top-level untracked paths the project's setup command created (`dir/` for a folder): they never make the worktree dirty and do not count as lines. */
   setupPaths?: string[];
+  /** For a package worktree: the feature branch it was cut from and is merged into. Null or missing: none. */
+  parent?: string | null;
+  /** "feature" for the worktree a Leader owns; missing means "agent". */
+  kind?: "agent" | "feature";
+  /** Set by `mergeInto`: the branch was merged into its feature branch, or that merge hit a conflict. */
+  integrated?: "merged" | "conflict" | null;
 }
 
 function parseSetupPaths(text: string): string[] {
@@ -271,7 +277,7 @@ export class Store {
     if (!columns.some((c) => c.name === "reported")) this.db.exec("ALTER TABLE workflow_runs ADD COLUMN reported TEXT NOT NULL DEFAULT '{}'");
     const worktreeColumns = this.db.query("PRAGMA table_info(worktrees)").all() as { name: string }[];
     if (!worktreeColumns.some((c) => c.name === "fork_sha")) this.db.exec("ALTER TABLE worktrees ADD COLUMN fork_sha TEXT");
-    for (const [name, def] of [["removed_at", "INTEGER"], ["head_sha", "TEXT"], ["setup_paths", "TEXT"]] as const) {
+    for (const [name, def] of [["removed_at", "INTEGER"], ["head_sha", "TEXT"], ["setup_paths", "TEXT"], ["parent", "TEXT"], ["kind", "TEXT"], ["integrated", "TEXT"]] as const) {
       if (!worktreeColumns.some((c) => c.name === name)) this.db.exec(`ALTER TABLE worktrees ADD COLUMN ${name} ${def}`);
     }
     const statColumns = this.db.query("PRAGMA table_info(line_stats)").all() as { name: string }[];
@@ -842,8 +848,8 @@ export class Store {
 
   saveWorktree(w: WorktreeRow) {
     this.db
-      .query("INSERT OR REPLACE INTO worktrees (branch, path, base, agent, run_id, agent_id, fork_sha, removed_at, head_sha, setup_paths) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
-      .run(w.branch, w.path, w.base, w.agent, w.runId, w.agentId, w.forkSha ?? null, w.removedAt ?? null, w.headSha ?? null, w.setupPaths && w.setupPaths.length > 0 ? JSON.stringify(w.setupPaths) : null);
+      .query("INSERT OR REPLACE INTO worktrees (branch, path, base, agent, run_id, agent_id, fork_sha, removed_at, head_sha, setup_paths, parent, kind, integrated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(w.branch, w.path, w.base, w.agent, w.runId, w.agentId, w.forkSha ?? null, w.removedAt ?? null, w.headSha ?? null, w.setupPaths && w.setupPaths.length > 0 ? JSON.stringify(w.setupPaths) : null, w.parent ?? null, w.kind === "feature" ? "feature" : null, w.integrated ?? null);
   }
 
   deleteWorktree(branch: string) {
@@ -851,7 +857,7 @@ export class Store {
   }
 
   loadWorktrees(): WorktreeRow[] {
-    const rows = this.db.query("SELECT branch, path, base, agent, run_id, agent_id, fork_sha, removed_at, head_sha, setup_paths FROM worktrees").all() as any[];
+    const rows = this.db.query("SELECT branch, path, base, agent, run_id, agent_id, fork_sha, removed_at, head_sha, setup_paths, parent, kind, integrated FROM worktrees").all() as any[];
     return rows.map((r) => ({
       branch: r.branch,
       path: r.path,
@@ -863,6 +869,9 @@ export class Store {
       ...(typeof r.removed_at === "number" ? { removedAt: r.removed_at as number } : {}),
       ...(r.head_sha ? { headSha: r.head_sha as string } : {}),
       ...(r.setup_paths ? { setupPaths: parseSetupPaths(r.setup_paths as string) } : {}),
+      ...(r.parent ? { parent: r.parent as string } : {}),
+      ...(r.kind === "feature" ? { kind: "feature" as const } : {}),
+      ...(r.integrated === "merged" || r.integrated === "conflict" ? { integrated: r.integrated as "merged" | "conflict" } : {}),
     }));
   }
 

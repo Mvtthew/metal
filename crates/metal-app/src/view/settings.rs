@@ -132,8 +132,8 @@ pub fn rows(accounts: &[AccountState]) -> Vec<Row> {
 fn default_value(key: LimitKey) -> f64 {
     match key {
         LimitKey::MaxDepth => 4.,
-        LimitKey::MaxConcurrent | LimitKey::MaxConcurrentByAccount => 3.,
-        LimitKey::FanOutApproval => 4.,
+        LimitKey::MaxConcurrent | LimitKey::MaxConcurrentByAccount => 8.,
+        LimitKey::FanOutApproval => 9.,
         LimitKey::PauseAtPercent => 85.,
         LimitKey::AsksPerPair => 5.,
         LimitKey::AskTimeoutMinutes => 10.,
@@ -1089,11 +1089,11 @@ mod tests {
         assert_eq!(v(LimitKey::PauseAtPercent, None), 85.); // default, not the effective 90
         assert_eq!(v(LimitKey::AsksPerPair, None), 5.);
         assert_eq!(v(LimitKey::AskTimeoutMinutes, None), 10.);
-        assert_eq!(v(LimitKey::FanOutApproval, None), 4.);
+        assert_eq!(v(LimitKey::FanOutApproval, None), 9.);
         assert_eq!(v(LimitKey::MaxConcurrentByAccount, Some("work")), 1.);
         assert_eq!(v(LimitKey::MaxConcurrentByAccount, Some("personal")), 5.); // falls back to maxConcurrent
         let empty = LimitLayers::default();
-        assert_eq!(value_for(Scope::Global, &find(&all, LimitKey::MaxConcurrentByAccount, Some("personal")), &limits(), &empty), 3.);
+        assert_eq!(value_for(Scope::Global, &find(&all, LimitKey::MaxConcurrentByAccount, Some("personal")), &limits(), &empty), 8.);
     }
 
     #[test]

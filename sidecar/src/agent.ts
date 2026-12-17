@@ -6,7 +6,7 @@ import { z } from "zod";
 import { buildEnv, type Account } from "./env";
 import { clip, isPreApproved, summarizeCall } from "./permissions";
 import { messageContent } from "./attachments";
-import type { AgentEnding, AgentEvent, AgentInfo, AgentStatus, ArtifactKind, Attachment, BackgroundTask, EventKind, NoteScope, QueuedMessage, TaskStatus } from "./protocol";
+import type { AgentEnding, AgentEvent, AgentInfo, AgentStatus, ArtifactKind, Attachment, BackgroundTask, EventKind, NoteScope, QueuedMessage, TaskStatus, Tier } from "./protocol";
 import type { Role } from "./roles";
 import { unavailableNote } from "./mcp";
 import { MAX_ITEM_CHARS, MAX_ITEMS, workflowFormat } from "./workflow";
@@ -67,7 +67,7 @@ export interface AgentHost {
   requestApproval(agent: AgentSession, toolName: string, input: Record<string, unknown>, reason?: string): Promise<"allow" | "deny">;
   rulesFor(role: Role): readonly string[];
   /** Starts a child and returns it at once; its result reaches the parent as a message when it ends (see Orchestrator.deliverResult). */
-  spawnChild(parent: AgentSession, roleName: string, task: string, inWorktreeOf?: string, taskId?: number): Promise<AgentSession>;
+  spawnChild(parent: AgentSession, roleName: string, task: string, inWorktreeOf?: string, taskId?: number, tier?: Tier): Promise<AgentSession>;
   /** The description of a role from the role map; "" when it has none or the role is unknown. */
   roleDescription(roleName: string): string;
   childrenOf(agent: AgentSession): AgentInfo[];
@@ -170,8 +170,8 @@ export interface AgentHost {
 }
 
 /** What identifies a role for staleness: every setting and the prompt, with the model the agent really uses (an override replaces the role's). */
-export function roleSignature(role: Role, model: string): string {
-  const parts = [role.name, role.title, role.description, model, role.effort, role.account, role.tools, role.allowedTools, role.metalTools, role.mcpServers, role.settingSources, role.canSpawn, role.isolation, role.promptMode, role.prompt];
+export function roleSignature(role: Role, model: string, effort: string | null | undefined = role.effort): string {
+  const parts = [role.name, role.title, role.description, model, effort, role.account, role.tools, role.allowedTools, role.metalTools, role.mcpServers, role.settingSources, role.canSpawn, role.isolation, role.promptMode, role.prompt];
   return createHash("sha1").update(JSON.stringify(parts)).digest("hex");
 }
 
@@ -252,6 +252,9 @@ export interface AgentSpec {
    */
   dormant?: boolean;
   model: string;
+  /** The effort the agent runs with (a tier spec's, or the role's when absent) and its tier when not normal; see `resolveTier`. */
+  effort?: string | null;
+  tier?: Tier;
   /** The sidecar run that created the agent and the time it did. */
   run?: string | null;
   createdAt?: string | null;
@@ -419,7 +422,7 @@ export class AgentSession {
     this.dormant = spec.dormant === true;
     this.finishedPromise = new Promise((r) => (this.resolveFinished = r));
     this.restored = spec.restored !== undefined;
-    this.roleSig = roleSignature(spec.role, spec.model);
+    this.roleSig = roleSignature(spec.role, spec.model, spec.effort);
     if (spec.restored) {
       this.queue = (spec.restored.queue ?? []).map((q) => ({ ...q, attachments: q.attachments.map((a) => ({ ...a })) }));
       this.info = { ...spec.restored.info, tools: [...spec.restored.info.tools] };
@@ -444,7 +447,8 @@ export class AgentSession {
       status: this.dormant ? "idle" : spec.heldNow !== undefined ? "held" : spec.queuedNow !== undefined ? "queued" : "starting",
       account: spec.account.name,
       model: spec.model,
-      effort: spec.role.effort,
+      effort: spec.effort === undefined ? spec.role.effort : spec.effort,
+      ...(spec.tier ? { tier: spec.tier } : {}),
       cwd: spec.cwd,
       depth: spec.depth,
       task: spec.task,
@@ -1242,7 +1246,7 @@ export class AgentSession {
           : { behavior: "deny", message: "The user denied this call. Do not retry it; continue without it or report that it was denied." };
       },
     };
-    if (role.effort) options.effort = role.effort;
+    if (this.info.effort) options.effort = this.info.effort as NonNullable<Role["effort"]>;
     if (this.resumeFrom) options.resume = this.resumeFrom;
     return options;
   }
@@ -1293,11 +1297,11 @@ export class AgentSession {
       `You are ${this.info.name}, an agent with the role "${this.role.title}" in the Metal orchestrator.`,
       this.parent ? `You were started by ${this.parent.info.name}.` : "You were started by the user and talk to them directly.",
       this.role.canSpawn.length
-        ? `You can start agents with these roles through spawn_agent: ${this.role.canSpawn.join(", ")}. A started agent has no context, so give it a complete task. spawn_agent returns at once. The agent's result reaches you later as a message "[Result from <name> (<how it ended>)]": reported, ended without a report, failed or stopped. The last three mean the agent did not finish its task. An ended agent keeps its context and its folder: message_agent reopens it, and its new result reaches you as usual. For a correction, a follow-up or unfinished work, reopen the agent that did the work instead of starting a new one; start a new one only for a different task. You decide what happens next; Metal reopens nothing itself. After starting agents, end your turn unless you have other work; you are woken when a result arrives. stop_agent stops one of them, message_agent sends one a note, agent_status lists them.`
+        ? `You can start agents with these roles through spawn_agent: ${this.role.canSpawn.join(", ")}. A started agent has no context, so give it a complete task. spawn_agent takes an optional tier (mechanical, normal, hard) when the role offers it. spawn_agent returns at once. The agent's result reaches you later as a message "[Result from <name> (<how it ended>)]": reported, ended without a report, failed or stopped. The last three mean the agent did not finish its task. An ended agent keeps its context and its folder: message_agent reopens it, and its new result reaches you as usual. For a correction, a follow-up or unfinished work, reopen the agent that did the work instead of starting a new one; start a new one only for a different task. You decide what happens next; Metal reopens nothing itself. After starting agents, end your turn unless you have other work; you are woken when a result arrives. stop_agent stops one of them, message_agent sends one a note, agent_status lists them.`
         : "You cannot start other agents.",
       "A message sent to an agent that is working reaches it at its next tool call; one sent to an idle agent starts a new turn.",
       this.role.canSpawn.length && has("task_create")
-        ? "Every piece of work you hand to an agent goes on the task board first: create it with task_create and pass its id as task_id to spawn_agent, also when there is only one piece and also later in a long conversation. Only a quick question or lookup needs no task. Metal then keeps that task's status: doing when the agent starts, done when it reports, blocked with a note when it fails, is stopped or ends without a report. Use task_update yourself for tasks no agent is linked to and to add notes."
+        ? "Every piece of work you hand to an agent goes on the task board first: create it with task_create and pass its id as task_id to spawn_agent, also when there is only one piece and also later in a long conversation. Only a quick question or lookup needs no task. Metal then keeps that task's status: doing when the agent starts, done when it reports, blocked with a note when it fails, is stopped or ends without a report. Use task_update yourself for tasks no agent is linked to and to add notes. A task can list needs and files. A spawn is refused while its needs are open or its files overlap a running task. A result that ends with \"Now free\" names the tasks you can start now."
         : "",
       has("task_update") && !has("task_create")
         ? "If you were started for a task on the task board, Metal keeps its status for you; use task_update only to add a note to it."
@@ -1347,11 +1351,12 @@ export class AgentSession {
             role: z.string().describe("Role name"),
             task: z.string().describe("Complete, self-contained task description"),
             task_id: z.number().int().optional().describe("The task on the board this agent works on. Metal keeps its status: doing when the agent starts, done when it reports, blocked with a note otherwise."),
-            in_worktree_of: z.string().optional().describe("Agent id (for example \"a7.4\") of an agent that works on its own git branch: the new agent works in that agent's folder, on the same branch, instead of the project folder"),
+            tier: z.enum(["mechanical", "normal", "hard"]).optional().describe("How strong a model the agent gets. Leave out to use the task's tier, or normal."),
+            in_worktree_of: z.string().optional().describe("Agent id (for example \"a7.4\") of an agent that works on its own git branch: the new agent works in that agent's folder, on the same branch, instead of the project folder. \"feature\" means your feature branch, where all your Developers' work is merged"),
           },
           async (args) => {
             try {
-              const child = await this.host.spawnChild(this, args.role, args.task, args.in_worktree_of?.trim() || undefined, args.task_id);
+              const child = await this.host.spawnChild(this, args.role, args.task, args.in_worktree_of?.trim() || undefined, args.task_id, args.tier);
               return text(`Started ${child.info.name} (id ${child.info.id}). Its result will reach you as a message.`);
             } catch (e) {
               return { ...text(`spawn_agent failed: ${(e as Error).message}`), isError: true };
@@ -1686,7 +1691,7 @@ export class AgentSession {
         tool(
           "task_create",
           "Add a task to the project's task board. Returns its id. Use it to split a larger job into pieces that can be handed out and tracked.",
-          { title: z.string().describe("At most 200 characters"), detail: z.string().optional(), owner: z.string().optional().describe('Agent id (for example "a7.4"), or "me" for yourself. Leave it out when nobody owns the task yet') },
+          { title: z.string().describe("At most 200 characters"), detail: z.string().optional(), owner: z.string().optional().describe('Agent id (for example "a7.4"), or "me" for yourself. Leave it out when nobody owns the task yet'), needs: z.array(z.number().int()).optional().describe("ids of tasks that must be done before this one can start"), files: z.array(z.string()).optional().describe("files this task owns: paths, or folders ending in /"), tier: z.enum(["mechanical", "normal", "hard"]).optional().describe("how hard: mechanical, normal or hard"), },
           (args) => guarded("task_create", () => this.host.taskCreate(this, args)),
         ),
       );
@@ -1703,6 +1708,9 @@ export class AgentSession {
             owner: z.string().optional().describe('Agent id (for example "a7.4"), "me" for yourself, or "none" for no owner. Setting status to doing with no owner also makes you the owner'),
             title: z.string().optional(),
             detail: z.string().optional(),
+            needs: z.array(z.number().int()).optional().describe("ids of tasks that must be done before this one can start"),
+            files: z.array(z.string()).optional().describe("files this task owns: paths, or folders ending in /"),
+            tier: z.enum(["mechanical", "normal", "hard"]).optional().describe("how hard: mechanical, normal or hard"),
           },
           (args) => guarded("task_update", () => this.host.taskUpdate(this, args)),
         ),
@@ -2264,7 +2272,7 @@ export class AgentSession {
    * progress had running ends with it) and it waits, like an interrupted one, for `restartPrepared` / `startResumed` to open it again
    * with the same SDK session and a fresh system prompt. A paused agent stays paused. Returns whether the agent was mid-turn.
    */
-  beginRoleRestart(role: Role, model: string): { busy: boolean; wasPaused: boolean } {
+  beginRoleRestart(role: Role, model: string, effort: string | null = role.effort): { busy: boolean; wasPaused: boolean } {
     if (this.settled) throw new Error(`${this.info.name} has finished`);
     const wasPaused = this.info.status === "paused";
     const busy = !wasPaused && (this.turnOpen || this.info.status === "running" || this.info.status === "needs_approval");
@@ -2272,9 +2280,9 @@ export class AgentSession {
     if (this.turnOpen) this.host.agentSettled?.(this); // what the cut turn had used is kept
     this.role = role;
     this.info.model = model;
-    this.info.effort = role.effort;
+    this.info.effort = effort;
     this.info.tools = [...role.tools, ...role.metalTools];
-    this.roleSig = roleSignature(role, model);
+    this.roleSig = roleSignature(role, model, effort);
     this.info.roleStale = false;
     this.flushDeltas();
     this.dropStream();

@@ -1769,6 +1769,7 @@ mod tests {
             reopened: 0,
             context_tokens: None,
             task_id: None,
+            tier: None,
         }
     }
 

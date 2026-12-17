@@ -1,4 +1,4 @@
-import { localTime, type RoleError, type RoleInput, type RoleOptions, type RoleScope, type NoteVersion, type Artifact, type ArtifactKind, type Hold, type McpImportServer, type McpScope, type McpServerInput, type LimitKey, type LimitLayers, type Limits, type Message, type MessageKind, type NotificationKey, type Notifications, type CleanupSettingKey, type CleanupSettings, type Note, type NoteScope, type Task, type TaskStatus, type Workflow, type WorkflowEdit, type WorkflowInput, type WorkflowSource, type Worktree, type DiskState, type WorktreeSetup, type ItemRef, type TrashItem, type CleanupResult, type CleanupTarget, type CleanupMode } from "./protocol";
+import { localTime, type RoleError, type RoleInput, type RoleOptions, type RoleScope, type NoteVersion, type Artifact, type ArtifactKind, type Hold, type McpImportServer, type McpScope, type McpServerInput, type LimitKey, type LimitLayers, type Limits, type Message, type MessageKind, type NotificationKey, type Notifications, type CleanupSettingKey, type CleanupSettings, type Note, type NoteScope, type Task, type TaskStatus, type Tier, type Workflow, type WorkflowEdit, type WorkflowInput, type WorkflowSource, type Worktree, type DiskState, type WorktreeSetup, type ItemRef, type TrashItem, type CleanupResult, type CleanupTarget, type CleanupMode } from "./protocol";
 // Owns one project's run: accounts, roles, the agent tree and the approvals inbox.
 import { query } from "@anthropic-ai/claude-agent-sdk";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, watch, writeFileSync, type FSWatcher } from "node:fs";
@@ -54,8 +54,8 @@ import {
   writeArtifact,
 } from "./artifacts";
 import { MAX_NOTE_VERSIONS, noteUpdatedAt, buildNotes, formatSearch, memoryRoot, recordOutsideVersions, toVersion, noteConflict, readNote, resolveNote, scanNotes, scanScope, searchNotes, startMemory, validateRoleName, writeNote, type AccessRow, type NoteConflict, type NoteVersionRow } from "./memory";
-import { TaskBoard, formatTasks, type Person } from "./tasks";
-import { BranchGoneError, WorktreeManager, hasCommit } from "./worktree";
+import { TaskBoard, filesOverlap, formatTasks, type Person } from "./tasks";
+import { BranchGoneError, WorktreeManager, git, hasCommit } from "./worktree";
 import { LOW_DISK_BYTES, folderBytes, freeBytes, lowDiskNote, sizeText, worktreeVolume } from "./disk";
 import { approve as approveSetup, isApproved as setupApproved, readSetupCommand, runSetupCommand, setupLine, untrackedTop, type SetupResult } from "./worktree-setup";
 import { GitQueue, GitService } from "./git";
@@ -133,6 +133,8 @@ const OPTIMIZE_MODEL = "claude-haiku-5-5";
 const OPTIMIZE_TIMEOUT_MS = 120_000;
 /** How long the result of an agent that owns a worktree waits for the note about the worktree. */
 const CLOSE_NOTE_MS = 5000;
+/** How long a Developer's result waits for the merge into its feature branch. */
+const MERGE_MS = 60_000;
 /** Milliseconds between the checks of the free disk space and of the setup command in `.metal/project.toml` (and the idle inspect of the worktrees). */
 const DISK_CHECK_MS = 60_000;
 /** How long a reopen waits for the last result of the agent to reach its parent before it is refused. */
@@ -148,6 +150,20 @@ interface PendingApproval {
   kind: "tool" | "fan_out" | "capture_app";
   /** Set for the approval to run a workflow the user has not accepted yet: the workflow's name. */
   workflow?: string;
+}
+
+/** The model and effort an agent runs with, and its tier when that is not normal. */
+export type ResolvedTier = { model: string; effort: string | null; tier?: Tier };
+
+/** One place for the tier rules: normal is the role's own model and effort; another tier needs a spec in `role.tiers`, whose effort is used alone. */
+export function resolveTier(role: Role, tier: Tier, modelOverride?: string): ResolvedTier {
+  if (tier === "normal") return { model: modelOverride ?? role.model, effort: role.effort };
+  const spec = role.tiers[tier];
+  if (!spec) {
+    const has = ["normal", ...(["mechanical", "hard"] as const).filter((t) => role.tiers[t])];
+    throw new Error(`role ${role.name} has no tier "${tier}"; it has: ${has.join(", ")}`);
+  }
+  return { model: modelOverride ?? spec.model, effort: spec.effort ?? null, tier };
 }
 
 export class Orchestrator implements AgentHost {
@@ -302,7 +318,7 @@ export class Orchestrator implements AgentHost {
       /** Quiet time before a changed status file is written (default 200 ms), the least time between such writes (2000) and the heartbeat (30 000). Tests only. */
       status?: { coalesceMs?: number; minIntervalMs?: number; heartbeatMs?: number };
       /** How long a result waits for the note about the owner's worktree (default 5000), and how long the look at a worktree with no open agent is reused (default 60 000). Tests only. */
-      worktrees?: { closeNoteMs?: number; idleInspectMs?: number; sizeMs?: number };
+      worktrees?: { closeNoteMs?: number; mergeMs?: number; idleInspectMs?: number; sizeMs?: number };
       /** The free space in bytes of the volume of the worktrees (default: statfs), the low-disk threshold (default 1 GB), the size of a folder in bytes (default `du -sk`) and the milliseconds between disk checks (default 60 000). Tests only. */
       disk?: { free?: () => number | null; thresholdBytes?: number; size?: (path: string) => Promise<number | null>; pollMs?: number };
       /** The setup command's time limit in ms (default 10 minutes) and the folder of the approval file (default the config folder). Tests only. */
@@ -777,7 +793,8 @@ export class Orchestrator implements AgentHost {
     if (!role) throw new Error(`the role "${agent.info.role}" is no longer defined`);
     this.cancelApprovals(agent);
     this.releaseScreenshotWaits(agent);
-    agent.beginRoleRestart(role, this.opts.modelOverride ?? role.model);
+    const resolved = resolveTier(role, agent.info.tier ?? "normal", this.opts.modelOverride);
+    agent.beginRoleRestart(role, resolved.model, resolved.effort);
     this.persist(agent);
     this.refreshRoleStale();
     void this.restartPrepared(agent, false).catch((e) => this.startFailed(agent, e));
@@ -1376,12 +1393,12 @@ export class Orchestrator implements AgentHost {
     return extra ? [...role.allowedTools, ...extra] : role.allowedTools;
   }
 
-  async spawnChild(parent: AgentSession, roleName: string, task: string, inWorktreeOf?: string, taskId?: number): Promise<AgentSession> {
+  async spawnChild(parent: AgentSession, roleName: string, task: string, inWorktreeOf?: string, taskId?: number, tier?: Tier): Promise<AgentSession> {
     const name = roleName.trim().toLowerCase();
     if (!parent.role.canSpawn.includes(name)) {
       throw new Error(`the ${parent.role.title} role may not start "${roleName}". Allowed: ${parent.role.canSpawn.join(", ") || "none"}.`);
     }
-    return this.startChild(parent, name, task, task, { inWorktreeOf, fanOut: true, taskId });
+    return this.startChild(parent, name, task, task, { inWorktreeOf, fanOut: true, taskId, tier });
   }
 
   /**
@@ -1394,7 +1411,7 @@ export class Orchestrator implements AgentHost {
     roleName: string,
     task: string,
     message: string,
-    opts: { inWorktreeOf?: string; fanOut: boolean; taskId?: number; workflow?: { run: string; step: string; item?: number; reportItems?: boolean } },
+    opts: { inWorktreeOf?: string; fanOut: boolean; taskId?: number; tier?: Tier; workflow?: { run: string; step: string; item?: number; reportItems?: boolean } },
   ): Promise<AgentSession> {
     const pins: string[] = []; // worktrees made again for this agent: they stay while it is made
     try {
@@ -1409,7 +1426,7 @@ export class Orchestrator implements AgentHost {
     roleName: string,
     task: string,
     message: string,
-    opts: { inWorktreeOf?: string; fanOut: boolean; taskId?: number; workflow?: { run: string; step: string; item?: number; reportItems?: boolean } },
+    opts: { inWorktreeOf?: string; fanOut: boolean; taskId?: number; tier?: Tier; workflow?: { run: string; step: string; item?: number; reportItems?: boolean } },
     pins: string[],
   ): Promise<AgentSession> {
     const name = roleName;
@@ -1417,12 +1434,16 @@ export class Orchestrator implements AgentHost {
       throw new Error(`spawn depth limit of ${this.limits.maxDepth} reached`);
     }
     if (!task.trim()) throw new Error("the task is empty");
-    const workplace = opts.inWorktreeOf ? await this.workplaceOf(opts.inWorktreeOf, pins) : undefined;
+    const workplace = opts.inWorktreeOf ? (opts.inWorktreeOf.trim() === "feature" ? await this.featureWorkplace(parent, pins) : await this.workplaceOf(opts.inWorktreeOf, pins)) : undefined;
     const role = this.role(name);
     // An agent that needs a new worktree waits while the disk is nearly full (one that works in an existing folder does not).
     const diskNote = !workplace && role.isolation === "worktree" && this.worktrees && this.canMakeWorktrees ? (this.checkDisk()?.low ? lowDiskNote(this.disk!.freeBytes) : null) : null;
     const open = this.openChildren(parent) + (this.reservedSpawns.get(parent) ?? 0);
-    if (opts.taskId !== undefined) this.checkTaskLink(opts.taskId);
+    if (opts.taskId !== undefined) {
+      this.checkTaskLink(opts.taskId);
+      message = this.checkNeedsAndFiles(opts.taskId, message);
+    }
+    const resolved = resolveTier(role, opts.tier ?? (opts.taskId !== undefined ? this.board?.get(opts.taskId)?.tier : undefined) ?? "normal", this.opts.modelOverride);
     if (opts.fanOut) this.reservedSpawns.set(parent, (this.reservedSpawns.get(parent) ?? 0) + 1);
     if (opts.taskId !== undefined) this.linkingTasks.add(opts.taskId);
     let child: AgentSession;
@@ -1436,7 +1457,7 @@ export class Orchestrator implements AgentHost {
           throw new Error("the user declined to start another agent. Continue your task with the agents you already have.");
         }
       }
-      child = await this.createAgent(role, parent, task, false, (account) => (diskNote !== null && this.disk?.low ? lowDiskNote(this.disk.freeBytes) : this.gate(account.name)), { text: message, from: parent.info.name }, workplace, opts.workflow, false, opts.taskId);
+      child = await this.createAgent(role, parent, task, false, (account) => (diskNote !== null && this.disk?.low ? lowDiskNote(this.disk.freeBytes) : this.gate(account.name)), { text: message, from: parent.info.name }, workplace, opts.workflow, false, opts.taskId, resolved);
       if (workplace?.note) child.addStartNote(workplace.note);
     } finally {
       if (opts.taskId !== undefined) this.linkingTasks.delete(opts.taskId);
@@ -1492,7 +1513,7 @@ export class Orchestrator implements AgentHost {
       const n = /#(\d+)$/.exec(child.info.name)?.[1] ?? "1";
       const ending = child.info.ending ?? null;
       const label = ending === null ? "" : ` (${ENDING_LABEL[ending]})`;
-      const closed = ending === null || ending === "reported" ? "" : `\n\n${child.info.name} is closed. message_agent reopens it with its context.`;
+      const closed = (ending === null || ending === "reported" ? "" : `\n\n${child.info.name} is closed. message_agent reopens it with its context.`) + this.nowFree(child);
       parent.receive(`Result from ${child.info.name}${label}`, this.cutForMaster(parent, child, text, `results/${child.info.id}-${child.info.role}-${n}.md`, closed), child.info.name, false, true);
     } catch {
       // the parent ended meanwhile
@@ -1769,7 +1790,9 @@ export class Orchestrator implements AgentHost {
   }
 
   agentClosed(agent: AgentSession, result: string): Promise<string> | void {
-    this.linkTask(agent, "closed", result);
+    // A Developer's report on a branch cut from a feature branch closes its task only after the merge (see `mergeOnReport`).
+    const merging = this.mergeParent(agent);
+    if (merging === null) this.linkTask(agent, "closed", result);
     this.cancelApprovals(agent);
     this.releaseScreenshotWaits(agent);
     this.parked.delete(agent);
@@ -1791,7 +1814,80 @@ export class Orchestrator implements AgentHost {
     this.heldStarts = this.heldStarts.filter((h) => h.agent !== agent);
     this.resolveHolds((h) => h.agentId === agent.info.id, "cancelled");
     this.refresh();
-    if (agent.info.branch) return this.worktreeClosing(agent);
+    const notes: (Promise<string> | void)[] = [];
+    if (merging !== null) notes.push(this.mergeOnReport(agent, merging, result));
+    else if (agent.info.branch) notes.push(this.worktreeClosing(agent));
+    notes.push(this.featureNote(agent));
+    const pending = notes.filter((n): n is Promise<string> => !!n);
+    if (pending.length === 0) return;
+    if (pending.length === 1) return pending[0];
+    return Promise.all(pending.map((n) => n.catch(() => ""))).then((all) => all.filter((n) => n).join("\n\n"));
+  }
+
+  /** The feature branch an agent's report is merged into: it reported, and its branch was cut from one. Null otherwise. */
+  private mergeParent(agent: AgentSession): string | null {
+    if (agent.info.ending !== "reported" || !agent.info.branch || this.closed) return null;
+    return this.worktrees?.get(agent.info.branch)?.parent ?? null;
+  }
+
+  /**
+   * Merges a reporting agent's branch into its feature branch, then closes its task: `done` after a clean merge; `blocked` with
+   * "conflict with <feature>: a, b" on a conflict, or with the error when the merge could not run. Resolves with the closing note.
+   * The clean-up of its worktree runs after the merge.
+   */
+  private async mergeOnReport(agent: AgentSession, feature: string, result: string): Promise<string> {
+    const wt = this.worktrees!;
+    const branch = agent.info.branch!;
+    const limit = this.opts.worktrees?.mergeMs ?? MERGE_MS;
+    const parts: string[] = [];
+    const outside = await this.changedOutside(agent, branch).catch(() => [] as string[]);
+    try {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const timeout = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`the merge took longer than ${Math.round(limit / 1000)} s`)), limit);
+        timer.unref?.();
+      });
+      const r = await Promise.race([wt.mergeInto(branch), timeout]).finally(() => clearTimeout(timer));
+      if (r.ok) {
+        this.linkTask(agent, "closed", result);
+        parts.push(`Merged into ${feature}.`);
+      } else {
+        const list = r.conflict.join(", ");
+        this.linkTask(agent, "closed", result, `conflict with ${feature}: ${list}`);
+        parts.push(`NOT merged: conflict with ${feature} in ${list}. Reopen this agent and tell it to merge ${feature} into its own branch, resolve the conflicts, commit and report again.`);
+      }
+    } catch (e) {
+      const msg = (e as Error).message.split("\n")[0]!;
+      this.linkTask(agent, "closed", result, msg);
+      parts.push(`NOT merged: ${msg}. Reopen this agent to fix it and report again.`);
+    }
+    if (outside.length) parts.push(`Changed outside its list: ${outside.join(", ")}`);
+    void this.refreshWorktrees();
+    // The clean-up of the folder (it stays while it has commits); its own note is replaced by the merge note.
+    await this.worktreeClosing(agent)?.catch(() => "");
+    return parts.join("\n\n");
+  }
+
+  /** The paths the agent changed on its branch that are not in the files of its task (empty when the task has no list). */
+  private async changedOutside(agent: AgentSession, branch: string): Promise<string[]> {
+    const id = agent.info.taskId;
+    const files = typeof id === "number" ? this.board?.get(id)?.files ?? [] : [];
+    const row = this.worktrees?.get(branch);
+    if (!files.length || !row?.forkSha || !this.project) return [];
+    const r = await git(this.project, ["diff", "--name-only", `${row.forkSha}..${branch}`]);
+    if (r.code !== 0) return [];
+    return r.stdout.split("\n").filter((p) => p !== "" && filesOverlap([p], files).length === 0);
+  }
+
+  /** The closing note of an agent that owns a feature branch. */
+  private featureNote(agent: AgentSession): Promise<string> | undefined {
+    if (agent.info.ending !== "reported" || !this.worktrees) return undefined;
+    const row = this.worktrees.featureOf(agent.info.id);
+    if (!row) return undefined;
+    return this.worktrees.inspect(row.branch).then(
+      (i) => (i.ahead > 0 ? `Feature branch ${row.branch}: ${i.ahead} commit${i.ahead === 1 ? "" : "s"} ahead of ${row.base}. The user merges it in the app.` : `Feature branch ${row.branch}: nothing ahead of ${row.base} yet. The user merges it in the app.`),
+      () => "",
+    );
   }
 
   /**
@@ -2139,6 +2235,7 @@ export class Orchestrator implements AgentHost {
     workflow?: { run: string; step: string; item?: number; reportItems?: boolean },
     dormant = false,
     taskId?: number,
+    picked: ResolvedTier = resolveTier(role, "normal", this.opts.modelOverride),
   ): Promise<AgentSession> {
     const account = this.accountFor(role);
     await this.ensureAccount(account);
@@ -2161,7 +2258,9 @@ export class Orchestrator implements AgentHost {
       task,
       persistent,
       dormant,
-      model: this.opts.modelOverride ?? role.model,
+      model: picked.model,
+      effort: picked.effort,
+      tier: picked.tier,
       queuedNow,
       heldNow,
       workflowRun: workflow?.run,
@@ -3295,6 +3394,8 @@ export class Orchestrator implements AgentHost {
         title: r.title,
         model: r.model,
         effort: r.effort,
+        tiers: r.tiers,
+        integration: r.integration,
         account: r.account,
         source: r.source,
         canSpawn: [...r.canSpawn],
@@ -3353,7 +3454,13 @@ export class Orchestrator implements AgentHost {
     for (const agent of this.agents.values()) {
       if (!agent.isOpen) continue;
       const role = this.roles.get(agent.info.role);
-      if (role) agent.setRoleStale(roleSignature(role, this.opts.modelOverride ?? role.model) !== agent.roleSig);
+      if (!role) continue;
+      try {
+        const r = resolveTier(role, agent.info.tier ?? "normal", this.opts.modelOverride);
+        agent.setRoleStale(roleSignature(role, r.model, r.effort) !== agent.roleSig);
+      } catch {
+        agent.setRoleStale(true); // the role no longer has the agent's tier
+      }
     }
   }
 
@@ -3807,23 +3914,48 @@ export class Orchestrator implements AgentHost {
     this.emit({ event: "task.updated", task });
   }
 
-  taskCreate(agent: AgentSession, input: { title: string; detail?: string; owner?: string }): string {
+  taskCreate(agent: AgentSession, input: { title: string; detail?: string; owner?: string; needs?: number[]; files?: string[]; tier?: Tier }): string {
     if (!this.board) throw new Error("open a project first");
     const owner = input.owner ? this.person(input.owner, agent, false) : null;
-    const task = this.board.create({ title: input.title, detail: input.detail, owner, createdBy: agent.info.name });
+    const task = this.board.create({ title: input.title, detail: input.detail, owner, createdBy: agent.info.name, needs: input.needs, files: input.files, tier: input.tier });
     this.saveTask(task);
     return `Created task #${task.id}.`;
   }
 
-  taskUpdate(agent: AgentSession, input: { id: number; status?: TaskStatus; note?: string; owner?: string; title?: string; detail?: string }): string {
+  taskUpdate(agent: AgentSession, input: { id: number; status?: TaskStatus; note?: string; owner?: string; title?: string; detail?: string; needs?: number[]; files?: string[]; tier?: Tier }): string {
     if (!this.board) throw new Error("open a project first");
     const task = this.board.update(
       input.id,
-      { status: input.status, note: input.note, title: input.title, detail: input.detail, owner: input.owner === undefined ? undefined : this.person(input.owner, agent, true) },
+      { status: input.status, note: input.note, title: input.title, detail: input.detail, needs: input.needs, files: input.files, tier: input.tier, owner: input.owner === undefined ? undefined : this.person(input.owner, agent, true) },
       { id: agent.info.id, name: agent.info.name },
     );
     this.saveTask(task);
     return `Task #${task.id} is ${task.status}${task.owner ? `, owner ${task.owner}` : ""}.`;
+  }
+
+  /** `spawn_agent` task_id: the needs of the task are done and its files do not overlap a running task's. Returns `message` with the "Files you own" line. */
+  private checkNeedsAndFiles(id: number, message: string): string {
+    const board = this.board!;
+    const unmet = board.unmetNeeds(id);
+    if (unmet.length) throw new Error(`task #${id} waits for ${unmet.map((t) => `#${t.id} (${t.status})`).join(", ")}; start it when they are done`);
+    const files = board.get(id)?.files ?? [];
+    if (!files.length) return message;
+    const running = new Set<number>(this.linkingTasks);
+    for (const a of this.agents.values()) if ((a.isOpen || a.isInterrupted) && typeof a.info.taskId === "number") running.add(a.info.taskId);
+    running.delete(id);
+    for (const other of [...running].sort((a, b) => a - b)) {
+      const shared = filesOverlap(files, board.get(other)?.files ?? []);
+      if (shared.length) throw new Error(`task #${id} shares files with running task #${other}: ${shared.join(", ")}; add #${other} to its needs or split the files differently`);
+    }
+    return `${message}\n\nFiles you own: ${files.join(", ")}`;
+  }
+
+  /** "\n\nNow free: #4 Title, ..." when `child` finished its task and that frees todo tasks; else "". Runs after `linkTask("closed")`. */
+  private nowFree(child: AgentSession): string {
+    const id = child.info.taskId;
+    if (typeof id !== "number" || !this.board || this.board.get(id)?.status !== "done") return "";
+    const freed = this.board.freedBy(id);
+    return freed.length ? `\n\nNow free: ${freed.map((t) => `#${t.id} ${t.title}`).join(", ")}` : "";
   }
 
   /** `spawn_agent` task_id: the task exists and no other open agent works on it. */
@@ -3840,7 +3972,7 @@ export class Orchestrator implements AgentHost {
    * it names another owner (or, after the start, a status other than `doing`: somebody moved it by hand). An agent saved
    * as interrupted when the app closes never reaches `closed`, so its task stays as it is.
    */
-  private linkTask(agent: AgentSession, event: "start" | "closed", result = "") {
+  private linkTask(agent: AgentSession, event: "start" | "closed", result = "", blockedNote?: string) {
     const id = agent.info.taskId;
     if (typeof id !== "number" || !this.board || this.closed) return;
     const t = this.board.has(id) ? this.board.stored(id).task : undefined;
@@ -3856,7 +3988,8 @@ export class Orchestrator implements AgentHost {
     } else {
       if (t.ownerId !== me.id || t.status !== "doing") return;
       const ending = agent.info.ending ?? null;
-      if (ending === "reported") patch = { status: "done" };
+      if (ending === "reported" && blockedNote !== undefined) patch = { status: "blocked", note: blockedNote };
+      else if (ending === "reported") patch = { status: "done" };
       else if (ending === null) return;
       else {
         const what = { unreported: "ended without a report", failed: "failed", stopped: "was stopped" }[ending];
@@ -3877,16 +4010,16 @@ export class Orchestrator implements AgentHost {
   }
 
   /** The user adds a task. */
-  taskCreateRequest(title: string, detail: string): { id: number } {
+  taskCreateRequest(title: string, detail: string, extra: { needs?: number[]; files?: string[]; tier?: Tier | null } = {}): { id: number } {
     if (!this.board) throw new Error("open a project first");
-    const task = this.board.create({ title, detail, createdBy: YOU.name });
+    const task = this.board.create({ title, detail, createdBy: YOU.name, needs: extra.needs, files: extra.files, tier: extra.tier });
     this.saveTask(task);
     this.logTask(`Added task #${task.id}: ${task.title}`);
     return { id: task.id };
   }
 
   /** The user changes a task, whoever owns it. A null field stays as it is; the owner is never changed. */
-  taskUpdateRequest(id: number, patch: { title: string | null; detail: string | null; status: TaskStatus | null; note: string | null }): Record<string, never> {
+  taskUpdateRequest(id: number, patch: { title: string | null; detail: string | null; status: TaskStatus | null; note: string | null; needs?: number[] | null; files?: string[] | null; tier?: Tier | null }): Record<string, never> {
     if (!this.board) throw new Error("open a project first");
     const task = this.board.update(
       id,
@@ -3895,6 +4028,9 @@ export class Orchestrator implements AgentHost {
         detail: patch.detail ?? undefined,
         status: patch.status ?? undefined,
         note: patch.note ?? undefined,
+        needs: patch.needs ?? undefined,
+        files: patch.files ?? undefined,
+        tier: patch.tier ?? undefined,
         keepOwner: true,
       },
       YOU,
@@ -4153,6 +4289,31 @@ export class Orchestrator implements AgentHost {
     return false;
   }
 
+  /** `in_worktree_of: "feature"`: the caller's own feature worktree, made (or made again) when needed. */
+  private async featureWorkplace(caller: AgentSession, pins: string[]): Promise<{ cwd: string; branch: string; note?: string }> {
+    if (caller.role.integration !== "feature") throw new Error(`in_worktree_of "feature" works only for a role with a feature branch`);
+    const wt = this.worktrees;
+    if (!wt || !this.project || !(await hasCommit(this.project))) throw new Error(`in_worktree_of "feature": this project is not a git repository with a commit, so there is no feature branch`);
+    const had = wt.featureOf(caller.info.id);
+    if (!had || had.removedAt != null) {
+      if (this.checkDisk()?.low) throw new Error(`in_worktree_of "feature": not enough free disk space to make the feature folder (${sizeText(this.disk!.freeBytes)} free)`);
+    }
+    let row;
+    try {
+      row = await wt.createFeature({ id: caller.info.id, name: caller.info.name }, { pin: true });
+    } catch (e) {
+      throw new Error(`in_worktree_of "feature": the feature branch could not be made: ${(e as Error).message}`);
+    }
+    pins.push(row.branch);
+    let setup: string | null = null;
+    if (!had || had.removedAt != null) {
+      if (had) this.lines?.reopened(row.branch);
+      setup = await this.runSetup(row, null);
+    }
+    void this.refreshWorktrees();
+    return { cwd: row.path, branch: row.branch, ...(setup ? { note: setup } : {}) };
+  }
+
   /** The folder and branch of an agent's worktree, for a spawn with in_worktree_of. Throws a message for the spawner. */
   private async workplaceOf(agentId: string, pins: string[]): Promise<{ cwd: string; branch: string; note?: string }> {
     const target = this.agents.get(agentId.trim());
@@ -4250,8 +4411,20 @@ export class Orchestrator implements AgentHost {
     // Checked again right before the folder is made. The start waits for space in the queue; this only catches a disk that filled up in between.
     if (this.checkDisk()?.low) throw new Error(`low disk space (${sizeText(this.disk!.freeBytes)} free)`);
     let made: string | null = null;
+    let featurePin: string | null = null;
     try {
-      const row = await this.worktrees.create(agent.role.name, { id: agent.info.id, name: agent.info.name }, { pin: true });
+      let from: string | undefined;
+      const spawner = agent.parent;
+      if (spawner && spawner.role.integration === "feature") {
+        try {
+          from = (await this.worktrees.createFeature({ id: spawner.info.id, name: spawner.info.name }, { pin: true })).branch;
+          featurePin = from;
+        } catch (e) {
+          this.emit({ event: "log", level: "warn", message: `no feature branch for ${spawner.info.name}: ${(e as Error).message}` });
+          agent.addStartNote(`Note: the feature branch of ${spawner.info.name} could not be made (${(e as Error).message.split("\n")[0]}), so your worktree is cut from the project branch and is not merged into a feature branch.`);
+        }
+      }
+      const row = await this.worktrees.create(agent.role.name, { id: agent.info.id, name: agent.info.name }, { pin: true, ...(from ? { from } : {}) });
       made = row.branch;
       agent.setWorkplace(row.path, row.branch);
       const setup = await this.runSetup(row, agent);
@@ -4262,6 +4435,7 @@ export class Orchestrator implements AgentHost {
       return;
     } finally {
       if (made) this.worktrees.unpin(made);
+      if (featurePin) this.worktrees.unpin(featurePin);
     }
     await this.refreshWorktrees();
   }
@@ -4315,6 +4489,7 @@ export class Orchestrator implements AgentHost {
     if (!wt || !branch) return "";
     const row = wt.get(branch);
     if (!row) return "";
+    if (row.kind === "feature") return ""; // the Leader's feature worktree: whoever worked in it, it stays until the user merges or removes it
     const owner = row.agentId === agent.info.id;
     let note = "";
     try {
@@ -4397,7 +4572,19 @@ export class Orchestrator implements AgentHost {
   async worktreeMerge(branch: string): Promise<null> {
     if (!this.worktrees) throw new Error("open a project first");
     try {
+      const isFeature = this.worktrees.get(branch)?.kind === "feature";
       await this.worktrees.merge(branch);
+      if (isFeature) {
+        // The package worktrees that were merged into the feature branch are in the base now: they go with it. One that is
+        // not merged (a conflict, or still being worked on) holds commits that are nowhere else, so it stays, and the feature with it.
+        for (const child of this.worktrees.childrenOf(branch)) {
+          if (child.integrated !== "merged") continue;
+          await this.worktrees.remove(child.branch, true).then(
+            () => this.markWorktreeEnd(child.branch, "merged"),
+            (e) => this.emit({ event: "log", level: "warn", message: `merged ${branch}, but could not remove ${child.branch}: ${(e as Error).message}` }),
+          );
+        }
+      }
       // The merged branch is in the base now, so the worktree is clean and goes.
       const removed = await this.worktrees.cleanup(branch).catch((e) => (this.emit({ event: "log", level: "warn", message: `merged ${branch}, but could not remove it: ${(e as Error).message}` }), null));
       if (removed === "deleted") this.markWorktreeEnd(branch, "merged");
@@ -4968,6 +5155,8 @@ function stubRole(info: AgentInfo): Role {
     settingSources: [],
     canSpawn: [],
     isolation: "shared",
+    tiers: {},
+    integration: "none",
     promptMode: "append",
     prompt: "",
     source: "project",

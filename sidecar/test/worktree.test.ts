@@ -417,3 +417,86 @@ test("restore refuses when the branch is gone too, and says so", async () => {
   await expect(mgr.restore(row.branch, { path: row.path, agentId: "a1", agent: "Developer #1", run: "run-1" })).rejects.toThrow(/gone and so is its branch/);
   expect(existsSync(row.path)).toBe(false);
 });
+
+// Feature branches: a Leader's worktree, with package worktrees cut from it and merged into it.
+const leader = { id: "l1", name: "Leader #1" };
+const dev = (n: number) => ({ id: `d${n}`, name: `Developer #${n}` });
+
+test("createFeature twice for one owner gives one row, listed as a feature", async () => {
+  const a = await mgr.createFeature(leader);
+  const b = await mgr.createFeature(leader);
+  expect(a.branch).toBe("metal/run-1/feature-1");
+  expect(b).toBe(a);
+  expect(mgr.all().length).toBe(1);
+  expect(mgr.featureOf("l1")?.branch).toBe(a.branch);
+  const listed = await mgr.list();
+  expect(listed.filter((w) => w.kind === "feature").length).toBe(0); // clean and nothing ahead: not listed
+  await commitFile(a.path, "f.txt", "f\n");
+  expect((await mgr.list()).find((w) => w.branch === a.branch)?.kind).toBe("feature");
+});
+
+test("create with from starts at the feature branch", async () => {
+  const f = await mgr.createFeature(leader);
+  await commitFile(f.path, "f.txt", "f\n");
+  const row = await mgr.create("developer", dev(1), { from: f.branch });
+  expect(row.parent).toBe(f.branch);
+  expect(row.base).toBe(f.branch);
+  expect(existsSync(join(row.path, "f.txt"))).toBe(true);
+  expect(row.forkSha).toBe((await g(f.path, "rev-parse", "HEAD")).trim());
+  expect(mgr.childrenOf(f.branch).map((r) => r.branch)).toEqual([row.branch]);
+});
+
+test("mergeInto merges two packages, a dirty package is refused, then merge brings all into the project", async () => {
+  const f = await mgr.createFeature(leader);
+  const d1 = await mgr.create("developer", dev(1), { from: f.branch });
+  const d2 = await mgr.create("developer", dev(2), { from: f.branch });
+  await commitFile(d1.path, "one.txt", "1\n");
+  await commitFile(d2.path, "two.txt", "2\n");
+  writeFileSync(join(d1.path, "a.txt"), "changed\n");
+  await expect(mgr.mergeInto(d1.branch)).rejects.toThrow(/uncommitted/);
+  await g(d1.path, "checkout", "a.txt");
+  expect(await mgr.mergeInto(d1.branch)).toEqual({ ok: true });
+  expect(await mgr.mergeInto(d2.branch)).toEqual({ ok: true });
+  expect(existsSync(join(f.path, "one.txt")) && existsSync(join(f.path, "two.txt"))).toBe(true);
+  expect(mgr.get(d1.branch)?.integrated).toBe("merged");
+  expect(existsSync(d1.path)).toBe(true);
+  // cleanup keeps the feature (children) and the merged package
+  expect(await mgr.cleanup(f.branch)).toBeNull();
+  expect(await mgr.cleanup(d1.branch)).toBeNull();
+  await mgr.list();
+  expect(existsSync(d1.path)).toBe(true);
+  // remove of a feature with children is refused without force
+  await expect(mgr.remove(f.branch, false)).rejects.toThrow(/cut from it/);
+  await mgr.merge(f.branch);
+  expect(existsSync(join(project, "one.txt")) && existsSync(join(project, "two.txt"))).toBe(true);
+});
+
+test("mergeInto reports a conflict, leaves the feature folder clean, and succeeds after the package merged the feature", async () => {
+  const f = await mgr.createFeature(leader);
+  const d1 = await mgr.create("developer", dev(1), { from: f.branch });
+  const d2 = await mgr.create("developer", dev(2), { from: f.branch });
+  await commitFile(d1.path, "a.txt", "from one\n");
+  await commitFile(d2.path, "a.txt", "from two\n");
+  expect(await mgr.mergeInto(d1.branch)).toEqual({ ok: true });
+  const r = await mgr.mergeInto(d2.branch);
+  expect(r).toEqual({ ok: false, conflict: ["a.txt"] });
+  expect(mgr.get(d2.branch)?.integrated).toBe("conflict");
+  expect((await g(f.path, "status", "--porcelain")).trim()).toBe("");
+  expect((await git(f.path, ["rev-parse", "-q", "--verify", "MERGE_HEAD"])).code).not.toBe(0);
+  // the package merges the feature branch and resolves
+  await git(d2.path, ["-c", "user.name=T", "-c", "user.email=t@e.com", "merge", "--no-edit", f.branch]);
+  writeFileSync(join(d2.path, "a.txt"), "resolved\n");
+  await g(d2.path, "add", "a.txt");
+  await g(d2.path, "commit", "--no-edit");
+  expect(await mgr.mergeInto(d2.branch)).toEqual({ ok: true });
+  expect(readFileSync(join(f.path, "a.txt"), "utf8")).toBe("resolved\n");
+});
+
+test("remove of a feature with force removes its children first", async () => {
+  const f = await mgr.createFeature(leader);
+  const d1 = await mgr.create("developer", dev(1), { from: f.branch });
+  await mgr.remove(f.branch, true);
+  expect(mgr.get(f.branch)).toBeUndefined();
+  expect(mgr.get(d1.branch)).toBeUndefined();
+  expect(existsSync(d1.path)).toBe(false);
+});
