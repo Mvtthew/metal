@@ -191,7 +191,8 @@ export class Store {
       CREATE TABLE IF NOT EXISTS screenshots (
         id TEXT PRIMARY KEY, run_id TEXT NOT NULL, agent_id TEXT NOT NULL, agent TEXT NOT NULL, screen TEXT NOT NULL, title TEXT NOT NULL,
         note TEXT NOT NULL, file TEXT NOT NULL, ref_file TEXT, width INTEGER NOT NULL, height INTEGER NOT NULL, source TEXT NOT NULL,
-        status TEXT NOT NULL, verdict_note TEXT NOT NULL, created_at INTEGER NOT NULL, decided_at INTEGER
+        status TEXT NOT NULL, verdict_note TEXT NOT NULL, created_at INTEGER NOT NULL, decided_at INTEGER,
+        kind TEXT NOT NULL DEFAULT 'screenshot', html_file TEXT, task_ids TEXT NOT NULL DEFAULT '[]'
       );
       CREATE TABLE IF NOT EXISTS screenshot_regions (screenshot_id TEXT NOT NULL, x REAL NOT NULL, y REAL NOT NULL, w REAL NOT NULL, h REAL NOT NULL, text TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS screenshot_regions_id ON screenshot_regions (screenshot_id);
@@ -279,6 +280,14 @@ export class Store {
     if (!worktreeColumns.some((c) => c.name === "fork_sha")) this.db.exec("ALTER TABLE worktrees ADD COLUMN fork_sha TEXT");
     for (const [name, def] of [["removed_at", "INTEGER"], ["head_sha", "TEXT"], ["setup_paths", "TEXT"], ["parent", "TEXT"], ["kind", "TEXT"], ["integrated", "TEXT"]] as const) {
       if (!worktreeColumns.some((c) => c.name === name)) this.db.exec(`ALTER TABLE worktrees ADD COLUMN ${name} ${def}`);
+    }
+    const shotColumns = this.db.query("PRAGMA table_info(screenshots)").all() as { name: string }[];
+    for (const [name, def] of [["kind", "TEXT NOT NULL DEFAULT 'screenshot'"], ["html_file", "TEXT"], ["task_ids", "TEXT NOT NULL DEFAULT '[]'"]] as const) {
+      if (!shotColumns.some((c) => c.name === name)) this.db.exec(`ALTER TABLE screenshots ADD COLUMN ${name} ${def}`);
+    }
+    const taskColumns = this.db.query("PRAGMA table_info(tasks)").all() as { name: string }[];
+    for (const name of ["needs_design", "design_skipped"]) {
+      if (!taskColumns.some((c) => c.name === name)) this.db.exec(`ALTER TABLE tasks ADD COLUMN ${name} INTEGER NOT NULL DEFAULT 0`);
     }
     const statColumns = this.db.query("PRAGMA table_info(line_stats)").all() as { name: string }[];
     if (!statColumns.some((c) => c.name === "stale")) {
@@ -686,10 +695,10 @@ export class Store {
   saveScreenshot(r: ScreenshotRow) {
     this.db
       .query(
-        `INSERT OR REPLACE INTO screenshots (id, run_id, agent_id, agent, screen, title, note, file, ref_file, width, height, source, status, verdict_note, created_at, decided_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT OR REPLACE INTO screenshots (id, run_id, agent_id, agent, screen, title, note, file, ref_file, width, height, source, status, verdict_note, created_at, decided_at, kind, html_file, task_ids)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(r.id, r.runId, r.agentId, r.agent, r.screen, r.title, r.note, r.file, r.refFile, r.width, r.height, r.source, r.status, r.verdictNote, r.createdAt, r.decidedAt);
+      .run(r.id, r.runId, r.agentId, r.agent, r.screen, r.title, r.note, r.file, r.refFile, r.width, r.height, r.source, r.status, r.verdictNote, r.createdAt, r.decidedAt, r.kind, r.htmlFile, JSON.stringify(r.taskIds));
   }
 
   private screenshotFrom(r: any): ScreenshotRow {
@@ -697,6 +706,7 @@ export class Store {
       id: r.id, runId: r.run_id, agentId: r.agent_id, agent: r.agent, screen: r.screen, title: r.title, note: r.note, file: r.file,
       refFile: r.ref_file ?? null, width: r.width, height: r.height, source: r.source, status: r.status, verdictNote: r.verdict_note,
       createdAt: r.created_at, decidedAt: r.decided_at ?? null,
+      kind: r.kind === "mockup" ? "mockup" : "screenshot", htmlFile: r.html_file ?? null, taskIds: parseIds(r.task_ids),
     };
   }
 
@@ -818,7 +828,9 @@ export class Store {
   }
 
   saveTask(stored: StoredTask) {
-    this.db.query("INSERT OR REPLACE INTO tasks (id, owner_run, data) VALUES (?, ?, ?)").run(stored.task.id, stored.ownerRun, JSON.stringify(stored.task));
+    this.db
+      .query("INSERT OR REPLACE INTO tasks (id, owner_run, data, needs_design, design_skipped) VALUES (?, ?, ?, ?, ?)")
+      .run(stored.task.id, stored.ownerRun, JSON.stringify(stored.task), stored.task.needsDesign ? 1 : 0, stored.designSkipped ? 1 : 0);
     this.raiseCounter(TASK_COUNTER, stored.task.id);
   }
 
@@ -838,11 +850,12 @@ export class Store {
   }
 
   loadTasks(): StoredTask[] {
-    const rows = this.db.query("SELECT owner_run, data FROM tasks ORDER BY id").all() as { owner_run: string | null; data: string }[];
+    const rows = this.db.query("SELECT owner_run, data, needs_design, design_skipped FROM tasks ORDER BY id").all() as { owner_run: string | null; data: string; needs_design: number; design_skipped: number }[];
     return rows.map((r) => {
       const task = JSON.parse(r.data) as StoredTask["task"];
       if (r.owner_run) task.ownerId = presentAgentId(task.ownerId, r.owner_run);
-      return { task, ownerRun: r.owner_run };
+      task.needsDesign = r.needs_design === 1;
+      return { task, ownerRun: r.owner_run, designSkipped: r.design_skipped === 1 };
     });
   }
 
@@ -995,4 +1008,13 @@ export function repairStrayRuns(db: Database) {
 function agentOrder(id: string): number {
   const m = /^a(\d+)\.(\d+)$/.exec(id);
   return m ? Number(m[1]) * 1_000_000 + Number(m[2]) : Number.MAX_SAFE_INTEGER;
+}
+
+function parseIds(raw: unknown): number[] {
+  try {
+    const v = JSON.parse(String(raw ?? "[]"));
+    return Array.isArray(v) ? v.filter((n) => typeof n === "number") : [];
+  } catch {
+    return [];
+  }
 }

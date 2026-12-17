@@ -173,7 +173,7 @@ test("a stored row of an earlier run keeps working: ids are mapped in one place,
   store.saveMessage({ seq: 0, time: "t", fromId: null, from: "You", toId: "a1", to: "Master", kind: "you", text: "hi" });
   store.saveMessage({ seq: 1, time: "t", fromId: "a1", from: "Master", toId: "a3", to: "Checker #3", kind: "spawn", text: "go" });
   store.saveWorktree({ branch: "metal/run-1/checker-3", path: join(project, ".metal", "worktrees", "none"), base: "main", agent: "Checker #3", runId: "run-1", agentId: "a3" });
-  store.saveTask({ task: { id: 1, title: "t", detail: null, status: "doing", ownerId: "a3", owner: "Checker #3", createdBy: "Master", note: null, createdAt: "x", updatedAt: "x", needs: [], files: [] }, ownerRun: "run-1" });
+  store.saveTask({ task: { id: 1, title: "t", detail: null, status: "doing", ownerId: "a3", owner: "Checker #3", createdBy: "Master", note: null, createdAt: "x", updatedAt: "x", needs: [], files: [], design: "none", needsDesign: false }, ownerRun: "run-1" });
   store.close();
 
   const o = makeOrchestrator();

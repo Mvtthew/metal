@@ -27,6 +27,7 @@ mod background;
 pub(crate) mod chat;
 mod chat_ui;
 mod chrome;
+mod designs;
 mod figure_views;
 pub(crate) mod figures;
 mod graph;

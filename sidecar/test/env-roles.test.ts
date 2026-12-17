@@ -57,14 +57,15 @@ describe("roles", () => {
   const role = (name: string, extra = "") =>
     `---\nname: ${name}\nmodel: claude-haiku-5-5\n${extra}---\nPrompt for ${name}.\n`;
 
-  test("all ten built-in roles load with their spawn rights and a description", () => {
+  test("all eleven built-in roles load with their spawn rights and a description", () => {
     const roles = loadRoles(null, { global: "/nonexistent" });
     const spawns: Record<string, string[]> = {
-      master: ["leader", "general-purpose", "explorer", "planner", "websearch", "webchrome"],
-      leader: ["explorer", "planner", "developer", "reviewer", "tester", "websearch", "general-purpose"],
+      master: ["leader", "general-purpose", "explorer", "planner", "designer", "websearch", "webchrome"],
+      leader: ["explorer", "planner", "designer", "developer", "reviewer", "tester", "websearch", "general-purpose"],
       "general-purpose": ["explorer"],
       explorer: [],
       planner: [],
+      designer: [],
       developer: [],
       reviewer: [],
       tester: [],
@@ -251,7 +252,7 @@ describe("default roles for notes, tasks and worktrees", () => {
   const roles = loadRoles(null, { global: "/nonexistent" });
   test("every role can read, write and search notes and list and update tasks", () => {
     for (const role of roles.values()) {
-      for (const t of ["memory_read", "memory_write", "memory_search", "task_list", "task_update"]) expect(role.metalTools as string[], `${role.name} ${t}`).toContain(t);
+      for (const t of ["memory_read", "memory_write", "memory_search", "task_list", "task_update"]) if (!(role.name === "designer" && t === "task_update")) expect(role.metalTools as string[], `${role.name} ${t}`).toContain(t);
       expect(role.metalTools.includes("task_create" as never), role.name).toBe(["master", "leader", "planner"].includes(role.name));
     }
   });

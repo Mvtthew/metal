@@ -53,6 +53,8 @@ pub enum NeedKind {
     Hold,
     Gate,
     Screenshot,
+    /// The mockups of a run that wait for a decision.
+    Design,
 }
 
 /// One waiting item, reduced to what the three places show.
@@ -82,6 +84,7 @@ impl NeedItem {
             NeedKind::Hold => "unplug",
             NeedKind::Gate => "door-open",
             NeedKind::Screenshot => "image",
+            NeedKind::Design => "layout-template",
         }
     }
 
@@ -93,6 +96,7 @@ impl NeedItem {
             NeedKind::Hold => "held",
             NeedKind::Gate => "gate",
             NeedKind::Screenshot => "screenshot",
+            NeedKind::Design => "design",
         }
     }
 
@@ -100,6 +104,32 @@ impl NeedItem {
     pub fn card_title(&self) -> String {
         format!("{} \u{b7} {}", self.name, self.word())
     }
+}
+
+/// One item per run that has pending mockups: how many, and the tasks they block.
+pub fn design_needs(screenshots: &[Screenshot], tasks: &[proto::Task]) -> Vec<NeedItem> {
+    let mut runs: Vec<&str> = Vec::new();
+    for s in screenshots.iter().filter(|s| s.kind == proto::ScreenshotKind::Mockup && s.status == ScreenshotStatus::Pending) {
+        if !runs.contains(&s.run_id.as_str()) {
+            runs.push(&s.run_id);
+        }
+    }
+    runs.into_iter()
+        .map(|run| {
+            let mut pending: Vec<&Screenshot> = screenshots.iter().filter(|s| s.run_id == run && s.kind == proto::ScreenshotKind::Mockup && s.status == ScreenshotStatus::Pending).collect();
+            pending.sort_by_key(|s| epoch_of(&s.created_at));
+            let first = pending[0];
+            let mut blocked: Vec<u64> = pending.iter().flat_map(|s| s.task_ids.iter().copied()).filter(|id| tasks.iter().any(|t| t.id == *id && t.design == proto::TaskDesign::Required)).collect();
+            blocked.sort_unstable();
+            blocked.dedup();
+            let n = pending.len();
+            let mut text = format!("{n} mockup{} to review", if n == 1 { "" } else { "s" });
+            if !blocked.is_empty() {
+                text.push_str(&format!(" \u{2014} blocks {}", blocked.iter().map(|id| format!("#{id}")).collect::<Vec<_>>().join(", ")));
+            }
+            NeedItem { kind: NeedKind::Design, id: run.to_string(), agent_id: Some(first.agent_id.clone()), name: first.agent.clone(), time: first.created_at.clone(), text, gate: None }
+        })
+        .collect()
 }
 
 fn epoch_of(time: &str) -> i64 {
@@ -146,7 +176,7 @@ pub fn collect(approvals: &[Approval], questions: &[Question], holds: &[Hold], g
         text: step.title.clone(),
         gate: Some((run.id.clone(), step.id.clone())),
     }));
-    items.extend(screenshots.iter().filter(|s| s.status == ScreenshotStatus::Pending).map(|s| NeedItem {
+    items.extend(screenshots.iter().filter(|s| s.status == ScreenshotStatus::Pending && s.kind == proto::ScreenshotKind::Screenshot).map(|s| NeedItem {
         kind: NeedKind::Screenshot,
         id: s.id.clone(),
         agent_id: Some(s.agent_id.clone()),
@@ -322,7 +352,10 @@ impl AppView {
     /// Everything that waits, longest waiting first.
     pub(super) fn needs(&self) -> Vec<NeedItem> {
         let gates = waiting_gates(self.workflows.runs());
-        collect(&self.approvals, &self.questions, &self.holds, &gates, &self.screenshots)
+        let mut items = collect(&self.approvals, &self.questions, &self.holds, &gates, &self.screenshots);
+        items.extend(design_needs(&self.screenshots, self.memory_tasks()));
+        items.sort_by_key(|item| epoch_of(&item.time));
+        items
     }
 
     /// Creates the answer box of every pending question that has none and drops the boxes of the
@@ -535,6 +568,32 @@ impl AppView {
                                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                     this.screenshot_selected = Some(id.clone());
                                     this.open_screen(Route::Screenshots, cx);
+                                })),
+                        ),
+                    )
+                    .into_any_element()
+            }
+            NeedKind::Design => {
+                let run_id = item.id.clone();
+                self.need_card_frame(cx)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(icon("layout-template", 14., t.amb_tx))
+                            .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.tx).child(item.card_title()))
+                            .child(waited_el(waited)),
+                    )
+                    .child(div().min_w_0().text_size(px(12.)).line_height(relative(1.45)).text_color(t.tx2).child(item.text.clone()))
+                    .child(
+                        div().flex().items_center().gap(px(6.)).child(
+                            Btn::new(SharedString::from(format!("{place}-review-{}", item.id)), "Review")
+                                .size(BtnSize::Small)
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    let first = this.screenshots.iter().find(|s| s.run_id == run_id && s.kind == proto::ScreenshotKind::Mockup && s.status == ScreenshotStatus::Pending).map(|s| s.id.clone());
+                                    this.screenshot_selected = first;
+                                    this.open_screen(Route::Designs, cx);
                                 })),
                         ),
                     )
@@ -874,6 +933,9 @@ mod tests {
     #[test]
     fn a_pending_screenshot_is_a_need_and_a_decided_one_is_not() {
         let shot = |id: &str, status: metal_protocol::ScreenshotStatus| metal_protocol::Screenshot {
+            kind: Default::default(),
+            html_path: None,
+            task_ids: vec![],
             id: id.into(),
             run_id: "run-1".into(),
             agent_id: "a1".into(),
@@ -897,6 +959,47 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!((items[0].kind, items[0].id.as_str(), items[0].word()), (NeedKind::Screenshot, "s1", "screenshot"));
         assert_eq!(items[0].text, "Home \u{2014} check the header");
+    }
+
+    #[test]
+    fn pending_mockups_make_one_design_need_per_run_and_no_screenshot_need() {
+        let mock = |id: &str, run: &str, status: metal_protocol::ScreenshotStatus, tasks: Vec<u64>| metal_protocol::Screenshot {
+            kind: metal_protocol::ScreenshotKind::Mockup,
+            html_path: None,
+            task_ids: tasks,
+            id: id.into(),
+            run_id: run.into(),
+            agent_id: "d1".into(),
+            agent: "Designer".into(),
+            screen: id.into(),
+            title: "Billing".into(),
+            note: String::new(),
+            path: "/tmp/x.png".into(),
+            reference_path: None,
+            width: 0,
+            height: 0,
+            source: metal_protocol::ScreenshotSource::File,
+            status,
+            verdict_note: String::new(),
+            regions: vec![],
+            waiting: false,
+            created_at: "2026-12-07T10:00:00.000+01:00".into(),
+            decided_at: None,
+        };
+        let task = |id: u64, design: metal_protocol::TaskDesign| metal_protocol::Task { design, needs_design: false, id, title: "T".into(), detail: None, status: metal_protocol::TaskStatus::Todo, owner_id: None, owner: None, created_by: "x".into(), note: None, created_at: "t".into(), updated_at: "t".into(), needs: vec![], files: vec![], tier: None };
+        let shots = [
+            mock("m1", "r1", metal_protocol::ScreenshotStatus::Pending, vec![12]),
+            mock("m2", "r1", metal_protocol::ScreenshotStatus::Pending, vec![12, 13, 14]),
+            mock("m3", "r1", metal_protocol::ScreenshotStatus::Approved, vec![15]),
+            mock("m4", "r2", metal_protocol::ScreenshotStatus::Pending, vec![]),
+        ];
+        assert!(collect(&[], &[], &[], &[], &shots).is_empty());
+        let tasks = [task(12, metal_protocol::TaskDesign::Required), task(13, metal_protocol::TaskDesign::Required), task(14, metal_protocol::TaskDesign::Approved)];
+        let items = super::design_needs(&shots, &tasks);
+        assert_eq!(items.len(), 2);
+        assert_eq!((items[0].kind, items[0].id.as_str(), items[0].word()), (NeedKind::Design, "r1", "design"));
+        assert_eq!(items[0].text, "2 mockups to review \u{2014} blocks #12, #13");
+        assert_eq!(items[1].text, "1 mockup to review");
     }
 
     #[test]

@@ -7,7 +7,7 @@ import { z } from "zod";
 import { configRoot } from "./env";
 import { noteUpdatedAt } from "./memory";
 
-export const METAL_TOOLS = ["spawn_agent", "agent_status", "report_result", "ask_user", "ask_parent", "ask_agent", "reply", "stop_agent", "message_agent", "memory_read", "memory_write", "memory_search", "memory_delete", "artifact_put", "artifact_get", "artifact_list", "screenshot_submit", "screenshot_url", "screenshot_window", "screenshot_list", "task_create", "task_update", "task_list", "workflow_list", "workflow_read", "workflow_create", "workflow_update", "workflow_run", "workflow_status", "wait"] as const;
+export const METAL_TOOLS = ["spawn_agent", "agent_status", "report_result", "ask_user", "ask_parent", "ask_agent", "reply", "stop_agent", "message_agent", "memory_read", "memory_write", "memory_search", "memory_delete", "artifact_put", "artifact_get", "artifact_list", "screenshot_submit", "screenshot_url", "screenshot_window", "screenshot_list", "mockup_submit", "mockup_wait", "mockup_list", "task_create", "task_update", "task_list", "workflow_list", "workflow_read", "workflow_create", "workflow_update", "workflow_run", "workflow_status", "wait"] as const;
 
 /** What a role name looks like; the file is `<name>.md`. */
 export const ROLE_NAME = /^[a-z][a-z0-9-]*$/;
@@ -33,6 +33,8 @@ const Frontmatter = z
     setting_sources: z.array(z.enum(["user", "project", "local"])).default([]),
     can_spawn: z.array(z.string()).default([]),
     isolation: z.enum(["shared", "worktree", "none"]).default("shared"),
+    /** Tasks flagged needs_design hold back this role's agents until the design review is decided. */
+    waits_for_design: z.boolean().default(false),
     /** Model (and effort) for the mechanical and hard tiers; a tier left out uses the role's own model. */
     tiers: TiersFm.default({}),
     /** feature: the agents this role starts work on branches cut from one feature branch. */
@@ -60,6 +62,7 @@ export interface Role {
   settingSources: ("user" | "project" | "local")[];
   canSpawn: string[];
   isolation: "shared" | "worktree" | "none";
+  waitsForDesign: boolean;
   tiers: { mechanical?: { model: string; effort?: "low" | "medium" | "high" | "xhigh" | "max" }; hard?: { model: string; effort?: "low" | "medium" | "high" | "xhigh" | "max" } };
   integration: "none" | "feature";
   promptMode: "append" | "replace";
@@ -111,6 +114,7 @@ export function parseRole(text: string, file: string, source: RoleSource): Role 
     settingSources: f.setting_sources,
     canSpawn: f.can_spawn,
     isolation: f.isolation,
+    waitsForDesign: f.waits_for_design,
     tiers: f.tiers,
     integration: f.integration,
     promptMode: f.prompt_mode,
@@ -249,6 +253,7 @@ export interface RoleInput {
   settingSources: string[];
   canSpawn: string[];
   isolation: string;
+  waitsForDesign?: boolean;
   tiers?: { mechanical?: { model: string; effort?: string | null }; hard?: { model: string; effort?: string | null } };
   integration?: string;
   promptMode: string;
@@ -291,6 +296,7 @@ export function roleFileText(name: string, r: RoleInput): string {
   lines.push(`setting_sources: ${flowList(r.settingSources)}`);
   lines.push(`can_spawn: ${flowList(r.canSpawn)}`);
   lines.push(`isolation: ${scalar(r.isolation, false)}`);
+  if (r.waitsForDesign) lines.push("waits_for_design: true");
   if (r.tiers && (r.tiers.mechanical || r.tiers.hard)) {
     lines.push("tiers:");
     for (const t of ["mechanical", "hard"] as const) {

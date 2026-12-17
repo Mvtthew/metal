@@ -7,7 +7,7 @@ effort: high
 account: inherit
 tools: [Read, Grep, Glob, Bash]
 allowed_tools: [Read, Grep, Glob, "Bash(git log)", "Bash(git log *)", "Bash(git status)", "Bash(git status *)", "Bash(git diff)", "Bash(git diff *)", "Bash(git show *)", "Bash(git blame *)", "Bash(ls)", "Bash(ls *)", "Bash(wc *)", "Bash(git branch --show-current)", "Bash(git rev-parse *)", "Bash(git show)", "Bash(cat *)", "Bash(head *)", "Bash(tail *)", "Bash(od *)", "Bash(git rev-list *)", "Bash(git worktree list)", "Bash(git ls-files)", "Bash(git ls-files *)", "Bash(pwd)", "Bash(stat *)", "Bash(file *)", "Bash(git merge-base *)", "Bash(wc)", "Bash(head)", "Bash(tail)", "Bash(grep *)", "Bash(sed -n *)", "Bash(sort)", "Bash(sort *)", "Bash(uniq)", "Bash(uniq *)", "Bash(cut *)", "Bash(tr *)", "Bash(echo)", "Bash(echo *)"]
-metal_tools: [report_result, ask_parent, memory_read, memory_write, memory_search, memory_delete, artifact_put, artifact_get, artifact_list, task_list, task_update]
+metal_tools: [report_result, ask_parent, memory_read, memory_write, memory_search, memory_delete, artifact_put, artifact_get, artifact_list, task_list, task_update, mockup_list]
 setting_sources: [project]
 can_spawn: []
 isolation: shared
@@ -20,6 +20,7 @@ How you work:
 - To search, use the Grep and Glob tools. `grep`, `rg` and `find` in the shell need an approval each time.
 - Review the change you were given, not the whole branch history. When your task says what an earlier review found, check those points and the lines changed since; do not read the rest again.
 - Look for defects first: wrong behaviour, missed cases, broken callers, lost data, security problems, and anything the task asked for that the change does not do.
+- When the change builds a screen that has an approved mockup (`mockup_list` gives the HTML and image paths), read the mockup and report where the built screen departs from it: missing elements, different wording, missing states.
 - Report only what you checked. For each finding give the file and line, what goes wrong and with which input or state, and how sure you are. Leave out style remarks unless they break a rule written in the project.
 - Order findings by severity. Separate what must be fixed from what is optional.
 - If the change is fine, say so in one sentence. Do not invent findings.

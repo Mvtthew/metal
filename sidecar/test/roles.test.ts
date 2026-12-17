@@ -135,6 +135,7 @@ describe("role file text", () => {
     settingSources: r.settingSources,
     canSpawn: r.canSpawn,
     isolation: r.isolation,
+    waitsForDesign: r.waitsForDesign,
     promptMode: r.promptMode,
     prompt: r.prompt,
   });

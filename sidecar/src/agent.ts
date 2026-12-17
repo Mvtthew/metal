@@ -118,12 +118,15 @@ export interface AgentHost {
   artifactPut(agent: AgentSession, name: string, content: string, kind: ArtifactKind | undefined): string;
   artifactGet(agent: AgentSession, name: string, offset: number | undefined, limit: number | undefined): string;
   artifactList(agent: AgentSession): string;
-  screenshotSubmit(agent: AgentSession, args: { path: string; screen: string; title?: string; note?: string; reference?: string; wait?: boolean }): string | Promise<string>;
-  screenshotUrl(agent: AgentSession, args: { url: string; screen: string; width?: number; height?: number; wait_ms?: number; title?: string; note?: string; reference?: string; wait?: boolean }): Promise<ToolOutput>;
-  screenshotWindow(agent: AgentSession, args: { app: string; window_title?: string; screen: string; title?: string; note?: string; reference?: string; wait?: boolean }): Promise<ToolOutput>;
+  screenshotSubmit(agent: AgentSession, args: { path: string; screen: string; title?: string; note?: string; reference?: string; mockup?: string; wait?: boolean }): string | Promise<string>;
+  screenshotUrl(agent: AgentSession, args: { url: string; screen: string; width?: number; height?: number; wait_ms?: number; title?: string; note?: string; reference?: string; mockup?: string; wait?: boolean }): Promise<ToolOutput>;
+  screenshotWindow(agent: AgentSession, args: { app: string; window_title?: string; screen: string; title?: string; note?: string; reference?: string; mockup?: string; wait?: boolean }): Promise<ToolOutput>;
   screenshotList(agent: AgentSession): string;
-  taskCreate(agent: AgentSession, input: { title: string; detail?: string; owner?: string }): string;
-  taskUpdate(agent: AgentSession, input: { id: number; status?: TaskStatus; note?: string; owner?: string; title?: string; detail?: string }): string;
+  mockupSubmit(agent: AgentSession, args: { screen: string; html: string; title: string; note?: string; taskIds: number[]; width?: number; height?: number }): Promise<string>;
+  mockupWait(agent: AgentSession): string | Promise<string>;
+  mockupList(taskId?: number): string;
+  taskCreate(agent: AgentSession, input: { title: string; detail?: string; owner?: string; needs?: number[]; files?: string[]; tier?: Tier; needs_design?: boolean }): string;
+  taskUpdate(agent: AgentSession, input: { id: number; status?: TaskStatus; note?: string; owner?: string; title?: string; detail?: string; needs?: number[]; files?: string[]; tier?: Tier; needs_design?: boolean }): string;
   taskList(agent: AgentSession, status: TaskStatus | undefined): string;
   /** The workflow tools. They throw an Error whose message is the tool's error text. */
   workflowList(agent: AgentSession): string;
@@ -1306,6 +1309,20 @@ export class AgentSession {
     );
   }
 
+  private mockupGuidance(): string {
+    const has = (t: string) => (this.role.metalTools as string[]).includes(t);
+    if (has("mockup_submit")) {
+      return (
+        "Mockups reach the user only through mockup_submit: an HTML file that is only saved to disk is not reviewed. Write one self-contained HTML file per screen, submit it with the task ids it is for, and give every version of the same screen the same screen key. " +
+        "mockup_wait returns the user's verdicts once all your mockups are decided, with numbered comments on marked areas; revise the rejected ones and resubmit." +
+        (has("mockup_list") ? " mockup_list shows the latest mockup of every screen in the project." : "")
+      );
+    }
+    return has("mockup_list")
+      ? "Approved mockups under .metal/designs/ are the specification for the screens they cover. mockup_list shows the latest mockup of every screen with its HTML and image paths and the user's comments; build what the approved mockup shows."
+      : "";
+  }
+
   private prompt(): string {
     const has = (t: string) => (this.role.metalTools as string[]).includes(t);
     const lines = [
@@ -1337,6 +1354,7 @@ export class AgentSession {
         ? 'Questions from other agents reach you as "[Question qN from <name>]". Answer each with the reply tool, using its id, as soon as you can; the asker may be idle until you answer.'
         : "",
       this.screenshotGuidance(),
+      this.mockupGuidance(),
       "A tool call that your role does not pre-approve waits for the user's decision. If one is denied, do not retry it.",
       this.shellGuidance(),
     ];
@@ -1649,6 +1667,7 @@ export class AgentSession {
             title: z.string().optional().describe("A short title (default: the screen key)."),
             note: z.string().optional().describe("What the user should look at."),
             reference: z.string().optional().describe("Path of the design or mockup this was aiming for."),
+            mockup: z.string().optional().describe("Screen key of an approved mockup to use as the reference (its latest approved version). An explicit reference wins."),
             wait: z.boolean().optional().describe("Hold until the user decides and return the verdict."),
           },
           (a) => guardedAsync("screenshot_submit", () => this.host.screenshotSubmit(this, a)),
@@ -1669,6 +1688,7 @@ export class AgentSession {
             title: z.string().optional().describe("A short title (default: the URL's host and path)."),
             note: z.string().optional().describe("What the user should look at."),
             reference: z.string().optional().describe("Path of the design or mockup this was aiming for."),
+            mockup: z.string().optional().describe("Screen key of an approved mockup to use as the reference (its latest approved version). An explicit reference wins."),
             wait: z.boolean().optional().describe("Hold until the user decides and return the verdict."),
           },
           (a) => guardedImage("screenshot_url", () => this.host.screenshotUrl(this, a)),
@@ -1687,6 +1707,7 @@ export class AgentSession {
             title: z.string().optional().describe("A short title (default: the app name and window)."),
             note: z.string().optional().describe("What the user should look at."),
             reference: z.string().optional().describe("Path of the design or mockup this was aiming for."),
+            mockup: z.string().optional().describe("Screen key of an approved mockup to use as the reference (its latest approved version). An explicit reference wins."),
             wait: z.boolean().optional().describe("Hold until the user decides and return the verdict."),
           },
           (a) => guardedImage("screenshot_window", () => this.host.screenshotWindow(this, a)),
@@ -1704,13 +1725,52 @@ export class AgentSession {
         ),
       );
     }
+    if (has("mockup_submit")) {
+      tools.push(
+        tool(
+          "mockup_submit",
+          "Submit a mockup to the user's Designs page for approval. `html` is one self-contained HTML file (at most 2 MB) in your working folder; Metal renders it to an image. `screen` is a stable key for the screen, such as settings/billing; reuse it for every new version of that screen. `task_ids` are the tasks on the board this mockup is for. Returns at once; call mockup_wait to get the verdicts.",
+          {
+            screen: z.string().describe("Stable key for the screen, e.g. settings/billing."),
+            html: z.string().describe("The HTML file, absolute or relative to your working folder."),
+            title: z.string().describe("A short title."),
+            note: z.string().optional().describe("What the user should look at."),
+            task_ids: z.array(z.number()).describe("Ids of the tasks this mockup is for."),
+            width: z.number().optional().describe("Viewport width in pixels (default 1280)."),
+            height: z.number().optional().describe("Viewport height in pixels (default 800)."),
+          },
+          (a) => guardedAsync("mockup_submit", () => this.host.mockupSubmit(this, { screen: a.screen, html: a.html, title: a.title, note: a.note, taskIds: a.task_ids, width: a.width, height: a.height })),
+        ),
+      );
+    }
+    if (has("mockup_wait")) {
+      tools.push(
+        tool(
+          "mockup_wait",
+          "Hold until the user has decided every mockup you submitted, then return the verdict for each screen: status, the user's note and the numbered comments on marked areas.",
+          {},
+          () => guardedAsync("mockup_wait", () => this.host.mockupWait(this)),
+        ),
+      );
+    }
+    if (has("mockup_list")) {
+      tools.push(
+        tool(
+          "mockup_list",
+          "List the latest mockup of every screen in the project: version, status, HTML and image paths, task ids, and the user's note and numbered comments. Give `task_id` to list only the mockups for that task.",
+          { task_id: z.number().optional().describe("Only mockups made for this task.") },
+          (a) => guarded("mockup_list", () => this.host.mockupList(a.task_id)),
+          PARALLEL,
+        ),
+      );
+    }
     const status = z.enum(["todo", "doing", "blocked", "done"]);
     if (has("task_create")) {
       tools.push(
         tool(
           "task_create",
           "Add a task to the project's task board. Returns its id. Use it to split a larger job into pieces that can be handed out and tracked.",
-          { title: z.string().describe("At most 200 characters"), detail: z.string().optional(), owner: z.string().optional().describe('Agent id (for example "a7.4"), or "me" for yourself. Leave it out when nobody owns the task yet'), needs: z.array(z.number().int()).optional().describe("ids of tasks that must be done before this one can start"), files: z.array(z.string()).optional().describe("files this task owns: paths, or folders ending in /"), tier: z.enum(["mechanical", "normal", "hard"]).optional().describe("how hard: mechanical, normal or hard"), },
+          { title: z.string().describe("At most 200 characters"), detail: z.string().optional(), owner: z.string().optional().describe('Agent id (for example "a7.4"), or "me" for yourself. Leave it out when nobody owns the task yet'), needs: z.array(z.number().int()).optional().describe("ids of tasks that must be done before this one can start"), files: z.array(z.string()).optional().describe("files this task owns: paths, or folders ending in /"), tier: z.enum(["mechanical", "normal", "hard"]).optional().describe("how hard: mechanical, normal or hard"), needs_design: z.boolean().optional().describe("the task builds new UI and waits for approved mockups"), },
           (args) => guarded("task_create", () => this.host.taskCreate(this, args)),
         ),
       );
@@ -1730,6 +1790,7 @@ export class AgentSession {
             needs: z.array(z.number().int()).optional().describe("ids of tasks that must be done before this one can start"),
             files: z.array(z.string()).optional().describe("files this task owns: paths, or folders ending in /"),
             tier: z.enum(["mechanical", "normal", "hard"]).optional().describe("how hard: mechanical, normal or hard"),
+            needs_design: z.boolean().optional().describe("the task builds new UI and waits for approved mockups"),
           },
           (args) => guarded("task_update", () => this.host.taskUpdate(this, args)),
         ),

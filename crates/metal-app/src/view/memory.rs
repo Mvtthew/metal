@@ -755,6 +755,8 @@ pub(super) mod fixtures {
 
     pub fn task(id: u64, status: TaskStatus, updated: &str) -> Task {
         Task {
+            design: Default::default(),
+            needs_design: false,
             id,
             title: format!("Task {id}"),
             detail: None,

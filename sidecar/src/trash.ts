@@ -2,7 +2,7 @@
 import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, renameSync, rmdirSync, rmSync, unlinkSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { artifactsRoot, resolveArtifact } from "./artifacts";
-import { screenshotRunDir, type ScreenshotRegionRow, type ScreenshotRow } from "./screenshots";
+import { designRunDir, screenshotRunDir, type ScreenshotRegionRow, type ScreenshotRow } from "./screenshots";
 import { readNote, resolveNote, scopeDir, writeNote } from "./memory";
 import type { NoteScope } from "./protocol";
 import type { Store, TrashRow } from "./store";
@@ -89,17 +89,18 @@ export function trashScreenshot(project: string, store: Store, id: string, meta:
   if (!shot) throw new Error(`there is no screenshot ${id}`);
   const regions = store.allScreenshotRegions().filter((g) => g.screenshotId === id);
   const trashId = crypto.randomUUID();
-  const dir = screenshotRunDir(project, shot.runId);
+  const mockup = shot.kind === "mockup";
+  const dir = mockup ? designRunDir(project, shot.runId) : screenshotRunDir(project, shot.runId);
   const dest = screenshotTrashDir(project, trashId);
   let size = 0;
-  for (const f of [shot.file, shot.refFile]) {
+  for (const f of [shot.file, shot.refFile, mockup ? shot.htmlFile : null]) {
     if (!f) continue;
     const from = join(dir, f);
     if (!existsSync(from)) continue;
     size += lstatSync(from).size;
     moveFile(from, join(dest, f));
   }
-  removeEmptyParents(dir, join(project, ".metal", "screenshots"));
+  removeEmptyParents(dir, join(project, ".metal", mockup ? "designs" : "screenshots"));
   const row: TrashRow = {
     id: trashId, kind: "screenshot", scope: null, role: null, path: id, body: null, size, deletedAt: meta.now ?? Date.now(),
     by: meta.by, reason: meta.reason, cleanupId: meta.cleanupId ?? null, meta: JSON.stringify({ shot, regions }),
@@ -113,9 +114,10 @@ function restoreScreenshot(project: string, store: Store, row: TrashRow): void {
   const m = JSON.parse(row.meta ?? "null") as { shot: ScreenshotRow; regions: ScreenshotRegionRow[] } | null;
   if (!m?.shot) throw new Error("the screenshot's data is gone from the trash");
   if (store.getScreenshot(m.shot.id)) throw new Error(`${row.path} already exists`);
-  const dir = screenshotRunDir(project, m.shot.runId);
+  const mockup = m.shot.kind === "mockup";
+  const dir = mockup ? designRunDir(project, m.shot.runId) : screenshotRunDir(project, m.shot.runId);
   const from = screenshotTrashDir(project, row.id);
-  for (const f of [m.shot.file, m.shot.refFile]) {
+  for (const f of [m.shot.file, m.shot.refFile, mockup ? m.shot.htmlFile : null]) {
     if (!f) continue;
     if (existsSync(join(from, f))) moveFile(join(from, f), join(dir, f));
   }

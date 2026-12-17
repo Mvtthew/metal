@@ -722,6 +722,7 @@ impl AppView {
         let files = files_line(task);
         let tier = tier_label(task);
         let conflict = is_conflict(task);
+        let design_tag = crate::view::designs::design_tag(task.design);
         let status = task.status;
         let menu_view = view.clone();
         let menu = IconMenu::new(("task-menu", ix), "ellipsis", "Move or remove").menu(move || {
@@ -784,14 +785,15 @@ impl AppView {
                     .child(div().flex_1().min_w_0().pr(px(24.)).text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.tx).child(task.title.clone()))
                     .child(icon("grip-vertical", 14., t.fa)),
             )
-            .when(tier.is_some() || conflict, |d| {
+            .when(tier.is_some() || conflict || design_tag.is_some(), |d| {
                 d.child(
                     div()
                         .flex()
                         .items_center()
                         .gap(px(5.))
                         .when(conflict, |r| r.child(tag("conflict", TagKind::Invalid, None, cx)))
-                        .when_some(tier, |r, label| r.child(tag(label, TagKind::Neutral, None, cx))),
+                        .when_some(tier, |r, label| r.child(tag(label, TagKind::Neutral, None, cx)))
+                        .when_some(design_tag, |r, (label, kind)| r.child(tag(label, kind, None, cx))),
                 )
             })
             .when_some(detail, |d, detail| d.child(div().min_w_0().text_size(px(11.5)).line_height(relative(1.45)).text_color(t.tx2).max_h(px(34.)).overflow_hidden().child(detail)))

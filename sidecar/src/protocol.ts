@@ -202,6 +202,8 @@ export const RoleSummary = z.object({
   mcpServers: z.array(z.object({ name: z.string(), optional: z.boolean() })).optional(),
   settingSources: z.array(z.string()).optional(),
   isolation: z.enum(["shared", "worktree", "none"]).optional(),
+  /** The role's agents wait for an open design review of their task. */
+  waitsForDesign: z.boolean().optional(),
   promptMode: z.enum(["append", "replace"]).optional(),
   /** The file the role was loaded from: `~` for the home folder, relative to the project for a project file (`.metal/roles/developer.md`). */
   path: z.string().optional(),
@@ -240,6 +242,7 @@ export const RoleInput = z.object({
   mcpServers: z.array(z.object({ name: z.string(), optional: z.boolean() })),
   settingSources: z.array(z.string()),
   canSpawn: z.array(z.string()),
+  waitsForDesign: z.boolean().optional(),
   isolation: z.enum(["shared", "worktree", "none"]),
   promptMode: z.enum(["append", "replace"]),
   prompt: z.string(),
@@ -494,8 +497,11 @@ export type Artifact = z.infer<typeof Artifact>;
 
 export const ScreenshotSource = z.enum(["file", "url", "window"]);
 export type ScreenshotSource = z.infer<typeof ScreenshotSource>;
-export const ScreenshotStatus = z.enum(["pending", "approved", "rejected"]);
+export const ScreenshotStatus = z.enum(["pending", "approved", "rejected", "skipped"]);
 export type ScreenshotStatus = z.infer<typeof ScreenshotStatus>;
+/** A real screenshot of the app, or a Designer mockup. */
+export const ScreenshotKind = z.enum(["screenshot", "mockup"]);
+export type ScreenshotKind = z.infer<typeof ScreenshotKind>;
 export const ScreenshotDecision = z.enum(["approve", "reject"]);
 export type ScreenshotDecision = z.infer<typeof ScreenshotDecision>;
 
@@ -535,6 +541,11 @@ export const Screenshot = z.object({
   waiting: z.boolean(),
   createdAt: z.string(),
   decidedAt: z.string().optional(),
+  kind: ScreenshotKind.default("screenshot"),
+  /** Absolute path of the mockup's HTML file. */
+  htmlPath: z.string().optional(),
+  /** Task-board ids the mockup is for. */
+  taskIds: z.array(z.number().int()).default([]),
 });
 export type Screenshot = z.infer<typeof Screenshot>;
 
@@ -586,6 +597,9 @@ export type CleanupResult = z.infer<typeof CleanupResult>;
 
 export const TaskStatus = z.enum(["todo", "doing", "blocked", "done"]);
 export type TaskStatus = z.infer<typeof TaskStatus>;
+/** Where a task stands on its design review. */
+export const TaskDesign = z.enum(["none", "required", "approved", "skipped"]);
+export type TaskDesign = z.infer<typeof TaskDesign>;
 
 /** A card of the project's task board. Kept across runs. */
 export const Task = z.object({
@@ -606,6 +620,8 @@ export const Task = z.object({
   /** Files the task is expected to touch. */
   files: z.array(z.string()).default([]),
   tier: Tier.nullable().optional(),
+  design: TaskDesign.default("none"),
+  needsDesign: z.boolean().default(false),
 });
 export type Task = z.infer<typeof Task>;
 
@@ -1433,6 +1449,8 @@ export const Request = z.discriminatedUnion("method", [
   ),
   /** The user deletes a screenshot. Result: `{}`; `screenshots.updated` follows. */
   req("screenshot.delete", z.object({ id: z.string() })),
+  /** The user releases the design gate of a task without approving its mockups. Result: `{}`; `tasks.updated` and `screenshots.updated` follow. */
+  req("design.skip", z.object({ taskId: z.number().int() })),
   /** Moves notes or artifacts to the trash. Result: `{ trashed }`; `memory.updated` or `artifacts.updated`, and `trash.updated` follow. */
   req("trash.put", z.object({ items: z.array(ItemRef) })),
   /** Brings trash items back. Result: `{ restored, failed: [{ id, error }] }`; `memory.updated` or `artifacts.updated`, and `trash.updated` follow. */

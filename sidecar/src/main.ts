@@ -102,6 +102,8 @@ async function dispatch(req: Request): Promise<unknown> {
       return orchestrator.artifactDeleteRequest(req.params.name);
     case "screenshot.review":
       return orchestrator.screenshotReviewRequest(req.params.id, req.params.decision, req.params.note, req.params.regions);
+    case "design.skip":
+      return orchestrator.designSkipRequest(req.params.taskId);
     case "screenshot.delete":
       return orchestrator.screenshotDeleteRequest(req.params.id);
     case "project.account.set":

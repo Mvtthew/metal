@@ -393,6 +393,9 @@ pub struct RoleSummary {
     pub account: String,
     pub source: String,
     pub can_spawn: Vec<String>,
+    /// The role's agents wait for an open design review of their task.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub waits_for_design: bool,
     /// What the role is for; empty when it has none.
     #[serde(default)]
     pub description: String,
@@ -474,6 +477,8 @@ pub struct RoleInput {
     pub mcp_servers: Vec<RoleMcpServer>,
     pub setting_sources: Vec<String>,
     pub can_spawn: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub waits_for_design: bool,
     pub isolation: String,
     pub prompt_mode: String,
     pub prompt: String,
@@ -1028,6 +1033,17 @@ pub enum ScreenshotStatus {
     Pending,
     Approved,
     Rejected,
+    /// A mockup the user released without approving (`design.skip`).
+    Skipped,
+}
+
+/// What an image is: a real screenshot of the app, or a Designer mockup.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScreenshotKind {
+    #[default]
+    Screenshot,
+    Mockup,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1077,6 +1093,15 @@ pub struct Screenshot {
     pub created_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decided_at: Option<String>,
+    /// `screenshot` or `mockup`.
+    #[serde(default)]
+    pub kind: ScreenshotKind,
+    /// Absolute path of the mockup's HTML file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub html_path: Option<String>,
+    /// Task-board ids the mockup is for.
+    #[serde(default)]
+    pub task_ids: Vec<u64>,
 }
 
 /// What a trash entry points at: a note, an artifact or a screenshot.
@@ -1174,6 +1199,21 @@ pub enum TaskStatus {
     Done,
 }
 
+fn is_no_design(d: &TaskDesign) -> bool {
+    *d == TaskDesign::None
+}
+
+/// Where a task stands on its design review.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskDesign {
+    #[default]
+    None,
+    Required,
+    Approved,
+    Skipped,
+}
+
 /// The answer to `task.create`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TaskCreated {
@@ -1208,6 +1248,10 @@ pub struct Task {
     pub files: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tier: Option<Tier>,
+    #[serde(default, skip_serializing_if = "is_no_design")]
+    pub design: TaskDesign,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub needs_design: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2692,6 +2736,10 @@ pub enum Command {
     /// Deletes one screenshot. The answer is `{}`; the new list arrives as `screenshots.updated`.
     #[serde(rename = "screenshot.delete")]
     ScreenshotDelete { id: String },
+    /// Releases the design gate of a task without approving its mockups. The answer is `{}`; the new
+    /// task and screenshot lists follow.
+    #[serde(rename = "design.skip", rename_all = "camelCase")]
+    DesignSkip { task_id: u64 },
     /// Moves notes or artifacts to the trash. The answer is `{ trashed }`.
     #[serde(rename = "trash.put")]
     TrashPut { items: Vec<ItemRef> },
@@ -3470,7 +3518,10 @@ mod tests {
         else {
             panic!("not screenshots.updated");
         };
-        assert_eq!(screenshots.len(), 2);
+        assert_eq!(screenshots.len(), 3);
+        let screenshots_kinds: Vec<_> = screenshots.iter().map(|s| s.kind).collect();
+        assert_eq!(screenshots[2].html_path.as_deref(), Some("/Users/mat/project/.metal/designs/s3/index.html"));
+        assert_eq!((screenshots[2].status, screenshots[2].task_ids.clone()), (ScreenshotStatus::Pending, vec![4, 5]));
         assert_eq!((screenshots[0].status, screenshots[0].waiting), (ScreenshotStatus::Pending, true));
         assert!(screenshots[0].reference_path.is_none() && screenshots[0].decided_at.is_none());
         assert_eq!((screenshots[1].status, screenshots[1].regions.len()), (ScreenshotStatus::Rejected, 1));
@@ -3490,6 +3541,16 @@ mod tests {
         );
         let Request { command, .. } = serde_json::from_str(&by_name("request.screenshot_delete.json")).unwrap();
         assert!(matches!(command, Command::ScreenshotDelete { ref id } if !id.is_empty()));
+        assert_eq!(screenshots_kinds, [ScreenshotKind::Screenshot, ScreenshotKind::Screenshot, ScreenshotKind::Mockup]);
+        let Request { command, .. } = serde_json::from_str(&by_name("request.design_skip.json")).unwrap();
+        assert!(matches!(command, Command::DesignSkip { task_id: 4 }));
+        let task: Task = serde_json::from_str(
+            r#"{"id":1,"title":"t","detail":null,"status":"todo","ownerId":null,"owner":null,"createdBy":"x","note":null,"createdAt":"a","updatedAt":"b","design":"required","needsDesign":true}"#,
+        )
+        .unwrap();
+        assert_eq!((task.design, task.needs_design), (TaskDesign::Required, true));
+        let status: ScreenshotStatus = serde_json::from_str(r#""skipped""#).unwrap();
+        assert_eq!(status, ScreenshotStatus::Skipped);
     }
 
     #[test]
@@ -4082,6 +4143,7 @@ mod tests {
             mcp_servers: vec![RoleMcpServer { name: "github".into(), optional: true }],
             setting_sources: vec![],
             can_spawn: vec![],
+            waits_for_design: false,
             isolation: "shared".into(),
             prompt_mode: "append".into(),
             prompt: "You read.".into(),

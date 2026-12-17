@@ -17,7 +17,9 @@
       "verdictNote": "",
       "regions": [],
       "waiting": true,
-      "createdAt": "2026-12-07T14:30:00.000+01:00"
+      "createdAt": "2026-12-07T14:30:00.000+01:00",
+      "kind": "screenshot",
+      "taskIds": []
     },
     {
       "id": "s2",
@@ -35,11 +37,43 @@
       "status": "rejected",
       "verdictNote": "Avatar is too small",
       "regions": [
-        { "x": 0.1, "y": 0.2, "w": 0.25, "h": 0.5, "text": "Make this larger" }
+        {
+          "x": 0.1,
+          "y": 0.2,
+          "w": 0.25,
+          "h": 0.5,
+          "text": "Make this larger"
+        }
       ],
       "waiting": false,
       "createdAt": "2026-12-07T14:10:00.000+01:00",
-      "decidedAt": "2026-12-07T14:12:00.000+01:00"
+      "decidedAt": "2026-12-07T14:12:00.000+01:00",
+      "kind": "screenshot",
+      "taskIds": []
+    },
+    {
+      "id": "s3",
+      "runId": "r1",
+      "agentId": "a5",
+      "agent": "Designer #1",
+      "screen": "settings/invoices",
+      "title": "Invoices mockup",
+      "note": "One option",
+      "path": "/Users/mat/project/.metal/designs/s3/mockup.png",
+      "width": 1440,
+      "height": 900,
+      "source": "file",
+      "status": "pending",
+      "verdictNote": "",
+      "regions": [],
+      "waiting": false,
+      "createdAt": "2026-12-07T14:40:00.000+01:00",
+      "kind": "mockup",
+      "htmlPath": "/Users/mat/project/.metal/designs/s3/index.html",
+      "taskIds": [
+        4,
+        5
+      ]
     }
   ]
 }

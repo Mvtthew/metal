@@ -625,6 +625,8 @@ mod tests {
         assert!(!has(&busy, "cleanup-all") && !has(&busy, "optimize-notes"));
         assert!(!has(&all, "clear-done"));
         let done = metal_protocol::Task {
+            design: Default::default(),
+            needs_design: false,
             id: 1,
             title: "x".into(),
             detail: None,

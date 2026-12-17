@@ -393,6 +393,23 @@ fn role_defs() -> Vec<RoleDef> {
             prompt: include_str!("../../../roles/websearch.md"),
         },
         RoleDef {
+            name: "designer",
+            title: "Designer",
+            model: OPUS,
+            effort: "high",
+            account: "inherit",
+            description: "Makes UI/UX mockups as HTML pages for new or changed screens and takes them through the user's review until they are approved. Changes no project code.",
+            tools: &["Read", "Write", "Edit", "Grep", "Glob", "Bash"],
+            allowed: &["Read", "Grep", "Glob", "Write(.metal/designs/*)", "Edit(.metal/designs/*)", "Bash(git log *)", "Bash(git status *)", "Bash(git diff *)", "Bash(ls *)"],
+            metal: &["report_result", "ask_parent", "ask_user", "memory_read", "memory_write", "memory_search", "artifact_put", "artifact_get", "artifact_list", "task_list", "mockup_submit", "mockup_wait", "mockup_list"],
+            mcp: &[],
+            can_spawn: &[],
+            isolation: "shared",
+            sources: &["project"],
+            layer: "builtin",
+            prompt: include_str!("../../../roles/designer.md"),
+        },
+        RoleDef {
             name: "webchrome",
             title: "WebChrome",
             model: SONNET,
@@ -434,6 +451,7 @@ impl RoleDef {
             account: s(self.account),
             source: s(self.layer),
             can_spawn: strings(self.can_spawn),
+            waits_for_design: self.name == "developer",
             description: s(self.description),
             tools: strings(self.tools),
             allowed_tools: strings(self.allowed),
@@ -1189,6 +1207,8 @@ fn tasks(c: &Clock) -> Vec<Task> {
             needs: Vec::new(),
             files: Vec::new(),
             tier: None,
+            design: Default::default(),
+            needs_design: false,
         });
     };
     use TaskStatus::*;
@@ -1217,6 +1237,8 @@ fn tasks(c: &Clock) -> Vec<Task> {
     add("Package 4: Redis store wiring", Some("Connect the CounterStore to the pool; fall back when Redis is down."), Doing, dev5, "Leader #1", Some("Pool and fallback in place; adding retries"), mins(95), mins(4));
     add("Package 5: admin bypass", Some("/admin stays open."), Blocked, None, "Leader #1", Some("conflict with metal/run-7/feature-1: src/http/limits.rs"), mins(90), mins(25));
     add("Package 6: docs and load test", Some("Needs the config and the headers in place."), Todo, None, "Leader #1", None, mins(90), mins(90));
+    add("Limits settings screen", Some("Per-minute and burst inputs in Settings. New screen: mockups first."), Todo, None, "Leader #1", Some("Waits for the mockups to be approved"), mins(50), mins(50));
+    add("Rate limit docs banner", Some("A banner on the rate limits docs page."), Todo, None, "Leader #1", None, mins(50), mins(40));
     drop(add);
     let set = |list: &mut Vec<Task>, id: u64, needs: &[u64], files: &[&str], tier: Option<Tier>| {
         let t = list.iter_mut().find(|t| t.id == id).expect("known task");
@@ -1230,6 +1252,8 @@ fn tasks(c: &Clock) -> Vec<Task> {
     set(&mut list, 16, &[13], &["src/limits/pool/", "src/limits/store.rs"], None);
     set(&mut list, 17, &[13], &["src/http/limits.rs"], None);
     set(&mut list, 18, &[14, 15], &["README.md"], None);
+    list[18].design = TaskDesign::Required;
+    list[19].design = TaskDesign::Approved;
     list
 }
 
@@ -1482,6 +1506,9 @@ fn screenshots(c: &Clock) -> Vec<Screenshot> {
         waiting,
         created_at: c.ago(age),
         decided_at: None,
+        kind: Default::default(),
+        html_path: None,
+        task_ids: Vec::new(),
     };
     let chrome = (A_CHROME1, "WebChrome #1");
     let dev2 = (A_DEV2, "Developer #2");
@@ -1494,7 +1521,28 @@ fn screenshots(c: &Clock) -> Vec<Screenshot> {
     approved_old.decided_at = Some(c.ago(mins(80)));
     let mut approved_past = shot("s5", "run-3", ("a2", "WebChrome #1"), "home", "Landing page after the header change", "", ScreenshotStatus::Approved, false, mins(60 * 30));
     approved_past.decided_at = Some(c.ago(mins(60 * 29)));
+    let designer = ("a30", "Designer #1");
+    let mock = |id: &str, screen: &str, title: &str, note: &str, status: ScreenshotStatus, tasks: &[u64], age: i64| {
+        let mut m = shot(id, "run-7", designer, screen, title, note, status, false, age);
+        m.kind = ScreenshotKind::Mockup;
+        m.task_ids = tasks.to_vec();
+        m.source = ScreenshotSource::File;
+        m
+    };
+    let mut mock_v1 = mock("m1", "settings/limits", "Limits settings, version 1", "Two number inputs and a save bar.", ScreenshotStatus::Rejected, &[19], mins(45));
+    mock_v1.verdict_note = "The burst field needs a hint, and the save bar should stay visible.".into();
+    mock_v1.regions = vec![
+        ScreenshotRegion { x: 0.12, y: 0.42, w: 0.36, h: 0.12, text: "Say what burst means".into() },
+        ScreenshotRegion { x: 0.1, y: 0.82, w: 0.8, h: 0.12, text: "Keep the save bar in view".into() },
+    ];
+    mock_v1.decided_at = Some(c.ago(mins(30)));
+    let mock_v2 = mock("m2", "settings/limits", "Limits settings, version 2", "Hint under burst; sticky save bar.", ScreenshotStatus::Pending, &[19], mins(12));
+    let mut mock_ok = mock("m3", "docs/banner", "Rate limit docs banner", "", ScreenshotStatus::Approved, &[20], mins(55));
+    mock_ok.decided_at = Some(c.ago(mins(42)));
     vec![
+        mock_v1,
+        mock_v2,
+        mock_ok,
         shot("s1", "run-7", chrome, "docs/rate-limits", "Rate limits page, second try", "Wrapped the code block.", ScreenshotStatus::Pending, true, mins(10)),
         rejected,
         shot("s3", "run-7", dev2, "settings/limits", "Limits form with the new fields", "Per-minute and burst inputs added.", ScreenshotStatus::Pending, false, mins(15)),
@@ -2120,7 +2168,7 @@ mod tests {
             assert!(n >= 1, "{status:?}");
         }
         let count = |status| s.tasks.iter().filter(|t| t.status == status).count();
-        assert_eq!((count(TaskStatus::Todo), count(TaskStatus::Doing), count(TaskStatus::Blocked)), (3, 5, 2));
+        assert_eq!((count(TaskStatus::Todo), count(TaskStatus::Doing), count(TaskStatus::Blocked)), (5, 5, 2));
         assert!(count(TaskStatus::Done) >= 5);
         assert_eq!(s.wait_cycles_refused, 0); // nothing waits for an answer, so no ask is refused for a cycle
     }
@@ -2160,7 +2208,7 @@ mod tests {
         assert!(demo.note_versions.iter().any(|(_, v)| v.iter().any(|x| x.name == "You")));
         assert_eq!(demo.artifact_bodies.len(), s.artifacts.len());
         assert_eq!(demo.artifact_bodies["dev-2.diff"].matches("\n@@ ").count(), 2);
-        assert_eq!(demo.role_prompts.len(), 10);
+        assert_eq!(demo.role_prompts.len(), 11);
         assert!(demo.role_prompts.values().all(|p| !p.starts_with("---") && !p.is_empty()));
     }
 
@@ -2198,7 +2246,7 @@ mod tests {
         }
         assert!(s.workflows.iter().any(|w| w.name == live.name));
 
-        assert_eq!(s.roles.len(), 10);
+        assert_eq!(s.roles.len(), 11);
         assert!(s.roles.iter().any(|r| r.source == "project" && r.layers.contains(&"global".to_string())));
         assert!(s.role_errors.is_empty() && !s.role_options.models.is_empty());
         for agent in &s.agents {

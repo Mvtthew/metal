@@ -3,7 +3,7 @@
 import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { sniffImage } from "./attachments";
-import { localTime, type Screenshot, type ScreenshotSource, type ScreenshotStatus } from "./protocol";
+import { localTime, type Screenshot, type ScreenshotKind, type ScreenshotSource, type ScreenshotStatus } from "./protocol";
 
 /** One screenshot is at most this big (10 MB). */
 export const MAX_SCREENSHOT_BYTES = 10 * 1024 * 1024;
@@ -30,6 +30,10 @@ export interface ScreenshotRow {
   verdictNote: string;
   createdAt: number;
   decidedAt: number | null;
+  kind: ScreenshotKind;
+  /** Mockups: the HTML file name in the designs run folder. */
+  htmlFile: string | null;
+  taskIds: number[];
 }
 
 export interface ScreenshotRegionRow {
@@ -47,6 +51,23 @@ export function screenshotsRoot(project: string): string {
 
 export function screenshotRunDir(project: string, runId: string): string {
   return join(screenshotsRoot(project), runId);
+}
+
+export function designsRoot(project: string): string {
+  return join(project, ".metal", "designs");
+}
+
+export function designRunDir(project: string, runId: string): string {
+  return join(designsRoot(project), runId);
+}
+
+/** Makes the run folder for mockups, with the .gitignore in the root. */
+export function ensureDesignRunDir(project: string, runId: string): string {
+  const dir = designRunDir(project, runId);
+  mkdirSync(dir, { recursive: true });
+  const ignore = join(designsRoot(project), ".gitignore");
+  if (!existsSync(ignore)) writeFileSync(ignore, "*\n");
+  return dir;
 }
 
 export function validateScreen(key: string): string {
@@ -137,7 +158,8 @@ export function buildScreenshots(project: string, rows: ScreenshotRow[], regions
   return [...rows]
     .sort((a, b) => b.createdAt - a.createdAt)
     .map((r) => {
-      const dir = screenshotRunDir(project, r.runId);
+      const mockup = r.kind === "mockup";
+      const dir = mockup ? designRunDir(project, r.runId) : screenshotRunDir(project, r.runId);
       const s: Screenshot = {
         id: r.id,
         runId: r.runId,
@@ -155,7 +177,10 @@ export function buildScreenshots(project: string, rows: ScreenshotRow[], regions
         regions: (byId.get(r.id) ?? []).map(({ x, y, w, h, text }) => ({ x, y, w, h, text })),
         waiting: waitingIds.has(r.id),
         createdAt: localTime(new Date(r.createdAt)),
+        kind: r.kind,
+        taskIds: r.taskIds,
       };
+      if (mockup && r.htmlFile) s.htmlPath = join(dir, r.htmlFile);
       if (r.refFile) s.referencePath = join(dir, r.refFile);
       if (r.decidedAt !== null) s.decidedAt = localTime(new Date(r.decidedAt));
       return s;

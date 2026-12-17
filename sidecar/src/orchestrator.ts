@@ -1,9 +1,10 @@
 import { localTime, type RoleError, type RoleInput, type RoleOptions, type RoleScope, type NoteVersion, type Artifact, type ArtifactKind, type Hold, type McpImportServer, type McpScope, type McpServerInput, type LimitKey, type LimitLayers, type Limits, type Message, type MessageKind, type NotificationKey, type Notifications, type CleanupSettingKey, type CleanupSettings, type Note, type NoteScope, type Task, type TaskStatus, type Tier, type Workflow, type WorkflowEdit, type WorkflowInput, type WorkflowSource, type Worktree, type DiskState, type WorktreeSetup, type ItemRef, type TrashItem, type CleanupResult, type CleanupTarget, type CleanupMode } from "./protocol";
 // Owns one project's run: accounts, roles, the agent tree and the approvals inbox.
 import { query } from "@anthropic-ai/claude-agent-sdk";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, watch, writeFileSync, type FSWatcher } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, watch, writeFileSync, type FSWatcher } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { prepareAttachments } from "./attachments";
 import { AgentSession, ENDING_LABEL, InputQueue, roleSignature, type AgentHost, type AskTarget, type OpenWork, type ToolOutput } from "./agent";
 import { buildEnv, configRoot, loadAccounts, type Account } from "./env";
@@ -39,7 +40,7 @@ import { METAL_TOOLS, displayPath, guardRoleFile, loadRoleSet, parseRole, roleFi
 import { DEFAULT_ARTIFACT_RULES, DEFAULT_NOTE_RULES, isUnreadStale, missingPaths, noteKey as cleanupNoteKey, planArtifactCleanup, planNoteCleanup, type ArtifactRules, type CleanupArtifact, type CleanupNote, type NoteRules } from "./cleanup";
 import { emptyTrash, purgeTrash, restoreTrash, trashArtifact, trashNote, trashScreenshot } from "./trash";
 import { appKey, captureUrl, captureWindow, listWindows, pickWindow, type Run } from "./capture";
-import { buildScreenshots, formatRegions, formatScreenshots, imageSize, removeImage, screenshotRunDir, storeImage, validateScreen, type ScreenshotRow } from "./screenshots";
+import { buildScreenshots, designRunDir, ensureDesignRunDir, formatRegions, formatScreenshots, imageSize, removeImage, screenshotRunDir, storeImage, validateScreen, type ScreenshotRow } from "./screenshots";
 import { Store, TASK_COUNTER, type CleanupChangeRow, type TrashRow, type ResumeData, type StoredAgent } from "./store";
 import {
   artifactsRoot,
@@ -54,7 +55,7 @@ import {
   writeArtifact,
 } from "./artifacts";
 import { MAX_NOTE_VERSIONS, noteUpdatedAt, buildNotes, formatSearch, memoryRoot, recordOutsideVersions, toVersion, noteConflict, readNote, resolveNote, scanNotes, scanScope, searchNotes, startMemory, validateRoleName, writeNote, type AccessRow, type NoteConflict, type NoteVersionRow } from "./memory";
-import { TaskBoard, filesOverlap, formatTasks, type Person } from "./tasks";
+import { TaskBoard, designMissing, filesOverlap, formatTasks, type Person } from "./tasks";
 import { BranchGoneError, WorktreeManager, git, hasCommit } from "./worktree";
 import { LOW_DISK_BYTES, folderBytes, freeBytes, lowDiskNote, sizeText, worktreeVolume } from "./disk";
 import { approve as approveSetup, isApproved as setupApproved, readSetupCommand, runSetupCommand, setupLine, untrackedTop, type SetupResult } from "./worktree-setup";
@@ -180,6 +181,8 @@ export class Orchestrator implements AgentHost {
   private approvals = new Map<string, PendingApproval>();
   /** Screenshot id -> the resolver of the `screenshot_submit` call that waits for the verdict, with the agent that made it. */
   private screenshotWaits = new Map<string, { agent: AgentSession; resolve: (r: string) => void }>();
+  /** Agent id -> the `mockup_wait` call that waits until every mockup of that agent is decided. */
+  private mockupWaits = new Map<string, { agent: AgentSession; resolve: (r: string) => void }>();
   private resolvedApprovals: Approval[] = [];
   private counters = new Map<string, number>();
   private nextAgent = 1;
@@ -419,6 +422,7 @@ export class Orchestrator implements AgentHost {
       const a = this.agents.get(id);
       return a !== undefined && !CLOSED.includes(a.info.status);
     }, this.store.counter(TASK_COUNTER));
+    this.board.mockupRows = () => this.store?.allScreenshots() ?? [];
     const store = this.store;
     this.worktrees ??= new WorktreeManager(dir, {
       get runId() {
@@ -1439,6 +1443,7 @@ export class Orchestrator implements AgentHost {
     // An agent that needs a new worktree waits while the disk is nearly full (one that works in an existing folder does not).
     const diskNote = !workplace && role.isolation === "worktree" && this.worktrees && this.canMakeWorktrees ? (this.checkDisk()?.low ? lowDiskNote(this.disk!.freeBytes) : null) : null;
     const open = this.openChildren(parent) + (this.reservedSpawns.get(parent) ?? 0);
+    if (role.waitsForDesign) this.checkDesignGate(role, opts.taskId);
     if (opts.taskId !== undefined) {
       this.checkTaskLink(opts.taskId);
       message = this.checkNeedsAndFiles(opts.taskId, message);
@@ -2719,7 +2724,7 @@ export class Orchestrator implements AgentHost {
 
   screenshotSubmit(
     agent: AgentSession,
-    args: { path: string; screen: string; title?: string; note?: string; reference?: string; wait?: boolean; source?: ScreenshotSource },
+    args: { path: string; screen: string; title?: string; note?: string; reference?: string; mockup?: string; wait?: boolean; source?: ScreenshotSource },
   ): string | Promise<string> {
     const project = this.requireProject();
     const store = this.store!;
@@ -2730,13 +2735,20 @@ export class Orchestrator implements AgentHost {
 
   private storeScreenshot(
     agent: AgentSession,
-    args: { screen: string; title?: string; note?: string; reference?: string; wait?: boolean; source?: ScreenshotSource },
+    args: { screen: string; title?: string; note?: string; reference?: string; mockup?: string; wait?: boolean; source?: ScreenshotSource },
     src: string,
   ): string | Promise<string> {
     const project = this.requireProject();
     const store = this.store!;
     const screen = args.screen;
-    const refSrc = args.reference ? resolve(agent.info.cwd, args.reference) : null;
+    let refSrc = args.reference ? resolve(agent.info.cwd, args.reference) : null;
+    let mockupNote = "";
+    if (!refSrc && args.mockup) {
+      const key = validateScreen(args.mockup);
+      const approved = store.allScreenshots().filter((r) => r.kind === "mockup" && r.screen === key && r.status === "approved").sort((a, b) => b.createdAt - a.createdAt)[0];
+      if (approved) refSrc = join(designRunDir(project, approved.runId), approved.file);
+      else mockupNote = ` No approved mockup of ${key} exists, so it was submitted without a reference.`;
+    }
     const id = crypto.randomUUID().slice(0, 8);
     const runId = store.runId;
     const file = storeImage(project, runId, id, src, "");
@@ -2751,16 +2763,17 @@ export class Orchestrator implements AgentHost {
     const row: ScreenshotRow = {
       id, runId, agentId: agent.info.id, agent: agent.info.name, screen, title: args.title?.trim() || screen, note: args.note ?? "", file, refFile,
       width: size.width, height: size.height, source: args.source ?? "file", status: "pending", verdictNote: "", createdAt: Date.now(), decidedAt: null,
+      kind: "screenshot", htmlFile: null, taskIds: [],
     };
     store.saveScreenshot(row);
     this.logMessage(agent, { id: null, name: "Screenshots" }, "artifact", `Submitted screenshot ${id} of ${screen} for review`);
     if (!args.wait) {
       this.emitScreenshots();
-      return `Submitted ${id} for review. The verdict arrives as a message if it is rejected; screenshot_list shows the status.`;
+      return `Submitted ${id} for review. The verdict arrives as a message if it is rejected; screenshot_list shows the status.${mockupNote}`;
     }
     const verdict = new Promise<string>((resolve) => this.screenshotWaits.set(id, { agent, resolve }));
     this.emitScreenshots();
-    return verdict;
+    return mockupNote ? verdict.then((v) => `${v}${mockupNote}`) : verdict;
   }
 
   /** The agent sees the image too when it is at most 3 MB. */
@@ -2772,7 +2785,7 @@ export class Orchestrator implements AgentHost {
 
   async screenshotUrl(
     agent: AgentSession,
-    args: { url: string; screen: string; width?: number; height?: number; wait_ms?: number; title?: string; note?: string; reference?: string; wait?: boolean },
+    args: { url: string; screen: string; width?: number; height?: number; wait_ms?: number; title?: string; note?: string; reference?: string; mockup?: string; wait?: boolean },
   ): Promise<ToolOutput> {
     this.requireProject();
     const screen = validateScreen(args.screen);
@@ -2796,7 +2809,7 @@ export class Orchestrator implements AgentHost {
 
   async screenshotWindow(
     agent: AgentSession,
-    args: { app: string; window_title?: string; screen: string; title?: string; note?: string; reference?: string; wait?: boolean },
+    args: { app: string; window_title?: string; screen: string; title?: string; note?: string; reference?: string; mockup?: string; wait?: boolean },
   ): Promise<ToolOutput> {
     this.requireProject();
     const screen = validateScreen(args.screen);
@@ -2822,7 +2835,128 @@ export class Orchestrator implements AgentHost {
 
   screenshotList(_agent: AgentSession): string {
     const runId = this.store?.runId;
-    return formatScreenshots(this.screenshots().filter((s) => s.runId === runId));
+    return formatScreenshots(this.screenshots().filter((s) => s.runId === runId && s.kind === "screenshot"));
+  }
+
+  // ---- mockups (rows of the screenshots table with kind "mockup") -----------
+
+  /** Copies the agent's HTML into .metal/designs, renders it to a PNG and files it for review. Returns at once. */
+  async mockupSubmit(
+    agent: AgentSession,
+    args: { screen: string; html: string; title: string; note?: string; taskIds: number[]; width?: number; height?: number },
+  ): Promise<string> {
+    const project = this.requireProject();
+    const store = this.store!;
+    const screen = validateScreen(args.screen);
+    const src = resolve(agent.info.cwd, args.html);
+    if (!existsSync(src)) throw new Error(`html: the file ${src} does not exist`);
+    const st = statSync(src);
+    if (!st.isFile()) throw new Error(`html: ${src} is not a regular file`);
+    if (!src.toLowerCase().endsWith(".html")) throw new Error(`html: ${src} is not an .html file`);
+    if (st.size > 2 * 1024 * 1024) throw new Error(`html: ${src} is ${(st.size / 1024 / 1024).toFixed(1)} MB, more than the 2 MB limit`);
+    if (!this.board) throw new Error("open a project first");
+    const taskIds = [...new Set(args.taskIds ?? [])];
+    for (const t of taskIds) if (!this.board.get(t)) throw new Error(`task_ids: there is no task #${t}. task_list shows the tasks on the board.`);
+    if (taskIds.length && taskIds.every((t) => this.board!.get(t)?.design === "skipped")) {
+      throw new Error(`the user skipped the design for ${taskIds.map((t) => `#${t}`).join(", ")}: no mockup is wanted. Stop and report.`);
+    }
+    const id = crypto.randomUUID().slice(0, 8);
+    const runId = store.runId;
+    const dir = ensureDesignRunDir(project, runId);
+    const htmlFile = `${id}.html`;
+    const file = `${id}.png`;
+    copyFileSync(src, join(dir, htmlFile));
+    try {
+      await captureUrl({ url: pathToFileURL(join(dir, htmlFile)).href, width: args.width ?? 1280, height: args.height ?? 800, waitMs: 500 }, join(dir, file), this.opts.run);
+    } catch (e) {
+      rmSync(join(dir, htmlFile), { force: true });
+      rmSync(join(dir, file), { force: true });
+      throw e;
+    }
+    const size = imageSize(join(dir, file));
+    const version = store.allScreenshots().filter((r) => r.kind === "mockup" && r.screen === screen).length + 1;
+    const row: ScreenshotRow = {
+      id, runId, agentId: agent.info.id, agent: agent.info.name, screen, title: args.title?.trim() || screen, note: args.note ?? "", file, refFile: null,
+      width: size.width, height: size.height, source: "file", status: "pending", verdictNote: "", createdAt: Date.now(), decidedAt: null,
+      kind: "mockup", htmlFile, taskIds,
+    };
+    store.saveScreenshot(row);
+    this.logMessage(agent, { id: null, name: "Designs" }, "artifact", `Submitted mockup ${id} of ${screen} (version ${version}) for review`);
+    this.emitScreenshots();
+    this.emitDesignTasks();
+    return `Mockup ${id} (${screen}, version ${version}) is on the Designs page.`;
+  }
+
+  private agentMockups(agentId: string): ScreenshotRow[] {
+    return (this.store?.allScreenshots() ?? []).filter((r) => r.kind === "mockup" && r.agentId === agentId);
+  }
+
+  /** Numbered region comments of one screenshot row. */
+  private numberedRegions(id: string): string[] {
+    const regions = (this.store?.allScreenshotRegions() ?? []).filter((g) => g.screenshotId === id);
+    return formatRegions(regions).map((l, i) => `  ${i + 1}. ${l.trimStart()}`);
+  }
+
+  /** One block per screen of the agent, latest version only, then a line saying what to do. */
+  private mockupVerdicts(agentId: string): string {
+    const latest = new Map<string, ScreenshotRow>();
+    for (const r of this.agentMockups(agentId)) {
+      const cur = latest.get(r.screen);
+      if (!cur || r.createdAt >= cur.createdAt) latest.set(r.screen, r);
+    }
+    if (!latest.size) return "You have not submitted any mockups.";
+    const lines: string[] = [];
+    for (const r of latest.values()) {
+      lines.push(`Screen ${r.screen} | ${r.id} | ${r.status}`);
+      if (r.verdictNote) lines.push(`  note: ${r.verdictNote}`);
+      lines.push(...this.numberedRegions(r.id));
+    }
+    const all = [...latest.values()];
+    if (all.some((r) => r.status === "pending")) lines.push("Some mockups are still waiting for the user. Call mockup_wait again to get their verdicts.");
+    else if (all.every((r) => r.status === "approved")) lines.push("All mockups are approved. Report your result.");
+    else if (all.every((r) => r.status === "approved" || r.status === "skipped")) lines.push("The user skipped the design for the mockups marked skipped; do not revise them. Report your result.");
+    else lines.push("Revise the rejected mockups and resubmit each with mockup_submit under the same screen key, then call mockup_wait again.");
+    return lines.join("\n");
+  }
+
+  mockupWait(agent: AgentSession): string | Promise<string> {
+    if (!this.agentMockups(agent.info.id).some((r) => r.status === "pending")) return this.mockupVerdicts(agent.info.id);
+    const prior = this.mockupWaits.get(agent.info.id);
+    if (prior) prior.resolve("Another mockup_wait took over; wait for its answer.");
+    return new Promise<string>((resolve) => this.mockupWaits.set(agent.info.id, { agent, resolve }));
+  }
+
+  /** Ends the `mockup_wait` calls of these agents with `text` (the agent ended, or the design was skipped). */
+  releaseMockupWaits(agentIds: Iterable<string>, text: string) {
+    for (const id of agentIds) {
+      const w = this.mockupWaits.get(id);
+      if (!w) continue;
+      this.mockupWaits.delete(id);
+      w.resolve(text);
+    }
+  }
+
+  /** Latest version per screen of the project's mockups, as text. */
+  mockupList(taskId?: number): string {
+    const latest = new Map<string, ScreenshotRow>();
+    for (const r of (this.store?.allScreenshots() ?? []).filter((r) => r.kind === "mockup")) {
+      const cur = latest.get(r.screen);
+      if (!cur || r.createdAt >= cur.createdAt) latest.set(r.screen, r);
+    }
+    const project = this.project;
+    const lines: string[] = [];
+    for (const r of latest.values()) {
+      if (taskId !== undefined && !r.taskIds.includes(taskId)) continue;
+      const dir = project ? designRunDir(project, r.runId) : "";
+      const version = (this.store?.allScreenshots() ?? []).filter((x) => x.kind === "mockup" && x.screen === r.screen && x.createdAt <= r.createdAt).length;
+      lines.push(`${r.screen} | version ${version} | ${r.status} | tasks: ${r.taskIds.length ? r.taskIds.map((t) => `#${t}`).join(", ") : "none"}`);
+      lines.push(`  html: ${join(dir, r.htmlFile ?? "")}`);
+      lines.push(`  image: ${join(dir, r.file)}`);
+      if (r.note) lines.push(`  designer note: ${r.note}`);
+      if (r.verdictNote) lines.push(`  user note: ${r.verdictNote}`);
+      lines.push(...this.numberedRegions(r.id));
+    }
+    return lines.length ? lines.join("\n") : "No mockups yet.";
   }
 
   screenshotReviewRequest(id: string, decision: ScreenshotDecision, note: string | null, regions: ScreenshotRegion[]): Record<string, never> {
@@ -2846,6 +2980,13 @@ export class Orchestrator implements AgentHost {
     if (waiter) {
       this.screenshotWaits.delete(id);
       waiter.resolve(text);
+    } else if (row.kind === "mockup" && this.mockupWaits.has(row.agentId)) {
+      // The owner is in mockup_wait: it gets the verdicts there, not a message.
+      if (!this.agentMockups(row.agentId).some((r) => r.status === "pending")) {
+        const w = this.mockupWaits.get(row.agentId)!;
+        this.mockupWaits.delete(row.agentId);
+        w.resolve(this.mockupVerdicts(row.agentId));
+      }
     } else if (!approved) {
       const owner = this.agents.get(row.agentId);
       try {
@@ -2862,6 +3003,7 @@ export class Orchestrator implements AgentHost {
     }
     this.logMessage(null, { id: row.agentId, name: row.agent }, "you", text);
     this.emitScreenshots();
+    if (row.kind === "mockup") this.emitDesignTasks();
     return {};
   }
 
@@ -2875,6 +3017,7 @@ export class Orchestrator implements AgentHost {
     const row = trashScreenshot(project, this.store!, id, { by: YOU.name, reason: "deleted" });
     this.logMessage(null, { id: null, name: "Screenshots" }, "artifact", `You removed screenshot ${row.path}`);
     this.emitScreenshots();
+    this.emitDesignTasks();
     this.emitTrash();
     return {};
   }
@@ -3406,6 +3549,7 @@ export class Orchestrator implements AgentHost {
         mcpServers: r.mcpServers.map((m) => ({ ...m })),
         settingSources: [...r.settingSources],
         isolation: r.isolation,
+        waitsForDesign: r.waitsForDesign,
         promptMode: r.promptMode,
         path: displayPath(r.file, project),
         layers: [...(layers?.get(r.name) ?? [r.source])],
@@ -3914,19 +4058,19 @@ export class Orchestrator implements AgentHost {
     this.emit({ event: "task.updated", task });
   }
 
-  taskCreate(agent: AgentSession, input: { title: string; detail?: string; owner?: string; needs?: number[]; files?: string[]; tier?: Tier }): string {
+  taskCreate(agent: AgentSession, input: { title: string; detail?: string; owner?: string; needs?: number[]; files?: string[]; tier?: Tier; needs_design?: boolean }): string {
     if (!this.board) throw new Error("open a project first");
     const owner = input.owner ? this.person(input.owner, agent, false) : null;
-    const task = this.board.create({ title: input.title, detail: input.detail, owner, createdBy: agent.info.name, needs: input.needs, files: input.files, tier: input.tier });
+    const task = this.board.create({ title: input.title, detail: input.detail, owner, createdBy: agent.info.name, needs: input.needs, files: input.files, tier: input.tier, needsDesign: input.needs_design });
     this.saveTask(task);
     return `Created task #${task.id}.`;
   }
 
-  taskUpdate(agent: AgentSession, input: { id: number; status?: TaskStatus; note?: string; owner?: string; title?: string; detail?: string; needs?: number[]; files?: string[]; tier?: Tier }): string {
+  taskUpdate(agent: AgentSession, input: { id: number; status?: TaskStatus; note?: string; owner?: string; title?: string; detail?: string; needs?: number[]; files?: string[]; tier?: Tier; needs_design?: boolean }): string {
     if (!this.board) throw new Error("open a project first");
     const task = this.board.update(
       input.id,
-      { status: input.status, note: input.note, title: input.title, detail: input.detail, needs: input.needs, files: input.files, tier: input.tier, owner: input.owner === undefined ? undefined : this.person(input.owner, agent, true) },
+      { status: input.status, note: input.note, title: input.title, detail: input.detail, needs: input.needs, files: input.files, tier: input.tier, needsDesign: input.needs_design, owner: input.owner === undefined ? undefined : this.person(input.owner, agent, true) },
       { id: agent.info.id, name: agent.info.name },
     );
     this.saveTask(task);
@@ -3956,6 +4100,71 @@ export class Orchestrator implements AgentHost {
     if (typeof id !== "number" || !this.board || this.board.get(id)?.status !== "done") return "";
     const freed = this.board.freedBy(id);
     return freed.length ? `\n\nNow free: ${freed.map((t) => `#${t.id} ${t.title}`).join(", ")}` : "";
+  }
+
+  /** A role that waits for design cannot start for a task whose mockups are not approved, nor without a task while one waits. */
+  private checkDesignGate(role: Role, taskId: number | undefined) {
+    if (!this.board) return;
+    const rows = this.store?.allScreenshots() ?? [];
+    if (taskId !== undefined) {
+      const t = this.board.get(taskId);
+      if (t?.design === "required") {
+        throw new Error(`task #${taskId} waits for design approval (${designMissing(t, rows)}); it starts when the user approves the mockups on the Designs page`);
+      }
+      return;
+    }
+    const waiting = this.board.list().filter((t) => t.design === "required");
+    if (waiting.length) {
+      throw new Error(`pass task_id: tasks ${waiting.map((t) => `#${t.id}`).join(", ")} wait for design approval, and a ${role.title} without a task cannot be checked against them`);
+    }
+  }
+
+  /** Sends the tasks that need design to the app again: a mockup was submitted, reviewed or removed. */
+  private emitDesignTasks() {
+    if (!this.board) return;
+    for (const t of this.board.list()) if (t.needsDesign) this.emit({ event: "task.updated", task: t });
+  }
+
+  /** `design.skip`: the user releases the gate of a task without approving its mockups. */
+  designSkipRequest(taskId: number): Record<string, never> {
+    if (!this.board || !this.store) throw new Error("open a project first");
+    if (!this.board.has(taskId)) throw new Error(`there is no task #${taskId}`);
+    const store = this.store;
+    const task = this.board.skipDesign(taskId);
+    this.store.saveTask(this.board.stored(taskId));
+    const owners = new Set<string>();
+    const now = Date.now();
+    for (const r of store.allScreenshots()) {
+      if (r.kind !== "mockup" || r.status !== "pending" || !r.taskIds.includes(taskId)) continue;
+      const open = r.taskIds.filter((id) => this.board!.stored(id)?.task.needsDesign && !this.board!.stored(id)?.designSkipped);
+      if (open.length) continue;
+      r.status = "skipped";
+      r.decidedAt = now;
+      store.saveScreenshot(r);
+      owners.add(r.agentId);
+    }
+    const text = `The user skipped the design for task #${taskId}. Stop and report.`;
+    for (const agentId of owners) {
+      if (this.agentMockups(agentId).some((r) => r.status === "pending")) continue;
+      if (this.mockupWaits.has(agentId)) {
+        this.releaseMockupWaits([agentId], text);
+        continue;
+      }
+      const owner = this.agents.get(agentId);
+      try {
+        if (owner?.isOpen) {
+          owner.receive("Design skipped", text, "user");
+          this.resumeForMessage(owner);
+        }
+      } catch {
+        // the agent ended meanwhile
+      }
+    }
+    this.logTask(`Skipped the design of task #${taskId}: ${task.title}`);
+    this.saveTask(task);
+    this.emitScreenshots();
+    this.emitDesignTasks();
+    return {};
   }
 
   /** `spawn_agent` task_id: the task exists and no other open agent works on it. */
@@ -4966,6 +5175,7 @@ export class Orchestrator implements AgentHost {
       any = true;
     }
     if (any) this.emitScreenshots();
+    this.releaseMockupWaits([agent.info.id], "No verdict yet. The mockups are still pending; call mockup_wait again or report that you are waiting.");
   }
 
   private finishApproval(p: PendingApproval, decision: "allow" | "deny" | "cancel", always = false) {
@@ -5155,6 +5365,7 @@ function stubRole(info: AgentInfo): Role {
     settingSources: [],
     canSpawn: [],
     isolation: "shared",
+    waitsForDesign: false,
     tiers: {},
     integration: "none",
     promptMode: "append",

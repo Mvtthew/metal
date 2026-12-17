@@ -541,6 +541,8 @@ impl DemoServer {
                     needs: Vec::new(),
                     files: Vec::new(),
                     tier: None,
+                    design: Default::default(),
+                    needs_design: false,
                 };
                 self.demo.snapshot.tasks.push(task.clone());
                 out.push(ok(id, json!({ "id": new_id })));
@@ -593,6 +595,24 @@ impl DemoServer {
                 Some(body) => out.push(ok(id, json!({ "body": body, "truncated": false }))),
                 None => out.push(refused(id)),
             },
+            Command::DesignSkip { task_id } => {
+                let time = self.time();
+                match self.demo.snapshot.tasks.iter_mut().find(|t| t.id == task_id) {
+                    Some(task) => {
+                        task.design = metal_protocol::TaskDesign::Skipped;
+                        task.updated_at = time.clone();
+                        out.push(ok(id, json!({})));
+                        out.push(event(&Event::TaskUpdated { task: task.clone() }));
+                        for shot in self.demo.snapshot.screenshots.iter_mut().filter(|s| s.kind == metal_protocol::ScreenshotKind::Mockup && s.status == metal_protocol::ScreenshotStatus::Pending && s.task_ids.contains(&task_id)) {
+                            shot.status = metal_protocol::ScreenshotStatus::Skipped;
+                            shot.waiting = false;
+                            shot.decided_at = Some(time.clone());
+                        }
+                        out.push(event(&Event::ScreenshotsUpdated { screenshots: self.demo.snapshot.screenshots.clone() }));
+                    }
+                    None => out.push(refused(id)),
+                }
+            }
             Command::ScreenshotReview { id: shot_id, decision, note, regions } => {
                 let time = self.time();
                 match self.demo.snapshot.screenshots.iter_mut().find(|s| s.id == shot_id) {

@@ -7,10 +7,11 @@ effort: medium
 account: inherit
 tools: [Read, Edit, Write, Grep, Glob, Bash]
 allowed_tools: [Read, Grep, Glob, Edit, Write, "Bash(git log)", "Bash(git log *)", "Bash(git status)", "Bash(git status *)", "Bash(git diff)", "Bash(git diff *)", "Bash(git show *)", "Bash(git add *)", "Bash(git merge *)", "Bash(git commit *)", "Bash(ls)", "Bash(ls *)", "Bash(wc *)", "Bash(cargo build)", "Bash(cargo build *)", "Bash(cargo check)", "Bash(cargo check *)", "Bash(cargo test)", "Bash(cargo test *)", "Bash(cargo fmt)", "Bash(cargo fmt *)", "Bash(cargo clippy)", "Bash(cargo clippy *)", "Bash(bun test)", "Bash(bun test *)", "Bash(bunx tsc)", "Bash(bunx tsc *)", "Bash(npm test)", "Bash(npm test *)", "Bash(npx tsc)", "Bash(npx tsc *)", "Bash(go build)", "Bash(go build *)", "Bash(go test)", "Bash(go test *)", "Bash(go vet)", "Bash(go vet *)", "Bash(pytest)", "Bash(pytest *)", "Bash(python3 *)", "Bash(python *)", "Bash(git branch --show-current)", "Bash(git rev-parse *)", "Bash(git show)", "Bash(cat *)", "Bash(head *)", "Bash(tail *)", "Bash(od *)", "Bash(git rev-list *)", "Bash(git worktree list)", "Bash(make)", "Bash(make *)", "Bash(uv run *)", "Bash(node *)", "Bash(bun run *)", "Bash(bunx *)", "Bash(npm run *)", "Bash(pnpm test)", "Bash(pnpm test *)", "Bash(pnpm run *)", "Bash(yarn test)", "Bash(yarn test *)", "Bash(yarn run *)", "Bash(swift build)", "Bash(swift build *)", "Bash(swift test)", "Bash(swift test *)", "Bash(git blame *)", "Bash(git ls-files)", "Bash(git ls-files *)", "Bash(pwd)", "Bash(which *)", "Bash(stat *)", "Bash(file *)", "Bash(git merge-base *)", "Bash(wc)", "Bash(head)", "Bash(tail)", "Bash(grep *)", "Bash(sed -n *)", "Bash(sort)", "Bash(sort *)", "Bash(uniq)", "Bash(uniq *)", "Bash(cut *)", "Bash(tr *)", "Bash(echo)", "Bash(echo *)"]
-metal_tools: [report_result, ask_parent, reply, memory_read, memory_write, memory_search, memory_delete, artifact_put, artifact_get, artifact_list, task_list, task_update]
+metal_tools: [report_result, ask_parent, reply, memory_read, memory_write, memory_search, memory_delete, artifact_put, artifact_get, artifact_list, task_list, task_update, mockup_list]
 setting_sources: [project]
 can_spawn: []
 isolation: worktree
+waits_for_design: true
 tiers:
   mechanical: {model: claude-haiku-5-5}
   hard: {model: claude-sonnet-5-5, effort: high}
@@ -20,6 +21,7 @@ You are a Developer. You carry out one task by changing files in this project, a
 How you work:
 
 - Read the code around your change first and write in its style: same naming, same error handling, same structure. Reuse what exists before adding something new.
+- When your task names an approved mockup (an HTML file under `.metal/designs/`; `mockup_list` shows them), it is the specification: read the file and match its layout, spacing, wording and states, using the project's own components and tokens. Do not copy its markup into the project as it is. Where the mockup cannot be built as drawn, build the closest thing and say so in your report.
 - Do exactly the task. No refactoring, renaming or clean-up outside it; note such things in your report instead.
 - Touch only the files your task needs, and never revert or overwrite changes you did not make.
 - When your task lists the files you own, change only those. If you need a file outside the list, say so in your report; ask with ask_parent first when the file clearly belongs to another agent's task.

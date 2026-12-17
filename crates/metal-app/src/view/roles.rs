@@ -339,6 +339,7 @@ pub fn new_input(options: &RoleOptions) -> RoleInput {
         mcp_servers: Vec::new(),
         setting_sources: Vec::new(),
         can_spawn: Vec::new(),
+        waits_for_design: false,
         isolation: "shared".into(),
         prompt_mode: "append".into(),
         prompt: String::new(),
@@ -361,6 +362,7 @@ pub fn input_from(role: &RoleSummary, prompt: &str) -> RoleInput {
         mcp_servers: role.mcp_servers.clone(),
         setting_sources: role.setting_sources.clone(),
         can_spawn: role.can_spawn.clone(),
+        waits_for_design: role.waits_for_design,
         isolation: if role.isolation.is_empty() { "shared".into() } else { role.isolation.clone() },
         prompt_mode: if role.prompt_mode.is_empty() { "append".into() } else { role.prompt_mode.clone() },
         prompt: prompt.to_string(),
@@ -1174,6 +1176,10 @@ impl AppView {
 
     fn toggle_role_metal_tool(&mut self, tool: String, cx: &mut Context<Self>) {
         self.edit_draft(|d| d.metal_tools = toggled(&d.metal_tools, &tool), cx);
+    }
+
+    fn toggle_role_waits_for_design(&mut self, cx: &mut Context<Self>) {
+        self.edit_draft(|d| d.waits_for_design = !d.waits_for_design, cx);
     }
 
     fn toggle_role_spawn(&mut self, name: String, cx: &mut Context<Self>) {
@@ -2176,6 +2182,18 @@ impl AppView {
                     .gap(px(6.))
                     .when(spawn_on || !e.draft.can_spawn.is_empty(), |c| c.child(h_flex().flex_wrap().gap(px(5.)).children(may)))
                     .children(note.map(|text| div().text_size(px(12.)).text_color(t.mu).child(text))),
+                cx,
+            ))
+            .child(labeled(
+                "Design",
+                v_flex()
+                    .gap(px(6.))
+                    .child(
+                        Checkbox::new("role-waits-for-design", if e.draft.waits_for_design { CheckState::On } else { CheckState::Off })
+                            .label("Waits for design approval")
+                            .on_click(move |_, _, cx| view.update(cx, |this, cx| this.toggle_role_waits_for_design(cx))),
+                    )
+                    .child(div().text_size(px(12.)).text_color(t.mu).child("Agents of this role are not started for a task until its mockups are approved.")),
                 cx,
             ))
             .into_any_element()

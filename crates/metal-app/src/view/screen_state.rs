@@ -29,6 +29,8 @@ pub struct ScreenState {
     /// The timeline's "Filter by agent or text" box, made when the timeline is first drawn.
     /// The status tab of the Screenshots screen.
     pub screenshots_filter: ScreenshotFilter,
+    /// The task whose Skip design button was clicked once and waits for its second click.
+    pub designs_skip_armed: Option<u64>,
     /// The Screenshots detail shows the image at its real size.
     pub screenshots_actual: bool,
     /// Single image, reference next to it, or before / after.

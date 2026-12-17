@@ -166,7 +166,8 @@ impl AppView {
         let needs_block = self.render_needs_block(needs, cx);
 
         let badge = |text: String| div().flex_none().text_size(px(11.)).font_weight(FontWeight::NORMAL).text_color(t.fa).child(text).into_any_element();
-        let pending_shots = super::screenshots::pending_count(&self.screenshots);
+        let pending_shots = super::screenshots::pending_count(&self.screenshots, super::screenshots::ReviewPage::Screenshots);
+        let pending_designs = super::screenshots::pending_count(&self.screenshots, super::screenshots::ReviewPage::Designs);
         let work = div()
             .flex()
             .flex_col()
@@ -174,6 +175,13 @@ impl AppView {
             .child(div().px(px(6.)).pb(px(3.)).child(section_label("Work", cx)))
             .child(self.nav_row("nav-tasks", Route::Tasks, route == Route::Tasks, Some(badge(counts[0].to_string())), cx))
             .child(self.nav_row("nav-notes", Route::Notes, route == Route::Notes, None, cx))
+            .child(self.nav_row(
+                "nav-designs",
+                Route::Designs,
+                route == Route::Designs,
+                (pending_designs > 0).then(|| tag(format!("{pending_designs} to review"), TagKind::Neutral, None, cx).into_any_element()),
+                cx,
+            ))
             .child(self.nav_row(
                 "nav-screenshots",
                 Route::Screenshots,
@@ -728,6 +736,7 @@ impl AppView {
             .child(icon_btn("strip-master", Route::Master, 32., cx))
             .child(icon_btn("strip-tasks", Route::Tasks, 32., cx))
             .child(icon_btn("strip-notes", Route::Notes, 32., cx))
+            .child(icon_btn("strip-designs", Route::Designs, 32., cx))
             .child(icon_btn("strip-screenshots", Route::Screenshots, 32., cx))
             .child(icon_btn("strip-code", Route::Code, 32., cx))
             .child(icon_btn("strip-workflows", Route::Workflows, 32., cx))

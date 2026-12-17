@@ -1,5 +1,6 @@
 // The project's task board. Pure logic; the orchestrator persists each change and tells the app.
-import { localTime, type Task, type TaskStatus, type Tier } from "./protocol";
+import { localTime, type Task, type TaskDesign, type TaskStatus, type Tier } from "./protocol";
+import type { ScreenshotRow } from "./screenshots";
 
 export const MAX_TITLE_CHARS = 200;
 export const MAX_TEXT_CHARS = 4000;
@@ -15,6 +16,42 @@ export interface Person {
 export interface StoredTask {
   task: Task;
   ownerRun: string | null;
+  /** The user skipped the design of this task (stored column design_skipped). */
+  designSkipped?: boolean;
+}
+
+/**
+ * The design state of a task. `none` without needs_design; `skipped` after "Skip design"; `approved` when mockups list the
+ * task and the latest version of each of their screens is approved; otherwise `required`.
+ */
+export function designState(task: { id: number; needsDesign: boolean; designSkipped?: boolean }, mockupRows: readonly ScreenshotRow[]): TaskDesign {
+  if (!task.needsDesign) return "none";
+  if (task.designSkipped) return "skipped";
+  const mockups = mockupRows.filter((r) => r.kind === "mockup");
+  const screens = new Set(mockups.filter((r) => r.taskIds.includes(task.id)).map((r) => r.screen));
+  if (!screens.size) return "required";
+  for (const screen of screens) {
+    let latest: ScreenshotRow | undefined;
+    for (const r of mockups) if (r.screen === screen && (!latest || r.createdAt >= latest.createdAt)) latest = r;
+    if (latest?.status !== "approved") return "required";
+  }
+  return "approved";
+}
+
+/** What is missing for a task in state `required`, for the refusal text. */
+export function designMissing(task: { id: number }, mockupRows: readonly ScreenshotRow[]): string {
+  const mockups = mockupRows.filter((r) => r.kind === "mockup");
+  const screens = new Set(mockups.filter((r) => r.taskIds.includes(task.id)).map((r) => r.screen));
+  if (!screens.size) return "no mockups submitted yet";
+  let pending = 0;
+  let rejected = 0;
+  for (const screen of screens) {
+    let latest: ScreenshotRow | undefined;
+    for (const r of mockups) if (r.screen === screen && (!latest || r.createdAt >= latest.createdAt)) latest = r;
+    if (latest?.status === "pending") pending++;
+    else if (latest?.status === "rejected") rejected++;
+  }
+  return `${pending} to review, ${rejected} rejected`;
 }
 
 export interface TaskPatch {
@@ -33,6 +70,8 @@ export interface TaskPatch {
   files?: string[];
   /** Undefined: leave it; null clears it. */
   tier?: Tier | null;
+  /** Undefined: leave it. */
+  needsDesign?: boolean;
 }
 
 function limit(label: string, text: string, max: number): string {
@@ -64,6 +103,9 @@ export class TaskBoard {
 
   /** The runs of this process: a task keeps its owner while the owner's run is one of them (a New session starts another). */
   private runs = new Set<string>();
+
+  /** The rows of the screenshots table (mockups among them); the design state of a task is computed from them. */
+  mockupRows: () => readonly ScreenshotRow[] = () => [];
 
   constructor(
     private runId: string,
@@ -147,7 +189,7 @@ export class TaskBoard {
     return out;
   }
 
-  create(input: { title: string; detail?: string | null; owner?: Person | null; createdBy: string; needs?: number[]; files?: string[]; tier?: Tier | null }): Task {
+  create(input: { title: string; detail?: string | null; owner?: Person | null; createdBy: string; needs?: number[]; files?: string[]; tier?: Tier | null; needsDesign?: boolean }): Task {
     const title = limit("title", input.title.trim(), MAX_TITLE_CHARS);
     if (!title) throw new Error("the title is empty");
     const detail = input.detail?.trim() ? limit("detail", input.detail.trim(), MAX_TEXT_CHARS) : null;
@@ -167,6 +209,8 @@ export class TaskBoard {
       updatedAt: now,
       needs,
       files,
+      design: "none",
+      needsDesign: input.needsDesign === true,
       ...(input.tier ? { tier: input.tier } : {}),
     };
     const stored: StoredTask = { task, ownerRun: task.ownerId ? this.runId : null };
@@ -191,6 +235,7 @@ export class TaskBoard {
     if (patch.needs !== undefined) t.needs = this.checkNeeds(id, patch.needs);
     if (patch.files !== undefined) t.files = cleanFiles(patch.files);
     if (patch.tier !== undefined) t.tier = patch.tier;
+    if (patch.needsDesign !== undefined) t.needsDesign = patch.needsDesign;
     let ownerRun = s.ownerRun;
     if (patch.owner !== undefined) {
       t.ownerId = patch.owner?.id ?? null;
@@ -206,7 +251,7 @@ export class TaskBoard {
       }
     }
     t.updatedAt = localTime();
-    const stored: StoredTask = { task: t, ownerRun };
+    const stored: StoredTask = { task: t, ownerRun, designSkipped: s.designSkipped };
     this.items.set(id, stored);
     return this.wire(stored);
   }
@@ -231,7 +276,16 @@ export class TaskBoard {
 
   private wire(s: StoredTask): Task {
     const keep = s.task.ownerId !== null && ((s.ownerRun !== null && this.runs.has(s.ownerRun)) || this.keepOwner(s.task.ownerId));
-    return { ...s.task, ownerId: keep ? s.task.ownerId : null };
+    const design = designState({ id: s.task.id, needsDesign: s.task.needsDesign === true, designSkipped: s.designSkipped }, this.mockupRows());
+    return { ...s.task, ownerId: keep ? s.task.ownerId : null, needsDesign: s.task.needsDesign === true, design };
+  }
+
+  /** The user skipped the design of the task. */
+  skipDesign(id: number): Task {
+    const s = this.items.get(id);
+    if (!s) throw new Error(`there is no task #${id}`);
+    s.designSkipped = true;
+    return this.wire(s);
   }
 }
 
@@ -245,6 +299,7 @@ export function formatTasks(tasks: Task[], linked: ReadonlyMap<number, string> =
       const extra: string[] = [];
       if (t.needs?.length) extra.push(`needs ${t.needs.map((n) => `#${n}${status.has(n) && status.get(n) !== "done" ? " (waits)" : ""}`).join(", ")}`);
       if (t.tier && t.tier !== "normal") extra.push(`tier ${t.tier}`);
+      if (t.design && t.design !== "none") extra.push(`design ${t.design}`);
       if (t.files?.length) extra.push(`files ${t.files.slice(0, 5).join(", ")}${t.files.length > 5 ? ` +${t.files.length - 5}` : ""}`);
       return `#${t.id} [${t.status}] ${t.owner ? `(${t.owner}${t.ownerId ? ` ${t.ownerId}` : ""}) ` : ""}${t.title}${t.note ? ` - ${t.note}` : ""}${extra.length ? ` {${extra.join("; ")}}` : ""}${linked.has(t.id) ? ` [agent: ${linked.get(t.id)}]` : ""}`;
     })
