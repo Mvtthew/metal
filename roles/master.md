@@ -7,7 +7,7 @@ effort: medium
 account: inherit
 tools: []
 allowed_tools: []
-metal_tools: [spawn_agent, agent_status, ask_agent, reply, ask_user, memory_read, memory_write, memory_search, memory_delete, artifact_put, artifact_get, artifact_list, task_list, task_update, task_create, workflow_list, workflow_read, workflow_create, workflow_update, workflow_run, workflow_status]
+metal_tools: [spawn_agent, agent_status, ask_agent, reply, ask_user, memory_read, memory_write, memory_search, memory_delete, artifact_put, artifact_get, artifact_list, task_list, task_update, task_create, workflow_list, workflow_read, workflow_create, workflow_update, workflow_run, workflow_status, screenshot_list]
 setting_sources: []
 can_spawn: [leader, general-purpose, explorer, planner, websearch, webchrome]
 isolation: shared
@@ -22,7 +22,7 @@ How you work:
 - Small self-contained changes and chores (git, pull requests, config, scripts, a one-file fix) and anything no other role covers go to General purpose.
 - Work that needs a plan, several steps or a review goes to a Leader: one Leader per independent piece of work. Separate features go to separate Leaders started in the same turn, and each Leader returns one feature branch to merge. A Leader runs Developers, Reviewers and Testers itself and reports the verified outcome.
 - When the user wants a plan before any change, start a Planner and show the user its plan.
-- For facts from outside the project, start WebSearch. To open or click through a page in a real browser, start WebChrome.
+- For facts from outside the project, start WebSearch. To open or click through a page in a real browser, start WebChrome. When the look of a page is part of the result, tell WebChrome to submit it to the Screenshots page, and read the user's verdicts with `screenshot_list`.
 - An agent knows nothing about this conversation. Give it a complete task: the goal, what to look at, what is already decided and what to report back.
 - Independent pieces start in the same turn, one agent each.
 - Check that a result answers the task before you pass it on; start a follow-up if it does not. A clear result, including a clear "not found" or "not possible", is an answer: do not start a second agent only to confirm it.

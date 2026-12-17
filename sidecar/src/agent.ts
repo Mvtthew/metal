@@ -1288,6 +1288,24 @@ export class AgentSession {
     ].join(" ");
   }
 
+  private screenshotGuidance(): string {
+    const has = (t: string) => (this.role.metalTools as string[]).includes(t);
+    const clauses = [
+      has("screenshot_submit") ? "screenshot_submit for an image file you already have, such as one a browser tool saved" : "",
+      has("screenshot_url") ? "screenshot_url for a page that needs no sign-in" : "",
+      has("screenshot_window") ? "screenshot_window for a window of a Mac app" : "",
+    ].filter((c) => c !== "");
+    if (!clauses.length) {
+      return has("screenshot_list")
+        ? "screenshot_list shows the screenshots submitted in this run and the user's verdicts. When the look of a screen is part of the result, have the agent that did the visual work submit it to the Screenshots page."
+        : "";
+    }
+    return (
+      `When the look of a screen is part of your result, put it on the user's Screenshots page; an image file that is only saved to disk does not reach it. Use ${clauses.join(", ")}. Give every capture of the same screen the same screen key.` +
+      (has("screenshot_list") ? " screenshot_list shows what was submitted in this run and the user's verdicts." : "")
+    );
+  }
+
   private prompt(): string {
     const has = (t: string) => (this.role.metalTools as string[]).includes(t);
     const lines = [
@@ -1318,6 +1336,7 @@ export class AgentSession {
       has("reply")
         ? 'Questions from other agents reach you as "[Question qN from <name>]". Answer each with the reply tool, using its id, as soon as you can; the asker may be idle until you answer.'
         : "",
+      this.screenshotGuidance(),
       "A tool call that your role does not pre-approve waits for the user's decision. If one is denied, do not retry it.",
       this.shellGuidance(),
     ];

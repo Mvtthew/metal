@@ -273,3 +273,28 @@ test("allow once asks again; allow always is per app, stored, and adds no rule",
   await o.screenshotWindow(b, { app: "Safari", screen: "s" });
   expect(events.filter((e) => e.event === "approval.requested").length).toBe(before);
 });
+
+test("the shared prompt tells an agent with screenshot tools to use them", async () => {
+  const a = await worker();
+  const p = (a as any).prompt() as string;
+  expect(p).toContain("put it on the user's Screenshots page");
+  expect(p).toContain("screenshot_submit for an image file");
+});
+
+test("the shared prompt for a role with only screenshot_list points to the agent that does the visual work", async () => {
+  const roles = join(project, ".metal", "roles");
+  writeFileSync(join(roles, "lister.md"), ROLE("lister").replace(/metal_tools: .*/, "metal_tools: [report_result, screenshot_list]"));
+  o.openProject(project);
+  const a = await o.spawnChild(Object.assign(boss(), { role: { name: "boss", title: "Boss", canSpawn: ["lister"] } }), "lister", "x");
+  const p = (a as any).prompt() as string;
+  expect(p).toContain("have the agent that did the visual work submit it");
+  expect(p).not.toContain("screenshot_submit for an image file");
+});
+
+test("the shared prompt for a role without screenshot tools does not mention the Screenshots page", async () => {
+  const roles = join(project, ".metal", "roles");
+  writeFileSync(join(roles, "plain.md"), ROLE("plain").replace(/metal_tools: .*/, "metal_tools: [report_result]"));
+  o.openProject(project);
+  const a = await o.spawnChild(Object.assign(boss(), { role: { name: "boss", title: "Boss", canSpawn: ["plain"] } }), "plain", "x");
+  expect((a as any).prompt() as string).not.toContain("Screenshots page");
+});

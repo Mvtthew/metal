@@ -2,7 +2,7 @@
 
 A Mac app (Rust, GPUI) that shows and drives a tree of Claude Code agents. A master session is always visible, agents have role-based tool lists, and their messages, shared memory and workflows are visible. Single-developer use only, never shared. All usage runs on flat-fee subscriptions, never on per-token API billing.
 
-Last updated: 2026-12-17 (twenty-eighth session). M2 to M6 are done. The whole UI was redesigned (direction "Desk") and new functions were added: usage and cost, lines changed, git tools, the ⌘K palette, motion and "New session". Version 1.0.0 was released on 2026-12-08; the current version is 1.8.0 (see "Next session: start here").
+Last updated: 2026-12-17 (twenty-ninth session). M2 to M6 are done. The whole UI was redesigned (direction "Desk") and new functions were added: usage and cost, lines changed, git tools, the ⌘K palette, motion and "New session". Version 1.0.0 was released on 2026-12-08; the current version is 1.8.0 (see "Next session: start here").
 
 ## Status
 
@@ -32,15 +32,12 @@ The repository holds:
 
 ## Next session: start here
 
-Twenty-eighth session, 2026-12-17: version 1.8.0, the wide split. A feature is cut into packages that run at once on cheaper models and come back as one feature branch. Committed, pushed, bundled with `--release` and copied to `/Applications/Metal.app`. **Not checked on demo data by an agent, no real run yet.** The plan and the survey answers are in `~/.claude/plans/lets-improve-splitting-for-glowing-wombat-of-d5cbe511-86b5-48bf-bbb7-32cd7b3c5ef7.md`.
-- **Roles.** Leader (Sonnet medium, `integration: feature`): Explorer first, then one Developer or a Planner split; starts every free task at once; one Tester and one Reviewer at the end with `in_worktree_of: "feature"`. Planner writes packages with `task_create` (`files`, `needs`, `tier`). Developer is Sonnet medium with `tiers` (mechanical: Haiku, hard: Sonnet high) and may run `git merge`. `tiers` and `integration` are frontmatter keys (`roles.ts`); the role editor carries them through but has no form for them.
-- **Tasks.** `Task.needs`, `files`, `tier` (`tasks.ts`: `filesOverlap`, `unmetNeeds`, `freedBy`; text limit 4,000). `startChildNow` refuses a spawn with open needs or files that overlap a running task (`checkNeedsAndFiles`); the parent's result ends with "Now free: …" (`nowFree`). `spawn_agent` takes `tier` (`resolveTier`); `AgentInfo.tier`.
-- **Feature branch.** `worktree.ts`: `createFeature`, `create(…, {from})`, `mergeInto`, `featureOf`, `childrenOf`; rows have `parent`, `kind`, `integrated`. `mergeOnReport` in `orchestrator.ts` merges a Developer's branch when it reports and closes its task after it: `done`, or `blocked` with a note starting `conflict with ` (the app keys on that prefix). The user's merge of a feature removes only the packages that were merged into it.
-- **Limits.** Defaults are now 8 at once and approval from the 9th child.
-- **App.** Task board (waits line, files, tier and conflict tags), Worktrees tab (feature rows with their packages, Merge on the feature row only), Crew rows (model family and tier), demo data for all of it.
-- **Checks:** build clean, 650 + 66 Rust tests and 1,044 sidecar tests pass, `tsc` clean.
-- **Known gaps:** "Now free" is not tested for a result cut for the Master; the board's column header says "Blocked" for a conflict (the card has a "conflict" tag); `tiers` cannot be edited in the role editor.
-- **Next:** see the four screens on demo data; one real run of a feature across four or more modules (expect an Explorer, a Planner, four or more Developers together, one feature branch) and compare cost and time with 1.7.1 in Usage, watching the account's rate limits at 8 agents. Still open from sessions 26 and 27: see `docs/history/sessions.md`.
+Twenty-ninth session, 2026-12-17: version 1.8.1, agents are told to use the screenshot tools. In `~/Praca/MonoAlpha` no agent had ever called a `screenshot_*` tool (0 rows in `screenshots`, 875 `take_screenshot` calls by WebChrome), although the roles held the tools: no prompt but WebChrome's named them, and that one pointed first at `screenshot_url`, which cannot see a signed-in page. Committed, pushed, bundled with `--release` and copied to `/Applications/Metal.app`. **No real run yet.**
+- **Shared prompt.** `screenshotGuidance()` in `sidecar/src/agent.ts` adds one line to `prompt()` when the role holds a screenshot tool: it names the tools held and says a file saved to disk does not reach the Screenshots page. A role with only `screenshot_list` is told to have the agent that did the visual work submit. Three tests in `sidecar/test/screenshots.test.ts`.
+- **Roles.** `roles/webchrome.md`: `take_screenshot` with a `filePath` inside the project, then `screenshot_submit`; `screenshot_url` only for a page that needs no sign-in and no clicks. `roles/master.md`: `screenshot_list` and a sentence to have WebChrome submit. The user's copies in `~/.config/metal/roles` got the same, and the user-level Leader got a bullet; the built-in Leader, Developer and Reviewer hold no screenshot tools and are unchanged.
+- **Found on the way.** Role files are read at `openProject` and cached (`setRoles`); an edit by hand is seen only after a reload trigger (role editor, agent restart, `rolesReloadRequest`) or an app restart. There is no file watcher on roles. chrome-devtools refuses a `filePath` outside the workspace roots (`/tmp` was denied).
+- **Checks:** build clean, 650 + 66 Rust tests and 1,047 sidecar tests pass, `tsc` clean.
+- **Next:** one MonoAlpha run with a small UI task; expect rows in `screenshots` and entries on the Screenshots page. Still open from session 28: the four wide-split screens on demo data and one real run of a feature across four or more modules, compared with 1.7.1 in Usage.
 
 ## History
 
